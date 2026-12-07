@@ -2278,14 +2278,85 @@ impl AgentTurnExecutionPort for Agent {
             .map_err(|error| error.into_contract_error(recipient))
     }
 
+    async fn queue_prompt_observed(
+        &self,
+        recipient: &SessionId,
+        text: String,
+        events: Arc<dyn EventSink>,
+        accepted_event: WsEvent,
+    ) -> Result<nexus_contracts::BusPromptAdmission, ContractError> {
+        use crate::adapter::{NativeSteerError, NativeSteerOutcome};
+
+        stream_event_from_observed_update(accepted_event.clone())?;
+        let adapter = self.adapter_for(recipient).map_err(to_contract)?;
+        if adapter.steer_capability() != SteerCapability::NativeSteer {
+            return Err(ContractError {
+                code: nexus_contracts::codes::ACTIVE_TURN_REQUIRED,
+                message: "adapter does not support native mid-turn steering".into(),
+            });
+        }
+        match adapter.steer_active_turn(text).await {
+            Ok(NativeSteerOutcome::Injected | NativeSteerOutcome::StartedNewTurn) => {
+                events.emit(accepted_event).await;
+                Ok(nexus_contracts::BusPromptAdmission::Submitted)
+            }
+            Ok(NativeSteerOutcome::PromptRequired) => Err(ContractError {
+                code: nexus_contracts::codes::ACTIVE_TURN_REQUIRED,
+                message: "no active turn to steer; retry on idle boundary".into(),
+            }),
+            Err(NativeSteerError::Unsupported) => Err(ContractError {
+                code: nexus_contracts::codes::ACTIVE_TURN_REQUIRED,
+                message: "adapter refused _session/steering as unsupported; falling back to turn boundary".into(),
+            }),
+            Err(NativeSteerError::RejectedBeforeWrite(error)) => Err(error),
+            Err(NativeSteerError::Uncertain(message)) => Err(ContractError {
+                code: nexus_contracts::codes::DELIVERY_UNCERTAIN,
+                message,
+            }),
+        }
+    }
+
     async fn steer_observed(
         &self,
         recipient: &SessionId,
         text: String,
-        _events: Arc<dyn EventSink>,
+        events: Arc<dyn EventSink>,
         accepted_event: WsEvent,
     ) -> Result<SteerResponse, ContractError> {
+        use crate::adapter::{NativeSteerError, NativeSteerOutcome};
+
+        let accepted_stream = stream_event_from_observed_update(accepted_event.clone())?;
         let adapter = self.adapter_for(recipient).map_err(to_contract)?;
+        if adapter.steer_capability() == SteerCapability::NativeSteer {
+            match adapter.steer_active_turn(text.clone()).await {
+                Ok(NativeSteerOutcome::Injected | NativeSteerOutcome::StartedNewTurn) => {
+                    events.emit(accepted_event).await;
+                    return Ok(SteerResponse {
+                        session_id: Some(recipient.clone()),
+                        accepted: true,
+                        delivery: SteerDelivery::Steered,
+                        turn_id: None,
+                    });
+                }
+                Ok(NativeSteerOutcome::PromptRequired) => {
+                    return Err(ContractError {
+                        code: nexus_contracts::codes::ACTIVE_TURN_REQUIRED,
+                        message: "no active turn to steer".into(),
+                    });
+                }
+                Err(NativeSteerError::Unsupported) => {
+                    // Adapter returned -32601 (zero side effect) and latched unsupported.
+                    // Fall through to InterruptAndSend only if the adapter still offers it.
+                }
+                Err(NativeSteerError::RejectedBeforeWrite(error)) => return Err(error),
+                Err(NativeSteerError::Uncertain(message)) => {
+                    return Err(ContractError {
+                        code: nexus_contracts::codes::DELIVERY_UNCERTAIN,
+                        message,
+                    });
+                }
+            }
+        }
         if adapter.steer_capability() != SteerCapability::InterruptAndSend {
             return Err(ContractError {
                 code: nexus_contracts::codes::METHOD_NOT_FOUND,
@@ -2296,7 +2367,6 @@ impl AgentTurnExecutionPort for Agent {
             .interrupt_active_turn()
             .await
             .map_err(|error| error.to_contract_error())?;
-        let accepted_event = stream_event_from_observed_update(accepted_event)?;
         // Keep the durable redirect command in `started` until the replacement turn completes.
         // `AcpEngine` serializes this prompt behind the cancelled turn while allowing the cancel
         // notification to use the same connection concurrently.
@@ -2304,7 +2374,7 @@ impl AgentTurnExecutionPort for Agent {
             recipient,
             text,
             InjectSource::Bus,
-            Some(accepted_event),
+            Some(accepted_stream),
             None,
         )
         .await

@@ -113,6 +113,68 @@ mod provenance {
     }
 
     #[test]
+    fn remote_human_dm_retains_nexus_batch_envelope() {
+        let remote_prov = Provenance {
+            from: "Earl Tan".into(),
+            kind: Kind::Human,
+            locality: nexus_contracts::Locality::External,
+            access: None,
+            thread: None,
+            topic: None,
+            stamp: None,
+        };
+        assert!(
+            !is_plain_user_dm(&remote_prov),
+            "remote locality human DM must never be stripped to plain text"
+        );
+
+        let qualified_prov = Provenance {
+            from: "Earl Tan@pop-os".into(),
+            kind: Kind::Human,
+            locality: Default::default(),
+            access: None,
+            thread: None,
+            topic: None,
+            stamp: None,
+        };
+        assert!(
+            !is_plain_user_dm(&qualified_prov),
+            "node-qualified remote human DM must never be stripped to plain text"
+        );
+
+        let remote_batch = NexusBatch {
+            counts: BatchCounts {
+                dms: 1,
+                thread: 0,
+                total: 1,
+            },
+            dms: vec![BatchMessage {
+                id: MessageId("m_remote_dm".into()),
+                from: "Earl Tan@pop-os".into(),
+                kind: Kind::Human,
+                scope: Scope::Dm,
+                thread: None,
+                topic: None,
+                body: "hello remote".into(),
+                truncated: false,
+                auto_reply: false,
+            }],
+            threads: vec![],
+            dm_message_ids: vec![MessageId("m_remote_dm".into())],
+            thread_message_ids: vec![],
+            message_ids: vec![MessageId("m_remote_dm".into())],
+        };
+        let rendered = nexus_common::render_injected_turn_for(&remote_batch, "s_box");
+        assert!(
+            rendered.contains("<nexus-batch")
+                && rendered.contains("from=\"Earl Tan@pop-os\"")
+                && rendered.contains("id=\"m_remote_dm\"")
+                && rendered.contains(">hello remote</nexus>"),
+            "single remote human DM must retain full <nexus-batch> envelope, got: {rendered}"
+        );
+    }
+
+    #[test]
     fn thread_message_carries_thread_attr() {
         let p = Provenance {
             from: "dylan".into(),

@@ -4,11 +4,17 @@
 //! it back through the bus (the symmetric mirror of the inbound injector: `from` on the way in,
 //! `to` on the way out, same routing, same code path).
 
-use nexus_contracts::{Kind, NexusBatch, Provenance, Scope};
+use nexus_contracts::{Kind, Locality, NexusBatch, Provenance, Scope};
 
-/// True only for a DM from THE core human user → delivered plain, no wrapper (spec §6).
+/// True only for a local DM from THE core human user → delivered plain, no wrapper (spec §6).
+/// Remote peer human DMs (`Locality::Remote` or qualified `sender@node` handles) always keep
+/// their `<nexus-batch>` envelope so recipients see who sent them regardless of locality.
 pub fn is_plain_user_dm(p: &Provenance) -> bool {
-    matches!(p.kind, Kind::Human) && p.thread.is_none() && p.topic.is_none()
+    matches!(p.kind, Kind::Human)
+        && matches!(p.locality, Locality::Local)
+        && p.thread.is_none()
+        && p.topic.is_none()
+        && !p.from.contains('@')
 }
 
 fn kind_token(k: Kind) -> &'static str {

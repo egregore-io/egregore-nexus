@@ -534,6 +534,31 @@ pub use nexus_acp_stream::StreamEvent;
 /// chunks. [`Adapter::open_session`] stands up (or, via [`Adapter::resume`], re-attaches) the ACP
 /// session for a harness; a failure here surfaces as `agent.status=errored` and the session is
 /// retained for retry (spec §11), never silently dropped.
+/// Outcome of a native mid-turn `_session/steering` request on an ACP adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeSteerOutcome {
+    /// The adapter confirmed the prompt was injected into the currently running turn.
+    Injected,
+    /// The adapter confirmed no turn was running and left the prompt untouched (safe to start a
+    /// normal `session/prompt` turn on the idle boundary without duplicating).
+    PromptRequired,
+    /// The adapter started a new turn directly (defensive: already admitted, never retry).
+    StartedNewTurn,
+}
+
+/// Typed failure classification for a native mid-turn `_session/steering` request.
+#[derive(Debug, Clone)]
+pub enum NativeSteerError {
+    /// The adapter returned JSON-RPC `-32601` (Method not found) — proved zero side effect.
+    Unsupported,
+    /// The request failed before any wire write or with an explicit pre-admission rejection
+    /// (`-32602` invalid params / `-32002` session not found).
+    RejectedBeforeWrite(ContractError),
+    /// The request may have reached the adapter and no definitive outcome was returned
+    /// (transport drop, timeout, internal error, or malformed response). Fail closed; never retry.
+    Uncertain(String),
+}
+
 #[async_trait]
 pub trait Adapter: Send + Sync {
     async fn native_bootstrap_state(&self) -> engine::NativeBootstrapState {
@@ -636,6 +661,16 @@ pub trait Adapter: Send + Sync {
         Err(NexusError::Adapter(
             "this adapter does not support active-turn redirect".into(),
         ))
+    }
+
+    /// Inject a follow-up prompt into the currently running turn without cancelling it
+    /// (ACP `_session/steering` extension with `idleBehavior: "promptRequired"`).
+    /// Default fails closed as [`NativeSteerError::Unsupported`].
+    async fn steer_active_turn(
+        &self,
+        _prompt: String,
+    ) -> Result<NativeSteerOutcome, NativeSteerError> {
+        Err(NativeSteerError::Unsupported)
     }
 
     /// Trigger transport-native context compaction for the current session. Adapters must

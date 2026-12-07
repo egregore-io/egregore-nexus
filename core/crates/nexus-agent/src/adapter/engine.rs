@@ -782,6 +782,31 @@ async fn wait_for_model_quiescence(
     }
 }
 
+/// Bounded wait for one `_session/steering` RPC response before failing closed as uncertain.
+const STEER_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Wait until `timeout` elapses with ZERO advancing `TurnActivity` ticks (incoming stream
+/// notifications or confirmed `_session/steering` injections). Active long-running turns reset
+/// this watchdog whenever progress arrives; wedged/silent bridges still fail cleanly at `timeout`.
+async fn wait_for_inactivity_timeout(activity: &TurnActivity, timeout: Duration) {
+    loop {
+        let before = activity.activity();
+        let notified = activity.notify.notified();
+        if activity.activity() != before {
+            continue;
+        }
+        tokio::select! {
+            biased;
+            () = notified => continue,
+            () = tokio::time::sleep(timeout) => {
+                if activity.activity() == before {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Wait until Hermes promotes the exact prompt from its private busy-session queue into a real
 /// follow-up turn. Hermes 0.17 emits that promotion as a `UserMessageChunk` immediately before it
 /// recursively invokes the model. The returned counter is the model-event boundary captured when
@@ -1496,6 +1521,11 @@ pub struct AcpEngine {
     session_open_timeout: Duration,
     /// Optional per-engine override for the bounded turn ceiling (hermetic tests).
     turn_timeout_override: Option<Duration>,
+    /// Optional per-engine override for `_session/steering` RPC timeout (hermetic tests).
+    steer_timeout_override: Option<Duration>,
+    /// Latched `true` if the connected child returned JSON-RPC `-32601` for `_session/steering`
+    /// so subsequent checks fail over to turn-boundary waiting. Reset on each new connection.
+    steering_unsupported: std::sync::atomic::AtomicBool,
     /// Inherited environment variables removed from the spawned child before applying
     /// [`HarnessCommand::env`].
     env_remove: Vec<String>,
@@ -1788,6 +1818,8 @@ impl AcpEngine {
             init_timeout: INIT_TIMEOUT,
             session_open_timeout: SESSION_OPEN_TIMEOUT,
             turn_timeout_override: None,
+            steer_timeout_override: None,
+            steering_unsupported: std::sync::atomic::AtomicBool::new(false),
             env_remove: Vec::new(),
             hook_context: None,
             permission_port: None,
@@ -1913,6 +1945,125 @@ impl AcpEngine {
     pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
         self.turn_timeout_override = Some(timeout);
         self
+    }
+
+    /// Override the `_session/steering` RPC timeout for hermetic tests.
+    #[doc(hidden)]
+    pub fn with_steer_timeout(mut self, timeout: Duration) -> Self {
+        self.steer_timeout_override = Some(timeout);
+        self
+    }
+
+    /// Whether the connected ACP child advertised `_meta.steering.supported == true` during
+    /// `initialize` and has not since refused `_session/steering` with `-32601`.
+    pub fn supports_native_steer(&self) -> bool {
+        if self
+            .steering_unsupported
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        let state = self.native_state.lock().unwrap();
+        state
+            .initialize
+            .as_ref()
+            .and_then(|v| v.pointer("/_meta/steering/supported"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    }
+
+    /// Send an ACP `_session/steering` request with `_meta.steering.idleBehavior = "promptRequired"`
+    /// into the currently running turn WITHOUT acquiring `turn_lock`.
+    pub async fn steer_active_turn(
+        &self,
+        prompt: String,
+    ) -> Result<super::NativeSteerOutcome, super::NativeSteerError> {
+        use nexus_contracts::{codes, ContractError};
+        use super::{NativeSteerError, NativeSteerOutcome};
+
+        if !self.supports_native_steer() {
+            return Err(NativeSteerError::Unsupported);
+        }
+        let (connection, session_id, protocol) = {
+            let guard = self.conn.lock().await;
+            let live = guard.as_ref().ok_or_else(|| {
+                NativeSteerError::RejectedBeforeWrite(ContractError {
+                    code: codes::INTERNAL_ERROR,
+                    message: "acp engine not connected".into(),
+                })
+            })?;
+            let session_id = live.session_id.clone().ok_or_else(|| {
+                NativeSteerError::RejectedBeforeWrite(ContractError {
+                    code: codes::INTERNAL_ERROR,
+                    message: "no active session (open or resume first)".into(),
+                })
+            })?;
+            (live.connection.clone(), session_id, live.protocol.clone())
+        };
+
+        let params = serde_json::json!({
+            "sessionId": session_id.0,
+            "prompt": [{ "type": "text", "text": prompt }],
+            "_meta": {
+                "steering": {
+                    "idleBehavior": "promptRequired"
+                }
+            }
+        });
+        let sent = protocol
+            .send_legacy_request(
+                &connection,
+                agent_client_protocol::UntypedMessage {
+                    method: "_session/steering".into(),
+                    params,
+                },
+            )
+            .map_err(|err| {
+                NativeSteerError::RejectedBeforeWrite(ContractError {
+                    code: err.code.into(),
+                    message: err.message,
+                })
+            })?;
+
+        let steer_timeout = self.steer_timeout_override.unwrap_or(STEER_RPC_TIMEOUT);
+        match tokio::time::timeout(steer_timeout, sent.block_task()).await {
+            Ok(Ok(response)) => match response.get("outcome").and_then(serde_json::Value::as_str) {
+                Some("injected") => {
+                    self.updates.touch();
+                    Ok(NativeSteerOutcome::Injected)
+                }
+                Some("promptRequired") => Ok(NativeSteerOutcome::PromptRequired),
+                Some("startedNewTurn") => {
+                    self.updates.touch();
+                    Ok(NativeSteerOutcome::StartedNewTurn)
+                }
+                _ => Err(NativeSteerError::Uncertain(format!(
+                    "unexpected _session/steering response: {response}"
+                ))),
+            },
+            Ok(Err(err)) => {
+                let code: i32 = err.code.into();
+                if code == -32601 {
+                    self.steering_unsupported
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    Err(NativeSteerError::Unsupported)
+                } else if code == -32602 || code == -32002 {
+                    Err(NativeSteerError::RejectedBeforeWrite(ContractError {
+                        code,
+                        message: err.message,
+                    }))
+                } else {
+                    Err(NativeSteerError::Uncertain(format!(
+                        "_session/steering RPC failed after send (code {code}): {}",
+                        err.message
+                    )))
+                }
+            }
+            Err(_) => Err(NativeSteerError::Uncertain(format!(
+                "_session/steering timed out after {}s; delivery outcome unknown",
+                steer_timeout.as_secs()
+            ))),
+        }
     }
 
     /// Nonblocking busy check over `turn_lock`, covering both internal and public ACP turns.
@@ -2183,6 +2334,8 @@ impl AcpEngine {
         if self.conn.lock().await.is_some() {
             return Err(NexusError::Adapter("acp engine already connected".into()));
         }
+        self.steering_unsupported
+            .store(false, std::sync::atomic::Ordering::Release);
 
         let harness_label = self
             .harness
@@ -2921,11 +3074,11 @@ impl AcpEngine {
             );
         }
 
-        // Resolve the permitted outcomes, hard-bounded by the turn budget:
+        // Resolve the permitted outcomes, bounded by inactivity (not fixed wall-clock duration):
         //   (1) the canonical PromptResponse/StopReason,
         //   (2) stream quiescence after content (the idle-bridge turn-end),
-        //   (3) the overall ceiling (neither happened → error, never hang).
-        let timeout = turn_timeout();
+        //   (3) inactivity timeout (zero stream updates or steers for `timeout` → error, never hang).
+        let timeout = self.turn_timeout_override.unwrap_or_else(turn_timeout);
         let quiescence = quiescence_window();
         let mut prompt_response = Box::pin(prompt_turn.block_task());
         let prompt_outcome = async {
@@ -3011,14 +3164,12 @@ impl AcpEngine {
                 }
             }
         };
-        let outcome = tokio::time::timeout(timeout, async {
-            tokio::select! {
-                biased;
-                turn_end = prompt_outcome => turn_end,
-                () = self.wait_for_cancel_after(cancel_generation) => TurnEnd::Cancelled,
-            }
-        })
-        .await;
+        let outcome = tokio::select! {
+            biased;
+            turn_end = prompt_outcome => Ok(turn_end),
+            () = self.wait_for_cancel_after(cancel_generation) => Ok(TurnEnd::Cancelled),
+            () = wait_for_inactivity_timeout(&activity, timeout) => Err(()),
+        };
 
         let buffered = activity.buffered_len();
         let model_events = activity.model_events().saturating_sub(model_events_before);
@@ -3581,16 +3732,14 @@ impl AcpEngine {
                         }
                     }
                 };
-                let outcome = tokio::time::timeout(timeout, async {
-                    tokio::select! {
-                        biased;
-                        turn_end = prompt_outcome => turn_end,
-                        () = wait_for_cancel_after_shared(&cancel_gen_ref, &cancel_notify, cancel_generation) => {
-                            TurnEnd::Cancelled
-                        }
+                let outcome = tokio::select! {
+                    biased;
+                    turn_end = prompt_outcome => Ok(turn_end),
+                    () = wait_for_cancel_after_shared(&cancel_gen_ref, &cancel_notify, cancel_generation) => {
+                        Ok(TurnEnd::Cancelled)
                     }
-                })
-                .await;
+                    () = wait_for_inactivity_timeout(&updates, timeout) => Err(()),
+                };
 
                 let model_events = updates.model_events().saturating_sub(model_events_before);
                 let terminal = match outcome {

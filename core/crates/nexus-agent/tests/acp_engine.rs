@@ -2953,3 +2953,260 @@ async fn t142_acp_spawn_does_not_trap_orphaned_grandchildren_as_zombies() {
         "daemon process must not accumulate unreaped zombie children (orphan_pid={orphan_pid:?}, zombies={zombies:?})"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1085_session_steering_discovers_capability_and_steers_active_turn_over_stdio() {
+    use nexus_agent::NativeSteerOutcome;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-t1085-steer-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gate = dir.join("prompt_gate");
+    let steer_log = dir.join("steer.jsonl");
+    let raw_init = serde_json::json!({
+        "protocolVersion": 1,
+        "agentCapabilities": {},
+        "_meta": { "steering": { "supported": true } }
+    })
+    .to_string();
+
+    let engine = Arc::new(AcpEngine::for_harness(HarnessId::new("claude").unwrap()));
+    let cmd = HarnessCommand {
+        program: FAKE_HARNESS.to_string(),
+        args: vec![],
+        cwd: None,
+        env: vec![
+            ("FAKE_ACP_RAW_INITIALIZE".into(), raw_init),
+            ("FAKE_ACP_BUSY_PROMPT".into(), "1".into()),
+            ("FAKE_ACP_BUSY_EMIT_FIRST_EVENT".into(), "1".into()),
+            ("FAKE_ACP_PROMPT_GATE".into(), gate.display().to_string()),
+            ("FAKE_ACP_STEER_MODE".into(), "auto".into()),
+            ("FAKE_ACP_STEER_LOG".into(), steer_log.display().to_string()),
+        ],
+    };
+    engine.spawn_and_initialize(&cmd).await.expect("init");
+    assert!(
+        engine.supports_native_steer(),
+        "engine must detect _meta.steering.supported == true from initialize"
+    );
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .expect("session/new");
+
+    // Start an active turn held on prompt_gate.
+    let turn_engine = engine.clone();
+    let turn_task = tokio::spawn(async move {
+        turn_engine
+            .inject_with_accepted_event("first turn".into(), None)
+            .await
+    });
+    let entered = format!("{}.entered", gate.display());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !std::path::Path::new(&entered).exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("active turn must enter prompt gate");
+
+    // Mid-turn steer must succeed immediately without waiting for turn_lock / prompt_gate.
+    let steer_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        engine.steer_active_turn("mid-turn steer message".into()),
+    )
+    .await
+    .expect("mid-turn _session/steering must not wait for active turn completion")
+    .expect("mid-turn steer must return Injected");
+    assert_eq!(steer_res, NativeSteerOutcome::Injected);
+
+    // Release active turn and confirm idle steer returns PromptRequired (zero side effect).
+    std::fs::write(format!("{}.release", gate.display()), b"go").unwrap();
+    turn_task.await.unwrap().expect("active turn finishes cleanly");
+
+    let idle_res = engine
+        .steer_active_turn("idle steer".into())
+        .await
+        .expect("idle steer returns PromptRequired");
+    assert_eq!(idle_res, NativeSteerOutcome::PromptRequired);
+
+    // Verify exact wire params sent over stdio.
+    let logged = std::fs::read_to_string(&steer_log).unwrap();
+    let lines: Vec<serde_json::Value> = logged
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["sessionId"], "fake-session-1");
+    assert_eq!(lines[0]["prompt"][0]["type"], "text");
+    assert_eq!(lines[0]["prompt"][0]["text"], "mid-turn steer message");
+    assert_eq!(
+        lines[0]["_meta"]["steering"]["idleBehavior"],
+        "promptRequired"
+    );
+
+    engine.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1085_session_steering_negatives_unsupported_malformed_and_timeout_fail_closed() {
+    use nexus_agent::NativeSteerError;
+    use std::time::Duration;
+
+    let raw_init = serde_json::json!({
+        "protocolVersion": 1,
+        "agentCapabilities": {},
+        "_meta": { "steering": { "supported": true } }
+    })
+    .to_string();
+
+    // 1. -32601 MethodNotFound returns Unsupported and latches supports_native_steer() -> false.
+    let engine_unsup = AcpEngine::for_harness(HarnessId::new("claude").unwrap());
+    engine_unsup
+        .spawn_and_initialize(&HarnessCommand {
+            program: FAKE_HARNESS.to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![
+                ("FAKE_ACP_RAW_INITIALIZE".into(), raw_init.clone()),
+                ("FAKE_ACP_STEER_MODE".into(), "unsupported".into()),
+            ],
+        })
+        .await
+        .unwrap();
+    engine_unsup
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    assert!(engine_unsup.supports_native_steer());
+    let err = engine_unsup
+        .steer_active_turn("test".into())
+        .await
+        .expect_err("-32601 must fail as Unsupported");
+    assert!(matches!(err, NativeSteerError::Unsupported));
+    assert!(
+        !engine_unsup.supports_native_steer(),
+        "-32601 must latch native steering unsupported for this connection"
+    );
+    engine_unsup.kill().await;
+
+    // 2. Malformed response fails closed as Uncertain.
+    let engine_bad = AcpEngine::for_harness(HarnessId::new("claude").unwrap());
+    engine_bad
+        .spawn_and_initialize(&HarnessCommand {
+            program: FAKE_HARNESS.to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![
+                ("FAKE_ACP_RAW_INITIALIZE".into(), raw_init.clone()),
+                ("FAKE_ACP_STEER_MODE".into(), "malformed".into()),
+            ],
+        })
+        .await
+        .unwrap();
+    engine_bad
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    let err = engine_bad
+        .steer_active_turn("test".into())
+        .await
+        .expect_err("malformed _session/steering response must fail closed");
+    assert!(matches!(err, NativeSteerError::Uncertain(_)));
+    engine_bad.kill().await;
+
+    // 3. Hung _session/steering RPC times out and fails closed as Uncertain.
+    let engine_hang = AcpEngine::for_harness(HarnessId::new("claude").unwrap())
+        .with_steer_timeout(Duration::from_millis(150));
+    engine_hang
+        .spawn_and_initialize(&HarnessCommand {
+            program: FAKE_HARNESS.to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![
+                ("FAKE_ACP_RAW_INITIALIZE".into(), raw_init),
+                ("FAKE_ACP_STEER_MODE".into(), "hang".into()),
+            ],
+        })
+        .await
+        .unwrap();
+    engine_hang
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    let err = engine_hang
+        .steer_active_turn("test".into())
+        .await
+        .expect_err("hung _session/steering must time out as Uncertain");
+    assert!(matches!(err, NativeSteerError::Uncertain(_)));
+    engine_hang.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1085_live_streaming_turn_outlives_turn_timeout_while_silent_turn_times_out() {
+    use std::time::Duration;
+    // Live turn streaming 8 chunks * 80ms (~640ms) MUST succeed even with a 250ms inactivity timeout.
+    let live_engine = AcpEngine::for_harness(HarnessId::new("claude").unwrap())
+        .with_turn_timeout(Duration::from_millis(250));
+    live_engine
+        .spawn_and_initialize(&HarnessCommand {
+            program: FAKE_HARNESS.to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![
+                ("FAKE_ACP_BUSY_PROMPT".into(), "1".into()),
+                ("FAKE_ACP_BUSY_STREAM_TICKS".into(), "8".into()),
+                ("FAKE_ACP_BUSY_STREAM_INTERVAL_MS".into(), "80".into()),
+            ],
+        })
+        .await
+        .unwrap();
+    live_engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    live_engine
+        .inject_with_accepted_event("long live turn".into(), Some(StreamEvent::text("accepted")))
+        .await
+        .expect("live streaming turn exceeding inactivity window must NOT falsely time out");
+    live_engine.kill().await;
+
+    // Silent wedged bridge with zero activity for > 250ms MUST still return CompletionTimeout.
+    let silent_engine = AcpEngine::for_harness(HarnessId::new("claude").unwrap())
+        .with_turn_timeout(Duration::from_millis(250));
+    silent_engine
+        .spawn_and_initialize(&HarnessCommand {
+            program: FAKE_HARNESS.to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![
+                ("FAKE_ACP_NO_TURN_END".into(), "1".into()),
+                ("FAKE_ACP_REPLY".into(), "bare".into()),
+                ("FAKE_ACP_REPLY_BODY".into(), "one-chunk-then-hung".into()),
+            ],
+        })
+        .await
+        .unwrap();
+    silent_engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    let err = silent_engine
+        .inject_with_accepted_event("stalled turn".into(), Some(StreamEvent::text("accepted")))
+        .await
+        .expect_err("silent wedged turn must still hit CompletionTimeout");
+    assert!(
+        matches!(err, AdapterInjectError::CompletionTimeout { .. }),
+        "expected CompletionTimeout, got {err:?}"
+    );
+    silent_engine.kill().await;
+}
