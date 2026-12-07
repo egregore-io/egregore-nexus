@@ -486,4 +486,75 @@ exec "${python}" "$@"
       await attachment.stop(); expect(recordingRegistry()).toEqual({}); detach();
     } finally { await f.close(); }
   }, 15_000);
+
+  it("recovers live hook recording once gateway-stream-endpoint.json appears after startup (T-1081)", async () => {
+    const f = await fixture();
+    const manifestPath = join(f.directory, "gateway-stream-endpoint.json");
+    const manifestBytes = await readFile(manifestPath, "utf8");
+    await rm(manifestPath);
+    resetSharedDaemonPushConnectorForTests();
+    try {
+      const attachment = attachGatewayHookRecording(f.server, {
+        env: { NEXUS_RECORDING_PYTHON: python!, NEXUS_RECORDING_ROOT: f.root, NEXUS_HOME: f.directory },
+        transportRetryMs: 25,
+      });
+      await f.listen();
+      await vi.waitFor(() => expect(recordingRegistry().error).toBe("recording_hook_transport_unavailable"));
+      expect(gatewayRecordingReader()).toBeUndefined();
+
+      await writeFile(manifestPath, manifestBytes, { mode: 0o600 });
+      await vi.waitFor(() => {
+        expect(recordingRegistry().error).toBeUndefined();
+        expect(gatewayRecordingReader()).toBeDefined();
+      }, { timeout: 10_000 });
+
+      await attachment.stop();
+      expect(recordingRegistry()).toEqual({});
+    } finally { await f.close(); }
+  }, 15_000);
+});
+
+it("cancels endpoint retry cleanly when stopped before gateway-stream-endpoint.json appears (T-1081)", async () => {
+  const f = await fixture();
+  const manifestPath = join(f.directory, "gateway-stream-endpoint.json");
+  await rm(manifestPath);
+  resetSharedDaemonPushConnectorForTests();
+  try {
+    const attachment = attachGatewayHookRecording(f.server, {
+      env: { NEXUS_RECORDING_PYTHON: process.execPath, NEXUS_RECORDING_ROOT: f.root, NEXUS_HOME: f.directory },
+      transportRetryMs: 25,
+    });
+    await f.listen();
+    await vi.waitFor(() => expect(recordingRegistry().error).toBe("recording_hook_transport_unavailable"));
+    expect(gatewayRecordingReader()).toBeUndefined();
+    await attachment.stop();
+    expect(recordingRegistry()).toEqual({});
+  } finally { await f.close(); }
+});
+
+it("retries past recording_hook_transport_unavailable once gateway-stream-endpoint.json appears (T-1081)", async () => {
+  const f = await fixture();
+  const manifestPath = join(f.directory, "gateway-stream-endpoint.json");
+  const manifestBytes = await readFile(manifestPath, "utf8");
+  await rm(manifestPath);
+  resetSharedDaemonPushConnectorForTests();
+  const dbSpy = vi.fn().mockRejectedValue(new Error("reached_db_after_manifest_appeared"));
+  try {
+    const attachment = attachGatewayHookRecording(f.server, {
+      env: { NEXUS_RECORDING_PYTHON: process.execPath, NEXUS_RECORDING_ROOT: f.root, NEXUS_HOME: f.directory },
+      db: dbSpy,
+      transportRetryMs: 25,
+    });
+    await f.listen();
+    await vi.waitFor(() => expect(recordingRegistry().error).toBe("recording_hook_transport_unavailable"));
+    expect(dbSpy).not.toHaveBeenCalled();
+
+    // Daemon writes manifest after Gateway is already listening; retry must pick it up.
+    await writeFile(manifestPath, manifestBytes, { mode: 0o600 });
+    await vi.waitFor(() => expect(dbSpy).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+    await vi.waitFor(() => expect(recordingRegistry().error).toBe("recording_hook_unavailable"));
+
+    await attachment.stop();
+    expect(recordingRegistry()).toEqual({});
+  } finally { await f.close(); }
 });

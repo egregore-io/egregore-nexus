@@ -715,6 +715,10 @@ export async function createHookRecordingService(
   } catch (error) { await stop(); throw error; }
 }
 
+/** Default initial retry interval while waiting for the daemon stream endpoint manifest. */
+const TRANSPORT_RETRY_BASE_MS = 250;
+const TRANSPORT_RETRY_MAX_MS = 1_000;
+
 /** Both packaged and headless Gateway select this attachment instead of SSE intake. */
 export function attachGatewayHookRecording(server: Server,
   options: {
@@ -722,10 +726,66 @@ export function attachGatewayHookRecording(server: Server,
     hotCacheStore?: HotCacheStore;
     cursorStore?: HotCacheCursorStore;
     db?: () => Promise<Client>;
+    transportRetryMs?: number;
   } = {}): { stop(): Promise<void> } {
   let stopped = false; let pending: Promise<void> = Promise.resolve();
   let service: Awaited<ReturnType<typeof createHookRecordingService>> | undefined;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let retryAttempt = 0;
   const owner = {}; const registry = recordingRegistry();
+  const clearRetry = () => {
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = undefined; }
+  };
+  const attemptConnect = async (
+    hookConfig: NonNullable<Awaited<ReturnType<typeof recordingConfig>>>,
+    gateway: string,
+    env: NodeJS.ProcessEnv,
+  ): Promise<void> => {
+    if (stopped || (registry.owner && registry.owner !== owner)) return;
+    try {
+      const connection = sharedDaemonPushConnector();
+      if (!connection) {
+        if (!registry.owner || registry.owner === owner) {
+          Object.assign(registry, { owner, gateway, error: "recording_hook_transport_unavailable" });
+        }
+        if (retryAttempt === 0) {
+          process.stderr.write("[gateway:recording] recording_hook_transport_unavailable (waiting for daemon stream endpoint)\n");
+        }
+        const baseMs = Math.max(10, options.transportRetryMs ?? TRANSPORT_RETRY_BASE_MS);
+        const maxMs = Math.max(baseMs, TRANSPORT_RETRY_MAX_MS);
+        const delay = Math.min(baseMs * (2 ** Math.min(retryAttempt, 2)), maxMs);
+        retryAttempt += 1;
+        clearRetry();
+        if (!stopped) {
+          retryTimer = setTimeout(() => {
+            retryTimer = undefined;
+            if (!stopped) pending = attemptConnect(hookConfig, gateway, env);
+          }, delay);
+          retryTimer.unref?.();
+        }
+        return;
+      }
+      const sharedHotCache = options.hotCacheStore ?? getGatewayHotCache();
+      const cursorStore = options.cursorStore
+        ?? new GatewayHotCacheCursorRepo(await (options.db ?? (() => getGatewayStore(env)))());
+      if (stopped || (registry.owner && registry.owner !== owner)) return;
+      const created = await createHookRecordingService(hookConfig, gateway, connection, {
+        ...(sharedHotCache ? { hotCacheStore: sharedHotCache } : {}),
+        cursorStore,
+      });
+      if (stopped || (registry.owner && registry.owner !== owner)) {
+        await created.stop();
+        return;
+      }
+      service = created;
+      delete registry.error;
+      registry.reader = created;
+    } catch (error) {
+      const code = error instanceof RecordingError ? error.code : "recording_hook_unavailable";
+      if (!registry.owner || registry.owner === owner) Object.assign(registry, { owner, error: code });
+      process.stderr.write(`[gateway:recording] ${code}\n`);
+    }
+  };
   const listening = () => { pending = (async () => {
     try {
       const env = options.env ?? process.env;
@@ -742,16 +802,8 @@ export function attachGatewayHookRecording(server: Server,
       // Explicit new format/directory: never reopen or clear legacy source-gap targets.
       const hookConfig = await recordingConfig({ NEXUS_RECORDING_PYTHON: config.python,
         NEXUS_RECORDING_ROOT: join(config.root, "hooks"), NEXUS_RECORDING_GATEWAY_URL: gateway });
-      const connection = sharedDaemonPushConnector();
-      if (!connection || !hookConfig) throw new RecordingError("recording_hook_transport_unavailable");
-      const sharedHotCache = options.hotCacheStore ?? getGatewayHotCache();
-      const cursorStore = options.cursorStore
-        ?? new GatewayHotCacheCursorRepo(await (options.db ?? (() => getGatewayStore(env)))());
-      service = await createHookRecordingService(hookConfig, gateway, connection, {
-        ...(sharedHotCache ? { hotCacheStore: sharedHotCache } : {}),
-        cursorStore,
-      });
-      if (stopped) await service.stop(); else registry.reader = service;
+      if (!hookConfig) throw new RecordingError("recording_hook_transport_unavailable");
+      await attemptConnect(hookConfig, gateway, env);
     } catch (error) {
       const code = error instanceof RecordingError ? error.code : "recording_hook_unavailable";
       if (!registry.owner || registry.owner === owner) Object.assign(registry, { owner, error: code });
@@ -762,7 +814,7 @@ export function attachGatewayHookRecording(server: Server,
   if (server.listening) { server.removeListener("listening", listening); listening(); }
   let stopping: Promise<void> | undefined;
   return { stop() {
-    stopped = true; server.removeListener("listening", listening);
+    stopped = true; clearRetry(); server.removeListener("listening", listening);
     return stopping ??= (async () => {
       try {
         // Observe both promises immediately: stop may reject while startup settles.
@@ -771,6 +823,7 @@ export function attachGatewayHookRecording(server: Server,
         const failed = results.find(result => result.status === "rejected");
         if (failed?.status === "rejected") throw failed.reason;
       } finally {
+        clearRetry();
         if (registry.owner === owner) { delete registry.reader; delete registry.owner; delete registry.gateway; delete registry.error; }
       }
     })();
