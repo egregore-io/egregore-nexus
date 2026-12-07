@@ -1316,7 +1316,8 @@ fn parse_operator_action_deferred_contract(error: &nexus_contracts::ContractErro
 }
 
 fn delivery_uncertain_contract(error: &nexus_contracts::ContractError) -> bool {
-    error.message.starts_with("headed_delivery_uncertain:")
+    error.code == nexus_contracts::codes::DELIVERY_UNCERTAIN
+        || error.message.starts_with("headed_delivery_uncertain:")
 }
 
 fn parse_pre_entry_deferred_contract(error: &nexus_contracts::ContractError) -> Option<&str> {

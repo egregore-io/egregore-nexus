@@ -1690,11 +1690,22 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn steer_capability(&self) -> SteerCapability {
-        SteerCapability::InterruptAndSend
+        if self.engine.supports_native_steer() {
+            SteerCapability::NativeSteer
+        } else {
+            SteerCapability::InterruptAndSend
+        }
     }
 
     async fn interrupt_active_turn(&self) -> Result<(), NexusError> {
         self.engine.cancel_active_turn().await
+    }
+
+    async fn steer_active_turn(
+        &self,
+        prompt: String,
+    ) -> Result<nexus_agent::NativeSteerOutcome, nexus_agent::NativeSteerError> {
+        self.engine.steer_active_turn(prompt).await
     }
 
     fn observe_turn(&self) -> nexus_contracts::TurnObservation {
@@ -1773,6 +1784,10 @@ impl Adapter for ClaudeAdapter {
 
     async fn wait_for_turn_idle(&self) {
         self.engine.wait_for_turn_idle().await
+    }
+
+    fn settles_bus_at_first_model_event(&self) -> bool {
+        true
     }
 
     async fn inject_with_owned_live_relay(
