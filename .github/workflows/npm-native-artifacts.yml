@@ -301,6 +301,7 @@ jobs:
   macos-candidate-install:
     name: Mac candidate install and runtime (${{ matrix.arch }})
     needs: npm-tarballs
+    if: ${{ !cancelled() && needs.npm-tarballs.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
