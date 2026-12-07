@@ -2660,4 +2660,533 @@ mod tests {
             state.teardown_owned_transports_for_shutdown().await;
         }
     }
+
+    fn drain_online_status_events(
+        rx: &mut tokio::sync::broadcast::Receiver<nexus_contracts::Notification>,
+        sid: &SessionId,
+    ) -> usize {
+        let mut online_count = 0;
+        while let Ok(notif) = rx.try_recv() {
+            if notif.method == "agent.status" {
+                if let Some(params) = notif.params {
+                    if params.get("sessionId").and_then(|v| v.as_str()) == Some(sid.0.as_str())
+                        && params.get("presence").and_then(|v| v.as_str()) == Some("online")
+                    {
+                        online_count += 1;
+                    }
+                }
+            }
+        }
+        online_count
+    }
+
+    #[tokio::test]
+    async fn internal_presence_read_held_exit_and_unresponsive_never_emit_online() {
+        use crate::daemon::services::presence::CheckedRecoveryTestHook;
+
+        for mode in ["exit", "unresponsive"] {
+            let sid_str = format!("s_pres_read_{mode}");
+            let (_dir, state, store, row, alive, health) =
+                setup_headed_pty_state(&sid_str, 40, 200).await;
+            *health.lock().unwrap() = InputHealth::Healthy;
+            let sid = row.session_id.clone();
+            let aid = row.agent_id.clone().unwrap();
+            let witness = state
+                .pty
+                .as_ref()
+                .unwrap()
+                .transport()
+                .current_binding(&sid)
+                .unwrap();
+            let mut ws_rx = state.ws.subscribe();
+
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            state
+                .presence
+                .set_checked_recovery_hook_for_test(Some(CheckedRecoveryTestHook {
+                    before_write: Some((entered.clone(), release.clone())),
+                    ..Default::default()
+                }));
+
+            let sd = CancellationToken::new();
+            let cancel = CancellationToken::new();
+            let (attempt_id, _refundable) =
+                state
+                    .startup_revive
+                    .alloc("boot_pres", &sid.0, &aid, 1, 1, cancel.clone());
+            let f_state = state.clone();
+            let f_row = row.clone();
+            let f_aid = aid.clone();
+            let f_sid = sid.0.clone();
+            let f_sd = sd.clone();
+            let f_cancel = cancel.clone();
+            let task = tokio::spawn(async move {
+                f_state
+                    .finalize_published_revive_attempt(
+                        "boot_pres",
+                        &f_sid,
+                        &f_aid,
+                        attempt_id,
+                        1,
+                        3,
+                        None,
+                        &f_row,
+                        Some(witness),
+                        &f_sd,
+                        f_cancel,
+                    )
+                    .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("must reach internal presence read hook");
+
+            if mode == "exit" {
+                alive.store(false, Ordering::SeqCst);
+                *health.lock().unwrap() = InputHealth::Dead;
+            } else {
+                *health.lock().unwrap() = InputHealth::Unresponsive("screen lost during read".into());
+                // Wait past original 200ms readiness budget while held inside presence read.
+                tokio::time::sleep(Duration::from_millis(220)).await;
+            }
+            release.notify_waiters();
+
+            let step = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("finalize must finish after hook release")
+                .unwrap();
+            if mode == "exit" {
+                assert!(matches!(step, AttemptStep::Retry(1, "crash_loop", _)));
+            } else {
+                assert!(matches!(step, AttemptStep::Retry(1, "readiness_timeout", _)));
+            }
+            assert_eq!(
+                drain_online_status_events(&mut ws_rx, &sid),
+                0,
+                "{mode}: ZERO AgentStatus(Online) events may be emitted when proof is lost during presence read"
+            );
+            let session_after = Sessions::new(&store)
+                .find_by_session_id(&sid)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(session_after.presence.as_deref(), Some("offline"));
+            let runtime_after = AgentRuntimes::new(&store)
+                .find_by_runtime_id(&sid.0)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(runtime_after.presence.as_deref(), Some("offline"));
+            assert!(!state
+                .loop_wiring
+                .as_ref()
+                .unwrap()
+                .spawned
+                .lock()
+                .unwrap()
+                .contains_key(&sid));
+            state.shutdown_startup_revive_coordinator().await;
+            state.teardown_owned_transports_for_shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_presence_after_session_write_held_exit_and_unresponsive_compensate_without_emitting_online() {
+        use crate::daemon::services::presence::CheckedRecoveryTestHook;
+
+        for mode in ["exit", "unresponsive"] {
+            let sid_str = format!("s_pres_write_{mode}");
+            let (_dir, state, store, row, alive, health) =
+                setup_headed_pty_state(&sid_str, 40, 200).await;
+            *health.lock().unwrap() = InputHealth::Healthy;
+            let sid = row.session_id.clone();
+            let aid = row.agent_id.clone().unwrap();
+            let witness = state
+                .pty
+                .as_ref()
+                .unwrap()
+                .transport()
+                .current_binding(&sid)
+                .unwrap();
+            let mut ws_rx = state.ws.subscribe();
+
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            state
+                .presence
+                .set_checked_recovery_hook_for_test(Some(CheckedRecoveryTestHook {
+                    after_session_write: Some((entered.clone(), release.clone())),
+                    ..Default::default()
+                }));
+
+            let sd = CancellationToken::new();
+            let cancel = CancellationToken::new();
+            let (attempt_id, _refundable) =
+                state
+                    .startup_revive
+                    .alloc("boot_pres", &sid.0, &aid, 1, 1, cancel.clone());
+            let f_state = state.clone();
+            let f_row = row.clone();
+            let f_aid = aid.clone();
+            let f_sid = sid.0.clone();
+            let f_sd = sd.clone();
+            let f_cancel = cancel.clone();
+            let task = tokio::spawn(async move {
+                f_state
+                    .finalize_published_revive_attempt(
+                        "boot_pres",
+                        &f_sid,
+                        &f_aid,
+                        attempt_id,
+                        1,
+                        3,
+                        None,
+                        &f_row,
+                        Some(witness),
+                        &f_sd,
+                        f_cancel,
+                    )
+                    .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("must reach after_session_write hook");
+
+            if mode == "exit" {
+                alive.store(false, Ordering::SeqCst);
+                *health.lock().unwrap() = InputHealth::Dead;
+            } else {
+                *health.lock().unwrap() =
+                    InputHealth::Unresponsive("screen lost after session write".into());
+                tokio::time::sleep(Duration::from_millis(220)).await;
+            }
+            release.notify_waiters();
+
+            let step = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("finalize must compensate and return")
+                .unwrap();
+            if mode == "exit" {
+                assert!(matches!(step, AttemptStep::Retry(1, "crash_loop", _)));
+            } else {
+                assert!(matches!(step, AttemptStep::Retry(1, "readiness_timeout", _)));
+            }
+            assert_eq!(
+                drain_online_status_events(&mut ws_rx, &sid),
+                0,
+                "{mode}: partial Online DB write must be compensated BEFORE any AgentStatus(Online) is emitted"
+            );
+            let session_after = Sessions::new(&store)
+                .find_by_session_id(&sid)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(session_after.presence.as_deref(), Some("offline"));
+            let runtime_after = AgentRuntimes::new(&store)
+                .find_by_runtime_id(&sid.0)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(runtime_after.presence.as_deref(), Some("offline"));
+            assert!(!runtime_after.active);
+            assert!(!state
+                .loop_wiring
+                .as_ref()
+                .unwrap()
+                .spawned
+                .lock()
+                .unwrap()
+                .contains_key(&sid));
+            state.shutdown_startup_revive_coordinator().await;
+            state.teardown_owned_transports_for_shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_presence_held_unchanged_healthy_emits_online_and_spawns_loop() {
+        use crate::daemon::services::presence::CheckedRecoveryTestHook;
+
+        let (_dir, state, store, row, _alive, health) =
+            setup_headed_pty_state("s_pres_healthy", 40, 500).await;
+        *health.lock().unwrap() = InputHealth::Healthy;
+        let sid = row.session_id.clone();
+        let aid = row.agent_id.clone().unwrap();
+        let witness = state
+            .pty
+            .as_ref()
+            .unwrap()
+            .transport()
+            .current_binding(&sid)
+            .unwrap();
+        let mut ws_rx = state.ws.subscribe();
+
+        let entered_read = Arc::new(tokio::sync::Notify::new());
+        let release_read = Arc::new(tokio::sync::Notify::new());
+        let entered_write = Arc::new(tokio::sync::Notify::new());
+        let release_write = Arc::new(tokio::sync::Notify::new());
+        state
+            .presence
+            .set_checked_recovery_hook_for_test(Some(CheckedRecoveryTestHook {
+                before_write: Some((entered_read.clone(), release_read.clone())),
+                after_session_write: Some((entered_write.clone(), release_write.clone())),
+                ..Default::default()
+            }));
+
+        let sd = CancellationToken::new();
+        let cancel = CancellationToken::new();
+        let (attempt_id, _refundable) =
+            state
+                .startup_revive
+                .alloc("boot_pres", &sid.0, &aid, 1, 1, cancel.clone());
+        let f_state = state.clone();
+        let f_row = row.clone();
+        let f_aid = aid.clone();
+        let f_sid = sid.0.clone();
+        let f_sd = sd.clone();
+        let f_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            f_state
+                .finalize_published_revive_attempt(
+                    "boot_pres",
+                    &f_sid,
+                    &f_aid,
+                    attempt_id,
+                    1,
+                    3,
+                    None,
+                    &f_row,
+                    Some(witness),
+                    &f_sd,
+                    f_cancel,
+                )
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), entered_read.notified())
+            .await
+            .expect("must reach before_write hook");
+        assert_eq!(drain_online_status_events(&mut ws_rx, &sid), 0);
+        release_read.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(2), entered_write.notified())
+            .await
+            .expect("must reach after_session_write hook");
+        assert_eq!(
+            drain_online_status_events(&mut ws_rx, &sid),
+            0,
+            "Online status must NOT be emitted until final pre-emit witness check passes"
+        );
+        release_write.notify_waiters();
+
+        let step = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("unchanged healthy finalize must succeed")
+            .unwrap();
+        assert!(matches!(step, AttemptStep::Done));
+        assert_eq!(
+            drain_online_status_events(&mut ws_rx, &sid),
+            1,
+            "unchanged healthy finalize must emit exactly one AgentStatus(Online)"
+        );
+        let session_after = Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session_after.presence.as_deref(), Some("online"));
+        assert!(state
+            .loop_wiring
+            .as_ref()
+            .unwrap()
+            .spawned
+            .lock()
+            .unwrap()
+            .contains_key(&sid));
+        state.shutdown_startup_revive_coordinator().await;
+        state.teardown_owned_transports_for_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn internal_presence_partial_write_error_and_failed_compensation_fail_closed() {
+        use crate::daemon::services::presence::CheckedRecoveryTestHook;
+
+        // 1. Partial-write failure during runtime activation automatically compensates to offline
+        //    with zero Online emission and zero dispatch loop.
+        {
+            let (_dir, state, store, row, _alive, health) =
+                setup_headed_pty_state("s_pres_partial_err", 40, 500).await;
+            *health.lock().unwrap() = InputHealth::Healthy;
+            let sid = row.session_id.clone();
+            let aid = row.agent_id.clone().unwrap();
+            let witness = state
+                .pty
+                .as_ref()
+                .unwrap()
+                .transport()
+                .current_binding(&sid)
+                .unwrap();
+            let mut ws_rx = state.ws.subscribe();
+            state
+                .presence
+                .set_checked_recovery_hook_for_test(Some(CheckedRecoveryTestHook {
+                    fail_runtime_write: true,
+                    ..Default::default()
+                }));
+
+            let sd = CancellationToken::new();
+            let cancel = CancellationToken::new();
+            let (attempt_id, _refundable) =
+                state
+                    .startup_revive
+                    .alloc("boot_pres", &sid.0, &aid, 1, 1, cancel.clone());
+            let step = state
+                .finalize_published_revive_attempt(
+                    "boot_pres",
+                    &sid.0,
+                    &aid,
+                    attempt_id,
+                    1,
+                    3,
+                    None,
+                    &row,
+                    Some(witness),
+                    &sd,
+                    cancel,
+                )
+                .await;
+            assert!(
+                matches!(step, AttemptStep::Retry(1, "bind_failed", _)),
+                "partial activation error must fail closed as bind_failed retry"
+            );
+            assert_eq!(drain_online_status_events(&mut ws_rx, &sid), 0);
+            let session_after = Sessions::new(&store)
+                .find_by_session_id(&sid)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                session_after.presence.as_deref(),
+                Some("offline"),
+                "partial Online write must be compensated back to offline on runtime activation error"
+            );
+            assert!(!state
+                .loop_wiring
+                .as_ref()
+                .unwrap()
+                .spawned
+                .lock()
+                .unwrap()
+                .contains_key(&sid));
+            state.shutdown_startup_revive_coordinator().await;
+            state.teardown_owned_transports_for_shutdown().await;
+        }
+
+        // 2. Injected compensation failure after partial Online write + replacement binding:
+        //    compensation error is surfaced explicitly (bind_failed, never silently ignored),
+        //    ZERO Online status emitted, ZERO dispatch loop, and replacement binding is preserved!
+        {
+            let (_dir, state, _store, row, _alive, health) =
+                setup_headed_pty_state("s_pres_comp_fail", 40, 500).await;
+            *health.lock().unwrap() = InputHealth::Healthy;
+            let sid = row.session_id.clone();
+            let aid = row.agent_id.clone().unwrap();
+            let witness = state
+                .pty
+                .as_ref()
+                .unwrap()
+                .transport()
+                .current_binding(&sid)
+                .unwrap();
+            let mut ws_rx = state.ws.subscribe();
+
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            state
+                .presence
+                .set_checked_recovery_hook_for_test(Some(CheckedRecoveryTestHook {
+                    after_session_write: Some((entered.clone(), release.clone())),
+                    fail_compensation: true,
+                    ..Default::default()
+                }));
+
+            let sd = CancellationToken::new();
+            let cancel = CancellationToken::new();
+            let (attempt_id, _refundable) =
+                state
+                    .startup_revive
+                    .alloc("boot_pres", &sid.0, &aid, 1, 1, cancel.clone());
+            let f_state = state.clone();
+            let f_row = row.clone();
+            let f_aid = aid.clone();
+            let f_sid = sid.0.clone();
+            let f_sd = sd.clone();
+            let f_cancel = cancel.clone();
+            let task = tokio::spawn(async move {
+                f_state
+                    .finalize_published_revive_attempt(
+                        "boot_pres",
+                        &f_sid,
+                        &f_aid,
+                        attempt_id,
+                        1,
+                        3,
+                        None,
+                        &f_row,
+                        Some(witness),
+                        &f_sd,
+                        f_cancel,
+                    )
+                    .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("must reach after_session_write hook");
+            // Replace the PTY binding while held so exact-owner safety is also tested under failed compensation.
+            let replacement = Arc::new(ControllablePtyInput {
+                alive: Arc::new(AtomicBool::new(true)),
+                health: Arc::new(Mutex::new(InputHealth::Healthy)),
+            });
+            state
+                .pty
+                .as_ref()
+                .unwrap()
+                .transport()
+                .bind(sid.clone(), replacement);
+            release.notify_waiters();
+
+            let step = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("failed compensation must still surface cleanly")
+                .unwrap();
+            assert!(
+                matches!(step, AttemptStep::Retry(1, "bind_failed", _)),
+                "failed compensation must surface explicitly as Store/bind_failed (never swallowed)"
+            );
+            assert_eq!(drain_online_status_events(&mut ws_rx, &sid), 0);
+            assert!(!state
+                .loop_wiring
+                .as_ref()
+                .unwrap()
+                .spawned
+                .lock()
+                .unwrap()
+                .contains_key(&sid));
+            assert!(
+                state
+                    .pty
+                    .as_ref()
+                    .unwrap()
+                    .transport()
+                    .current_binding(&sid)
+                    .is_some_and(|b| b.is_current_and_alive()),
+                "failed compensation under replaced witness must NEVER tear down the replacement binding"
+            );
+            state.shutdown_startup_revive_coordinator().await;
+            state.teardown_owned_transports_for_shutdown().await;
+        }
+    }
 }

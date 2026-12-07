@@ -762,6 +762,7 @@ impl AppState {
         is_authorized: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<(), PtyOnlineActivationError> {
         use crate::daemon::pty_transport::HeadedWitnessState;
+        use crate::daemon::services::presence::CheckedOnlineRecoveryError;
         let check_witness = || -> Result<(), PtyOnlineActivationError> {
             if !is_authorized() {
                 return Err(PtyOnlineActivationError::ReplacedOrCancelled);
@@ -783,18 +784,15 @@ impl AppState {
         check_witness()?;
         if let Some(w) = &self.loop_wiring {
             let transition = Arc::new(w.store.lock_presence_transition().await);
-            check_witness()?;
             self.presence
-                .recover_online_under_transition(session, &transition)
+                .recover_online_checked_under_transition(session, &transition, &check_witness)
                 .await
-                .map_err(|e| PtyOnlineActivationError::Store(e.to_contract_error()))?;
-            if let Err(lost) = check_witness() {
-                let _ = self
-                    .presence
-                    .revert_online_to_offline_under_transition(session, transition)
-                    .await;
-                return Err(lost);
-            }
+                .map_err(|err| match err {
+                    CheckedOnlineRecoveryError::WitnessLost(lost) => lost,
+                    CheckedOnlineRecoveryError::Store(e) => {
+                        PtyOnlineActivationError::Store(e.to_contract_error())
+                    }
+                })?;
             w.registry.set(
                 session,
                 if paused {
@@ -807,18 +805,15 @@ impl AppState {
             w.ring(session);
         } else {
             let transition = Arc::new(self.store.lock_presence_transition().await);
-            check_witness()?;
             self.presence
-                .recover_online_under_transition(session, &transition)
+                .recover_online_checked_under_transition(session, &transition, &check_witness)
                 .await
-                .map_err(|e| PtyOnlineActivationError::Store(e.to_contract_error()))?;
-            if let Err(lost) = check_witness() {
-                let _ = self
-                    .presence
-                    .revert_online_to_offline_under_transition(session, transition)
-                    .await;
-                return Err(lost);
-            }
+                .map_err(|err| match err {
+                    CheckedOnlineRecoveryError::WitnessLost(lost) => lost,
+                    CheckedOnlineRecoveryError::Store(e) => {
+                        PtyOnlineActivationError::Store(e.to_contract_error())
+                    }
+                })?;
         }
         let _ = self
             .append_agent_lifecycle_for_session(session, "resume")
