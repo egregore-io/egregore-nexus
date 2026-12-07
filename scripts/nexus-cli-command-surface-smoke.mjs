@@ -38,7 +38,7 @@ for (const required of [
   "launch",
   "whoami",
   "attach",
-  "notify",
+  "msg notify",
   "thread new",
   "source register",
   "agents list",

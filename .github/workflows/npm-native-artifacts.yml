@@ -2,6 +2,12 @@ name: npm-native-artifacts
 
 on:
   workflow_dispatch:
+    inputs:
+      reuse_native_run_id:
+        description: Optional completed npm-native-artifacts run ID whose native tarballs should be reused
+        required: false
+        default: ''
+        type: string
   push:
     branches:
       - main
@@ -11,9 +17,11 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   native:
+    if: ${{ (inputs.reuse_native_run_id || '') == '' }}
     name: ${{ matrix.target }} (${{ matrix.support }})
     env:
       CARGO_BUILD_JOBS: 2
@@ -198,6 +206,7 @@ jobs:
   npm-tarballs:
     name: Eight public npm tarballs
     needs: native
+    if: ${{ !cancelled() && (needs.native.result == 'success' || ((inputs.reuse_native_run_id || '') != '' && needs.native.result == 'skipped')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -210,7 +219,16 @@ jobs:
           cache: pnpm
           cache-dependency-path: gateway/pnpm-lock.yaml
       - uses: actions/download-artifact@v4
+        if: ${{ (inputs.reuse_native_run_id || '') == '' }}
         with:
+          pattern: nexus-native-*
+          path: dist/npm
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        if: ${{ (inputs.reuse_native_run_id || '') != '' }}
+        with:
+          run-id: ${{ inputs.reuse_native_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           pattern: nexus-native-*
           path: dist/npm
           merge-multiple: true
