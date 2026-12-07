@@ -1635,3 +1635,415 @@ impl AppState {
         self.startup_revive.inner.lock().unwrap().tasks.len()
     }
 }
+
+#[cfg(test)]
+mod t1096_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use nexus_agent::adapter::{Adapter, AdapterInjectError, StreamEvent};
+    use nexus_agent::AdapterRegistry;
+    use nexus_common::Config;
+    use nexus_contracts::{HarnessId, RuntimeSupervisionReport, SessionId};
+    use nexus_store::repos::{
+        AgentRuntimes, Agents, DaemonState, HarnessDesiredState, HarnessSupervision,
+        IdentitySessions, NewAgent, NewAgentRuntime, NewIdentitySession, NewSession, Sessions,
+        StartupReviveCandidate, StartupReviveNoticeStatus, StartupReviveState,
+    };
+    use nexus_store::{DaemonStore, Store};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Notify;
+
+    fn unique_split_path(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "nx-t1096-unit-{label}-{}-{nanos}.db",
+            std::process::id()
+        ))
+    }
+
+    fn cleanup_db(path: &Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let p = PathBuf::from(format!("{}{}", path.display(), suffix));
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    fn fast_config() -> Config {
+        let mut c = Config::default();
+        c.revive_on_startup = true;
+        c.revive_max_concurrency = 2;
+        c.revive_max_attempts = 3;
+        c.revive_base_backoff_ms = 50;
+        c.revive_max_backoff_ms = 200;
+        c.revive_attempt_timeout_ms = 2_000;
+        c.revive_crash_loop_window_ms = 200;
+        c
+    }
+
+    #[derive(Clone, Default)]
+    struct ProbeState {
+        spawns: Arc<AtomicUsize>,
+        open_gate: Option<Arc<Notify>>,
+        gate_first_only: bool,
+    }
+
+    struct ProbeAdapter {
+        state: ProbeState,
+        alive: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Adapter for ProbeAdapter {
+        async fn open_session(&self) -> Result<(), NexusError> {
+            let open_num = self.state.spawns.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(gate) = &self.state.open_gate {
+                if !self.state.gate_first_only || open_num == 1 {
+                    gate.notified().await;
+                }
+            }
+            self.alive.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn resume(&self, _key: &str) -> Result<(), NexusError> {
+            self.open_session().await
+        }
+
+        async fn new_session_only(&self) -> Result<(), NexusError> {
+            if !self.alive.load(Ordering::SeqCst) {
+                return Err(NexusError::Adapter("fixture not connected".into()));
+            }
+            Ok(())
+        }
+
+        async fn inject(&self, _prompt: String) -> Result<(), AdapterInjectError> {
+            Ok(())
+        }
+
+        async fn stream_updates(&self) -> Result<Vec<StreamEvent>, NexusError> {
+            Ok(Vec::new())
+        }
+
+        async fn kill(&self) {
+            self.alive.store(false, Ordering::SeqCst);
+        }
+
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+    }
+
+    fn registry_with_probe(probe: ProbeState) -> AdapterRegistry {
+        let mut reg = AdapterRegistry::new();
+        reg.register(
+            &HarnessId::new("other").unwrap(),
+            Arc::new(move |_ctx| {
+                Arc::new(ProbeAdapter {
+                    state: probe.clone(),
+                    alive: Arc::new(AtomicBool::new(false)),
+                }) as Arc<dyn Adapter>
+            }),
+        );
+        reg
+    }
+
+    async fn seed_live_acp(store: &Store, aid: &str, name: &str, sid: &str) {
+        Agents::new(store)
+            .create(NewAgent {
+                agent_id: aid.into(),
+                project: "proj".into(),
+                name: Some(name.into()),
+                default_harness: Some("other".into()),
+                role: None,
+                tier: Some("agent".into()),
+                owner: None,
+            })
+            .await
+            .expect("create agent");
+        AgentRuntimes::new(store)
+            .create(NewAgentRuntime {
+                runtime_id: sid.into(),
+                agent_id: aid.into(),
+                harness: "other".into(),
+                transport: Some("acp".into()),
+                cwd: Some("/tmp".into()),
+                presence: Some("online".into()),
+                active: true,
+            })
+            .await
+            .expect("create runtime");
+        Sessions::new(store)
+            .create(NewSession {
+                session_id: SessionId(sid.into()),
+                kind: "agent".into(),
+                name: Some(name.into()),
+                project: "proj".into(),
+                client_key: Some(format!("ck_{sid}")),
+                agent: Some("other".into()),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: Some(format!("native_{sid}")),
+                cwd: Some("/tmp".into()),
+                transport: Some("acp".into()),
+            })
+            .await
+            .expect("create session");
+        Sessions::new(store)
+            .set_agent_id(&SessionId(sid.into()), aid)
+            .await
+            .expect("bind agent_id");
+        IdentitySessions::new(store)
+            .upsert(NewIdentitySession {
+                runtime_id: sid.into(),
+                agent_id: aid.into(),
+                project: "proj".into(),
+                harness: "other".into(),
+                mode: "headless".into(),
+                backend: None,
+                cwd: Some("/tmp".into()),
+                native_resume_key: Some(format!("native_{sid}")),
+                client_key: Some(format!("ck_{sid}")),
+            })
+            .await
+            .expect("upsert capsule");
+        store
+            .identity_conn()
+            .execute(
+                "UPDATE agent_runtimes SET active = 1, stopped_at = NULL, presence = 'online' WHERE runtime_id = ?1",
+                libsql::params![sid],
+            )
+            .await
+            .expect("mark active");
+    }
+
+    async fn wait_for<F, Fut>(timeout: Duration, mut pred: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            if pred().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("condition not met within {timeout:?}");
+    }
+
+    /// Repro 1 (idle `kristy` at 2026-12-07 01:15:39):
+    /// A runtime that is ALREADY LIVE (`RevivePlan::AlreadyLive`) with stale `attempts = 4 >= 3`
+    /// must adopt immediately into `Adopted` / `Watching` instead of tripping
+    /// `max_attempts_exceeded` + `Backoff` + `not_responding`.
+    #[tokio::test]
+    async fn t1096_already_live_runtime_with_stale_attempts_adopts_without_backoff() {
+        let path = unique_split_path("already-live-stale");
+        let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
+        let store = Arc::new(daemon.compatibility_store());
+        let (aid, sid) = ("a_t1096_live", "s_t1096_live");
+        seed_live_acp(&store, aid, "kristy-t1096", sid).await;
+
+        let recent_ts = now();
+        DaemonState::new(&store)
+            .update_startup_revive_state("seed_stale_adopted", recent_ts, |plan| {
+                *plan = Some(StartupReviveState {
+                    boot_epoch: "boot_prev".into(),
+                    candidates: vec![StartupReviveCandidate {
+                        runtime_id: sid.into(),
+                        agent_id: aid.into(),
+                        session_id: sid.into(),
+                        harness: "other".into(),
+                        transport: "acp".into(),
+                        state: CState::Adopted,
+                        attempts: 4,
+                        notice_status: StartupReviveNoticeStatus::None,
+                        reason_code: None,
+                        supervision: Some(HarnessSupervision {
+                            desired: HarnessDesiredState::Running,
+                            generation: 1,
+                            report: RuntimeSupervisionReport {
+                                revision: 10,
+                                state: Health::Watching,
+                                restart_attempts: 4,
+                                attempt_limit: 3,
+                                reason: None,
+                                next_retry_at_ms: None,
+                                updated_at_ms: recent_ts,
+                            },
+                        }),
+                    }],
+                });
+            })
+            .await
+            .unwrap();
+        DaemonState::new(&store)
+            .set_boot_epoch("boot_t1096_live", now())
+            .await
+            .unwrap();
+
+        let probe = ProbeState::default();
+        let mut cfg = fast_config();
+        cfg.revive_crash_loop_window_ms = 60_000;
+        let state =
+            AppState::wire_with_registry(store.clone(), &cfg, registry_with_probe(probe.clone()));
+        state.hold_automatic_supervision_for_test().await.unwrap();
+
+        state
+            .agent_concrete
+            .as_ref()
+            .unwrap()
+            .open_session_for(
+                SessionId(sid.into()),
+                "kristy-t1096",
+                "proj",
+                HarnessId::new("other").unwrap(),
+                Some("/tmp".into()),
+                Vec::new(),
+                Some("native_s_t1096_live"),
+            )
+            .await
+            .expect("pre-open live adapter");
+        assert_eq!(probe.spawns.load(Ordering::SeqCst), 1);
+
+        state
+            .startup_revive
+            .supervision_started
+            .store(false, Ordering::SeqCst);
+        state.start_startup_revive_coordinator().await;
+
+        wait_for(Duration::from_secs(4), || async {
+            DaemonState::new(&store)
+                .startup_revive_state()
+                .await
+                .ok()
+                .flatten()
+                .and_then(|p| p.candidates.into_iter().find(|c| c.runtime_id == sid))
+                .is_some_and(|c| matches!(c.state, CState::Adopted | CState::Failed))
+        })
+        .await;
+
+        let cand = DaemonState::new(&store)
+            .startup_revive_state()
+            .await
+            .unwrap()
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|c| c.runtime_id == sid)
+            .unwrap();
+        assert_eq!(
+            cand.state,
+            CState::Adopted,
+            "already-live runtime must be adopted immediately, not failed with max_attempts_exceeded (got {:?}, reason={:?})",
+            cand.state,
+            cand.reason_code
+        );
+        assert_eq!(
+            cand.supervision.as_ref().unwrap().report.state,
+            Health::Watching
+        );
+        assert_eq!(
+            probe.spawns.load(Ordering::SeqCst),
+            1,
+            "adoption must not spawn any additional process"
+        );
+
+        state.shutdown_startup_revive_coordinator().await;
+        drop(state);
+        drop(store);
+        drop(daemon);
+        cleanup_db(&path);
+    }
+
+    /// Repro 2 (`PA` / `paul` ratcheting `0 -> 1 -> 2 -> 3` across clean daemon restarts):
+    /// When `run_attempt` claims an attempt (`c.attempts += 1`) before Phase 2 and the runtime
+    /// resolves as `Adopted` (`EnsureOutcome::Adopted` / `BindLoss::AlreadyLive`), the
+    /// speculative `+1` attempt must be refunded so clean daemon restarts never accumulate
+    /// phantom failure counts.
+    #[tokio::test]
+    async fn t1096_post_claim_adoption_refunds_speculative_attempt_count() {
+        let path = unique_split_path("post-claim-adopt-refund");
+        let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
+        let store = Arc::new(daemon.compatibility_store());
+        let (aid, sid) = ("a_t1096_refund", "s_t1096_refund");
+        seed_live_acp(&store, aid, "pa-refund", sid).await;
+        DaemonState::new(&store)
+            .set_boot_epoch("boot_t1096_refund", now())
+            .await
+            .unwrap();
+
+        let gate = Arc::new(Notify::new());
+        let probe = ProbeState {
+            open_gate: Some(gate.clone()),
+            gate_first_only: true,
+            ..Default::default()
+        };
+        let cfg = fast_config();
+        let state =
+            AppState::wire_with_registry(store.clone(), &cfg, registry_with_probe(probe.clone()));
+        state.wait_for_runtime_identity_ready().await.unwrap();
+
+        // Wait until the coordinator has charged `startup_revive_claim` (attempts: 0 -> 1)
+        // and entered Phase 2 (`spawn_unpublished_runtime`).
+        wait_for(Duration::from_secs(3), || async {
+            probe.spawns.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+
+        // Bind live runtime before Phase 2 finishes so Phase 3 hits `BindLoss::AlreadyLive`
+        // and resolves as `CState::Adopted`.
+        state
+            .agent_concrete
+            .as_ref()
+            .unwrap()
+            .open_session_for(
+                SessionId(sid.into()),
+                "pa-refund",
+                "proj",
+                HarnessId::new("other").unwrap(),
+                Some("/tmp".into()),
+                Vec::new(),
+                Some("native_s_t1096_refund"),
+            )
+            .await
+            .expect("bind live runtime before coordinator finishes");
+        gate.notify_waiters();
+
+        wait_for(Duration::from_secs(4), || async {
+            DaemonState::new(&store)
+                .startup_revive_state()
+                .await
+                .ok()
+                .flatten()
+                .and_then(|p| p.candidates.into_iter().find(|c| c.runtime_id == sid))
+                .is_some_and(|c| c.state == CState::Adopted)
+        })
+        .await;
+
+        let cand = DaemonState::new(&store)
+            .startup_revive_state()
+            .await
+            .unwrap()
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|c| c.runtime_id == sid)
+            .unwrap();
+        assert_eq!(cand.state, CState::Adopted);
+        assert_eq!(
+            cand.attempts, 0,
+            "post-claim adoption must refund the speculative +1 attempt (got {})",
+            cand.attempts
+        );
+
+        state.shutdown_startup_revive_coordinator().await;
+        drop(state);
+        drop(store);
+        drop(daemon);
+        cleanup_db(&path);
+    }
+}
