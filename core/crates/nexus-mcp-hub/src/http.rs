@@ -49,9 +49,11 @@ use crate::dynamic::{
     SubmitInvocationResultRequest, UpdateCatalogRequest, MAX_DYNAMIC_BODY_BYTES,
 };
 use crate::focus::AgentFocusOverride;
+use crate::grants::{ResetGrantsRequest, SetGrantRequest, MAX_GRANT_AUDIT_ENTRIES};
 use crate::tokens::{constant_time_secret_eq, IssueTokenRequest, RevokeTokenRequest};
 use crate::types::{
-    parse_wire_tool_name, HubError, McpProvider, RoutedTool, ToolCallRequest, VerifiedCaller,
+    parse_wire_tool_name, CallerOrigin, HubError, McpProvider, RoutedTool, ToolCallRequest,
+    VerifiedCaller,
 };
 use crate::McpHub;
 
@@ -98,6 +100,11 @@ pub fn build_router(hub: Arc<McpHub>) -> Router {
             "/focus/:agent_key",
             get(handle_get_focus).put(handle_put_focus),
         )
+        .route("/grants", get(handle_list_grants))
+        .route("/grants/set", post(handle_set_grant))
+        .route("/grants/reset", post(handle_reset_grants))
+        .route("/grants/effective", get(handle_effective_grants))
+        .route("/grants/audit", get(handle_grants_audit))
         .with_state(hub)
         .layer(DefaultBodyLimit::max(MAX_DYNAMIC_BODY_BYTES))
         .layer(middleware::from_fn(validate_origin_middleware))
@@ -394,9 +401,19 @@ async fn dispatch_tool_call(
             provider_id,
             tool_id,
         } => {
-            if !hub
-                .focus()
-                .is_callable_locally(caller, &provider_id, &tool_id, wire_name)
+            // Authoritative Nexus-owned MCP access grant check runs BEFORE focus, provider
+            // lookup, or upstream invocation (T-921).
+            let grant = hub.grants().evaluate(caller, &provider_id, &tool_id);
+            if !grant.allowed {
+                return Err(HubError::PermissionDenied(format!(
+                    "tool '{provider_id}/{tool_id}' is denied by MCP grant policy ({})",
+                    grant.reason
+                )));
+            }
+            if !grant.is_override
+                && !hub
+                    .focus()
+                    .is_callable_locally(caller, &provider_id, &tool_id, wire_name)
             {
                 return Err(HubError::PermissionDenied(format!(
                     "tool '{wire_name}' is disabled by strict focus for caller '{}'",
@@ -914,6 +931,180 @@ async fn handle_put_focus(
             "ok": true,
             "agentKey": agent_key,
             "notifiedSessions": notified,
+        })),
+    )
+        .into_response()
+}
+
+fn grant_err_response(err: HubError) -> Response {
+    let status = match &err {
+        HubError::InvalidIdentifier(_) | HubError::InvalidArguments(_) => StatusCode::BAD_REQUEST,
+        HubError::Conflict(_) => StatusCode::CONFLICT,
+        HubError::PermissionDenied(_) => StatusCode::FORBIDDEN,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (
+        status,
+        Json(json!({
+            "error": err.to_string(),
+            "code": err.code(),
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListGrantsQuery {
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+}
+
+async fn handle_list_grants(
+    State(hub): State<Arc<McpHub>>,
+    headers: HeaderMap,
+    Query(query): Query<ListGrantsQuery>,
+) -> Response {
+    if let Err(resp) = auth_admin(&hub, &headers) {
+        return resp;
+    }
+    let snapshot = hub
+        .grants()
+        .list(query.agent_id.as_deref(), query.provider.as_deref());
+    (StatusCode::OK, Json(snapshot)).into_response()
+}
+
+async fn handle_set_grant(
+    State(hub): State<Arc<McpHub>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = auth_admin(&hub, &headers) {
+        return resp;
+    }
+    let req: SetGrantRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid grant payload: {err}"), "code": "invalid_arguments" })),
+            )
+                .into_response();
+        }
+    };
+    match hub.grants().set_grant(req) {
+        Ok(res) => {
+            if res.changed {
+                let _ = hub
+                    .sessions()
+                    .notify_tools_list_changed_for_agent(&res.entry.agent_id);
+            }
+            (StatusCode::OK, Json(res)).into_response()
+        }
+        Err(err) => grant_err_response(err),
+    }
+}
+
+async fn handle_reset_grants(
+    State(hub): State<Arc<McpHub>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = auth_admin(&hub, &headers) {
+        return resp;
+    }
+    let req: ResetGrantsRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid grant reset payload: {err}"), "code": "invalid_arguments" })),
+            )
+                .into_response();
+        }
+    };
+    let agent_id = req.agent_id.clone();
+    match hub.grants().reset_grants(req) {
+        Ok(res) => {
+            if res.removed_count > 0 {
+                let _ = hub.sessions().notify_tools_list_changed_for_agent(&agent_id);
+            }
+            (StatusCode::OK, Json(res)).into_response()
+        }
+        Err(err) => grant_err_response(err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EffectiveGrantsQuery {
+    agent_id: String,
+    #[serde(default)]
+    origin: Option<String>,
+}
+
+async fn handle_effective_grants(
+    State(hub): State<Arc<McpHub>>,
+    headers: HeaderMap,
+    Query(query): Query<EffectiveGrantsQuery>,
+) -> Response {
+    if let Err(resp) = auth_admin(&hub, &headers) {
+        return resp;
+    }
+    let origin = match query.origin.as_deref().map(str::trim) {
+        None | Some("") | Some("local") => CallerOrigin::Local,
+        Some("remote") => CallerOrigin::Remote,
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!("invalid origin '{other}'; expected 'local' or 'remote'"),
+                    "code": "invalid_arguments",
+                })),
+            )
+                .into_response();
+        }
+    };
+    match hub.effective_grants_for(&query.agent_id, origin).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => grant_err_response(err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GrantsAuditQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn handle_grants_audit(
+    State(hub): State<Arc<McpHub>>,
+    headers: HeaderMap,
+    Query(query): Query<GrantsAuditQuery>,
+) -> Response {
+    if let Err(resp) = auth_admin(&hub, &headers) {
+        return resp;
+    }
+    let limit = query.limit.unwrap_or(50);
+    if limit == 0 || limit > MAX_GRANT_AUDIT_ENTRIES {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("limit must be between 1 and {MAX_GRANT_AUDIT_ENTRIES}"),
+                "code": "invalid_arguments",
+            })),
+        )
+            .into_response();
+    }
+    let (revision, entries) = hub.grants().audit(limit);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "revision": revision,
+            "entries": entries,
         })),
     )
         .into_response()

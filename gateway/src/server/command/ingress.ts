@@ -73,6 +73,12 @@ export const COMMAND_KINDS = {
   sourceRotate: "source.rotate",
   sourceRemove: "source.remove",
   sourcePush: "source.push",
+  mcpHubGrant: "mcp_hub.grant",
+  mcpHubRevoke: "mcp_hub.revoke",
+  mcpHubReset: "mcp_hub.reset",
+  mcpHubList: "mcp_hub.list",
+  mcpHubEffective: "mcp_hub.effective",
+  mcpHubAudit: "mcp_hub.audit",
 } as const;
 
 type DbProvider = Client | (() => Client | Promise<Client>);

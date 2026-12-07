@@ -459,3 +459,208 @@ pub struct StartupReviveStatus {
     #[serde(default)]
     pub candidates: Vec<StartupReviveCandidateSummary>,
 }
+
+/// Effect of an explicit Nexus-owned per-agent MCP access rule (`allow` or `deny`).
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum McpGrantEffect {
+    Allow,
+    Deny,
+}
+
+/// `nexus mcp-hub grant|revoke <agent> <target>` — set an explicit per-agent MCP grant or deny.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpGrantSetRequest {
+    /// Durable `a_*` agent id or unique agent name (resolved to immutable `agent_id` by daemon).
+    pub agent: String,
+    /// Target: `*`, `<provider>`, or `<provider>/<tool>` (`<provider>__<tool>` also accepted).
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[typeshare(serialized_as = "number")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+}
+
+/// `nexus mcp-hub reset <agent> [<target>]` — clear explicit per-agent MCP override(s).
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpGrantResetRequest {
+    /// Durable `a_*` agent id or unique agent name.
+    pub agent: String,
+    /// Optional single target (`*`, `<provider>`, or `<provider>/<tool>`). Omit to reset all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[typeshare(serialized_as = "number")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+}
+
+/// `nexus mcp-hub list [<agent>] [--provider <provider>]`.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpGrantListRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+/// `nexus mcp-hub effective <agent>` — explain effective provider/tool access for one agent.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpGrantEffectiveRequest {
+    pub agent: String,
+}
+
+/// `nexus mcp-hub audit [--limit <n>]`.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpGrantAuditRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// One persisted Nexus-owned MCP access rule.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGrantEntry {
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    pub target: String,
+    pub effect: McpGrantEffect,
+    #[typeshare(serialized_as = "number")]
+    pub updated_at: i64,
+    pub updated_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Response for `mcp_hub.grant` / `mcp_hub.revoke`.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGrantMutationResponse {
+    #[typeshare(serialized_as = "number")]
+    pub revision: u64,
+    pub entry: McpGrantEntry,
+    pub changed: bool,
+}
+
+/// Response for `mcp_hub.reset`.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGrantResetResponse {
+    #[typeshare(serialized_as = "number")]
+    pub revision: u64,
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    pub removed_count: u32,
+}
+
+/// Response for `mcp_hub.list`.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGrantListResponse {
+    #[typeshare(serialized_as = "number")]
+    pub revision: u64,
+    pub default_policy: String,
+    #[typeshare(serialized_as = "number")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
+    pub grants: Vec<McpGrantEntry>,
+}
+
+/// Effective decision for one tool under a provider.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGrantEffectiveTool {
+    pub tool_id: String,
+    pub wire_name: String,
+    pub allowed: bool,
+    pub effect: McpGrantEffect,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_target: Option<String>,
+    pub is_override: bool,
+}
+
+/// Effective decision summary for one provider.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGrantEffectiveProvider {
+    pub provider_id: String,
+    pub display_name: String,
+    pub online: bool,
+    pub allowed: bool,
+    pub effect: McpGrantEffect,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_target: Option<String>,
+    pub is_override: bool,
+    pub tools: Vec<McpGrantEffectiveTool>,
+}
+
+/// Response for `mcp_hub.effective`.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGrantEffectiveResponse {
+    #[typeshare(serialized_as = "number")]
+    pub revision: u64,
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    pub origin: String,
+    pub default_policy: String,
+    pub overrides: Vec<McpGrantEntry>,
+    pub providers: Vec<McpGrantEffectiveProvider>,
+}
+
+/// One audit record for a Nexus-owned MCP grant mutation.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGrantAuditEntry {
+    #[typeshare(serialized_as = "number")]
+    pub revision: u64,
+    #[typeshare(serialized_as = "number")]
+    pub at: i64,
+    pub actor: String,
+    pub op: String,
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<McpGrantEffect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Response for `mcp_hub.audit`.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGrantAuditResponse {
+    #[typeshare(serialized_as = "number")]
+    pub revision: u64,
+    pub entries: Vec<McpGrantAuditEntry>,
+}

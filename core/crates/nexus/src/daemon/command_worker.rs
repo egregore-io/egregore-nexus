@@ -1894,6 +1894,12 @@ fn command_method(kind: &str) -> Option<&'static str> {
         command_kinds::source::ROTATE => Some("source.rotate"),
         command_kinds::source::REMOVE => Some("source.remove"),
         command_kinds::source::PUSH => Some("push"),
+        command_kinds::mcp_hub::GRANT => Some("mcp_hub.grant"),
+        command_kinds::mcp_hub::REVOKE => Some("mcp_hub.revoke"),
+        command_kinds::mcp_hub::RESET => Some("mcp_hub.reset"),
+        command_kinds::mcp_hub::LIST => Some("mcp_hub.list"),
+        command_kinds::mcp_hub::EFFECTIVE => Some("mcp_hub.effective"),
+        command_kinds::mcp_hub::AUDIT => Some("mcp_hub.audit"),
         _ => None,
     }
 }

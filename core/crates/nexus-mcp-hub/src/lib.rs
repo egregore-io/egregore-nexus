@@ -19,6 +19,7 @@ pub mod browser_pool;
 pub mod builtin_bus;
 pub mod dynamic;
 pub mod focus;
+pub mod grants;
 pub mod http;
 pub mod session;
 pub mod tokens;
@@ -44,11 +45,14 @@ use crate::dynamic::{
     RegisterDynamicProviderResponse, RegistrationEnd,
 };
 use crate::focus::FocusStore;
+use crate::grants::{
+    EffectiveGrantsReport, EffectiveProviderGrant, EffectiveToolGrant, GrantStore,
+};
 use crate::session::SessionTable;
 use crate::tokens::{generate_admin_token, TokenRegistry};
 use crate::types::{
-    validate_provider_id, HubError, McpProvider, ProviderKind, ProviderSummary, ToolSpec,
-    VerifiedCaller, BUILTIN_BUS_PROVIDER_ID,
+    validate_provider_id, CallerOrigin, HubError, McpProvider, ProviderKind, ProviderSummary,
+    ToolSpec, VerifiedCaller, BUILTIN_BUS_PROVIDER_ID,
 };
 use crate::vault::{open_default_vault, InMemoryVault, SecretVault};
 
@@ -90,6 +94,7 @@ pub struct McpHub {
     tokens: TokenRegistry,
     sessions: SessionTable,
     focus: FocusStore,
+    grants: GrantStore,
     vault: Arc<dyn SecretVault>,
     providers: RwLock<BTreeMap<String, Arc<dyn McpProvider>>>,
     dynamic_providers: RwLock<BTreeMap<String, Arc<DynamicProvider>>>,
@@ -137,6 +142,30 @@ impl McpHub {
         focus: FocusStore,
         vault: Arc<dyn SecretVault>,
     ) -> Result<Arc<Self>, HubError> {
+        Self::with_all_components_and_grants(
+            node_name,
+            mcp_url,
+            admin_token,
+            broker,
+            tokens,
+            focus,
+            GrantStore::in_memory(),
+            vault,
+        )
+    }
+
+    /// Construct a hub with explicit advertised `/mcp` URL, `TokenRegistry`, and `GrantStore`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_all_components_and_grants(
+        node_name: impl Into<String>,
+        mcp_url: impl Into<String>,
+        admin_token: impl Into<String>,
+        broker: Arc<dyn BrokerClient>,
+        tokens: TokenRegistry,
+        focus: FocusStore,
+        grants: GrantStore,
+        vault: Arc<dyn SecretVault>,
+    ) -> Result<Arc<Self>, HubError> {
         let broker_mode = broker.broker_mode();
         let hub = Arc::new(Self {
             node_name: node_name.into(),
@@ -146,6 +175,7 @@ impl McpHub {
             tokens,
             sessions: SessionTable::new(),
             focus,
+            grants,
             vault,
             providers: RwLock::new(BTreeMap::new()),
             dynamic_providers: RwLock::new(BTreeMap::new()),
@@ -173,34 +203,41 @@ impl McpHub {
             .admin_token
             .clone()
             .unwrap_or_else(generate_admin_token);
-        let (tokens, focus, vault): (TokenRegistry, FocusStore, Arc<dyn SecretVault>) =
-            match &config.state_dir {
-                Some(dir) => {
-                    std::fs::create_dir_all(dir).map_err(|err| {
-                        HubError::Internal(format!(
-                            "failed to create hub state dir '{}': {err}",
-                            dir.display()
-                        ))
-                    })?;
-                    let tokens =
-                        TokenRegistry::from_file(config.node_name.clone(), dir.join("tokens.json"))?;
-                    let focus = FocusStore::from_file(dir.join("focus.json"));
-                    let vault = open_default_vault(Some(dir))?;
-                    (tokens, focus, vault)
-                }
-                None => (
-                    TokenRegistry::new(config.node_name.clone()),
-                    FocusStore::in_memory(),
-                    Arc::new(InMemoryVault::new()),
-                ),
-            };
-        let hub = Self::with_all_components(
+        let (tokens, focus, grants, vault): (
+            TokenRegistry,
+            FocusStore,
+            GrantStore,
+            Arc<dyn SecretVault>,
+        ) = match &config.state_dir {
+            Some(dir) => {
+                std::fs::create_dir_all(dir).map_err(|err| {
+                    HubError::Internal(format!(
+                        "failed to create hub state dir '{}': {err}",
+                        dir.display()
+                    ))
+                })?;
+                let tokens =
+                    TokenRegistry::from_file(config.node_name.clone(), dir.join("tokens.json"))?;
+                let focus = FocusStore::from_file(dir.join("focus.json"));
+                let grants = GrantStore::from_file(dir.join("grants.json"))?;
+                let vault = open_default_vault(Some(dir))?;
+                (tokens, focus, grants, vault)
+            }
+            None => (
+                TokenRegistry::new(config.node_name.clone()),
+                FocusStore::in_memory(),
+                GrantStore::in_memory(),
+                Arc::new(InMemoryVault::new()),
+            ),
+        };
+        let hub = Self::with_all_components_and_grants(
             config.node_name.clone(),
             format!("http://{}/mcp", config.bind_addr),
             admin_token,
             broker,
             tokens,
             focus,
+            grants,
             vault,
         )?;
         if let Some(ref pw_cfg) = config.playwright {
@@ -256,6 +293,10 @@ impl McpHub {
 
     pub fn focus(&self) -> &FocusStore {
         &self.focus
+    }
+
+    pub fn grants(&self) -> &GrantStore {
+        &self.grants
     }
 
     pub fn vault(&self) -> &Arc<dyn SecretVault> {
@@ -467,7 +508,8 @@ impl McpHub {
         tombstones.iter().any(|(id, _)| id == provider_id)
     }
 
-    /// List all tools visible to `caller` after applying the caller's soft focus toggle.
+    /// List all tools visible to `caller` after enforcing Nexus-owned access grants and then
+    /// applying the caller's soft focus toggle.
     pub async fn list_tools_for_caller(&self, caller: &VerifiedCaller) -> Vec<ToolSpec> {
         let providers: Vec<Arc<dyn McpProvider>> = self
             .providers
@@ -479,21 +521,33 @@ impl McpHub {
         let mut out = Vec::new();
         let mut seen_wire_names = HashSet::new();
         for provider in providers {
-            if !provider.online()
-                || !self.focus.is_provider_enabled_in_list(caller, provider.id())
-            {
+            if !provider.online() {
+                continue;
+            }
+            if !self.grants.is_provider_listable(caller, provider.id()) {
+                continue;
+            }
+            let explicit_grant = self.grants.has_explicit_provider_allow(caller, provider.id());
+            if !explicit_grant && !self.focus.is_provider_enabled_in_list(caller, provider.id()) {
                 continue;
             }
             let Ok(tools) = provider.list_tools().await else {
                 continue;
             };
             for tool in tools {
-                if !self.focus.is_visible_in_list(
-                    caller,
-                    &tool.provider_id,
-                    &tool.id,
-                    &tool.wire_name,
-                ) {
+                let decision = self.grants.evaluate(caller, &tool.provider_id, &tool.id);
+                if !decision.allowed {
+                    continue;
+                }
+                let tool_explicit_allow = decision.is_override;
+                if !tool_explicit_allow
+                    && !self.focus.is_visible_in_list(
+                        caller,
+                        &tool.provider_id,
+                        &tool.id,
+                        &tool.wire_name,
+                    )
+                {
                     continue;
                 }
                 if seen_wire_names.insert(tool.wire_name.clone()) {
@@ -502,6 +556,67 @@ impl McpHub {
             }
         }
         out
+    }
+
+    /// Explain effective MCP access for `agent_id` across every currently registered provider
+    /// and its known tools (without triggering lazy provider startup).
+    pub async fn effective_grants_for(
+        &self,
+        agent_id: &str,
+        origin: CallerOrigin,
+    ) -> Result<EffectiveGrantsReport, HubError> {
+        let agent_id = crate::grants::validate_agent_id(agent_id)?;
+        let snapshot = self.grants.list(Some(&agent_id), None);
+        let providers: Vec<Arc<dyn McpProvider>> = self
+            .providers
+            .read()
+            .expect("providers lock poisoned")
+            .values()
+            .cloned()
+            .collect();
+        let mut out = Vec::with_capacity(providers.len());
+        for provider in providers {
+            let pid = provider.id();
+            let p_dec = self.grants.evaluate_provider(&agent_id, origin, pid);
+            let mut tools = Vec::new();
+            if provider.online() && !provider.is_lazy_unstarted() {
+                if let Ok(list) = provider.list_tools().await {
+                    for t in list {
+                        let t_dec =
+                            self.grants
+                                .evaluate_for(&agent_id, origin, &t.provider_id, Some(&t.id));
+                        tools.push(EffectiveToolGrant {
+                            tool_id: t.id,
+                            wire_name: t.wire_name,
+                            allowed: t_dec.allowed,
+                            effect: t_dec.effect,
+                            reason: t_dec.reason,
+                            matched_target: t_dec.matched_target,
+                            is_override: t_dec.is_override,
+                        });
+                    }
+                }
+            }
+            out.push(EffectiveProviderGrant {
+                provider_id: pid.to_string(),
+                display_name: provider.display_name().to_string(),
+                online: provider.online(),
+                allowed: p_dec.allowed,
+                effect: p_dec.effect,
+                reason: p_dec.reason,
+                matched_target: p_dec.matched_target,
+                is_override: p_dec.is_override,
+                tools,
+            });
+        }
+        Ok(EffectiveGrantsReport {
+            revision: snapshot.revision,
+            agent_id,
+            origin,
+            default_policy: snapshot.default_policy,
+            overrides: snapshot.grants,
+            providers: out,
+        })
     }
 
     /// Return provider status summaries for `/health` and `/providers`.

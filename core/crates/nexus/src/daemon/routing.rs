@@ -33,7 +33,9 @@ use nexus_contracts::{
     InboxSubscribeRequest, InboxSubscribeResponse, InboxSubscriptionAckRequest,
     InboxSubscriptionBatch, InboxSubscriptionNextRequest, InboxSubscriptionNextResponse,
     InboxSubscriptionStatusResponse, InboxUnsubscribeRequest, InterruptRequest, InterruptResponse,
-    JoinThreadRequest, LeaveThreadRequest, MemberListRequest, MessageMetadataMergeRequest,
+    JoinThreadRequest, LeaveThreadRequest, McpGrantAuditRequest, McpGrantEffect,
+    McpGrantEffectiveRequest, McpGrantListRequest, McpGrantResetRequest, McpGrantSetRequest,
+    MemberListRequest, MessageMetadataMergeRequest,
     MetadataGetRequest, MetadataSetRequest, MonitorRequest, NexusBatch, NotifyRequest,
     NotifySendRequest, NotifyTarget, PushRequest, ReadRequest, RegisterRequest, RemoveRequest,
     RemoveResponse, RenameThreadRequest, Request, Response, RouteForwardRequest, RpcError,
@@ -2043,6 +2045,72 @@ async fn route_request_inner(
             let c = require_admin(caller)?;
             let r: DlqPurgeRequest = parse(p)?;
             let out = admin_dlq_purge(state, c, r)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "mcp_hub.grant" => {
+            let c = require(caller)?;
+            crate::daemon::app::mcp_grants::require_local_human_operator(c)
+                .map_err(|e| contract_to_rpc(&e))?;
+            let r: McpGrantSetRequest = parse(p)?;
+            let out = state
+                .mcp_hub_set_grant(c, r, McpGrantEffect::Allow)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "mcp_hub.revoke" => {
+            let c = require(caller)?;
+            crate::daemon::app::mcp_grants::require_local_human_operator(c)
+                .map_err(|e| contract_to_rpc(&e))?;
+            let r: McpGrantSetRequest = parse(p)?;
+            let out = state
+                .mcp_hub_set_grant(c, r, McpGrantEffect::Deny)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "mcp_hub.reset" => {
+            let c = require(caller)?;
+            crate::daemon::app::mcp_grants::require_local_human_operator(c)
+                .map_err(|e| contract_to_rpc(&e))?;
+            let r: McpGrantResetRequest = parse(p)?;
+            let out = state
+                .mcp_hub_reset_grants(c, r)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "mcp_hub.list" => {
+            let c = require(caller)?;
+            crate::daemon::app::mcp_grants::require_local_human_operator(c)
+                .map_err(|e| contract_to_rpc(&e))?;
+            let r: McpGrantListRequest = parse(p)?;
+            let out = state
+                .mcp_hub_list_grants(c, r)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "mcp_hub.effective" => {
+            let c = require(caller)?;
+            crate::daemon::app::mcp_grants::require_local_human_operator(c)
+                .map_err(|e| contract_to_rpc(&e))?;
+            let r: McpGrantEffectiveRequest = parse(p)?;
+            let out = state
+                .mcp_hub_effective_grants(c, r)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "mcp_hub.audit" => {
+            let c = require(caller)?;
+            crate::daemon::app::mcp_grants::require_local_human_operator(c)
+                .map_err(|e| contract_to_rpc(&e))?;
+            let r: McpGrantAuditRequest = parse(p)?;
+            let out = state
+                .mcp_hub_grants_audit(c, r)
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
             Ok(serde_json::to_value(out).unwrap())

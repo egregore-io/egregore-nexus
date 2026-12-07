@@ -115,7 +115,11 @@ pub use admin::{
     AdminRenameRequest, AdminRenameResponse, AssignProjectRequest, AssignProjectResponse,
     AssignRoleRequest, AssignRoleResponse, ChannelOp, ChannelRequest, DlqEntry, DlqListRequest,
     DlqListResponse, DlqMutationResponse, DlqPurgeRequest, DlqRequeueRequest, GrantTierRequest,
-    GrantTierResponse, MonitorRequest, RemoveRequest, RemoveResponse, ReviveRequest,
+    GrantTierResponse, McpGrantAuditEntry, McpGrantAuditRequest, McpGrantAuditResponse,
+    McpGrantEffect, McpGrantEffectiveProvider, McpGrantEffectiveRequest,
+    McpGrantEffectiveResponse, McpGrantEffectiveTool, McpGrantEntry, McpGrantListRequest,
+    McpGrantListResponse, McpGrantMutationResponse, McpGrantResetRequest, McpGrantResetResponse,
+    McpGrantSetRequest, MonitorRequest, RemoveRequest, RemoveResponse, ReviveRequest,
     RouteForwardRequest, SpawnIdentityPolicy, SpawnRequest, SpawnResponse,
     StartupReviveCandidateSummary, StartupReviveStatus,
 };

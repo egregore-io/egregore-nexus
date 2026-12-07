@@ -40,6 +40,7 @@ mod initial_launch;
 mod launch_lifecycle;
 pub use launch_lifecycle::is_presence_durably_offline;
 mod launch_orchestration;
+pub(crate) mod mcp_grants;
 mod native_resume;
 mod observed_adapter;
 mod observed_native;
