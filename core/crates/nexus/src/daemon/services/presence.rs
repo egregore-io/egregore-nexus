@@ -427,13 +427,43 @@ impl PresenceWriter {
     /// `online` after a verified recovery/resume and input-health check.
     pub(crate) async fn recover_online(&self, session: &SessionId) -> Result<(), NexusError> {
         let transition = Arc::new(self.store.lock_presence_transition().await);
+        self.recover_online_under_transition(session, &transition)
+            .await
+    }
+
+    /// Same-writer explicit recovery while the caller already holds `lock_presence_transition()`.
+    pub(crate) async fn recover_online_under_transition(
+        &self,
+        session: &SessionId,
+        transition: &Arc<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<(), NexusError> {
         self.materialize_online_under_transition(
             session,
-            &transition,
+            transition,
             OnlineLifecyclePolicy::Strict,
             OnlineRecoveryPolicy::ExplicitRecovery,
         )
         .await
+    }
+
+    /// Roll back a just-published `online` presence to `offline` while holding the same
+    /// presence-transition guard (e.g., when a revived PTY loses liveness/readiness during DB
+    /// activation before dispatch starts).
+    pub(crate) async fn revert_online_to_offline_under_transition(
+        &self,
+        session: &SessionId,
+        transition: Arc<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<(), NexusError> {
+        match Arc::try_unwrap(transition) {
+            Ok(owned) => {
+                self.materialize_offline_under_transition(session, owned)
+                    .await
+            }
+            Err(shared) => {
+                drop(shared);
+                self.materialize_offline(session).await
+            }
+        }
     }
 
     /// Resume alone permits Session lifecycle telemetry failure after its required UPDATE.

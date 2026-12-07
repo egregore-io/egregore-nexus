@@ -68,9 +68,47 @@ impl std::ops::Deref for HeadedBinding {
     }
 }
 
+/// Atomic snapshot of one captured headed PTY registration occurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeadedWitnessState {
+    /// Exact registration occurrence is still bound, alive, and input-healthy.
+    Healthy,
+    /// Exact registration occurrence is still bound and alive, but input screen is unresponsive.
+    Unresponsive,
+    /// Exact registration occurrence is still bound (not replaced/unbound), but its child exited.
+    ChildExited,
+    /// Binding occurrence was replaced by a newer registration or explicitly unbound.
+    ReplacedOrUnbound,
+}
+
 impl HeadedBinding {
+    pub(crate) fn is_current(&self) -> bool {
+        self.live.lock().unwrap().current
+    }
+
     pub(crate) fn is_alive(&self) -> bool {
         self.input.is_alive()
+    }
+
+    /// Check that THIS exact registration occurrence is still current and its underlying child is
+    /// still alive, retiring it if the child has exited.
+    pub(crate) fn is_current_and_alive(&self) -> bool {
+        if !self.is_current() {
+            return false;
+        }
+        let alive = self.input.is_alive();
+        if !alive {
+            self.retire();
+        }
+        alive
+    }
+
+    /// Fresh input-readiness check bound strictly to THIS exact registration occurrence.
+    pub(crate) fn current_input_health(&self) -> InputHealth {
+        if !self.is_current_and_alive() {
+            return InputHealth::Dead;
+        }
+        self.input.check_input_health()
     }
 
     fn retire(&self) {
@@ -275,6 +313,48 @@ impl PtyTransport {
 
     pub(crate) fn current_binding(&self, session: &SessionId) -> Option<Arc<HeadedBinding>> {
         self.sessions.lock().unwrap().get(session).cloned()
+    }
+
+    /// Whether `expected` is still the exact registered occurrence for `session` (even if its
+    /// child has since exited and retired it). Returns `false` if replaced or unbound.
+    pub(crate) fn is_same_registered_binding(
+        &self,
+        session: &SessionId,
+        expected: &Arc<HeadedBinding>,
+    ) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(session)
+            .is_some_and(|cur| Arc::ptr_eq(cur, expected))
+    }
+
+    /// Atomically inspect `expected` under the transport map lock, distinguishing replacement or
+    /// unbind from child exit even if an earlier liveness probe already retired the dead child.
+    pub(crate) fn inspect_binding_state(
+        &self,
+        session: &SessionId,
+        expected: &Arc<HeadedBinding>,
+    ) -> HeadedWitnessState {
+        let sessions = self.sessions.lock().unwrap();
+        let Some(current) = sessions.get(session) else {
+            return HeadedWitnessState::ReplacedOrUnbound;
+        };
+        if !Arc::ptr_eq(current, expected) {
+            return HeadedWitnessState::ReplacedOrUnbound;
+        }
+        if !expected.is_current() || !expected.input.is_alive() {
+            expected.retire();
+            return HeadedWitnessState::ChildExited;
+        }
+        match expected.input.check_input_health() {
+            InputHealth::Healthy => HeadedWitnessState::Healthy,
+            InputHealth::Dead => {
+                expected.retire();
+                HeadedWitnessState::ChildExited
+            }
+            InputHealth::Unresponsive(_) => HeadedWitnessState::Unresponsive,
+        }
     }
 
     /// Conditionally unbind and retire `session` only if `expected` is still the current binding

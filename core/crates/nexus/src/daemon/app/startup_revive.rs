@@ -1170,7 +1170,7 @@ impl AppState {
         let still_owner = !cancel.is_cancelled()
             && !sd.is_cancelled()
             && self.startup_revive.is_owner(rid, attempt_id);
-        let fallback = match self
+        let (fallback, pty_witness) = match self
             .bind_published_runtime_locked(
                 &lease,
                 unpublished,
@@ -1184,8 +1184,27 @@ impl AppState {
                     .await;
             }
             Ok(EnsureOutcome::Respawned { fallback_reason }) => {
+                let witness = if matches!(revive_route(row.transport.as_deref()), ReviveRoute::Pty)
+                {
+                    self.pty
+                        .as_ref()
+                        .and_then(|sup| sup.transport().current_binding(&row.session_id))
+                } else {
+                    None
+                };
+                if matches!(revive_route(row.transport.as_deref()), ReviveRoute::Pty)
+                    && witness.is_none()
+                {
+                    self.startup_revive.mark_failed(rid, attempt_id);
+                    if let Some(w) = &self.loop_wiring {
+                        w.teardown_session_transports(&row.session_id);
+                    }
+                    drop(lease);
+                    self.teardown_harness_row(&row).await;
+                    return AttemptStep::Retry(attempts, "bind_failed", cancel);
+                }
                 drop(lease);
-                fallback_reason
+                (fallback_reason, witness)
             }
             Err(BindFailure::Loser(loser, loss)) => {
                 if matches!(&loss, BindLoss::Ineligible(_)) {
@@ -1224,113 +1243,37 @@ impl AppState {
         // Native publication ends the expensive launch/readiness phase. Keep the
         // same-agent fence during idle stability, but let other agents launch.
         drop(permit);
-        let stable = self
-            .watch_revive_stability_and_readiness(rid, attempt_id, &row, &sd, &cancel)
-            .await;
-        if cancel.is_cancelled() || sd.is_cancelled() {
-            return AttemptStep::Done;
-        }
-        if let Err(failure_reason) = stable {
-            let exit_code = self
-                .pty
-                .as_ref()
-                .and_then(|sup| sup.last_exit_code(&row.session_id));
-            tracing::warn!(
-                target: "nexus::revive",
-                runtime_id = rid,
-                agent_id = aid,
-                attempts,
-                reason = failure_reason,
-                exit_code = ?exit_code,
-                "startup_revive attempt failed stability/readiness watch"
-            );
-            let Some(lease) = self.lock_cand(aid, rid).await else {
-                return AttemptStep::Done;
-            };
-            let owns = self.startup_revive.is_owner(rid, attempt_id);
-            if owns {
-                if let Some(w) = &self.loop_wiring {
-                    w.teardown_session_transports(&row.session_id);
-                }
-            }
-            drop(lease);
-            if owns {
-                self.teardown_harness_row(&row).await;
-            }
-            return AttemptStep::Retry(attempts, failure_reason, cancel);
-        }
-        let Some(lease) = self.lock_cand(aid, rid).await else {
-            return AttemptStep::Done;
-        };
-        let eligible = !sd.is_cancelled()
-            && !cancel.is_cancelled()
-            && self.startup_revive.is_owner(rid, attempt_id)
-            && self.is_agent_revive_eligible(aid).await.unwrap_or(false)
-            && !self.is_runtime_replaced(aid, rid).await.unwrap_or(true);
-        if eligible && matches!(revive_route(row.transport.as_deref()), ReviveRoute::Pty) {
-            if let Err(error) = self
-                .activate_revived_pty_online(&row.session_id, &row.project, row.paused)
-                .await
-            {
-                tracing::warn!(
-                    target: "nexus::revive",
-                    runtime_id = rid,
-                    %error,
-                    "failed to activate Online presence for startup-revived PTY runtime"
-                );
-                self.startup_revive.mark_failed(rid, attempt_id);
-                if let Some(w) = &self.loop_wiring {
-                    w.teardown_session_transports(&row.session_id);
-                }
-                drop(lease);
-                self.teardown_harness_row(&row).await;
-                return AttemptStep::Retry(attempts, "bind_failed", cancel);
-            }
-        }
-        let result = self
-            .ds()
-            .mutate_startup_revive_checked_tx("startup_revive_respawned", now(), |plan, stopped| {
-                if !eligible
-                    || sd.is_cancelled()
-                    || cancel.is_cancelled()
-                    || !self.startup_revive.is_owner(rid, attempt_id)
-                    || stopped.contains(rid, aid)
-                {
-                    return Ok(None);
-                }
-                let Some(c) = find_cand(plan, epoch, rid).filter(|c| {
-                    c.agent_id == aid && c.state == CState::InProgress && c.attempts == attempts
-                }) else {
-                    return Ok(None);
-                };
-                c.state = CState::Respawned;
-                c.notice_status = NStatus::None;
-                c.reason_code = fallback.map(str::to_string);
-                c.supervision_transition(Health::Watching, None, max_att, now(), None)
-                    .map(Some)
-            })
-            .await;
-        match result {
-            Ok(Some(report)) => self.project_supervision(rid, aid, report).await,
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(target:"nexus::revive", runtime_id=rid, %error, "supervision success commit failed closed")
-            }
-        }
-        AttemptStep::Done
+        self.finalize_published_revive_attempt(
+            epoch,
+            rid,
+            aid,
+            attempt_id,
+            attempts,
+            max_att,
+            fallback,
+            &row,
+            pty_witness,
+            &sd,
+            cancel,
+        )
+        .await
     }
 
-    /// Two-phase post-publish stability and bounded input-readiness watch for a startup-revived
-    /// runtime. Checks exact process liveness on every tick (`crash_loop` on process exit) and
-    /// gates readiness (`readiness_timeout` if still unresponsive past the bounded window).
-    async fn watch_revive_stability_and_readiness(
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_published_revive_attempt(
         &self,
+        epoch: &str,
         rid: &str,
+        aid: &str,
         attempt_id: u64,
+        attempts: u32,
+        max_att: u32,
+        fallback: Option<&'static str>,
         row: &SessionRow,
+        pty_witness: Option<Arc<crate::daemon::pty_transport::HeadedBinding>>,
         sd: &CancellationToken,
-        cancel: &CancellationToken,
-    ) -> Result<(), &'static str> {
+        cancel: CancellationToken,
+    ) -> AttemptStep {
         let started = tokio::time::Instant::now();
         let stability_deadline =
             started + Duration::from_millis(self.startup_revive.crash_loop_window_ms);
@@ -1339,6 +1282,255 @@ impl AppState {
             .crash_loop_window_ms
             .max(self.startup_revive.attempt_timeout_ms.min(30_000));
         let readiness_deadline = started + Duration::from_millis(readiness_budget_ms);
+
+        loop {
+            let stable = self
+                .watch_revive_stability_and_readiness_until(
+                    rid,
+                    attempt_id,
+                    row,
+                    pty_witness.as_ref(),
+                    sd,
+                    &cancel,
+                    stability_deadline,
+                    readiness_deadline,
+                )
+                .await;
+            if cancel.is_cancelled() || sd.is_cancelled() {
+                return AttemptStep::Done;
+            }
+            if let Err(failure_reason) = stable {
+                if failure_reason == "cancelled" || failure_reason == "replaced" {
+                    return AttemptStep::Done;
+                }
+                let exit_code = self
+                    .pty
+                    .as_ref()
+                    .and_then(|sup| sup.last_exit_code(&row.session_id));
+                tracing::warn!(
+                    target: "nexus::revive",
+                    runtime_id = rid,
+                    agent_id = aid,
+                    attempts,
+                    reason = failure_reason,
+                    exit_code = ?exit_code,
+                    "startup_revive attempt failed stability/readiness watch"
+                );
+                let Some(lease) = self.lock_cand(aid, rid).await else {
+                    return AttemptStep::Done;
+                };
+                let owns = self.startup_revive.is_owner(rid, attempt_id)
+                    && pty_witness.as_ref().is_none_or(|w| {
+                        self.pty.as_ref().is_some_and(|sup| {
+                            sup.transport()
+                                .is_same_registered_binding(&row.session_id, w)
+                        })
+                    });
+                if owns {
+                    if let Some(w) = &self.loop_wiring {
+                        w.teardown_session_transports(&row.session_id);
+                    }
+                }
+                drop(lease);
+                if owns {
+                    self.teardown_harness_row(row).await;
+                }
+                return AttemptStep::Retry(attempts, failure_reason, cancel);
+            }
+
+            let Some(lease) = self.lock_cand(aid, rid).await else {
+                return AttemptStep::Done;
+            };
+            let eligible = !sd.is_cancelled()
+                && !cancel.is_cancelled()
+                && self.startup_revive.is_owner(rid, attempt_id)
+                && self.is_agent_revive_eligible(aid).await.unwrap_or(false)
+                && !self.is_runtime_replaced(aid, rid).await.unwrap_or(true)
+                && !self.is_stopped_checked(rid, aid).await.unwrap_or(true);
+
+            if eligible && matches!(revive_route(row.transport.as_deref()), ReviveRoute::Pty) {
+                let Some(witness) = pty_witness.as_ref() else {
+                    self.startup_revive.mark_failed(rid, attempt_id);
+                    if let Some(w) = &self.loop_wiring {
+                        w.teardown_session_transports(&row.session_id);
+                    }
+                    drop(lease);
+                    self.teardown_harness_row(row).await;
+                    return AttemptStep::Retry(attempts, "bind_failed", cancel);
+                };
+                let activation = self
+                    .activate_revived_pty_online_checked(
+                        &row.session_id,
+                        &row.project,
+                        row.paused,
+                        witness,
+                        &|| {
+                            !sd.is_cancelled()
+                                && !cancel.is_cancelled()
+                                && self.startup_revive.is_owner(rid, attempt_id)
+                        },
+                    )
+                    .await;
+                match activation {
+                    Ok(()) => {}
+                    Err(super::revive::PtyOnlineActivationError::ReplacedOrCancelled) => {
+                        return AttemptStep::Done;
+                    }
+                    Err(super::revive::PtyOnlineActivationError::InputUnresponsive) => {
+                        let now_inst = tokio::time::Instant::now();
+                        if now_inst < readiness_deadline {
+                            // Keep waiting within the ORIGINAL readiness budget (never reset it).
+                            drop(lease);
+                            let remaining = readiness_deadline.saturating_duration_since(now_inst);
+                            let wait = remaining.min(Duration::from_millis(50));
+                            tokio::select! {
+                                biased;
+                                _ = sd.cancelled() => return AttemptStep::Done,
+                                _ = cancel.cancelled() => return AttemptStep::Done,
+                                _ = tokio::time::sleep(wait) => {}
+                            }
+                            continue;
+                        }
+                        let exit_code = self
+                            .pty
+                            .as_ref()
+                            .and_then(|sup| sup.last_exit_code(&row.session_id));
+                        tracing::warn!(
+                            target: "nexus::revive",
+                            runtime_id = rid,
+                            agent_id = aid,
+                            attempts,
+                            reason = "readiness_timeout",
+                            exit_code = ?exit_code,
+                            "startup_revive PTY became unresponsive before final Online activation"
+                        );
+                        self.startup_revive.mark_failed(rid, attempt_id);
+                        let owns = self.pty.as_ref().is_some_and(|sup| {
+                            sup.transport()
+                                .is_same_registered_binding(&row.session_id, witness)
+                        });
+                        if owns {
+                            if let Some(w) = &self.loop_wiring {
+                                w.teardown_session_transports(&row.session_id);
+                            }
+                        }
+                        drop(lease);
+                        if owns {
+                            self.teardown_harness_row(row).await;
+                        }
+                        return AttemptStep::Retry(attempts, "readiness_timeout", cancel);
+                    }
+                    Err(super::revive::PtyOnlineActivationError::ChildExited) => {
+                        let exit_code = self
+                            .pty
+                            .as_ref()
+                            .and_then(|sup| sup.last_exit_code(&row.session_id));
+                        tracing::warn!(
+                            target: "nexus::revive",
+                            runtime_id = rid,
+                            agent_id = aid,
+                            attempts,
+                            reason = "crash_loop",
+                            exit_code = ?exit_code,
+                            "startup_revive PTY child exited before final Online activation"
+                        );
+                        self.startup_revive.mark_failed(rid, attempt_id);
+                        let owns = self.pty.as_ref().is_some_and(|sup| {
+                            sup.transport()
+                                .is_same_registered_binding(&row.session_id, witness)
+                        });
+                        if owns {
+                            if let Some(w) = &self.loop_wiring {
+                                w.teardown_session_transports(&row.session_id);
+                            }
+                        }
+                        drop(lease);
+                        if owns {
+                            self.teardown_harness_row(row).await;
+                        }
+                        return AttemptStep::Retry(attempts, "crash_loop", cancel);
+                    }
+                    Err(super::revive::PtyOnlineActivationError::Store(error)) => {
+                        tracing::warn!(
+                            target: "nexus::revive",
+                            runtime_id = rid,
+                            %error,
+                            "failed to activate Online presence for startup-revived PTY runtime"
+                        );
+                        self.startup_revive.mark_failed(rid, attempt_id);
+                        let owns = self.pty.as_ref().is_some_and(|sup| {
+                            sup.transport()
+                                .is_same_registered_binding(&row.session_id, witness)
+                        });
+                        if owns {
+                            if let Some(w) = &self.loop_wiring {
+                                w.teardown_session_transports(&row.session_id);
+                            }
+                        }
+                        drop(lease);
+                        if owns {
+                            self.teardown_harness_row(row).await;
+                        }
+                        return AttemptStep::Retry(attempts, "bind_failed", cancel);
+                    }
+                }
+            }
+
+            let result = self
+                .ds()
+                .mutate_startup_revive_checked_tx(
+                    "startup_revive_respawned",
+                    now(),
+                    |plan, stopped| {
+                        if !eligible
+                            || sd.is_cancelled()
+                            || cancel.is_cancelled()
+                            || !self.startup_revive.is_owner(rid, attempt_id)
+                            || stopped.contains(rid, aid)
+                        {
+                            return Ok(None);
+                        }
+                        let Some(c) = find_cand(plan, epoch, rid).filter(|c| {
+                            c.agent_id == aid
+                                && c.state == CState::InProgress
+                                && c.attempts == attempts
+                        }) else {
+                            return Ok(None);
+                        };
+                        c.state = CState::Respawned;
+                        c.notice_status = NStatus::None;
+                        c.reason_code = fallback.map(str::to_string);
+                        c.supervision_transition(Health::Watching, None, max_att, now(), None)
+                            .map(Some)
+                    },
+                )
+                .await;
+            match result {
+                Ok(Some(report)) => self.project_supervision(rid, aid, report).await,
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(target:"nexus::revive", runtime_id=rid, %error, "supervision success commit failed closed")
+                }
+            }
+            return AttemptStep::Done;
+        }
+    }
+
+    /// Two-phase post-publish stability and bounded input-readiness watch for a startup-revived
+    /// runtime. Checks exact process liveness on every tick (`crash_loop` on process exit) and
+    /// gates readiness (`readiness_timeout` if still unresponsive past the bounded window).
+    #[allow(clippy::too_many_arguments)]
+    async fn watch_revive_stability_and_readiness_until(
+        &self,
+        rid: &str,
+        attempt_id: u64,
+        row: &SessionRow,
+        pty_witness: Option<&Arc<crate::daemon::pty_transport::HeadedBinding>>,
+        sd: &CancellationToken,
+        cancel: &CancellationToken,
+        stability_deadline: tokio::time::Instant,
+        readiness_deadline: tokio::time::Instant,
+    ) -> Result<(), &'static str> {
         let mut tick = tokio::time::interval(Duration::from_millis(50));
         loop {
             tokio::select! {
@@ -1349,13 +1541,42 @@ impl AppState {
                     if !self.startup_revive.is_owner(rid, attempt_id) {
                         return Err("cancelled");
                     }
-                    if !self.is_runtime_alive_for_revive(row) {
+                    let now_inst = tokio::time::Instant::now();
+                    if matches!(revive_route(row.transport.as_deref()), ReviveRoute::Pty) {
+                        use crate::daemon::pty_transport::HeadedWitnessState;
+                        let Some(witness) = pty_witness else {
+                            self.startup_revive.mark_failed(rid, attempt_id);
+                            return Err("crash_loop");
+                        };
+                        let Some(pty) = &self.pty else {
+                            return Err("replaced");
+                        };
+                        match pty.transport().inspect_binding_state(&row.session_id, witness) {
+                            HeadedWitnessState::ReplacedOrUnbound => return Err("replaced"),
+                            HeadedWitnessState::ChildExited => {
+                                self.startup_revive.mark_failed(rid, attempt_id);
+                                return Err("crash_loop");
+                            }
+                            HeadedWitnessState::Healthy => {
+                                if now_inst >= stability_deadline {
+                                    return Ok(());
+                                }
+                            }
+                            HeadedWitnessState::Unresponsive => {
+                                if now_inst >= stability_deadline && now_inst >= readiness_deadline {
+                                    self.startup_revive.mark_failed(rid, attempt_id);
+                                    return Err("readiness_timeout");
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if !self.is_runtime_alive_for_revive_with_witness(row, pty_witness) {
                         self.startup_revive.mark_failed(rid, attempt_id);
                         return Err("crash_loop");
                     }
-                    let now_inst = tokio::time::Instant::now();
                     if now_inst >= stability_deadline {
-                        if self.is_runtime_ready_for_input(row) {
+                        if self.is_runtime_ready_for_input_with_witness(row, pty_witness) {
                             return Ok(());
                         }
                         if now_inst >= readiness_deadline {
@@ -1370,8 +1591,8 @@ impl AppState {
 
     /// Exact child/transport liveness check during startup revival.
     ///
-    /// For headed PTY runtimes this checks actual process liveness (`is_harness_alive`), never
-    /// conflating an initializing/not-yet-drawn TUI screen with process death.
+    /// Current-session liveness check used when retiring a failed candidate's durable witness
+    /// (must not clobber a newer live runtime for the same session).
     fn is_runtime_alive_for_revive(&self, row: &SessionRow) -> bool {
         let sid = &row.session_id;
         match revive_route(row.transport.as_deref()) {
@@ -1387,15 +1608,43 @@ impl AppState {
         }
     }
 
-    /// Bounded input-readiness check gated after process stability before publishing `Online`.
-    fn is_runtime_ready_for_input(&self, row: &SessionRow) -> bool {
+    /// For headed PTY runtimes this checks exact binding occurrence + child process liveness,
+    /// never conflating an initializing TUI screen with process death and never mistaking a
+    /// replacement binding for this attempt's child.
+    fn is_runtime_alive_for_revive_with_witness(
+        &self,
+        row: &SessionRow,
+        pty_witness: Option<&Arc<crate::daemon::pty_transport::HeadedBinding>>,
+    ) -> bool {
         let sid = &row.session_id;
         match revive_route(row.transport.as_deref()) {
-            ReviveRoute::Pty => matches!(
-                self.agent.check_harness_input_health(sid),
-                Some(nexus_contracts::InputHealth::Healthy) | None
-            ),
-            _ => self.is_runtime_alive_for_revive(row),
+            ReviveRoute::Acp => self.agent_concrete.as_ref().is_some_and(|a| a.is_live(sid)),
+            ReviveRoute::CodexAppServer => self
+                .pty
+                .as_ref()
+                .is_some_and(|s| s.codex_transport().is_harness_alive(sid) == Some(true)),
+            ReviveRoute::OpenCodePlugin => self.pty.as_ref().is_some_and(|s| {
+                s.has_opencode_plugin(sid) && s.transport().is_harness_alive(sid) == Some(true)
+            }),
+            ReviveRoute::Pty => pty_witness.is_some_and(|w| w.is_current_and_alive()),
+        }
+    }
+
+    /// Bounded input-readiness check gated after process stability before publishing `Online`.
+    /// Missing or replaced PTY bindings never count as ready.
+    fn is_runtime_ready_for_input_with_witness(
+        &self,
+        row: &SessionRow,
+        pty_witness: Option<&Arc<crate::daemon::pty_transport::HeadedBinding>>,
+    ) -> bool {
+        match revive_route(row.transport.as_deref()) {
+            ReviveRoute::Pty => pty_witness.is_some_and(|w| {
+                matches!(
+                    w.current_input_health(),
+                    nexus_contracts::InputHealth::Healthy
+                )
+            }),
+            _ => self.is_runtime_alive_for_revive_with_witness(row, pty_witness),
         }
     }
 
@@ -1890,12 +2139,28 @@ mod tests {
             1,
             cancel.clone(),
         );
+        let witness = sup.transport().current_binding(&sid).expect("pty witness");
         let watch_state = state.clone();
         let watch_row = row.clone();
         let watch_sid = sid.0.clone();
+        let watch_witness = witness.clone();
+        let watch_sd = sd.clone();
+        let watch_cancel = cancel.clone();
+        let started = tokio::time::Instant::now();
+        let stability_deadline = started + Duration::from_millis(80);
+        let readiness_deadline = started + Duration::from_millis(2_000);
         let watch = tokio::spawn(async move {
             watch_state
-                .watch_revive_stability_and_readiness(&watch_sid, attempt_id, &watch_row, &sd, &cancel)
+                .watch_revive_stability_and_readiness_until(
+                    &watch_sid,
+                    attempt_id,
+                    &watch_row,
+                    Some(&watch_witness),
+                    &watch_sd,
+                    &watch_cancel,
+                    stability_deadline,
+                    readiness_deadline,
+                )
                 .await
         });
 
@@ -1917,7 +2182,13 @@ mod tests {
 
         // Now activate Online strictly after readiness succeeds.
         state
-            .activate_revived_pty_online(&sid, &row.project, row.paused)
+            .activate_revived_pty_online_checked(
+                &sid,
+                &row.project,
+                row.paused,
+                &witness,
+                &|| !sd.is_cancelled() && !cancel.is_cancelled() && state.startup_revive.is_owner(&sid.0, attempt_id),
+            )
             .await
             .unwrap();
         let after_ready = Sessions::new(&store)
@@ -1939,6 +2210,13 @@ mod tests {
         let (_dir, state, _store, row, _alive, _health) =
             setup_headed_pty_state("s_ready_timeout", 60, 220).await;
         let sid = row.session_id.0.clone();
+        let witness = state
+            .pty
+            .as_ref()
+            .unwrap()
+            .transport()
+            .current_binding(&row.session_id)
+            .unwrap();
         let sd = CancellationToken::new();
         let cancel = CancellationToken::new();
         let (attempt_id, _refundable) = state.startup_revive.alloc(
@@ -1949,10 +2227,19 @@ mod tests {
             1,
             cancel.clone(),
         );
-
+        let started = tokio::time::Instant::now();
         let outcome = tokio::time::timeout(
             Duration::from_secs(2),
-            state.watch_revive_stability_and_readiness(&sid, attempt_id, &row, &sd, &cancel),
+            state.watch_revive_stability_and_readiness_until(
+                &sid,
+                attempt_id,
+                &row,
+                Some(&witness),
+                &sd,
+                &cancel,
+                started + Duration::from_millis(60),
+                started + Duration::from_millis(220),
+            ),
         )
         .await
         .expect("bounded readiness timeout must complete")
@@ -1972,6 +2259,13 @@ mod tests {
         alive.store(false, Ordering::SeqCst);
         *health.lock().unwrap() = InputHealth::Dead;
         let sid = row.session_id.0.clone();
+        let witness = state
+            .pty
+            .as_ref()
+            .unwrap()
+            .transport()
+            .current_binding(&row.session_id)
+            .unwrap();
         let sd = CancellationToken::new();
         let cancel = CancellationToken::new();
         let (attempt_id, _refundable) = state.startup_revive.alloc(
@@ -1982,10 +2276,19 @@ mod tests {
             1,
             cancel.clone(),
         );
-
+        let started = tokio::time::Instant::now();
         let outcome = tokio::time::timeout(
             Duration::from_millis(500),
-            state.watch_revive_stability_and_readiness(&sid, attempt_id, &row, &sd, &cancel),
+            state.watch_revive_stability_and_readiness_until(
+                &sid,
+                attempt_id,
+                &row,
+                Some(&witness),
+                &sd,
+                &cancel,
+                started + Duration::from_millis(2_000),
+                started + Duration::from_millis(5_000),
+            ),
         )
         .await
         .expect("exited PTY must fail fast without waiting for crash_loop_window_ms")
@@ -1993,5 +2296,368 @@ mod tests {
         assert_eq!(outcome, "crash_loop");
         state.shutdown_startup_revive_coordinator().await;
         state.teardown_owned_transports_for_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn final_gate_healthy_then_child_exits_never_publishes_online() {
+        let (_dir, state, store, row, alive, health) =
+            setup_headed_pty_state("s_gate_exit", 40, 250).await;
+        *health.lock().unwrap() = InputHealth::Healthy;
+        let sid = row.session_id.clone();
+        let aid = row.agent_id.clone().unwrap();
+        let witness = state
+            .pty
+            .as_ref()
+            .unwrap()
+            .transport()
+            .current_binding(&sid)
+            .unwrap();
+        let sd = CancellationToken::new();
+        let cancel = CancellationToken::new();
+        let (attempt_id, _refundable) =
+            state
+                .startup_revive
+                .alloc("boot_gate", &sid.0, &aid, 1, 1, cancel.clone());
+
+        // Hold the final candidate gate while watcher completes Healthy.
+        let gate_hold = state.lock_cand(&aid, &sid.0).await.unwrap();
+        let f_state = state.clone();
+        let f_row = row.clone();
+        let f_aid = aid.clone();
+        let f_sid = sid.0.clone();
+        let f_sd = sd.clone();
+        let f_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            f_state
+                .finalize_published_revive_attempt(
+                    "boot_gate",
+                    &f_sid,
+                    &f_aid,
+                    attempt_id,
+                    1,
+                    3,
+                    None,
+                    &f_row,
+                    Some(witness),
+                    &f_sd,
+                    f_cancel,
+                )
+                .await
+        });
+
+        // Wait until stability watch has passed Healthy and is queued on the final gate.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!task.is_finished());
+
+        // Child exits while the final gate is held; store eligibility remains unchanged.
+        alive.store(false, Ordering::SeqCst);
+        *health.lock().unwrap() = InputHealth::Dead;
+        drop(gate_hold);
+
+        let step = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("finalize must complete after gate release")
+            .unwrap();
+        assert!(
+            matches!(step, AttemptStep::Retry(1, "crash_loop", _)),
+            "child exit under held final gate must classify as crash_loop retry"
+        );
+        let session_after = Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            session_after.presence.as_deref(),
+            Some("offline"),
+            "child exit under held final gate must NEVER publish Online"
+        );
+        assert!(
+            !state
+                .loop_wiring
+                .as_ref()
+                .expect("loop_wiring")
+                .spawned
+                .lock()
+                .unwrap()
+                .contains_key(&sid),
+            "child exit under held final gate must NEVER spawn/ring dispatch loop"
+        );
+        state.shutdown_startup_revive_coordinator().await;
+        state.teardown_owned_transports_for_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn final_gate_healthy_then_unresponsive_never_publishes_online_and_honors_budget() {
+        let (_dir, state, store, row, _alive, health) =
+            setup_headed_pty_state("s_gate_unresp", 40, 200).await;
+        *health.lock().unwrap() = InputHealth::Healthy;
+        let sid = row.session_id.clone();
+        let aid = row.agent_id.clone().unwrap();
+        let witness = state
+            .pty
+            .as_ref()
+            .unwrap()
+            .transport()
+            .current_binding(&sid)
+            .unwrap();
+        let sd = CancellationToken::new();
+        let cancel = CancellationToken::new();
+        let (attempt_id, _refundable) =
+            state
+                .startup_revive
+                .alloc("boot_gate", &sid.0, &aid, 1, 1, cancel.clone());
+
+        let gate_hold = state.lock_cand(&aid, &sid.0).await.unwrap();
+        let f_state = state.clone();
+        let f_row = row.clone();
+        let f_aid = aid.clone();
+        let f_sid = sid.0.clone();
+        let f_sd = sd.clone();
+        let f_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            f_state
+                .finalize_published_revive_attempt(
+                    "boot_gate",
+                    &f_sid,
+                    &f_aid,
+                    attempt_id,
+                    1,
+                    3,
+                    None,
+                    &f_row,
+                    Some(witness),
+                    &f_sd,
+                    f_cancel,
+                )
+                .await
+        });
+
+        // Wait past original 200ms readiness_deadline while gate is held and screen turns Unresponsive.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        *health.lock().unwrap() = InputHealth::Unresponsive("screen model resyncing".into());
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        drop(gate_hold);
+
+        // Must fail promptly as readiness_timeout WITHOUT resetting the readiness budget.
+        let step = tokio::time::timeout(Duration::from_millis(300), task)
+            .await
+            .expect("must not reset readiness budget after gate release")
+            .unwrap();
+        assert!(
+            matches!(step, AttemptStep::Retry(1, "readiness_timeout", _)),
+            "unresponsive screen under held final gate past budget must report readiness_timeout"
+        );
+        let session_after = Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            session_after.presence.as_deref(),
+            Some("offline"),
+            "unresponsive PTY under held final gate must NEVER publish Online"
+        );
+        assert!(
+            !state
+                .loop_wiring
+                .as_ref()
+                .expect("loop_wiring")
+                .spawned
+                .lock()
+                .unwrap()
+                .contains_key(&sid),
+            "unresponsive PTY under held final gate must NEVER spawn/ring dispatch loop"
+        );
+        state.shutdown_startup_revive_coordinator().await;
+        state.teardown_owned_transports_for_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn final_gate_healthy_unchanged_publishes_online() {
+        let (_dir, state, store, row, _alive, health) =
+            setup_headed_pty_state("s_gate_ok", 40, 500).await;
+        *health.lock().unwrap() = InputHealth::Healthy;
+        let sid = row.session_id.clone();
+        let aid = row.agent_id.clone().unwrap();
+        let witness = state
+            .pty
+            .as_ref()
+            .unwrap()
+            .transport()
+            .current_binding(&sid)
+            .unwrap();
+        let sd = CancellationToken::new();
+        let cancel = CancellationToken::new();
+        let (attempt_id, _refundable) =
+            state
+                .startup_revive
+                .alloc("boot_gate", &sid.0, &aid, 1, 1, cancel.clone());
+
+        let gate_hold = state.lock_cand(&aid, &sid.0).await.unwrap();
+        let f_state = state.clone();
+        let f_row = row.clone();
+        let f_aid = aid.clone();
+        let f_sid = sid.0.clone();
+        let f_sd = sd.clone();
+        let f_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            f_state
+                .finalize_published_revive_attempt(
+                    "boot_gate",
+                    &f_sid,
+                    &f_aid,
+                    attempt_id,
+                    1,
+                    3,
+                    None,
+                    &f_row,
+                    Some(witness),
+                    &f_sd,
+                    f_cancel,
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(gate_hold);
+
+        let step = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("healthy finalize should succeed")
+            .unwrap();
+        assert!(matches!(step, AttemptStep::Done));
+        let session_after = Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session_after.presence.as_deref(), Some("online"));
+        assert!(
+            state
+                .loop_wiring
+                .as_ref()
+                .expect("loop_wiring")
+                .spawned
+                .lock()
+                .unwrap()
+                .contains_key(&sid),
+            "healthy PTY after final gate must activate dispatch loop"
+        );
+        state.shutdown_startup_revive_coordinator().await;
+        state.teardown_owned_transports_for_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn final_gate_cancelled_and_binding_replaced_never_publish_online() {
+        for mode in ["cancel", "replace"] {
+            let sid_str = format!("s_gate_{mode}");
+            let (_dir, state, store, row, _alive, health) =
+                setup_headed_pty_state(&sid_str, 40, 500).await;
+            *health.lock().unwrap() = InputHealth::Healthy;
+            let sid = row.session_id.clone();
+            let aid = row.agent_id.clone().unwrap();
+            let witness = state
+                .pty
+                .as_ref()
+                .unwrap()
+                .transport()
+                .current_binding(&sid)
+                .unwrap();
+            let sd = CancellationToken::new();
+            let cancel = CancellationToken::new();
+            let (attempt_id, _refundable) =
+                state
+                    .startup_revive
+                    .alloc("boot_gate", &sid.0, &aid, 1, 1, cancel.clone());
+
+            let gate_hold = state.lock_cand(&aid, &sid.0).await.unwrap();
+            let f_state = state.clone();
+            let f_row = row.clone();
+            let f_aid = aid.clone();
+            let f_sid = sid.0.clone();
+            let f_sd = sd.clone();
+            let f_cancel = cancel.clone();
+            let task = tokio::spawn(async move {
+                f_state
+                    .finalize_published_revive_attempt(
+                        "boot_gate",
+                        &f_sid,
+                        &f_aid,
+                        attempt_id,
+                        1,
+                        3,
+                        None,
+                        &f_row,
+                        Some(witness),
+                        &f_sd,
+                        f_cancel,
+                    )
+                    .await
+            });
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let replacement_alive = Arc::new(AtomicBool::new(true));
+            if mode == "cancel" {
+                cancel.cancel();
+            } else {
+                // Replace the PTY transport binding with a newer healthy occurrence while gate is held.
+                let replacement = Arc::new(ControllablePtyInput {
+                    alive: replacement_alive.clone(),
+                    health: Arc::new(Mutex::new(InputHealth::Healthy)),
+                });
+                state
+                    .pty
+                    .as_ref()
+                    .unwrap()
+                    .transport()
+                    .bind(sid.clone(), replacement);
+            }
+            drop(gate_hold);
+
+            let step = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("finalize must exit cleanly")
+                .unwrap();
+            assert!(
+                matches!(step, AttemptStep::Done),
+                "{mode}: cancelled/replaced attempt must exit Done without retry"
+            );
+            let session_after = Sessions::new(&store)
+                .find_by_session_id(&sid)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                session_after.presence.as_deref(),
+                Some("offline"),
+                "{mode}: stale attempt must NEVER publish Online"
+            );
+            assert!(
+                !state
+                    .loop_wiring
+                    .as_ref()
+                    .expect("loop_wiring")
+                    .spawned
+                    .lock()
+                    .unwrap()
+                    .contains_key(&sid),
+                "{mode}: stale attempt must NEVER spawn/ring dispatch loop"
+            );
+            if mode == "replace" {
+                assert!(
+                    state
+                        .pty
+                        .as_ref()
+                        .unwrap()
+                        .transport()
+                        .current_binding(&sid)
+                        .is_some_and(|b| b.is_current_and_alive()),
+                    "stale attempt must NEVER tear down the replacement PTY binding"
+                );
+            }
+            state.shutdown_startup_revive_coordinator().await;
+            state.teardown_owned_transports_for_shutdown().await;
+        }
     }
 }

@@ -750,16 +750,51 @@ impl AppState {
     }
 
     /// Complete the deferred `Online` presence + dispatch-loop activation for a startup-revived
-    /// headed PTY runtime strictly after liveness stability and input readiness succeed.
-    pub(super) async fn activate_revived_pty_online(
+    /// headed PTY runtime strictly after revalidating the exact captured `HeadedBinding` witness
+    /// (current, child alive, `InputHealth::Healthy`, and caller still authorized) across every
+    /// awaited step so a stale readiness proof can never publish `Online` or ring dispatch.
+    pub(super) async fn activate_revived_pty_online_checked(
         &self,
         session: &SessionId,
         project: &str,
         paused: bool,
-    ) -> Result<(), ContractError> {
-        self.mark_rebound_agent_live(session).await?;
+        witness: &Arc<crate::daemon::pty_transport::HeadedBinding>,
+        is_authorized: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<(), PtyOnlineActivationError> {
+        use crate::daemon::pty_transport::HeadedWitnessState;
+        let check_witness = || -> Result<(), PtyOnlineActivationError> {
+            if !is_authorized() {
+                return Err(PtyOnlineActivationError::ReplacedOrCancelled);
+            }
+            let Some(pty) = &self.pty else {
+                return Err(PtyOnlineActivationError::ReplacedOrCancelled);
+            };
+            match pty.transport().inspect_binding_state(session, witness) {
+                HeadedWitnessState::Healthy => Ok(()),
+                HeadedWitnessState::Unresponsive => {
+                    Err(PtyOnlineActivationError::InputUnresponsive)
+                }
+                HeadedWitnessState::ChildExited => Err(PtyOnlineActivationError::ChildExited),
+                HeadedWitnessState::ReplacedOrUnbound => {
+                    Err(PtyOnlineActivationError::ReplacedOrCancelled)
+                }
+            }
+        };
+        check_witness()?;
         if let Some(w) = &self.loop_wiring {
-            let transition = w.store.lock_presence_transition().await;
+            let transition = Arc::new(w.store.lock_presence_transition().await);
+            check_witness()?;
+            self.presence
+                .recover_online_under_transition(session, &transition)
+                .await
+                .map_err(|e| PtyOnlineActivationError::Store(e.to_contract_error()))?;
+            if let Err(lost) = check_witness() {
+                let _ = self
+                    .presence
+                    .revert_online_to_offline_under_transition(session, transition)
+                    .await;
+                return Err(lost);
+            }
             w.registry.set(
                 session,
                 if paused {
@@ -770,6 +805,20 @@ impl AppState {
             );
             w.spawn_loop_under_transition(session, project, &transition);
             w.ring(session);
+        } else {
+            let transition = Arc::new(self.store.lock_presence_transition().await);
+            check_witness()?;
+            self.presence
+                .recover_online_under_transition(session, &transition)
+                .await
+                .map_err(|e| PtyOnlineActivationError::Store(e.to_contract_error()))?;
+            if let Err(lost) = check_witness() {
+                let _ = self
+                    .presence
+                    .revert_online_to_offline_under_transition(session, transition)
+                    .await;
+                return Err(lost);
+            }
         }
         let _ = self
             .append_agent_lifecycle_for_session(session, "resume")
@@ -795,6 +844,14 @@ impl AppState {
             .await;
         Ok(())
     }
+}
+
+#[derive(Debug)]
+pub(super) enum PtyOnlineActivationError {
+    ReplacedOrCancelled,
+    ChildExited,
+    InputUnresponsive,
+    Store(ContractError),
 }
 
 #[derive(Debug, Clone, Copy)]

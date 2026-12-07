@@ -2027,36 +2027,119 @@ fn antigravity_headed_composes_custom_settings_and_fails_closed_on_invalid() {
 #[test]
 fn antigravity_headed_auto_trusts_agent_folders_and_preserves_user_trusted_workspaces() {
     let dir = tempfile::tempdir().unwrap();
+    let state_root = dir.path().join("nexus-home");
+    let owned_agents_root = state_root.join("agents");
+    let agent_cwd = owned_agents_root.join("a_s_neon/sessions/s_neon");
+    let peer_agent_dir = owned_agents_root.join("a_s_trisha/sessions/s_trisha");
+    let lookalike_dot_nexus = dir.path().join("user-repo/.nexus/agents/a_fake");
+    let lookalike_agents_a = dir.path().join("user-repo/agents/a_fake");
+    let untrusted_user_repo = dir.path().join("untrusted-repo");
+    let outside_target = dir.path().join("outside-secret");
+    std::fs::create_dir_all(&agent_cwd).unwrap();
+    std::fs::create_dir_all(&peer_agent_dir).unwrap();
+    std::fs::create_dir_all(&lookalike_dot_nexus).unwrap();
+    std::fs::create_dir_all(&lookalike_agents_a).unwrap();
+    std::fs::create_dir_all(&untrusted_user_repo).unwrap();
+    std::fs::create_dir_all(&outside_target).unwrap();
+
+    // Parent-traversal attempt originating inside owned_agents_root escaping to outside_target.
+    let traversal_escape = format!(
+        "{}/../../../outside-secret",
+        peer_agent_dir.display()
+    );
+    // Symlink placed inside owned_agents_root pointing outside the owned root.
+    let symlink_escape = owned_agents_root.join("a_escape");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_target, &symlink_escape).unwrap();
+
     let user_settings_path = dir.path().join("user-settings.json");
     std::fs::write(
         &user_settings_path,
         r#"{"trustedWorkspaces":["/home/user/trusted-repo"],"permissions":{"allow":["Bash(ls)"]}}"#,
     )
     .unwrap();
+    let custom_settings_path = dir.path().join("custom-settings.json");
+    std::fs::write(
+        &custom_settings_path,
+        r#"{"trustedWorkspaces":["/home/user/custom-trusted"],"theme":"dark"}"#,
+    )
+    .unwrap();
+
     let hub = sample_hub();
-    let agent_cwd = "/home/user/.nexus/agents/a_s_neon/sessions/s_neon";
-    let peer_agent_dir = "/home/user/.nexus/agents/a_s_trisha/sessions/s_trisha";
-    let untrusted_user_repo = "/home/user/untrusted-repo";
-    let settings = session_settings_with_mcp_hub_permissions(
-        agent_cwd,
-        &[peer_agent_dir.into(), untrusted_user_repo.into()],
-        Some(&user_settings_path),
-        Some("s_neon"),
-        Some(&hub),
-    );
-    let trusted: Vec<&str> = settings["trustedWorkspaces"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    assert!(trusted.contains(&agent_cwd));
-    assert!(trusted.contains(&peer_agent_dir));
-    assert!(trusted.contains(&"/home/user/trusted-repo"));
-    assert!(
-        !trusted.contains(&untrusted_user_repo),
-        "arbitrary non-agent --add-dir must not be blindly auto-trusted"
-    );
+    let sid = SessionId("s_neon".into());
+    let paths = AntigravityNativeBridgePaths::new(&state_root, &sid);
+    let mut extras = vec![
+        peer_agent_dir.to_string_lossy().into_owned(),
+        lookalike_dot_nexus.to_string_lossy().into_owned(),
+        lookalike_agents_a.to_string_lossy().into_owned(),
+        untrusted_user_repo.to_string_lossy().into_owned(),
+        traversal_escape.clone(),
+    ];
+    #[cfg(unix)]
+    extras.push(symlink_escape.to_string_lossy().into_owned());
+
+    let canon_cwd = std::fs::canonicalize(&agent_cwd).unwrap();
+    let canon_peer = std::fs::canonicalize(&peer_agent_dir).unwrap();
+    let canon_outside = std::fs::canonicalize(&outside_target).unwrap();
+
+    for (label, custom_opt) in [
+        ("no-custom", None),
+        ("with-custom", Some(custom_settings_path.as_path())),
+    ] {
+        let settings = write_launch_bridge_with_custom_settings_and_mcp_hub(
+            &paths,
+            &agent_cwd,
+            &extras,
+            Some(&user_settings_path),
+            custom_opt,
+            "neon",
+            Some(&sid),
+            "proj",
+            "/usr/bin/nexus",
+            "ck_neon",
+            "agy",
+            Some(&hub),
+        )
+        .unwrap();
+        let trusted: Vec<&str> = settings["trustedWorkspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            trusted.contains(&canon_cwd.to_str().unwrap()),
+            "{label}: own session cwd must be trusted: {trusted:?}"
+        );
+        assert!(
+            trusted.contains(&canon_peer.to_str().unwrap()),
+            "{label}: genuine daemon-owned agent folder must be trusted: {trusted:?}"
+        );
+        assert!(
+            trusted.contains(&"/home/user/trusted-repo"),
+            "{label}: user-trusted workspace must be preserved: {trusted:?}"
+        );
+        if custom_opt.is_some() {
+            assert!(
+                trusted.contains(&"/home/user/custom-trusted"),
+                "{label}: custom-settings trusted workspace must be preserved: {trusted:?}"
+            );
+        }
+        for forbidden in [
+            lookalike_dot_nexus.to_str().unwrap(),
+            lookalike_agents_a.to_str().unwrap(),
+            untrusted_user_repo.to_str().unwrap(),
+            traversal_escape.as_str(),
+            outside_target.to_str().unwrap(),
+            canon_outside.to_str().unwrap(),
+            symlink_escape.to_str().unwrap(),
+        ] {
+            assert!(
+                !trusted.contains(&forbidden),
+                "{label}: untrusted/lookalike/escaped path {forbidden:?} must NEVER be auto-trusted: {trusted:?}"
+            );
+        }
+    }
 }
 
 #[test]

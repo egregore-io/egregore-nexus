@@ -72,6 +72,18 @@ impl AntigravityNativeBridgePaths {
             bridge_dir,
         }
     }
+
+    /// Daemon-owned agents root (`<state_root>/agents`) derived from a canonical bridge layout
+    /// `<state_root>/antigravity-sessions/<runtime_id>/bridge`.
+    pub fn owned_agents_root(&self) -> Option<PathBuf> {
+        let runtime_dir = self.bridge_dir.parent()?;
+        let sessions_dir = runtime_dir.parent()?;
+        if sessions_dir.file_name().and_then(|s| s.to_str()) != Some("antigravity-sessions") {
+            return None;
+        }
+        let state_root = sessions_dir.parent()?;
+        Some(state_root.join("agents"))
+    }
 }
 
 /// Deterministic bridge directory for a headed Antigravity runtime.
@@ -286,19 +298,39 @@ pub fn validate_transcript_path_for_default_brain(
     validate_transcript_path_under_brain_root(&brain_root, conversation_id, candidate)
 }
 
-fn is_nexus_agent_folder(dir: &str) -> bool {
+/// Resolve `dir` as a daemon-owned agent folder ONLY when it exists as a real (non-symlink)
+/// directory whose canonical path is strictly contained under the canonical configured
+/// `owned_agents_root` (no lexical `..` traversal, no symlink escape, no path-spelling heuristic).
+fn resolve_owned_agent_workspace(dir: &str, owned_agents_root: Option<&Path>) -> Option<PathBuf> {
+    let root = owned_agents_root?;
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    if !canon_root.is_dir() {
+        return None;
+    }
     let trimmed = dir.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
-    let comps: Vec<String> = Path::new(trimmed)
+    let raw_path = Path::new(trimmed);
+    if raw_path
         .components()
-        .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
-        .collect();
-    comps.windows(2).any(|w| {
-        (w[0] == ".nexus" && w[1] == "agents")
-            || (w[0] == "agents" && w[1].starts_with("a_"))
-    })
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(raw_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(raw_path).ok()?;
+    if !canon_dir.is_dir() || !canon_dir.starts_with(&canon_root) || canon_dir == canon_root {
+        return None;
+    }
+    // Reject intermediate symlink aliases originating outside the configured root.
+    if !raw_path.starts_with(root) && !raw_path.starts_with(&canon_root) {
+        return None;
+    }
+    Some(canon_dir)
 }
 
 fn push_trusted_workspace(trusted: &mut Vec<String>, raw: &str) {
@@ -322,12 +354,21 @@ fn collect_trusted_workspaces(
     cwd: &str,
     extra_trusted_dirs: &[String],
     user_root: &UserSettingsRoot,
+    owned_agents_root: Option<&Path>,
 ) -> Vec<String> {
     let mut trusted = Vec::new();
     push_trusted_workspace(&mut trusted, cwd);
     for dir in extra_trusted_dirs {
-        if is_nexus_agent_folder(dir) {
-            push_trusted_workspace(&mut trusted, dir);
+        if let Some(canon_owned) = resolve_owned_agent_workspace(dir, owned_agents_root) {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() && !trusted.iter().any(|existing| existing == trimmed) {
+                trusted.push(trimmed.to_string());
+            }
+            if let Some(canon_str) = canon_owned.to_str() {
+                if !canon_str.is_empty() && !trusted.iter().any(|existing| existing == canon_str) {
+                    trusted.push(canon_str.to_string());
+                }
+            }
         }
     }
     if let UserSettingsRoot::Loaded(root) = user_root {
@@ -345,14 +386,14 @@ fn collect_trusted_workspaces(
 }
 
 /// Build the session-only `--settings` JSON pre-trusting the daemon-owned private session
-/// directory `cwd` and any daemon-owned Nexus agent folder in `extra_trusted_dirs`.
+/// directory `cwd`.
 ///
 /// Arbitrary user `--add-dir` workspaces are intentionally NOT added to `trustedWorkspaces`:
 /// empirical `agy 1.5.14` captures (`tests/fixtures/agy-1.5.14/headed_hooks_approved.jsonl`)
 /// verify that `--add-dir` works while trusting only daemon-owned agent directories, preserving
 /// the operator's workspace trust policy for user repositories.
 pub fn session_settings(cwd: &str, extra_trusted_dirs: &[String]) -> Value {
-    let trusted = collect_trusted_workspaces(cwd, extra_trusted_dirs, &UserSettingsRoot::Empty);
+    let trusted = collect_trusted_workspaces(cwd, extra_trusted_dirs, &UserSettingsRoot::Empty, None);
     json!({
         "trustedWorkspaces": trusted,
         "showFeedbackSurvey": false
@@ -524,9 +565,27 @@ pub fn session_settings_with_mcp_hub_permissions(
     session_id: Option<&str>,
     mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
 ) -> Value {
+    session_settings_with_mcp_hub_permissions_and_owned_root(
+        cwd,
+        extra_trusted_dirs,
+        user_settings_path,
+        session_id,
+        mcp_hub,
+        None,
+    )
+}
+
+pub fn session_settings_with_mcp_hub_permissions_and_owned_root(
+    cwd: &str,
+    extra_trusted_dirs: &[String],
+    user_settings_path: Option<&Path>,
+    session_id: Option<&str>,
+    mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
+    owned_agents_root: Option<&Path>,
+) -> Value {
     let mut settings = session_settings(cwd, extra_trusted_dirs);
     let user_root = load_user_settings_root(user_settings_path);
-    let trusted = collect_trusted_workspaces(cwd, extra_trusted_dirs, &user_root);
+    let trusted = collect_trusted_workspaces(cwd, extra_trusted_dirs, &user_root, owned_agents_root);
     if let Some(obj) = settings.as_object_mut() {
         obj.insert(
             "trustedWorkspaces".to_string(),
@@ -574,13 +633,34 @@ pub fn session_settings_with_custom_and_mcp_hub_permissions(
     session_id: Option<&str>,
     mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
 ) -> std::io::Result<Value> {
+    session_settings_with_custom_mcp_hub_and_owned_root(
+        cwd,
+        extra_trusted_dirs,
+        user_settings_path,
+        custom_settings_path,
+        session_id,
+        mcp_hub,
+        None,
+    )
+}
+
+pub fn session_settings_with_custom_mcp_hub_and_owned_root(
+    cwd: &str,
+    extra_trusted_dirs: &[String],
+    user_settings_path: Option<&Path>,
+    custom_settings_path: Option<&Path>,
+    session_id: Option<&str>,
+    mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
+    owned_agents_root: Option<&Path>,
+) -> std::io::Result<Value> {
     let Some(custom_path) = custom_settings_path else {
-        return Ok(session_settings_with_mcp_hub_permissions(
+        return Ok(session_settings_with_mcp_hub_permissions_and_owned_root(
             cwd,
             extra_trusted_dirs,
             user_settings_path,
             session_id,
             mcp_hub,
+            owned_agents_root,
         ));
     };
 
@@ -622,7 +702,7 @@ pub fn session_settings_with_custom_and_mcp_hub_permissions(
             ));
         }
     };
-    for path in collect_trusted_workspaces(cwd, extra_trusted_dirs, &user_root) {
+    for path in collect_trusted_workspaces(cwd, extra_trusted_dirs, &user_root, owned_agents_root) {
         if !trusted.iter().any(|existing| existing == &path) {
             trusted.push(path);
         }
@@ -2596,13 +2676,15 @@ pub fn write_launch_bridge_with_custom_settings_and_mcp_hub(
         hub.validate()
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
     }
-    let settings = session_settings_with_custom_and_mcp_hub_permissions(
+    let owned_agents_root = paths.owned_agents_root();
+    let settings = session_settings_with_custom_mcp_hub_and_owned_root(
         &path_to_text(cwd),
         extra_trusted_dirs,
         user_settings_path,
         custom_settings_path,
         session_id.map(|s| s.0.as_str()),
         mcp_hub,
+        owned_agents_root.as_deref(),
     )?;
     ensure_owned_dir_no_symlink(&paths.bridge_dir, 0o700)?;
     if let Some(session_id) = session_id {
