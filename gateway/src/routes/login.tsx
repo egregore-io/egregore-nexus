@@ -1,30 +1,200 @@
-// /login — name-picker form, shown to first-time or logged-out visitors.
-// Styling mirrors SettingsModal / AdminView (Lens design tokens; Radix-free, minimal).
-import { useState } from "react";
+// /login — Owner Device pairing/sign-in and Local Login form.
+// Styling uses Nexus Lens design tokens exclusively.
+import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { gatewayFetch } from "@app/gatewayClient";
 
-// ── LoginPage — exported for unit testing ────────────────────────────────────
+import {
+  claimDeviceEnrollment,
+  detectBrowserDeviceLabel,
+  forgetSavedOwnerDevice,
+  loadSavedOwnerDevice,
+  pollEnrollmentStatus,
+  saveOwnerDevice,
+  signInRegisteredDevice,
+  supportsWebAuthn,
+  type ClaimEnrollmentResult,
+  type SavedOwnerDevice,
+} from "@app/deviceAuth";
+import { gatewayFetch } from "@app/gatewayClient";
+import { qk } from "@shared/queryKeys";
+import { cn } from "@shared/ui";
+
+export type LoginTab = "device" | "local";
 
 export interface LoginPageProps {
-  /** Called after a successful POST /api/login. */
+  /** Called after a successful login or device sign-in. */
   onSuccess: () => void;
+  /** Optional overrides for unit testing. */
+  initialTab?: LoginTab;
+  initialReason?: string;
+  initialPair?: string;
+  pollIntervalMs?: number;
 }
 
-export function LoginPage({ onSuccess }: LoginPageProps) {
+function readSearchParams(): { reason?: string; mode?: string; pair?: string } {
+  if (typeof window === "undefined") return {};
+  const params = new URLSearchParams(window.location.search);
+  return {
+    reason: params.get("reason") ?? undefined,
+    mode: params.get("mode") ?? undefined,
+    pair: params.get("pair") ?? undefined,
+  };
+}
+
+function reasonBannerText(reason: string | undefined): string | null {
+  if (reason === "remote_access_disabled") {
+    return "Remote access is disabled on this host.";
+  }
+  if (reason === "device_revoked") {
+    return "This device session was revoked or expired. Sign in again or pair this device.";
+  }
+  return null;
+}
+
+export function LoginPage({
+  onSuccess,
+  initialTab,
+  initialReason,
+  initialPair,
+  pollIntervalMs = 1500,
+}: LoginPageProps) {
+  const query = readSearchParams();
+  const reason = initialReason ?? query.reason;
+  const pairParam = initialPair ?? query.pair ?? "";
+  const forceDeviceTab =
+    initialTab === "device" ||
+    query.mode === "device" ||
+    Boolean(pairParam) ||
+    reason === "device_revoked" ||
+    reason === "remote_access_disabled";
+
+  const [tab, setTab] = useState<LoginTab>(initialTab ?? (forceDeviceTab ? "device" : "local"));
+  const userPickedTabRef = useRef(Boolean(initialTab || forceDeviceTab));
+
+  // Local Login state
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [pending, setPending] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [localPending, setLocalPending] = useState(false);
 
-  async function handleSubmit(e: React.FormEvent) {
+  // Owner Device state
+  const [savedDevice, setSavedDevice] = useState<SavedOwnerDevice | null>(() => loadSavedOwnerDevice());
+  const [showPairForm, setShowPairForm] = useState<boolean>(() => !loadSavedOwnerDevice() || Boolean(pairParam));
+  const [pairInput, setPairInput] = useState(pairParam);
+  const [deviceLabel, setDeviceLabel] = useState(() => detectBrowserDeviceLabel());
+  const [preferWebAuthn, setPreferWebAuthn] = useState(false);
+  const [devicePending, setDevicePending] = useState(false);
+  const [deviceError, setDeviceError] = useState<string | null>(null);
+  const [claimed, setClaimed] = useState<ClaimEnrollmentResult | null>(null);
+  const [enrollmentOutcome, setEnrollmentOutcome] = useState<"waiting" | "refused" | "expired">("waiting");
+
+  const webAuthnAvailable = supportsWebAuthn();
+  const banner = reasonBannerText(reason);
+
+  // Detect directLoopback from GET /api/login on mount to choose the default tab.
+  useEffect(() => {
+    let active = true;
+    void Promise.resolve(gatewayFetch("/api/login", { method: "GET", credentials: "include" }))
+      .then(async (res) => {
+        if (!res) return;
+        const body = (await res.json().catch(() => null)) as { directLoopback?: boolean } | null;
+        if (!active || userPickedTabRef.current) return;
+        if (body?.directLoopback === false) {
+          setTab("device");
+        } else if (body?.directLoopback === true) {
+          setTab("local");
+        }
+      })
+      .catch(() => {
+        // Ignore probe errors; keep initial tab.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Poll enrollment status while waiting for local host approval.
+  useEffect(() => {
+    if (!claimed || enrollmentOutcome !== "waiting") return;
+    let cancelled = false;
+
+    const checkStatus = async () => {
+      try {
+        const status = await pollEnrollmentStatus({
+          enrollmentId: claimed.enrollmentId,
+          publicKeyFingerprint: claimed.publicKeyFingerprint,
+        });
+        if (cancelled) return;
+        if (status.status === "approved" && status.deviceId) {
+          const deviceMeta: SavedOwnerDevice = {
+            deviceId: status.deviceId,
+            label: claimed.label,
+            deviceKind: claimed.deviceKind,
+            authKind: claimed.authKind,
+            nodeId: status.nodeId ?? claimed.nodeId,
+            keyEpoch: status.keyEpoch ?? claimed.keyEpoch ?? 1,
+            publicKeyFingerprint: claimed.publicKeyFingerprint,
+            ...(claimed.credentialId ? { credentialId: claimed.credentialId } : {}),
+            ...(claimed.localKeyId ? { localKeyId: claimed.localKeyId } : {}),
+          };
+          saveOwnerDevice(deviceMeta);
+          setSavedDevice(deviceMeta);
+          setDevicePending(true);
+          try {
+            await signInRegisteredDevice(deviceMeta.deviceId, { device: deviceMeta });
+            if (!cancelled) {
+              setClaimed(null);
+              onSuccess();
+            }
+          } catch (err) {
+            if (!cancelled) {
+              setClaimed(null);
+              setShowPairForm(false);
+              setDeviceError(err instanceof Error ? err.message : "Device approved, but sign-in failed.");
+            }
+          } finally {
+            if (!cancelled) setDevicePending(false);
+          }
+          return;
+        }
+        if (status.status === "refused") {
+          setEnrollmentOutcome("refused");
+          return;
+        }
+        if (status.status === "expired") {
+          setEnrollmentOutcome("expired");
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setDeviceError(err instanceof Error ? err.message : "Failed to check enrollment status.");
+        }
+      }
+    };
+
+    const timer = setInterval(() => {
+      void checkStatus();
+    }, pollIntervalMs);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [claimed, enrollmentOutcome, onSuccess, pollIntervalMs]);
+
+  function selectTab(next: LoginTab) {
+    userPickedTabRef.current = true;
+    setTab(next);
+  }
+
+  async function handleLocalSubmit(e: React.FormEvent) {
     e.preventDefault();
     const trimmed = name.trim();
     if (!trimmed) return;
     if (!password) return;
 
-    setPending(true);
-    setError(null);
+    setLocalPending(true);
+    setLocalError(null);
 
     try {
       const res = await gatewayFetch("/api/login", {
@@ -35,74 +205,339 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
 
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string };
-        setError(body.error ?? "Login failed — try again.");
+        setLocalError(body.error ?? "Login failed — try again.");
         return;
       }
 
       onSuccess();
     } catch {
-      setError("Network error — try again.");
+      setLocalError("Network error — try again.");
     } finally {
-      setPending(false);
+      setLocalPending(false);
+    }
+  }
+
+  async function handleSavedDeviceSignIn() {
+    if (!savedDevice) return;
+    setDevicePending(true);
+    setDeviceError(null);
+    try {
+      await signInRegisteredDevice(savedDevice.deviceId, { device: savedDevice });
+      onSuccess();
+    } catch (err) {
+      setDeviceError(err instanceof Error ? err.message : "Device sign-in failed.");
+    } finally {
+      setDevicePending(false);
+    }
+  }
+
+  async function handleForgetSavedDevice() {
+    setDevicePending(true);
+    setDeviceError(null);
+    try {
+      await forgetSavedOwnerDevice();
+      setSavedDevice(null);
+      setShowPairForm(true);
+    } finally {
+      setDevicePending(false);
+    }
+  }
+
+  async function handlePairSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!pairInput.trim()) {
+      setDeviceError("Enter a pairing code or paste a QR pairing payload.");
+      return;
+    }
+    setDevicePending(true);
+    setDeviceError(null);
+    try {
+      const result = await claimDeviceEnrollment({
+        pairingInput: pairInput,
+        label: deviceLabel,
+        preferWebAuthn,
+      });
+      setClaimed(result);
+      setEnrollmentOutcome("waiting");
+    } catch (err) {
+      setDeviceError(err instanceof Error ? err.message : "Failed to claim pairing code.");
+    } finally {
+      setDevicePending(false);
     }
   }
 
   return (
-    <div className="fixed inset-0 flex items-center justify-center bg-bg-primary">
-      <div className="w-[400px] max-w-[calc(100vw-2rem)] rounded-btn border border-border-subtle bg-bg-secondary p-8 shadow-[var(--lens-shadow-elevated)]">
-        <h1 className="mb-6 text-[15px] font-semibold text-text-normal">
+    <div className="fixed inset-0 flex items-center justify-center bg-bg-primary px-4">
+      <div className="w-[440px] max-w-[calc(100vw-2rem)] rounded-btn border border-border-subtle bg-bg-secondary p-7 shadow-[var(--lens-shadow-elevated)]">
+        <h1 className="mb-4 text-[15px] font-semibold text-text-normal">
           Enter the console
         </h1>
 
-        <form onSubmit={handleSubmit} noValidate>
-          <div className="flex flex-col gap-1.5">
-            <label
-              htmlFor="nexus-login-name"
-              className="text-[12px] font-medium text-text-muted"
-            >
-              Name
-            </label>
-            <input
-              id="nexus-login-name"
-              type="text"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="your name"
-              autoFocus
-              className="w-full rounded-2 border border-border-subtle bg-bg-tertiary px-3 py-[7px] text-[13px] text-text-normal outline-none focus:ring-2 focus:ring-[color:var(--lens-focus-halo)]"
-            />
-          </div>
-          <div className="mt-3 flex flex-col gap-1.5">
-            <label
-              htmlFor="nexus-login-password"
-              className="text-[12px] font-medium text-text-muted"
-            >
-              Password
-            </label>
-            <input
-              id="nexus-login-password"
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="password"
-              className="w-full rounded-2 border border-border-subtle bg-bg-tertiary px-3 py-[7px] text-[13px] text-text-normal outline-none focus:ring-2 focus:ring-[color:var(--lens-focus-halo)]"
-            />
-          </div>
-
-          {error && (
-            <p role="alert" className="mt-2 text-[12px] text-red-400">
-              {error}
-            </p>
-          )}
-
-          <button
-            type="submit"
-            disabled={pending}
-            className="mt-4 w-full rounded-btn bg-[color:var(--lens-fill-active)] px-4 py-[9px] text-[13px] font-semibold text-white disabled:opacity-50"
+        {banner && (
+          <div
+            role="status"
+            className="mb-4 rounded-2 border border-[color:var(--lens-alert)]/40 bg-bg-tertiary px-3 py-2 text-[12px] text-[color:var(--lens-alert)]"
           >
-            {pending ? "Entering…" : "Enter"}
+            {banner}
+          </div>
+        )}
+
+        <div
+          role="tablist"
+          aria-label="Sign-in mode"
+          className="mb-5 grid grid-cols-2 gap-1 rounded-btn border border-border-subtle bg-bg-tertiary p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "device"}
+            onClick={() => selectTab("device")}
+            className={cn(
+              "rounded-row px-3 py-1.5 text-[12px] font-semibold outline-none transition-colors",
+              "focus-visible:ring-2 focus-visible:ring-[color:var(--lens-focus-halo)]",
+              tab === "device"
+                ? "bg-[color:var(--lens-fill-active)] text-text-normal"
+                : "text-text-muted hover:text-text-normal",
+            )}
+          >
+            Owner Device
           </button>
-        </form>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "local"}
+            onClick={() => selectTab("local")}
+            className={cn(
+              "rounded-row px-3 py-1.5 text-[12px] font-semibold outline-none transition-colors",
+              "focus-visible:ring-2 focus-visible:ring-[color:var(--lens-focus-halo)]",
+              tab === "local"
+                ? "bg-[color:var(--lens-fill-active)] text-text-normal"
+                : "text-text-muted hover:text-text-normal",
+            )}
+          >
+            Local Login
+          </button>
+        </div>
+
+        {tab === "local" ? (
+          <form onSubmit={handleLocalSubmit} noValidate>
+            <div className="flex flex-col gap-1.5">
+              <label
+                htmlFor="nexus-login-name"
+                className="text-[12px] font-medium text-text-muted"
+              >
+                Name
+              </label>
+              <input
+                id="nexus-login-name"
+                type="text"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="your name"
+                autoFocus
+                className="w-full rounded-2 border border-border-subtle bg-bg-tertiary px-3 py-[7px] text-[13px] text-text-normal outline-none focus:ring-2 focus:ring-[color:var(--lens-focus-halo)]"
+              />
+            </div>
+            <div className="mt-3 flex flex-col gap-1.5">
+              <label
+                htmlFor="nexus-login-password"
+                className="text-[12px] font-medium text-text-muted"
+              >
+                Password
+              </label>
+              <input
+                id="nexus-login-password"
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="password"
+                className="w-full rounded-2 border border-border-subtle bg-bg-tertiary px-3 py-[7px] text-[13px] text-text-normal outline-none focus:ring-2 focus:ring-[color:var(--lens-focus-halo)]"
+              />
+            </div>
+
+            {localError && (
+              <p role="alert" className="mt-2 text-[12px] text-[color:var(--lens-alert)]">
+                {localError}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={localPending}
+              className="mt-4 w-full rounded-btn bg-[color:var(--lens-fill-active)] px-4 py-[9px] text-[13px] font-semibold text-text-normal outline-none transition-colors hover:bg-bg-hover disabled:opacity-50"
+            >
+              {localPending ? "Entering…" : "Enter"}
+            </button>
+          </form>
+        ) : claimed ? (
+          <div className="flex flex-col gap-4">
+            <div className="rounded-btn border border-border-subtle bg-bg-tertiary p-4 text-center">
+              <p className="text-[12px] text-text-muted">Confirmation code</p>
+              <p
+                data-testid="device-confirmation-code"
+                className="mt-1 font-mono text-[28px] font-bold tracking-[0.18em] text-text-normal"
+              >
+                {claimed.confirmationCode}
+              </p>
+              <p className="mt-2 text-[12px] text-text-muted">
+                {enrollmentOutcome === "waiting"
+                  ? "Waiting for host approval on your Nexus node…"
+                  : enrollmentOutcome === "refused"
+                    ? "Pairing request was refused on the host."
+                    : "Pairing code expired before approval."}
+              </p>
+            </div>
+
+            {deviceError && (
+              <p role="alert" className="text-[12px] text-[color:var(--lens-alert)]">
+                {deviceError}
+              </p>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setClaimed(null);
+                setDeviceError(null);
+                setShowPairForm(true);
+              }}
+              className="w-full rounded-btn border border-border-subtle bg-transparent px-4 py-2 text-[12px] font-semibold text-text-muted hover:text-text-normal"
+            >
+              {enrollmentOutcome === "waiting" ? "Cancel pairing" : "Pair another device"}
+            </button>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-4">
+            {savedDevice && !showPairForm && (
+              <div className="flex flex-col gap-3 rounded-btn border border-border-subtle bg-bg-tertiary p-4">
+                <div>
+                  <p className="text-[13px] font-semibold text-text-normal">
+                    {savedDevice.label}
+                  </p>
+                  <p className="text-[11px] text-text-faint">
+                    {savedDevice.authKind === "webauthn_es256" ? "Passkey (ES256)" : "Device key (Ed25519)"}
+                    {" · "}
+                    <span className="font-mono">{savedDevice.publicKeyFingerprint.slice(0, 12)}</span>
+                  </p>
+                </div>
+
+                {deviceError && (
+                  <p role="alert" className="text-[12px] text-[color:var(--lens-alert)]">
+                    {deviceError}
+                  </p>
+                )}
+
+                <button
+                  type="button"
+                  disabled={devicePending}
+                  onClick={() => void handleSavedDeviceSignIn()}
+                  className="w-full rounded-btn bg-[color:var(--lens-fill-active)] px-4 py-[9px] text-[13px] font-semibold text-text-normal outline-none transition-colors hover:bg-bg-hover disabled:opacity-50"
+                >
+                  {devicePending ? "Signing in…" : `Sign in as ${savedDevice.label}`}
+                </button>
+
+                <div className="flex items-center justify-between pt-1 text-[12px]">
+                  <button
+                    type="button"
+                    disabled={devicePending}
+                    onClick={() => {
+                      setDeviceError(null);
+                      setShowPairForm(true);
+                    }}
+                    className="text-text-muted underline-offset-2 hover:text-text-normal hover:underline"
+                  >
+                    Pair another device
+                  </button>
+                  <button
+                    type="button"
+                    disabled={devicePending}
+                    onClick={() => void handleForgetSavedDevice()}
+                    className="text-text-faint underline-offset-2 hover:text-[color:var(--lens-alert)] hover:underline"
+                  >
+                    Forget saved device
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {showPairForm && (
+              <form onSubmit={handlePairSubmit} noValidate className="flex flex-col gap-3">
+                <div className="flex flex-col gap-1.5">
+                  <label
+                    htmlFor="nexus-device-pair-code"
+                    className="text-[12px] font-medium text-text-muted"
+                  >
+                    Pairing code or QR JSON
+                  </label>
+                  <textarea
+                    id="nexus-device-pair-code"
+                    rows={3}
+                    value={pairInput}
+                    onChange={(e) => setPairInput(e.target.value)}
+                    placeholder="nx_pair_... or paste QR JSON"
+                    className="w-full rounded-2 border border-border-subtle bg-bg-tertiary px-3 py-2 font-mono text-[12px] text-text-normal outline-none focus:ring-2 focus:ring-[color:var(--lens-focus-halo)]"
+                  />
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label
+                    htmlFor="nexus-device-label"
+                    className="text-[12px] font-medium text-text-muted"
+                  >
+                    Device label
+                  </label>
+                  <input
+                    id="nexus-device-label"
+                    type="text"
+                    value={deviceLabel}
+                    onChange={(e) => setDeviceLabel(e.target.value)}
+                    placeholder="My Browser"
+                    className="w-full rounded-2 border border-border-subtle bg-bg-tertiary px-3 py-[7px] text-[13px] text-text-normal outline-none focus:ring-2 focus:ring-[color:var(--lens-focus-halo)]"
+                  />
+                </div>
+
+                {webAuthnAvailable && (
+                  <label className="flex items-center gap-2 text-[12px] text-text-muted">
+                    <input
+                      type="checkbox"
+                      checked={preferWebAuthn}
+                      onChange={(e) => setPreferWebAuthn(e.target.checked)}
+                    />
+                    Use passkey (WebAuthn)
+                  </label>
+                )}
+
+                {deviceError && (
+                  <p role="alert" className="text-[12px] text-[color:var(--lens-alert)]">
+                    {deviceError}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={devicePending}
+                  className="mt-1 w-full rounded-btn bg-[color:var(--lens-fill-active)] px-4 py-[9px] text-[13px] font-semibold text-text-normal outline-none transition-colors hover:bg-bg-hover disabled:opacity-50"
+                >
+                  {devicePending ? "Pairing…" : "Pair this browser"}
+                </button>
+
+                {savedDevice && (
+                  <button
+                    type="button"
+                    disabled={devicePending}
+                    onClick={() => {
+                      setDeviceError(null);
+                      setShowPairForm(false);
+                    }}
+                    className="text-center text-[12px] text-text-muted underline-offset-2 hover:text-text-normal hover:underline"
+                  >
+                    Back to saved device ({savedDevice.label})
+                  </button>
+                )}
+              </form>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -112,9 +547,13 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
 
 function LoginRoute() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   return (
     <LoginPage
-      onSuccess={() => { void navigate({ to: "/" }); }}
+      onSuccess={() => {
+        void queryClient.invalidateQueries({ queryKey: qk.whoami() });
+        void navigate({ to: "/" });
+      }}
     />
   );
 }

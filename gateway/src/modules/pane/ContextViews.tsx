@@ -284,16 +284,28 @@ function AddMemberMenu({
 export function AgentContext({
   facts = [],
   session,
+  permissionNotice,
+  operateNotice,
 }: {
   facts?: Fact[];
   /** The daemon-owned session id this view is bound to (`/agent/<name>:<session_id>`). */
   session?: string;
+  /** Notice shown when permission approvals are disabled (e.g. remote owner device). */
+  permissionNotice?: string;
+  /** Notice shown when operate controls are disabled due to missing operate scope. */
+  operateNotice?: string;
 }) {
   const allFacts: Fact[] = session ? [{ dt: "session", dd: session }, ...facts] : facts;
   return (
     <div>
       <Head>Agent</Head>
       {allFacts.length === 0 ? <Empty>No details yet.</Empty> : <Facts facts={allFacts} />}
+      {(permissionNotice || operateNotice) && (
+        <div className="mt-3 flex flex-col gap-1.5 rounded-2 border border-border-subtle bg-bg-tertiary p-2.5 text-[11px] text-text-muted">
+          {operateNotice && <p>{operateNotice}</p>}
+          {permissionNotice && <p>{permissionNotice}</p>}
+        </div>
+      )}
     </div>
   );
 }

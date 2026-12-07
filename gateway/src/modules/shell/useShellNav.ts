@@ -15,6 +15,7 @@ import { useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import type { PresenceValue } from "@shared/ui";
+import { notifyAuthRevoked } from "@app/deviceAuth";
 import { gatewayFetch, gatewayUrl } from "@app/gatewayClient";
 import { useCurrentIdentity } from "@app/identity";
 import { qk } from "@shared/queryKeys";
@@ -220,6 +221,8 @@ export function useRosterEvents(): void {
     let seenOpen = false;
     let seenReady = false;
     let openHandledReady = false;
+    let closedByAuth = false;
+    let probingAuth = false;
 
     const invalidateRoster = (includeSharedThreads: boolean) => {
       void queryClient.invalidateQueries({ queryKey: qk.members("all") });
@@ -246,6 +249,27 @@ export function useRosterEvents(): void {
     source.onerror = () => {
       // EventSource automatically retries; keep openHandledReady accurate for next connect.
       openHandledReady = false;
+      if (closedByAuth || probingAuth) return;
+      probingAuth = true;
+      void gatewayFetch("/api/login", { method: "GET", credentials: "include" })
+        .then(async (res) => {
+          if (res.status === 401 || res.status === 403) {
+            closedByAuth = true;
+            source.close();
+            const body = (await res.json().catch(() => null)) as { code?: string } | null;
+            notifyAuthRevoked(
+              body?.code === "remote_access_disabled"
+                ? "remote_access_disabled"
+                : "device_revoked",
+            );
+          }
+        })
+        .catch(() => {
+          // Transient network error: allow EventSource to retry normally.
+        })
+        .finally(() => {
+          probingAuth = false;
+        });
     };
 
     source.onmessage = (event) => {

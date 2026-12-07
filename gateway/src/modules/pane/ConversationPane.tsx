@@ -10,7 +10,8 @@
 //   - `LiveChannelPane` — wraps it with `useMessagePosts` (Lane A / Message Post
 //     hook): subscribes to committed `message.created` streams, reconciles
 //     optimistic echoes, renders attributed posts. Used by `/c` and `/dm`.
-import { useIdentityName } from "@app/identity";
+import { hasDeviceScope } from "@app/deviceAuth";
+import { useCurrentIdentity, useIdentityName } from "@app/identity";
 import type { ReactNode } from "react";
 
 import { Composer, type MentionCandidate } from "./Composer";
@@ -114,10 +115,20 @@ export function LiveConversationPane({ view, thread, actions }: LiveConversation
   if (!view.target) {
     throw new Error("LiveConversationPane requires a Message Post target");
   }
+  const identity = useCurrentIdentity().data;
   const operator = useIdentityName();
   const you = operator
     ? { who: operator, glyph: operator.charAt(0).toUpperCase() }
     : undefined;
+  const effectiveView: ConversationView =
+    identity?.devicePrincipal && !hasDeviceScope(identity, "message")
+      ? {
+          ...view,
+          composerDisabledReason:
+            view.composerDisabledReason ??
+            "Read-only device — enable Message scope on the host to send messages.",
+        }
+      : view;
   // Persistence key: DMs are keyed `dm:<id or name>`, channels/teams by thread name —
   // so each conversation replays from its own canonical daemon history.
   const conversationId = conversationIdFor(view);
@@ -128,7 +139,7 @@ export function LiveConversationPane({ view, thread, actions }: LiveConversation
   });
   // Render bounded backlog plus decoded live turns.
   const items: ThreadItem[] = messages;
-  return <ConversationPane view={view} items={items} onSend={send} actions={actions} />;
+  return <ConversationPane view={effectiveView} items={items} onSend={send} actions={actions} />;
 }
 
 export interface LiveChannelPaneProps {
@@ -154,10 +165,20 @@ export function LiveChannelPane({ view, thread, agent, actions }: LiveChannelPan
   if (!view.target) {
     throw new Error("LiveChannelPane requires a Message Post target");
   }
+  const identity = useCurrentIdentity().data;
   const operator = useIdentityName();
   const you = operator
     ? { who: operator, glyph: operator.charAt(0).toUpperCase() }
     : undefined;
+  const effectiveView: ConversationView =
+    identity?.devicePrincipal && !hasDeviceScope(identity, "message")
+      ? {
+          ...view,
+          composerDisabledReason:
+            view.composerDisabledReason ??
+            "Read-only device — enable Message scope on the host to send messages.",
+        }
+      : view;
   const conversationId = conversationIdFor(view);
   const { messages, send } = useGatewayMessageHistory({
     target: view.target,
@@ -171,7 +192,7 @@ export function LiveChannelPane({ view, thread, agent, actions }: LiveChannelPan
   );
   return (
     <ConversationPane
-      view={view}
+      view={effectiveView}
       items={items}
       onSend={send}
       actions={actions}

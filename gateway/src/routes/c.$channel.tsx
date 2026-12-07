@@ -10,6 +10,7 @@ import type { FormEvent } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Archive, Pencil, Trash2 } from "lucide-react";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { useCurrentIdentity } from "@app/identity";
 
 import {
   LiveChannelPane,
@@ -33,6 +34,7 @@ function ChannelRoute() {
   const view = useChannelView(channel);
   const { members } = useRoster(channel);
   const navigate = useNavigate();
+  const isDevicePrincipal = Boolean(useCurrentIdentity().data?.devicePrincipal);
 
   // Addable = the directory minus who's already in the thread (remote `name@node` agents
   // carry their node and reachability).
@@ -61,21 +63,23 @@ function ChannelRoute() {
         view={view}
         thread={channel}
         actions={
-          <ThreadPaneActions
-            thread={channel}
-            busy={renameThread.isPending || archiveThread.isPending || deleteThread.isPending}
-            onRename={(name) => renameChannel(name)}
-            onArchive={() => void closeThread("archive")}
-            onDelete={() => void closeThread("delete")}
-          />
+          isDevicePrincipal ? undefined : (
+            <ThreadPaneActions
+              thread={channel}
+              busy={renameThread.isPending || archiveThread.isPending || deleteThread.isPending}
+              onRename={(name) => renameChannel(name)}
+              onArchive={() => void closeThread("archive")}
+              onDelete={() => void closeThread("delete")}
+            />
+          )
         }
       />
       <ContextPanelContent>
         <MembersContext
           members={members}
-          candidates={candidates}
-          onAdd={(member) => addMember.mutateAsync({ thread: channel, member })}
-          onRemove={(member) => removeMember.mutateAsync({ thread: channel, member })}
+          candidates={isDevicePrincipal ? [] : candidates}
+          onAdd={isDevicePrincipal ? undefined : (member) => addMember.mutateAsync({ thread: channel, member })}
+          onRemove={isDevicePrincipal ? undefined : (member) => removeMember.mutateAsync({ thread: channel, member })}
           onMessage={(member) => {
             if (member.agentId) void navigate({ to: "/dm/$agent", params: { agent: member.agentId } });
           }}

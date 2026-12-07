@@ -14,6 +14,7 @@ import { useEffect } from "react";
 import "@shared/ui/tokens.css";
 
 import { PRE_PAINT_SRC } from "@app/prePaint";
+import { registerAuthRevokedHandler } from "@app/deviceAuth";
 import { gatewayFetch } from "@app/gatewayClient";
 import { AppProviders } from "@app/providers";
 import { AppShell } from "@modules/shell";
@@ -51,7 +52,7 @@ export const Route = createRootRoute({
 
 /**
  * Auth gate: on every root mount, check whether the visitor has a valid
- * nexus_human session (GET /api/login → 200) and redirect to /login if not.
+ * human or device session (GET /api/login → 200) and redirect to /login if not.
  * The check is a client-side effect so it doesn't block SSR; /login itself is
  * always reachable (we bail if already there).
  */
@@ -59,18 +60,40 @@ function AuthGate() {
   const navigate = useNavigate();
 
   useEffect(() => {
+    const unregister = registerAuthRevokedHandler((reason) => {
+      void navigate({ to: "/login", search: { reason } as never });
+    });
+
     // Only run in the browser (useEffect never runs on the server).
-    if (window.location.pathname === "/login") return;
+    if (window.location.pathname === "/login") {
+      return unregister;
+    }
 
     void gatewayFetch("/api/login", { method: "GET", credentials: "include" })
-      .then((res) => {
+      .then(async (res) => {
         if (res.status === 401) {
-          void navigate({ to: "/login" });
+          const body = (await res.json().catch(() => null)) as { code?: string } | null;
+          if (body?.code === "device_revoked") {
+            void navigate({ to: "/login", search: { reason: "device_revoked" } as never });
+          } else {
+            void navigate({ to: "/login" });
+          }
+          return;
+        }
+        if (res.status === 403) {
+          const body = (await res.json().catch(() => null)) as { code?: string } | null;
+          if (body?.code === "remote_access_disabled") {
+            void navigate({ to: "/login", search: { reason: "remote_access_disabled" } as never });
+          } else {
+            void navigate({ to: "/login" });
+          }
         }
       })
       .catch(() => {
         // Network error: don't redirect (offline / dev with no server); fail open.
       });
+
+    return unregister;
   }, [navigate]);
 
   return null;
