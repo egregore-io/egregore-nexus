@@ -28,19 +28,48 @@ async function fixture(name: string) {
     token: "test-only-link-token", remoteNodeId: "12345678-1234-5234-9234-123456789abc",
   });
   const effects = new Map<string, { messageId: string }>();
+  const committedRequests = new Map<string, string>();
   const submissions: Array<{ request: Record<string, unknown>; caller?: GatewayCallerIdentity }> = [];
+  let failNextCommitAck = false;
   const commands: CommandIntentSender = {
-    async submit<T>(_kind: string, raw: unknown, caller?: GatewayCallerIdentity, options?: { idempotencyKey?: string }): Promise<T> {
+    async submit<T>(kind: string, raw: unknown, caller?: GatewayCallerIdentity, options?: { idempotencyKey?: string }): Promise<T> {
       const key = options?.idempotencyKey ?? "missing";
+      const canonical = JSON.stringify({
+        kind,
+        project: caller?.project,
+        name: caller?.name,
+        sessionId: caller?.sessionId,
+        runtimeId: caller?.runtimeId,
+        principalId: caller?.principalId,
+        agentId: caller?.agentId,
+        kindEntity: caller?.kind,
+        tier: caller?.tier,
+        access: caller?.access,
+        request: raw,
+      });
       submissions.push({ request: raw as Record<string, unknown>, caller });
-      if (!effects.has(key)) effects.set(key, { messageId: `notification-${effects.size}` });
-      return effects.get(key) as T;
+      const prior = committedRequests.get(key);
+      if (prior !== undefined) {
+        if (prior !== canonical) {
+          throw new Error("idempotency key already belongs to a different command request");
+        }
+        return effects.get(key) as T;
+      }
+      committedRequests.set(key, canonical);
+      effects.set(key, { messageId: `notification-${effects.size}` });
+      const receipt = effects.get(key) as T;
+      if (failNextCommitAck) {
+        failNextCommitAck = false;
+        throw new Error("simulated lost ACK after commit");
+      }
+      return receipt;
     },
   };
   const reporter = new PeerDeliveryFailureReporter({ db: () => db, manager, commands, localOperatorName: () => "operator" });
   cleanups.push(async () => { reporter.stop(); await manager.stop(); db.close(); await rm(folder, { recursive: true, force: true }); });
   return {
-    get db() { return db; }, manager, link, reporter, effects, submissions,
+    get db() { return db; }, manager, link, reporter, effects, committedRequests, submissions,
+    dropNextCommandAck() { failNextCommitAck = true; },
     async reopen() { db.close(); db = await createGatewayStore({ url }); },
     ctx: { peerNode: "remote", linkMode: "talk" as const, linkGeneration: link.generation },
   };
@@ -214,11 +243,12 @@ describe("committed peer DM receiver failure", () => {
     expect(f.effects.size).toBe(1);
     const { request } = f.submissions[0]!;
     expect(request.target).toEqual({ kind: "agent", agentId: "a-original-sender" });
-    expect(JSON.parse(String(request.body))).toMatchObject({
+    const parsedBody = JSON.parse(String(request.body));
+    expect(parsedBody).toMatchObject({
       localMessageId: "m-uncertain-origin",
       remoteMessageId: report().remoteMessageId,
-      uncertainReceipt: true,
     });
+    expect(parsedBody).not.toHaveProperty("uncertainReceipt");
     expect((await f.db.execute("SELECT remote_message_id FROM peer_dm_deliveries WHERE delivery_id = 'dm-original'")).rows[0]!.remote_message_id)
       .toBe(report().remoteMessageId);
 
@@ -261,11 +291,73 @@ describe("committed peer DM receiver failure", () => {
     expect(f.submissions).toHaveLength(0);
     const notices = await f.db.execute("SELECT * FROM bus_messages WHERE from_name = 'peer.delivery.failure'");
     expect(notices.rows).toHaveLength(1);
-    expect(JSON.parse(String(notices.rows[0]!.body))).toMatchObject({
+    const noticeBody = JSON.parse(String(notices.rows[0]!.body));
+    expect(noticeBody).toMatchObject({
       localMessageId: "m-uncertain-operator",
       remoteMessageId: report().remoteMessageId,
       operatorName: "operator",
-      uncertainReceipt: true,
     });
+    expect(noticeBody).not.toHaveProperty("uncertainReceipt");
+  });
+
+  it("keeps notification request_json byte-for-byte invariant when first receive precedes bus_messages and replay follows origin history commit", async () => {
+    const f = await fixture("origin");
+    await bindPeerDmDelivery(f.db, {
+      originNode: "origin",
+      deliveryId: "dm-original",
+      callerKey: "a-original-sender",
+      peerNode: "remote",
+      targetName: "receiver",
+      targetAgentId: "a-receiver",
+      localMessageId: "m-original",
+      peerLinkId: f.link.linkId,
+      peerNodeId: f.link.remoteNodeId,
+      peerLinkGeneration: f.link.generation,
+      senderAgentId: "a-original-sender",
+      senderName: "sender",
+      senderKind: Kind.Agent,
+      senderLocality: Locality.Local,
+      now: 1,
+    });
+
+    // (a) Receive failure report with NO bus_messages row -> first commands.submit commits under
+    //     peer-delivery:<reportId>, then simulate lost RPC/IPC ACK after commit.
+    f.dropNextCommandAck();
+    await expect(f.reporter.receive(report(), f.ctx)).rejects.toThrow("simulated lost ACK after commit");
+    expect(f.effects.size).toBe(1);
+    expect(f.committedRequests.size).toBe(1);
+    expect((await f.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0]!.n).toBe(0);
+
+    // (b) Original DM ACK commits canonical origin bus_messages row.
+    await insertCanonicalMessage(f.db, {
+      messageId: "m-original",
+      kind: "dm",
+      fromName: "sender",
+      fromAgentId: "a-original-sender",
+      toName: "receiver@remote",
+      toAgentId: "a-receiver",
+      body: "original payload",
+      createdAt: 1,
+      provenance: {
+        kind: Kind.Agent,
+        locality: Locality.Local,
+        peer: {
+          peerLinkId: f.link.linkId,
+          peerNodeId: f.link.remoteNodeId,
+          peerLinkGeneration: f.link.generation,
+          deliveryId: "dm-original",
+          remoteMessageId: "m-committed-at-receiver",
+        },
+      },
+    });
+    expect((await f.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0]!.n).toBe(1);
+
+    // (c) Reopen & replay the exact same failure report -> identical request_json, zero mismatch error, one notification.
+    await f.reopen();
+    const recovered = await f.reporter.receive(report(), f.ctx);
+    expect(recovered).toEqual({ ok: true, messageId: "notification-0" });
+    expect(f.effects.size).toBe(1);
+    expect(f.submissions).toHaveLength(2);
+    expect(JSON.stringify(f.submissions[0]!.request)).toBe(JSON.stringify(f.submissions[1]!.request));
   });
 });

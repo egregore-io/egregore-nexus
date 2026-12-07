@@ -649,10 +649,45 @@ export class PeerLinkManager {
         resetRosterSync: true,
       });
       if (updated) this.notifyRosterChanged();
+      if (
+        this.stopped ||
+        direction !== "outbound" ||
+        !this.isCurrentGeneration(node, generation) ||
+        this.active.get(node) ||
+        this.dialOwners.get(node)
+      ) {
+        return;
+      }
       const target = this.outboundTargets.get(node);
-      if (direction === "outbound" && target && target.generation === generation) {
+      if (!target || target.generation !== generation || target.direction !== "outbound") {
+        return;
+      }
+      let stored: PeerLinkRow | undefined;
+      try {
+        stored = await getPeerLink(await this.getDb(), node);
+      } catch {
+        return;
+      }
+      if (
+        this.stopped ||
+        !this.isCurrentGeneration(node, generation) ||
+        this.active.get(node) ||
+        this.dialOwners.get(node) ||
+        !stored ||
+        stored.generation !== generation ||
+        stored.direction !== "outbound" ||
+        stored.approvalState === "refused"
+      ) {
+        return;
+      }
+      const latestTarget = this.outboundTargets.get(node);
+      if (
+        latestTarget &&
+        latestTarget.generation === generation &&
+        latestTarget.direction === "outbound"
+      ) {
         this.clearReconnectTimer(node);
-        this.dialOutbound(target, { recoverStalled: true });
+        this.dialOutbound(latestTarget);
       }
     }
   }
@@ -2782,10 +2817,7 @@ export class PeerLinkManager {
     encrypted.once("error", onPreAuthError);
   }
 
-  private dialOutbound(
-    link: PeerLinkSecretRecord,
-    options: { recoverStalled?: boolean } = {},
-  ): void {
+  private dialOutbound(link: PeerLinkSecretRecord): void {
     const gen = link.generation;
     if (
       this.stopped ||
@@ -2799,12 +2831,12 @@ export class PeerLinkManager {
     const target = this.outboundTargets.get(link.node);
     if (!target || target.generation !== gen) return;
     const current = this.active.get(link.node);
-    if (!options.recoverStalled && current?.generation === gen && current.ws.readyState === WebSocket.OPEN) {
+    if (current?.generation === gen && current.ws.readyState === WebSocket.OPEN) {
       return;
     }
     const existingDial = this.dialOwners.get(link.node);
     if (existingDial) {
-      if (existingDial.generation === gen && !options.recoverStalled) return;
+      if (existingDial.generation === gen) return;
       this.dialOwners.delete(link.node);
       void closeWebSocketQuietly(existingDial.ws, 1000, "dial superseded");
     }

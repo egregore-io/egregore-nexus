@@ -2661,3 +2661,442 @@ async fn reap_terminal_subscription_next_is_bounded_indexed_and_preserves_active
     assert!(repo.get("prompt_old_done").await.unwrap().is_some());
     assert!(repo.get("post_old_done").await.unwrap().is_some());
 }
+
+fn peer_delivery_failure_intent(
+    command_id: &str,
+    link_namespace: &str,
+    report_id: &str,
+    sender_agent_id: &str,
+    remote_message_id: &str,
+    attempt: u64,
+    uncertain_receipt: Option<serde_json::Value>,
+) -> NewCommandIntent {
+    let mut body = serde_json::json!({
+        "reportId": report_id,
+        "localMessageId": "m-original",
+        "remoteMessageId": remote_message_id,
+        "failedRecipientAgentId": "a-failed-recipient",
+        "attempt": attempt,
+        "errorCode": "receiver_delivery_failed",
+        "senderAgentId": sender_agent_id,
+    });
+    if let Some(marker) = uncertain_receipt {
+        body.as_object_mut()
+            .unwrap()
+            .insert("uncertainReceipt".into(), marker);
+    }
+    let idempotency_key = format!("peer-delivery:{report_id}");
+    let caller_identity = format!("peer-delivery:{link_namespace}:{report_id}");
+    let request = serde_json::json!({
+        "target": { "kind": "agent", "agentId": sender_agent_id },
+        "source": "peer.delivery.failure",
+        "idempotencyKey": idempotency_key,
+        "body": body.to_string(),
+    });
+    NewCommandIntent {
+        command_id: command_id.to_string(),
+        kind: command_kinds::notification::SEND.to_string(),
+        project: "default".to_string(),
+        caller_name: "peer.delivery.failure".to_string(),
+        caller_session_id: Some(caller_identity.clone()),
+        caller_agent_id: None,
+        caller_runtime_id: Some(caller_identity.clone()),
+        caller_client_key: None,
+        caller_principal_id: Some(caller_identity),
+        caller_kind: Some("trusted.notification".to_string()),
+        caller_tier: Some("agent".to_string()),
+        idempotency_key: Some(idempotency_key),
+        request_json: request.to_string(),
+        created_at: 1,
+    }
+}
+
+#[tokio::test]
+async fn legacy_peer_delivery_failure_recovers_existing_command_across_upgrade_and_fails_closed() {
+    let report = "a".repeat(64);
+    for (label, namespace) in [
+        ("fresh-uuid", "lnk_550e8400-e29b-41d4-a716-446655440000"),
+        ("legacy-backfill", "milan"),
+    ] {
+        for initial_state in ["pending", "claimed", "done"] {
+            let store = migrated().await;
+            let repo = CommandIntents::new(&store);
+            let legacy = peer_delivery_failure_intent(
+                "cmd_legacy_1",
+                namespace,
+                &report,
+                "a-original-sender",
+                "m-remote",
+                1,
+                Some(serde_json::json!(true)),
+            );
+            let original_request_json = legacy.request_json.clone();
+            assert_eq!(
+                repo.insert_pending_or_resume(legacy).await.unwrap(),
+                "cmd_legacy_1",
+                "{label}/{initial_state}"
+            );
+            if initial_state == "claimed" {
+                let claimed = repo.claim_next(10, 5_000).await.unwrap().unwrap();
+                assert_eq!(claimed.command_id, "cmd_legacy_1");
+            } else if initial_state == "done" {
+                let claimed = repo.claim_next(10, 5_000).await.unwrap().unwrap();
+                assert!(repo
+                    .mark_done_for_claim(
+                        &claimed.command_id,
+                        claimed.claimed_at.unwrap(),
+                        r#"{"messageId":"notif_legacy_1"}"#,
+                        20,
+                    )
+                    .await
+                    .unwrap());
+            }
+
+            let new_format_retry = peer_delivery_failure_intent(
+                "cmd_upgrade_retry",
+                namespace,
+                &report,
+                "a-original-sender",
+                "m-remote",
+                1,
+                None,
+            );
+            assert_eq!(
+                repo.insert_pending_or_resume(new_format_retry)
+                    .await
+                    .unwrap(),
+                "cmd_legacy_1",
+                "{label}/{initial_state}: upgraded 7-field replay must recover legacy receipt"
+            );
+
+            let same_id_retry = peer_delivery_failure_intent(
+                "cmd_legacy_1",
+                namespace,
+                &report,
+                "a-original-sender",
+                "m-remote",
+                1,
+                None,
+            );
+            assert_eq!(
+                repo.insert_pending_or_resume(same_id_retry).await.unwrap(),
+                "cmd_legacy_1",
+                "{label}/{initial_state}: same command_id retry must recover legacy receipt"
+            );
+
+            let persisted = repo.get("cmd_legacy_1").await.unwrap().unwrap();
+            assert_eq!(persisted.request_json, original_request_json);
+            let mut rows = store
+                .conn
+                .query("SELECT COUNT(*) FROM command_intents", ())
+                .await
+                .unwrap();
+            assert_eq!(
+                rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+                1
+            );
+        }
+    }
+
+    // Negative controls: every mutation, extra field, malformed marker, foreign namespace/key,
+    // non-peer.delivery.failure notification, and reverse direction MUST fail closed.
+    let store = migrated().await;
+    let repo = CommandIntents::new(&store);
+    let namespace = "lnk_550e8400-e29b-41d4-a716-446655440000";
+    let legacy = peer_delivery_failure_intent(
+        "cmd_legacy_strict",
+        namespace,
+        &report,
+        "a-original-sender",
+        "m-remote",
+        1,
+        Some(serde_json::json!(true)),
+    );
+    repo.insert_pending_or_resume(legacy.clone()).await.unwrap();
+
+    let base_retry = peer_delivery_failure_intent(
+        "cmd_retry_conflict",
+        namespace,
+        &report,
+        "a-original-sender",
+        "m-remote",
+        1,
+        None,
+    );
+
+    // 1. Changed caller identity fields.
+    let mut wrong_caller_name = base_retry.clone();
+    wrong_caller_name.caller_name = "other.source".into();
+    assert!(repo
+        .insert_pending_or_resume(wrong_caller_name)
+        .await
+        .is_err());
+
+    let mut wrong_namespace = base_retry.clone();
+    wrong_namespace.command_id = "cmd_legacy_strict".into();
+    let other_ns_id = format!("peer-delivery:lnk_other:{report}");
+    wrong_namespace.caller_session_id = Some(other_ns_id.clone());
+    wrong_namespace.caller_runtime_id = Some(other_ns_id.clone());
+    wrong_namespace.caller_principal_id = Some(other_ns_id);
+    assert!(repo
+        .insert_pending_or_resume(wrong_namespace)
+        .await
+        .is_err());
+
+    let mut wrong_caller_kind = base_retry.clone();
+    wrong_caller_kind.caller_kind = Some("trusted.agent".into());
+    assert!(repo
+        .insert_pending_or_resume(wrong_caller_kind)
+        .await
+        .is_err());
+
+    let mut wrong_caller_tier = base_retry.clone();
+    wrong_caller_tier.caller_tier = Some("admin".into());
+    assert!(repo
+        .insert_pending_or_resume(wrong_caller_tier)
+        .await
+        .is_err());
+
+    let mut with_client_key = base_retry.clone();
+    with_client_key.command_id = "cmd_legacy_strict".into();
+    with_client_key.caller_client_key = Some("ck_spoof".into());
+    assert!(repo
+        .insert_pending_or_resume(with_client_key)
+        .await
+        .is_err());
+
+    let mut with_agent_id = base_retry.clone();
+    with_agent_id.caller_agent_id = Some("a_spoof".into());
+    assert!(repo.insert_pending_or_resume(with_agent_id).await.is_err());
+
+    // 2. Changed target / recipient.
+    let mut changed_target = base_retry.clone();
+    let mut req: serde_json::Value = serde_json::from_str(&changed_target.request_json).unwrap();
+    req["target"] = serde_json::json!({ "kind": "agent", "agentId": "a-different-target" });
+    changed_target.request_json = req.to_string();
+    assert!(repo.insert_pending_or_resume(changed_target).await.is_err());
+
+    let mut changed_sender_and_target = peer_delivery_failure_intent(
+        "cmd_retry_conflict",
+        namespace,
+        &report,
+        "a-different-sender",
+        "m-remote",
+        1,
+        None,
+    );
+    assert!(repo
+        .insert_pending_or_resume(changed_sender_and_target.clone())
+        .await
+        .is_err());
+
+    // 3. Changed payload fields (remoteMessageId, localMessageId, failedRecipientAgentId, attempt, errorCode, reportId).
+    let changed_remote = peer_delivery_failure_intent(
+        "cmd_retry_conflict",
+        namespace,
+        &report,
+        "a-original-sender",
+        "m-remote-mutated",
+        1,
+        None,
+    );
+    assert!(repo.insert_pending_or_resume(changed_remote).await.is_err());
+
+    let changed_attempt = peer_delivery_failure_intent(
+        "cmd_retry_conflict",
+        namespace,
+        &report,
+        "a-original-sender",
+        "m-remote",
+        2,
+        None,
+    );
+    assert!(repo
+        .insert_pending_or_resume(changed_attempt)
+        .await
+        .is_err());
+
+    for (field, value) in [
+        ("reportId", serde_json::json!("b".repeat(64))),
+        ("localMessageId", serde_json::json!("m-other")),
+        ("failedRecipientAgentId", serde_json::json!("a-other")),
+        ("errorCode", serde_json::json!("other_error")),
+    ] {
+        let mut mutated = base_retry.clone();
+        let mut req: serde_json::Value = serde_json::from_str(&mutated.request_json).unwrap();
+        let mut body: serde_json::Value =
+            serde_json::from_str(req["body"].as_str().unwrap()).unwrap();
+        body[field] = value;
+        req["body"] = serde_json::Value::String(body.to_string());
+        mutated.request_json = req.to_string();
+        assert!(
+            repo.insert_pending_or_resume(mutated).await.is_err(),
+            "mutated {field} must fail closed"
+        );
+    }
+
+    // 4. Extra unexpected fields in requested.body or top-level request_json.
+    let mut extra_body_field = base_retry.clone();
+    let mut req: serde_json::Value = serde_json::from_str(&extra_body_field.request_json).unwrap();
+    let mut body: serde_json::Value = serde_json::from_str(req["body"].as_str().unwrap()).unwrap();
+    body["providerError"] = serde_json::json!("secret");
+    req["body"] = serde_json::Value::String(body.to_string());
+    extra_body_field.request_json = req.to_string();
+    assert!(repo
+        .insert_pending_or_resume(extra_body_field)
+        .await
+        .is_err());
+
+    let mut extra_top_level = base_retry.clone();
+    let mut req: serde_json::Value = serde_json::from_str(&extra_top_level.request_json).unwrap();
+    req["extra"] = serde_json::json!(true);
+    extra_top_level.request_json = req.to_string();
+    assert!(repo
+        .insert_pending_or_resume(extra_top_level)
+        .await
+        .is_err());
+
+    // 5. Same command_id conflict with wrong kind or non-peer-delivery key.
+    changed_sender_and_target.command_id = "cmd_legacy_strict".into();
+    assert!(repo
+        .insert_pending_or_resume(changed_sender_and_target)
+        .await
+        .is_err());
+
+    let mut wrong_kind = base_retry.clone();
+    wrong_kind.command_id = "cmd_legacy_strict".into();
+    wrong_kind.kind = command_kinds::message_post::SEND.into();
+    assert!(repo.insert_pending_or_resume(wrong_kind).await.is_err());
+
+    // 6. Malformed legacy markers in existing.body MUST NOT match new 7-field replay.
+    for (idx, bad_marker) in [
+        serde_json::json!(false),
+        serde_json::json!("true"),
+        serde_json::json!(1),
+        serde_json::json!(null),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let report_bad = format!("{:064x}", idx + 10);
+        let bad_existing = peer_delivery_failure_intent(
+            &format!("cmd_bad_marker_{idx}"),
+            namespace,
+            &report_bad,
+            "a-original-sender",
+            "m-remote",
+            1,
+            Some(bad_marker.clone()),
+        );
+        repo.insert_pending_or_resume(bad_existing).await.unwrap();
+        let retry_bad = peer_delivery_failure_intent(
+            &format!("cmd_bad_marker_retry_{idx}"),
+            namespace,
+            &report_bad,
+            "a-original-sender",
+            "m-remote",
+            1,
+            None,
+        );
+        assert!(
+            repo.insert_pending_or_resume(retry_bad).await.is_err(),
+            "malformed marker {bad_marker} must fail closed"
+        );
+    }
+
+    // 7. Extra unexpected field in existing.body alongside uncertainReceipt: true MUST fail closed.
+    let report_extra = "c".repeat(64);
+    let mut existing_with_extra = peer_delivery_failure_intent(
+        "cmd_existing_extra",
+        namespace,
+        &report_extra,
+        "a-original-sender",
+        "m-remote",
+        1,
+        Some(serde_json::json!(true)),
+    );
+    let mut req: serde_json::Value =
+        serde_json::from_str(&existing_with_extra.request_json).unwrap();
+    let mut body: serde_json::Value = serde_json::from_str(req["body"].as_str().unwrap()).unwrap();
+    body["reason"] = serde_json::json!("extra");
+    req["body"] = serde_json::Value::String(body.to_string());
+    existing_with_extra.request_json = req.to_string();
+    repo.insert_pending_or_resume(existing_with_extra)
+        .await
+        .unwrap();
+    let retry_extra = peer_delivery_failure_intent(
+        "cmd_existing_extra_retry",
+        namespace,
+        &report_extra,
+        "a-original-sender",
+        "m-remote",
+        1,
+        None,
+    );
+    assert!(repo.insert_pending_or_resume(retry_extra).await.is_err());
+
+    // 8. Reverse direction (existing without uncertainReceipt, requested with uncertainReceipt: true) MUST fail closed.
+    let report_rev = "d".repeat(64);
+    let clean_existing = peer_delivery_failure_intent(
+        "cmd_clean_existing",
+        namespace,
+        &report_rev,
+        "a-original-sender",
+        "m-remote",
+        1,
+        None,
+    );
+    repo.insert_pending_or_resume(clean_existing).await.unwrap();
+    let reverse_retry = peer_delivery_failure_intent(
+        "cmd_reverse_retry",
+        namespace,
+        &report_rev,
+        "a-original-sender",
+        "m-remote",
+        1,
+        Some(serde_json::json!(true)),
+    );
+    assert!(repo.insert_pending_or_resume(reverse_retry).await.is_err());
+
+    // 9. Non-peer-delivery notification.send or non-peer.delivery.failure source with uncertainReceipt: true MUST fail closed.
+    let mut generic_notify_existing = peer_delivery_failure_intent(
+        "cmd_generic_notify",
+        namespace,
+        &"e".repeat(64),
+        "a-original-sender",
+        "m-remote",
+        1,
+        Some(serde_json::json!(true)),
+    );
+    generic_notify_existing.idempotency_key = Some("notify:arbitrary:1".into());
+    let mut req: serde_json::Value =
+        serde_json::from_str(&generic_notify_existing.request_json).unwrap();
+    req["source"] = serde_json::json!("arbitrary-source");
+    req["idempotencyKey"] = serde_json::json!("notify:arbitrary:1");
+    generic_notify_existing.request_json = req.to_string();
+    generic_notify_existing.caller_name = "arbitrary-source".into();
+    repo.insert_pending_or_resume(generic_notify_existing)
+        .await
+        .unwrap();
+
+    let mut generic_notify_retry = peer_delivery_failure_intent(
+        "cmd_generic_notify_retry",
+        namespace,
+        &"e".repeat(64),
+        "a-original-sender",
+        "m-remote",
+        1,
+        None,
+    );
+    generic_notify_retry.idempotency_key = Some("notify:arbitrary:1".into());
+    let mut req: serde_json::Value =
+        serde_json::from_str(&generic_notify_retry.request_json).unwrap();
+    req["source"] = serde_json::json!("arbitrary-source");
+    req["idempotencyKey"] = serde_json::json!("notify:arbitrary:1");
+    generic_notify_retry.request_json = req.to_string();
+    generic_notify_retry.caller_name = "arbitrary-source".into();
+    assert!(repo
+        .insert_pending_or_resume(generic_notify_retry)
+        .await
+        .is_err());
+}

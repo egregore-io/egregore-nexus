@@ -237,4 +237,243 @@ describe("durable DM receipt recovery", () => {
       await rm(folder, { recursive: true, force: true });
     }
   });
+
+  it("Control A: recycleStalledConnection does not dial or replace a healthy same-generation successor attached during markStatusBestEffort await", async () => {
+    const folder = await mkdtemp(join(tmpdir(), "dm-stalled-control-a-"));
+    const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
+    const bus = new GatewayChangeBus();
+    let fakeNow = 1_000_000;
+    const manager = new PeerLinkManager({
+      db: () => db,
+      localNodeName: "desk",
+      machineIdReader: () => `machine-${folder}`,
+      changeBus: bus,
+      reconnectInitialMs: 5_000,
+      reconnectMaxMs: 5_000,
+      pingIntervalMs: 500,
+      now: () => fakeNow,
+    });
+
+    const wss = new WebSocketServer({ noServer: true });
+    const server = createServer((_req, res) => { res.statusCode = 404; res.end(); });
+    let upgradeCount = 0;
+    server.on("upgrade", (req, socket, head) => {
+      upgradeCount += 1;
+      wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+    const remoteNodeId = "d315b98b-8ba2-4aba-952b-e824183758c9";
+    let connCount = 0;
+    const sockets = new Set<WebSocket>();
+    wss.on("connection", (ws) => {
+      sockets.add(ws);
+      const connIndex = ++connCount;
+      ws.on("message", (raw) => {
+        const frame = JSON.parse(String(raw)) as { t?: string; ts?: number };
+        if (frame.t === "peer.hello") {
+          ws.send(JSON.stringify({
+            t: "peer.welcome",
+            version: PEER_PROTOCOL_VERSION,
+            linkProtocolVersion: LINK_PROTOCOL_VERSION,
+            node: "box2",
+            nodeId: remoteNodeId,
+            ownerName: "earl",
+            fingerprint: "fp-box2",
+            approvalState: "approved",
+            capabilities: ["roster", "bus"],
+          }));
+        } else if (frame.t === "peer.ping" && connIndex >= 2) {
+          ws.send(JSON.stringify({ t: "peer.pong", ts: frame.ts }));
+        }
+      });
+    });
+
+    try {
+      await manager.start();
+      await manager.addOutboundLink("box2", `http://127.0.0.1:${port}`, "nxlink_control_a_12345678", "owner", {
+        expectedRemoteNodeId: remoteNodeId,
+      });
+      await vi.waitFor(() => expect(manager.isPeerConnected("box2")).toBe(true));
+      expect(upgradeCount).toBe(1);
+
+      const internal = manager as unknown as {
+        active: Map<string, { ws: WebSocket; generation: number }>;
+        outboundTargets: Map<string, unknown>;
+        dialOwners: Map<string, { generation: number; ws: WebSocket }>;
+        markStatusBestEffort: (...args: unknown[]) => Promise<boolean>;
+        dialOutbound: (target: unknown) => void;
+      };
+      const origMark = internal.markStatusBestEffort.bind(manager);
+      let enteredStatusAwait!: () => void;
+      const statusEntered = new Promise<void>((resolve) => { enteredStatusAwait = resolve; });
+      let releaseStatusAwait!: () => void;
+      const statusGate = new Promise<void>((resolve) => { releaseStatusAwait = resolve; });
+      const markSpy = vi.spyOn(internal, "markStatusBestEffort").mockImplementation(async (...args: unknown[]) => {
+        if (args[0] === "box2" && args[2] === "disconnected") {
+          enteredStatusAwait();
+          await statusGate;
+        }
+        return origMark(...args);
+      });
+
+      // Connection 1 ignores peer.ping; trigger ensurePeerHealthyOrRecover so recycleStalledConnection
+      // removes conn 1 and suspends inside markStatusBestEffort.
+      fakeNow += 1_500;
+      const recoverPromise = manager.ensurePeerHealthyOrRecover("box2", 1, 5_000, { forceProbe: true });
+      await statusEntered;
+
+      // While DB await is held, attach a healthy same-generation successor socket.
+      internal.dialOutbound(internal.outboundTargets.get("box2"));
+      await vi.waitFor(() => expect(manager.isPeerConnected("box2")).toBe(true));
+      const healthySuccessor = internal.active.get("box2");
+      expect(healthySuccessor).toBeTruthy();
+      expect(healthySuccessor!.generation).toBe(1);
+      expect(healthySuccessor!.ws.readyState).toBe(WebSocket.OPEN);
+      expect(upgradeCount).toBe(2);
+
+      const dialSpy = vi.spyOn(internal, "dialOutbound");
+      releaseStatusAwait();
+      await expect(recoverPromise).resolves.toBe(true);
+      await Promise.resolve();
+
+      expect(dialSpy).not.toHaveBeenCalled();
+      expect(upgradeCount).toBe(2);
+      expect(internal.active.get("box2")).toBe(healthySuccessor);
+      expect(healthySuccessor!.ws.readyState).toBe(WebSocket.OPEN);
+      expect(manager.isPeerConnected("box2")).toBe(true);
+      expect(internal.dialOwners.size).toBe(0);
+      markSpy.mockRestore();
+      dialSpy.mockRestore();
+    } finally {
+      for (const s of sockets) s.terminate();
+      await manager.stop();
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
+      await rm(folder, { recursive: true, force: true });
+    }
+  });
+
+  it("Control B: recycleStalledConnection does not supersede a fresh same-generation dial holding dialOwners during markStatusBestEffort await", async () => {
+    const folder = await mkdtemp(join(tmpdir(), "dm-stalled-control-b-"));
+    const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
+    const bus = new GatewayChangeBus();
+    let fakeNow = 1_000_000;
+    const manager = new PeerLinkManager({
+      db: () => db,
+      localNodeName: "desk",
+      machineIdReader: () => `machine-${folder}`,
+      changeBus: bus,
+      reconnectInitialMs: 5_000,
+      reconnectMaxMs: 5_000,
+      pingIntervalMs: 500,
+      now: () => fakeNow,
+    });
+
+    const wss = new WebSocketServer({ noServer: true });
+    let holdNextUpgrade = false;
+    let releaseHeldUpgrade: (() => void) | undefined;
+    let upgradeCount = 0;
+    const server = createServer((_req, res) => { res.statusCode = 404; res.end(); });
+    server.on("upgrade", (req, socket, head) => {
+      upgradeCount += 1;
+      const complete = () => wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
+      if (holdNextUpgrade) {
+        holdNextUpgrade = false;
+        releaseHeldUpgrade = complete;
+        return;
+      }
+      complete();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+    const remoteNodeId = "d315b98b-8ba2-4aba-952b-e824183758ca";
+    const sockets = new Set<WebSocket>();
+    wss.on("connection", (ws) => {
+      sockets.add(ws);
+      ws.on("message", (raw) => {
+        const frame = JSON.parse(String(raw)) as { t?: string };
+        if (frame.t === "peer.hello") {
+          ws.send(JSON.stringify({
+            t: "peer.welcome",
+            version: PEER_PROTOCOL_VERSION,
+            linkProtocolVersion: LINK_PROTOCOL_VERSION,
+            node: "box2",
+            nodeId: remoteNodeId,
+            ownerName: "earl",
+            fingerprint: "fp-box2",
+            approvalState: "approved",
+            capabilities: ["roster", "bus"],
+          }));
+        }
+      });
+    });
+
+    try {
+      await manager.start();
+      await manager.addOutboundLink("box2", `http://127.0.0.1:${port}`, "nxlink_control_b_12345678", "owner", {
+        expectedRemoteNodeId: remoteNodeId,
+      });
+      await vi.waitFor(() => expect(manager.isPeerConnected("box2")).toBe(true));
+      expect(upgradeCount).toBe(1);
+
+      const internal = manager as unknown as {
+        active: Map<string, { ws: WebSocket; generation: number }>;
+        outboundTargets: Map<string, unknown>;
+        dialOwners: Map<string, { generation: number; ws: WebSocket }>;
+        markStatusBestEffort: (...args: unknown[]) => Promise<boolean>;
+        recycleStalledConnection: (conn: unknown) => Promise<void>;
+        dialOutbound: (target: unknown) => void;
+      };
+      const conn1 = internal.active.get("box2")!;
+      const origMark = internal.markStatusBestEffort.bind(manager);
+      let enteredStatusAwait!: () => void;
+      const statusEntered = new Promise<void>((resolve) => { enteredStatusAwait = resolve; });
+      let releaseStatusAwait!: () => void;
+      const statusGate = new Promise<void>((resolve) => { releaseStatusAwait = resolve; });
+      vi.spyOn(internal, "markStatusBestEffort").mockImplementation(async (...args: unknown[]) => {
+        if (args[0] === "box2" && args[2] === "disconnected") {
+          enteredStatusAwait();
+          await statusGate;
+        }
+        return origMark(...args);
+      });
+
+      const recyclePromise = internal.recycleStalledConnection(conn1);
+      await statusEntered;
+
+      // While DB await is held, start a fresh same-generation outbound dial (holding dialOwners).
+      holdNextUpgrade = true;
+      internal.dialOutbound(internal.outboundTargets.get("box2"));
+      const freshDialOwner = internal.dialOwners.get("box2");
+      expect(freshDialOwner).toBeTruthy();
+      expect(freshDialOwner!.generation).toBe(1);
+      await vi.waitFor(() => expect(upgradeCount).toBe(2));
+      const closeSpy = vi.spyOn(freshDialOwner!.ws, "close");
+      const terminateSpy = vi.spyOn(freshDialOwner!.ws, "terminate");
+      const dialSpy = vi.spyOn(internal, "dialOutbound");
+
+      // Release DB await -> recycleStalledConnection must NOT close/supersede freshDialOwner or start a second dial.
+      releaseStatusAwait();
+      await recyclePromise;
+      expect(dialSpy).not.toHaveBeenCalled();
+      expect(upgradeCount).toBe(2);
+      expect(internal.dialOwners.get("box2")).toBe(freshDialOwner);
+      expect(closeSpy).not.toHaveBeenCalled();
+      expect(terminateSpy).not.toHaveBeenCalled();
+
+      // Completing the fresh dial establishes the healthy link with no extra upgrades.
+      releaseHeldUpgrade?.();
+      await vi.waitFor(() => expect(manager.isPeerConnected("box2")).toBe(true));
+      expect(upgradeCount).toBe(2);
+    } finally {
+      for (const s of sockets) s.terminate();
+      await manager.stop();
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
+      await rm(folder, { recursive: true, force: true });
+    }
+  });
 });

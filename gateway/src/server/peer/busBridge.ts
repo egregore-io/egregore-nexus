@@ -633,23 +633,20 @@ export class PeerBusBridge {
     if (existing) {
       this.assertDmTargetMatchesBinding(effectiveRequest, existing, deliveryId);
       if (existing.remoteMessageId) {
-        const existingLink = existing.peerLinkId ? undefined : await getPeerLink(db, existing.peerNode);
-        await this.ensureOriginDmHistory(db, {
-          localMessageId: existing.localMessageId,
+        const existingLink =
+          existing.peerLinkId && existing.peerNodeId && existing.peerLinkGeneration !== undefined
+            ? undefined
+            : await getPeerLink(db, existing.peerNode);
+        await this.repairOriginDmHistoryFromBinding(
+          db,
+          existing,
           deliveryId,
-          remoteMessageId: existing.remoteMessageId,
-          peerNode: existing.peerNode,
-          peerLinkId: existing.peerLinkId ?? existingLink?.linkId,
-          peerNodeId: existing.peerNodeId ?? existingLink?.remoteNodeId,
-          peerLinkGeneration: existing.peerLinkGeneration ?? existingLink?.generation,
-          targetName: existing.targetName,
-          targetAgentId: existing.targetAgentId,
+          existingLink,
           caller,
-          summary: effectiveRequest.summary,
-          body: effectiveRequest.body,
-          createdAt: existing.createdAt,
-          autoReply: request.autoReply,
-        });
+          effectiveRequest.summary,
+          effectiveRequest.body,
+          request.autoReply,
+        );
         return { messageId: existing.localMessageId };
       }
     }
@@ -811,21 +808,16 @@ export class PeerBusBridge {
       );
     }
     if (bound.remoteMessageId) {
-      await this.ensureOriginDmHistory(db, {
-        localMessageId: bound.localMessageId,
+      await this.repairOriginDmHistoryFromBinding(
+        db,
+        bound,
         deliveryId,
-        remoteMessageId: bound.remoteMessageId,
-        peerNode: bound.peerNode,
-        peerLinkId: peerLink.linkId,
-        peerNodeId: peerLink.remoteNodeId,
-        targetName: bound.targetName,
-        targetAgentId: bound.targetAgentId,
+        peerLink,
         caller,
-        summary: effectiveRequest.summary,
-        body: effectiveRequest.body,
-        createdAt: bound.createdAt,
-        autoReply: request.autoReply,
-      });
+        effectiveRequest.summary,
+        effectiveRequest.body,
+        request.autoReply,
+      );
       return { messageId: bound.localMessageId };
     }
     if (target.agentId && bound.targetAgentId !== target.agentId) {
@@ -1104,6 +1096,35 @@ export class PeerBusBridge {
       createdAt: input.createdAt,
       ...(input.autoReply ? { autoReply: true } : {}),
     };
+  }
+
+  private async repairOriginDmHistoryFromBinding(
+    db: Client,
+    binding: PeerDmDeliveryRecord,
+    deliveryId: string,
+    fallbackLink: PeerLinkRow | undefined,
+    caller: GatewayCallerIdentity,
+    summary: string | undefined,
+    body: string,
+    autoReply: boolean | undefined,
+  ): Promise<void> {
+    if (!binding.remoteMessageId) return;
+    await this.ensureOriginDmHistory(db, {
+      localMessageId: binding.localMessageId,
+      deliveryId,
+      remoteMessageId: binding.remoteMessageId,
+      peerNode: binding.peerNode,
+      peerLinkId: binding.peerLinkId ?? fallbackLink?.linkId,
+      peerNodeId: binding.peerNodeId ?? fallbackLink?.remoteNodeId,
+      peerLinkGeneration: binding.peerLinkGeneration ?? fallbackLink?.generation,
+      targetName: binding.targetName,
+      targetAgentId: binding.targetAgentId,
+      caller,
+      summary,
+      body,
+      createdAt: binding.createdAt,
+      autoReply,
+    });
   }
 
   private async ensureOriginDmHistory(
