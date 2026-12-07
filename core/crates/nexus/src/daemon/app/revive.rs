@@ -56,6 +56,393 @@ impl AppState {
         })
     }
 
+    /// Operator ingress has already verified human-admin authority. Switch one registered
+    /// canonical Nexus agent runtime between headed (`pty`) and headless (`acp`) modes in place,
+    /// preserving its exact `agent_id`, canonical `session_id`, `name`, bus memberships, and
+    /// native conversation. Currently qualified for `agy` only; all other harnesses fail closed.
+    pub(crate) async fn switch_runtime_mode(
+        &self,
+        req: nexus_contracts::SwitchModeRequest,
+    ) -> Result<nexus_contracts::SwitchModeResponse, ContractError> {
+        let session = &req.session_id;
+        let invalid = |reason: &str| {
+            NexusError::Invalid(format!("cannot switch mode for {session}: {reason}"))
+                .to_contract_error()
+        };
+        let conflict = |reason: &str| ContractError {
+            code: nexus_contracts::codes::CONFLICT,
+            message: format!("cannot switch mode for {session}: {reason}"),
+        };
+
+        let initial_row = Sessions::new(&self.store)
+            .find_by_session_id(session)
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .ok_or_else(|| {
+                NexusError::NotFound(format!("switch target session {session}")).to_contract_error()
+            })?;
+        if !initial_row.is_agent() {
+            return Err(invalid("target is not an agent runtime"));
+        }
+        let initial_agent_id = initial_row
+            .agent_id
+            .clone()
+            .ok_or_else(|| invalid("target has no durable agent identity"))?;
+        let initial_identity = nexus_store::repos::Agents::new(&self.store)
+            .find_by_id(&initial_agent_id)
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .ok_or_else(|| invalid("agent identity is absent"))?;
+        if initial_identity.disabled_at.is_some() {
+            return Err(invalid("agent identity is disabled"));
+        }
+        let initial_kind = harness_from_token(initial_row.agent.as_deref());
+        if initial_kind.as_str() != "agy" {
+            return Err(invalid(&format!(
+                "mode switching is currently supported only for agy (got {})",
+                initial_kind.as_str()
+            )));
+        }
+
+        let key = crate::daemon::runtime_revive_gate::LifecycleKey::for_runtime(
+            Some(initial_agent_id.as_str()),
+            session,
+        );
+        let _spawn = self
+            .runtime_revive_gate
+            .acquire_spawn(&key, &self.startup_revive.shutdown)
+            .await
+            .ok_or_else(|| {
+                ContractError {
+                    code: -32004,
+                    message: super::revive_headed::OPERATOR_STOPPED_REVIVE_MESSAGE.into(),
+                }
+            })?;
+
+        let lease = self.acquire_revive_gate(&initial_row).await;
+        let fresh_row = Sessions::new(&self.store)
+            .find_by_session_id(session)
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .ok_or_else(|| {
+                NexusError::NotFound(format!("switch target session {session}")).to_contract_error()
+            })?;
+        if !fresh_row.is_agent() || fresh_row.agent_id.as_deref() != Some(initial_agent_id.as_str())
+        {
+            return Err(conflict("runtime identity changed before mode switch"));
+        }
+        let identity = nexus_store::repos::Agents::new(&self.store)
+            .find_by_id(&initial_agent_id)
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .ok_or_else(|| invalid("agent identity is absent"))?;
+        if identity.disabled_at.is_some() {
+            return Err(invalid("agent identity is disabled"));
+        }
+        let kind = harness_from_token(fresh_row.agent.as_deref());
+        if kind.as_str() != "agy" {
+            return Err(invalid(&format!(
+                "mode switching is currently supported only for agy (got {})",
+                kind.as_str()
+            )));
+        }
+
+        let (currently_headless, prev_transport, prev_mode, prev_backend) =
+            match fresh_row.transport.as_deref() {
+                Some("acp") => (true, "acp", "headless", "acp"),
+                Some("pty") => (false, "pty", "headed", "mux"),
+                other => {
+                    return Err(invalid(&format!(
+                        "unsupported current transport {other:?} for mode switch"
+                    )));
+                }
+            };
+        let (target_transport, target_mode, target_backend) = if req.headless {
+            ("acp", "headless", "acp")
+        } else {
+            ("pty", "headed", "mux")
+        };
+
+        let currently_live = if currently_headless {
+            self.agent_concrete
+                .as_ref()
+                .is_some_and(|agent| agent.is_live(session))
+        } else {
+            self.agent.is_harness_alive(session) == Some(true)
+                || self
+                    .pty
+                    .as_ref()
+                    .is_some_and(|pty| pty.bound_harness_alive(session) == Some(true))
+        };
+
+        let display_name = fresh_row
+            .name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| identity.display_name());
+        let attach_command = if req.headless {
+            String::new()
+        } else {
+            format!("nexus attach {}", session.0)
+        };
+
+        // Validate owned durable native conversation id strictly BEFORE tearing down any live
+        // process so a runtime without a persisted conversation id fails closed without harm.
+        let capsule = self.find_identity_capsule(session).await?;
+        let native_key = self
+            .explicit_headed_resume_key(&fresh_row, &kind, capsule.as_ref(), None)
+            .await?;
+        if !nexus_harness_antigravity::native::bridge::validate_conversation_id(&native_key) {
+            return Err(invalid(&format!(
+                "invalid Antigravity conversation id {native_key:?}"
+            )));
+        }
+
+        let same_mode_stopped = currently_headless == req.headless && !currently_live;
+        if currently_headless == req.headless && currently_live {
+            return Ok(nexus_contracts::SwitchModeResponse {
+                session_id: session.clone(),
+                agent_id: nexus_contracts::AgentId(initial_agent_id),
+                name: display_name,
+                headless: req.headless,
+                transport: target_transport.to_string(),
+                native_session_id: native_key,
+                attach_command,
+                switched: false,
+            });
+        }
+
+        // Refuse switching while an active turn, unanswered operator prompt, or live subagent is
+        // in flight.
+        let busy = self.agent.observe_turn(session).state == nexus_contracts::TurnState::NativeOpen
+            || self.agent.active_turn_sessions().contains(session)
+            || self.agent.bus_delivery_held(session);
+        if busy {
+            return Err(conflict(
+                "an active turn or operator prompt is in flight; wait until the agent is idle",
+            ));
+        }
+        let runtime_roots: Vec<(String, u32)> = AgentRuntimes::new(&self.store)
+            .find_by_runtime_id(&session.0)
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .and_then(|rt| rt.os_pid)
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid > 0)
+            .map(|pid| vec![(session.0.clone(), pid)])
+            .unwrap_or_default();
+        if self
+            .subagents
+            .snapshot_for_runtime(&session.0, &runtime_roots)
+            .iter()
+            .any(|sub| sub.live)
+        {
+            return Err(conflict(
+                "live subagents are running; wait until the agent and its subagents are idle",
+            ));
+        }
+
+        // Verify harness revival prerequisites (e.g. desktop login keyring for agy) BEFORE tearing
+        // down the live process so a locked desktop never leaves a running agent stopped.
+        if let Err(reason) = self.revive_readiness_for_row(&fresh_row).await {
+            return Err(conflict(&format!(
+                "runtime readiness prerequisite unavailable ({reason}); live runtime left untouched"
+            )));
+        }
+
+        if same_mode_stopped {
+            let revocation_epoch = lease.revocation_epoch();
+            drop(lease);
+            let (resumed_sid, _) = self
+                .ensure_via_two_stage_holding_spawn(
+                    fresh_row,
+                    Some(&native_key),
+                    EnsureAuthority::ExplicitOperatorResume,
+                    revocation_epoch,
+                )
+                .await?;
+            if &resumed_sid != session {
+                return Err(conflict(
+                    "mode switch revive returned a different canonical session",
+                ));
+            }
+            return Ok(nexus_contracts::SwitchModeResponse {
+                session_id: session.clone(),
+                agent_id: nexus_contracts::AgentId(initial_agent_id),
+                name: display_name,
+                headless: req.headless,
+                transport: target_transport.to_string(),
+                native_session_id: native_key,
+                attach_command,
+                switched: false,
+            });
+        }
+
+        // Tear down the current live runtime cleanly without setting an operator_stopped
+        // tombstone and without altering agent identity or bus memberships.
+        if self.teardown_harness_row(&fresh_row).await
+            == super::teardown::HarnessTeardownOutcome::Unconfirmed
+        {
+            return Err(conflict(
+                "previous runtime teardown was not confirmed; mode switch aborted",
+            ));
+        }
+        if let Some(w) = &self.loop_wiring {
+            w.teardown_session_transports(session);
+        }
+        if req.headless {
+            if let Some(sup) = &self.pty {
+                match sup.probe_mux_owner(session).await {
+                    nexus_mux::MuxOwnerProbe::LiveVerified { manifest, .. } => {
+                        return Err(conflict(&format!(
+                            "live mux-host owner (pid={}) still holds session; stop it before switching to headless",
+                            manifest.pid
+                        )));
+                    }
+                    nexus_mux::MuxOwnerProbe::LiveUnverified {
+                        socket_path,
+                        reason,
+                        ..
+                    } => {
+                        return Err(conflict(&format!(
+                            "unverified live mux owner at {socket_path} ({reason}); cannot switch to headless"
+                        )));
+                    }
+                    nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
+                        if stale_manifest {
+                            sup.remove_stale_mux_manifest(session);
+                        }
+                    }
+                }
+            }
+        }
+        self.archive_native_session_for_stop(session).await?;
+        self.presence
+            .mark_transport_offline(session)
+            .await
+            .map_err(|error| error.to_contract_error())?;
+
+        // When returning from headless -> headed, advance any pre-existing Antigravity sidecar
+        // hook/transcript cursors to current EOF so turns already streamed over ACP while headless
+        // are never replayed by the headed native forwarder.
+        if !req.headless {
+            let state_dir = std::path::PathBuf::from(&self.nexus_home);
+            let paths =
+                nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths::new(
+                    &state_dir, session,
+                );
+            let brain_root = nexus_harness_antigravity::native::bridge::default_brain_root();
+            nexus_harness_antigravity::storage::AntigravityRuntimeStateRepo::new(&self.store)
+                .advance_cursors_to_eof_for_mode_switch(
+                    session,
+                    &paths,
+                    &native_key,
+                    brain_root.as_deref(),
+                )
+                .await
+                .map_err(|error| error.to_contract_error())?;
+        }
+
+        let flipped = AgentRuntimes::new(&self.store)
+            .switch_transport_mode(
+                &session.0,
+                &initial_agent_id,
+                "agy",
+                target_transport,
+                target_mode,
+                target_backend,
+                &native_key,
+            )
+            .await
+            .map_err(|error| error.to_contract_error())?;
+        if !flipped {
+            return Err(conflict(
+                "runtime durable identity changed before transport conversion could commit",
+            ));
+        }
+
+        let switched_row = Sessions::new(&self.store)
+            .find_by_session_id(session)
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .ok_or_else(|| conflict("session disappeared after durable mode switch"))?;
+        let revocation_epoch = lease.revocation_epoch();
+        drop(lease);
+
+        let revive_result = self
+            .ensure_via_two_stage_holding_spawn(
+                switched_row,
+                Some(&native_key),
+                EnsureAuthority::ExplicitOperatorResume,
+                revocation_epoch,
+            )
+            .await;
+
+        match revive_result {
+            Ok((resumed_sid, _)) => {
+                if &resumed_sid != session {
+                    return Err(conflict(
+                        "mode switch revive returned a different canonical session",
+                    ));
+                }
+                self.append_agent_lifecycle_best_effort(
+                    &display_name,
+                    session,
+                    "mode_switched",
+                    "harness.switch_mode",
+                )
+                .await;
+                Ok(nexus_contracts::SwitchModeResponse {
+                    session_id: session.clone(),
+                    agent_id: nexus_contracts::AgentId(initial_agent_id),
+                    name: display_name,
+                    headless: req.headless,
+                    transport: target_transport.to_string(),
+                    native_session_id: native_key,
+                    attach_command,
+                    switched: true,
+                })
+            }
+            Err(error) => {
+                // Roll back the durable transport/mode tuple when no target transport bound so
+                // the runtime stays truthfully offline-resumable in its previous mode.
+                let _rollback_lease = self.acquire_revive_gate(&initial_row).await;
+                let target_bound = if req.headless {
+                    self.agent_concrete
+                        .as_ref()
+                        .is_some_and(|agent| agent.is_live(session))
+                } else {
+                    self.agent.is_harness_alive(session) == Some(true)
+                        || self
+                            .pty
+                            .as_ref()
+                            .is_some_and(|pty| pty.bound_harness_alive(session) == Some(true))
+                };
+                if !target_bound {
+                    let _ = AgentRuntimes::new(&self.store)
+                        .switch_transport_mode(
+                            &session.0,
+                            &initial_agent_id,
+                            "agy",
+                            prev_transport,
+                            prev_mode,
+                            prev_backend,
+                            &native_key,
+                        )
+                        .await;
+                    if let Ok(Some(rolled_back_row)) =
+                        Sessions::new(&self.store).find_by_session_id(session).await
+                    {
+                        let _ = self
+                            .sync_existing_supervision_transport_locked(&rolled_back_row)
+                            .await;
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
     pub async fn drain_model_reporting_for_shutdown(
         &self,
         budget: std::time::Duration,

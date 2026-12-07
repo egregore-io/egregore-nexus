@@ -116,6 +116,7 @@ pub use admin::{
     AssignRoleRequest, AssignRoleResponse, ChannelOp, ChannelRequest, DlqEntry, DlqListRequest,
     DlqListResponse, DlqMutationResponse, DlqPurgeRequest, DlqRequeueRequest, GrantTierRequest,
     GrantTierResponse, MonitorRequest, RemoveRequest, RemoveResponse, ReviveRequest,
+    SwitchModeRequest, SwitchModeResponse,
     RouteForwardRequest, SpawnIdentityPolicy, SpawnRequest, SpawnResponse,
     StartupReviveCandidateSummary, StartupReviveStatus,
 };

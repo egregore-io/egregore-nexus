@@ -412,7 +412,9 @@ impl StoreClient {
         let command_id = new_command_id(kind);
         let timeout = if matches!(
             kind,
-            command_kinds::harness::LAUNCH | command_kinds::harness::REVIVE
+            command_kinds::harness::LAUNCH
+                | command_kinds::harness::REVIVE
+                | command_kinds::harness::SWITCH_MODE
         ) && self.timeout == DEFAULT_TIMEOUT
         {
             DEFAULT_HARNESS_LAUNCH_TIMEOUT
@@ -566,7 +568,9 @@ impl StoreClient {
     ) -> Result<Res, ContractError> {
         let timeout = if matches!(
             kind,
-            command_kinds::harness::LAUNCH | command_kinds::harness::REVIVE
+            command_kinds::harness::LAUNCH
+                | command_kinds::harness::REVIVE
+                | command_kinds::harness::SWITCH_MODE
         ) && self.timeout == DEFAULT_TIMEOUT
         {
             DEFAULT_HARNESS_LAUNCH_TIMEOUT

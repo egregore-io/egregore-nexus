@@ -649,6 +649,42 @@ impl Agent {
             fallback,
             None,
             mcp_hub,
+            Vec::new(),
+        )
+        .await
+        .map_err(|(_, e)| e)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_unpublished_session_with_resume_policy_and_workspace_dirs(
+        &self,
+        session: SessionId,
+        name: &str,
+        project: &str,
+        prepared: PreparedAdapterFactory,
+        cwd: Option<String>,
+        env: Vec<(String, String)>,
+        resume_key: Option<&str>,
+        sink: Option<Arc<dyn ModelObservationSink>>,
+        resume_model: Option<crate::adapter::ResumeConfiguredModel>,
+        fallback: AcpResumeFallback,
+        mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
+        extra_workspace_dirs: Vec<String>,
+    ) -> Result<UnpublishedAcpSession, ContractError> {
+        self.open_unpublished_raw(
+            session,
+            name,
+            project,
+            prepared,
+            cwd,
+            env,
+            resume_key,
+            PendingObservation(sink),
+            resume_model,
+            fallback,
+            None,
+            mcp_hub,
+            extra_workspace_dirs,
         )
         .await
         .map_err(|(_, e)| e)
@@ -724,6 +760,44 @@ impl Agent {
             fallback,
             Some((shutdown, attempt)),
             mcp_hub,
+            Vec::new(),
+        )
+        .await
+        .map_err(|(_, e)| e)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_unpublished_session_with_resume_policy_cancellable_and_workspace_dirs(
+        &self,
+        session: SessionId,
+        name: &str,
+        project: &str,
+        prepared: PreparedAdapterFactory,
+        cwd: Option<String>,
+        env: Vec<(String, String)>,
+        resume_key: Option<&str>,
+        sink: Option<Arc<dyn ModelObservationSink>>,
+        resume_model: Option<crate::adapter::ResumeConfiguredModel>,
+        fallback: AcpResumeFallback,
+        shutdown: CancellationToken,
+        attempt: CancellationToken,
+        mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
+        extra_workspace_dirs: Vec<String>,
+    ) -> Result<UnpublishedAcpSession, ContractError> {
+        self.open_unpublished_raw(
+            session,
+            name,
+            project,
+            prepared,
+            cwd,
+            env,
+            resume_key,
+            PendingObservation(sink),
+            resume_model,
+            fallback,
+            Some((shutdown, attempt)),
+            mcp_hub,
+            extra_workspace_dirs,
         )
         .await
         .map_err(|(_, e)| e)
@@ -744,6 +818,7 @@ impl Agent {
         fallback: AcpResumeFallback,
         cancellation: Option<(CancellationToken, CancellationToken)>,
         mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
+        extra_workspace_dirs: Vec<String>,
     ) -> Result<UnpublishedAcpSession, (Option<Arc<dyn Adapter>>, ContractError)> {
         let restoring_model = resume_model.is_some();
         let host = self
@@ -765,6 +840,7 @@ impl Agent {
             memory_limits: resolved_memory.scope_limits(),
             env_remove: resolved_memory.unset_env,
             mcp_hub,
+            extra_workspace_dirs,
             ..Default::default()
         };
         let adapter = match &pending.0 {
@@ -977,6 +1053,7 @@ impl Agent {
                 AcpResumeFallback::AllowFreshSession,
                 None,
                 None,
+                Vec::new(),
             )
             .await
         {

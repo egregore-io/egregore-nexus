@@ -111,6 +111,32 @@ pub struct ReviveRequest {
     pub session_id: SessionId,
 }
 
+/// Switch one registered canonical Nexus agent runtime between headed (`pty`) and headless (`acp`)
+/// modes while preserving its exact agent identity, canonical Nexus session id, and native
+/// conversation. Operator lifecycle action; never mints a new session or guesses by mutable name.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SwitchModeRequest {
+    pub session_id: SessionId,
+    pub headless: bool,
+}
+
+/// Result of a canonical runtime mode switch (`harness.switch_mode`).
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchModeResponse {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub name: String,
+    pub headless: bool,
+    pub transport: String,
+    pub native_session_id: String,
+    pub attach_command: String,
+    pub switched: bool,
+}
+
 /// `nexus admin remove <name>` — tear down a session's loop (message store retained).
 /// `kill=true` additionally terminates the spawned harness OS process; `kill=false` (default)
 /// is the old evict-only behaviour and keeps backward compatibility for callers that omit the

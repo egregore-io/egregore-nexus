@@ -938,6 +938,9 @@ pub struct LaunchCtx {
     /// Optional scoped MCP Hub launch config replacing the legacy `nexus-bus` stdio server with
     /// a single `"nexus"` MCP entry (HTTP when `mcpCapabilities.http` is advertised, else `mcp-proxy`).
     pub mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
+    /// Extra workspace directories granted to the harness alongside `cwd` (for example,
+    /// Antigravity `--add-dir` targets preserved across headed -> headless mode switches).
+    pub extra_workspace_dirs: Vec<String>,
 }
 
 /// Per-turn streaming state, shared between the SDK notification handler and [`AcpEngine::inject`].

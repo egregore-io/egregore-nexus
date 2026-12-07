@@ -1475,6 +1475,163 @@ impl<'a> AgentRuntimes<'a> {
         }
     }
 
+    /// Atomically switch a runtime's durable transport/mode (`pty`/`headed`/`mux` <->
+    /// `acp`/`headless`/`acp`) while preserving its canonical `runtime_id`, `agent_id`, `harness`,
+    /// `cwd`, `client_key`, and validated `native_resume_key`.
+    ///
+    /// Caller must hold the canonical lifecycle lease and spawn guard for this runtime.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn switch_transport_mode(
+        &self,
+        runtime_id: &str,
+        agent_id: &str,
+        expected_harness: &str,
+        target_transport: &str,
+        target_mode: &str,
+        target_backend: &str,
+        native_resume_key: &str,
+    ) -> Result<bool, NexusError> {
+        let valid_target = matches!(
+            (target_transport, target_mode, target_backend),
+            ("acp", "headless", "acp") | ("pty", "headed", "mux")
+        );
+        if !valid_target {
+            return Err(NexusError::Invalid(format!(
+                "invalid target runtime mode tuple ({target_transport:?}, {target_mode:?}, {target_backend:?})"
+            )));
+        }
+        if native_resume_key.is_empty()
+            || native_resume_key.len() > 1024
+            || native_resume_key
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(NexusError::Invalid(
+                "mode switch requires a valid non-empty native resume key".into(),
+            ));
+        }
+        let split = self.store.has_split_authority();
+        let ts = now();
+        let tx = self
+            .store
+            .begin_identity_write_txn("switch_runtime_transport_mode")
+            .await?;
+        let result = async {
+            let changed = tx
+                .execute(
+                    "UPDATE agent_runtimes
+                     SET transport = ?4
+                     WHERE runtime_id = ?1 AND agent_id = ?2 AND harness = ?3",
+                    params![runtime_id, agent_id, expected_harness, target_transport],
+                )
+                .await?;
+            if changed != 1 {
+                return Ok(false);
+            }
+            let capsule_exists = tx
+                .query(
+                    "SELECT 1 FROM identity_sessions WHERE runtime_id = ?1",
+                    params![runtime_id],
+                )
+                .await?
+                .next()
+                .await
+                .map_err(store_err)?
+                .is_some();
+            if capsule_exists {
+                let updated = tx
+                    .execute(
+                        "UPDATE identity_sessions
+                         SET mode = ?4, backend = ?5, native_resume_key = ?6, updated_at = ?7
+                         WHERE runtime_id = ?1 AND agent_id = ?2 AND harness = ?3",
+                        params![
+                            runtime_id,
+                            agent_id,
+                            expected_harness,
+                            target_mode,
+                            target_backend,
+                            native_resume_key,
+                            ts,
+                        ],
+                    )
+                    .await?;
+                if updated != 1 {
+                    return Ok(false);
+                }
+            } else if split {
+                return Ok(false);
+            }
+            if !split {
+                let updated = tx
+                    .execute(
+                        "UPDATE sessions
+                         SET transport = ?4, harness_session_id = ?5
+                         WHERE session_id = ?1 AND agent_id = ?2 AND agent = ?3",
+                        params![
+                            runtime_id,
+                            agent_id,
+                            expected_harness,
+                            target_transport,
+                            native_resume_key,
+                        ],
+                    )
+                    .await?;
+                if updated != 1 {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        .await;
+        if matches!(result, Ok(false)) {
+            tx.rollback(&NexusError::Invalid(
+                "runtime identity mismatch during mode switch".into(),
+            ))
+            .await?;
+            return Ok(false);
+        }
+        if !finish_model_tx(tx, result).await? {
+            return Ok(false);
+        }
+        if split {
+            let proj_tx = self
+                .store
+                .begin_write_txn("switch_runtime_transport_projection")
+                .await?;
+            let proj_result = async {
+                let updated = proj_tx
+                    .execute(
+                        "UPDATE sessions
+                         SET transport = ?4, harness_session_id = ?5
+                         WHERE session_id = ?1 AND agent_id = ?2 AND agent = ?3",
+                        params![
+                            runtime_id,
+                            agent_id,
+                            expected_harness,
+                            target_transport,
+                            native_resume_key,
+                        ],
+                    )
+                    .await?;
+                Ok(updated == 1)
+            }
+            .await;
+            if matches!(proj_result, Ok(false)) {
+                proj_tx
+                    .rollback(&NexusError::Invalid(
+                        "session projection mismatch during mode switch".into(),
+                    ))
+                    .await?;
+                return Ok(false);
+            }
+            if !finish_model_tx(proj_tx, proj_result).await? {
+                return Ok(false);
+            }
+        }
+        self.store.events().session_lifecycle_changed().signal();
+        Ok(true)
+    }
+
     /// Persist the OS process ids currently owned by this runtime.
     ///
     /// The tuple is generic process identity, not harness-private state. Daemon boot uses it to

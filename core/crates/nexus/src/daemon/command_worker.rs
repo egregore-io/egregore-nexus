@@ -807,6 +807,7 @@ async fn claim_next_for_lane(
                     command_kinds::harness::COMPACT,
                     command_kinds::harness::LAUNCH,
                     command_kinds::harness::REVIVE,
+                    command_kinds::harness::SWITCH_MODE,
                 ],
             )
             .await?
@@ -853,6 +854,7 @@ async fn claim_next_for_lane(
                 &[
                     command_kinds::harness::LAUNCH,
                     command_kinds::harness::REVIVE,
+                    command_kinds::harness::SWITCH_MODE,
                 ],
             )
             .await?
@@ -1129,7 +1131,9 @@ impl WorkerLane {
             Self::HarnessCompact => kind == command_kinds::harness::COMPACT,
             Self::HarnessLaunch => matches!(
                 kind,
-                command_kinds::harness::LAUNCH | command_kinds::harness::REVIVE
+                command_kinds::harness::LAUNCH
+                    | command_kinds::harness::REVIVE
+                    | command_kinds::harness::SWITCH_MODE
             ),
             Self::Control => {
                 !Self::InboxConsume.owns_kind(kind)
@@ -1861,6 +1865,7 @@ fn command_method(kind: &str) -> Option<&'static str> {
         command_kinds::thread::REMOVE_MEMBER => Some("thread.removeMember"),
         command_kinds::harness::LAUNCH => Some("launch"),
         command_kinds::harness::REVIVE => Some("revive"),
+        command_kinds::harness::SWITCH_MODE => Some("switchMode"),
         command_kinds::harness::PROMPT => Some("prompt"),
         command_kinds::harness::STEER => Some("steer"),
         command_kinds::harness::INTERRUPT => Some("interrupt"),

@@ -12,12 +12,20 @@ use crate::cli::read_client::ReadClient;
 use crate::cli::render;
 use crate::cli::store_client::StoreClient;
 
-/// `nexus resume <name|session-id>` — bring a stopped runtime back (headed or headless ACP) while
-/// preserving its stored transport, mode, and native resume id, without attaching.
+/// `nexus resume <name|session-id> [--headless | --headed]` — bring a stopped runtime back
+/// (headed or headless ACP) while preserving its stored transport, mode, and native resume id,
+/// without attaching; pass `--headless` or `--headed` to switch modes in place on the same
+/// conversation.
 #[derive(Args, Debug)]
 pub struct ResumeArgs {
-    /// Agent name or Nexus session id for the stopped runtime to revive.
+    /// Agent name or Nexus session id for the runtime to revive or switch.
     pub target: String,
+    /// Switch to and resume in headless ACP mode on the same native conversation.
+    #[arg(long, conflicts_with = "headed")]
+    pub headless: bool,
+    /// Switch to and resume in headed interactive PTY mode on the same native conversation.
+    #[arg(long, conflicts_with = "headless")]
+    pub headed: bool,
 }
 
 /// Result printed after a successful detached revive.
@@ -34,8 +42,16 @@ pub struct ResumeResponse {
 }
 
 /// Revive the target runtime through its stored native resume key while preserving its stored
-/// transport and mode (leaving headed runtimes detached).
+/// transport and mode (leaving headed runtimes detached), or switch modes in place when
+/// `--headless` or `--headed` is passed.
 pub async fn resume(store: &StoreClient, read: &ReadClient, a: ResumeArgs, json: bool) -> ExitCode {
+    if a.headless || a.headed {
+        return render::finish_with(
+            super::switch::switch_target(store, read, &a.target, a.headless).await,
+            json,
+            super::switch::render_switch,
+        );
+    }
     render::finish_with(
         resume_target(store, read, &a.target).await,
         json,

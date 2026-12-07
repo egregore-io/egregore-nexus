@@ -123,6 +123,7 @@ impl AntigravityAdapter {
                 .push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "1".into()));
         }
         command.env.extend(ctx.env.iter().cloned());
+        append_extra_workspace_dirs(&mut command, &ctx);
         let hub_error = if let Some(hub) = ctx.mcp_hub.as_ref() {
             prepare_acp_mcp_hub_settings(&mut command, &ctx, hub).err()
         } else {
@@ -218,6 +219,35 @@ fn safe_acp_dir_component(raw: &str) -> String {
         "session".to_string()
     } else {
         safe
+    }
+}
+
+fn append_extra_workspace_dirs(command: &mut HarnessCommand, ctx: &LaunchCtx) {
+    if ctx.extra_workspace_dirs.is_empty() {
+        return;
+    }
+    let mut seen: std::collections::HashSet<String> = crate::headed::add_dir_targets(&command.args)
+        .into_iter()
+        .collect();
+    if let Some(cwd) = ctx.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        seen.insert(cwd.to_string());
+    }
+    let mut to_insert = Vec::new();
+    for raw in &ctx.extra_workspace_dirs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+            continue;
+        }
+        to_insert.push("--add-dir".to_string());
+        to_insert.push(trimmed.to_string());
+    }
+    if to_insert.is_empty() {
+        return;
+    }
+    if let Some(sep_idx) = command.args.iter().position(|a| a == "--") {
+        command.args.splice(sep_idx..sep_idx, to_insert);
+    } else {
+        command.args.extend(to_insert);
     }
 }
 
@@ -495,5 +525,65 @@ impl Adapter for AntigravityAdapter {
         self.engine
             .submit_prompt_for_acceptance(prompt, fence, session_scope)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_workspace_dirs_appends_deduped_add_dir_flags_skipping_cwd() {
+        let mut command = HarnessCommand {
+            program: "/usr/bin/agy".into(),
+            args: vec!["acp".into(), "--add-dir".into(), "/work/already".into()],
+            cwd: Some("/work/private-session".into()),
+            ..Default::default()
+        };
+        let ctx = LaunchCtx {
+            cwd: Some("/work/private-session".into()),
+            extra_workspace_dirs: vec![
+                "".into(),
+                "/work/private-session".into(),
+                "/work/already".into(),
+                "/work/repo-a".into(),
+                "/work/repo-a".into(),
+                "/work/repo-b".into(),
+            ],
+            ..Default::default()
+        };
+        append_extra_workspace_dirs(&mut command, &ctx);
+        assert_eq!(
+            command.args,
+            vec![
+                "acp",
+                "--add-dir",
+                "/work/already",
+                "--add-dir",
+                "/work/repo-a",
+                "--add-dir",
+                "/work/repo-b",
+            ]
+        );
+    }
+
+    #[test]
+    fn extra_workspace_dirs_inserts_before_double_dash() {
+        let mut command = HarnessCommand {
+            program: "/usr/bin/agy".into(),
+            args: vec!["acp".into(), "--".into(), "extra".into()],
+            cwd: Some("/work/private".into()),
+            ..Default::default()
+        };
+        let ctx = LaunchCtx {
+            cwd: Some("/work/private".into()),
+            extra_workspace_dirs: vec!["/work/repo".into()],
+            ..Default::default()
+        };
+        append_extra_workspace_dirs(&mut command, &ctx);
+        assert_eq!(
+            command.args,
+            vec!["acp", "--add-dir", "/work/repo", "--", "extra"]
+        );
     }
 }

@@ -62,6 +62,8 @@ pub(crate) struct StartupReviveCoordinator {
     processes_at_shutdown: OnceLock<HashMap<String, bool>>,
     pub(super) degraded_plan_capture: AtomicBool,
     pub(super) readiness_poll_ms: AtomicU64,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) skip_readiness_for_test: AtomicBool,
     pub(super) supervision_poll_ms: AtomicU64,
     pub(super) supervision_changed: tokio::sync::Notify,
     pub(super) supervision_started: AtomicBool,
@@ -125,6 +127,8 @@ impl StartupReviveCoordinator {
             processes_at_shutdown: OnceLock::new(),
             degraded_plan_capture: AtomicBool::new(false),
             readiness_poll_ms: AtomicU64::new(5_000),
+            #[cfg(any(test, feature = "test-support"))]
+            skip_readiness_for_test: AtomicBool::new(false),
             supervision_poll_ms: AtomicU64::new(60_000),
             supervision_changed: tokio::sync::Notify::new(),
             supervision_started: AtomicBool::new(false),
@@ -1627,6 +1631,14 @@ impl AppState {
         self.startup_revive
             .supervision_poll_ms
             .store(poll_ms.max(1), Ordering::Relaxed);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn skip_revive_readiness_for_test(&self) {
+        self.startup_revive
+            .skip_readiness_for_test
+            .store(true, Ordering::SeqCst);
     }
 
     #[cfg(any(test, feature = "test-support"))]

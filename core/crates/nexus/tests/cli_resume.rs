@@ -192,6 +192,8 @@ async fn cli_resume_submits_exact_canonical_revive_without_launch_attach_or_prom
             &read,
             ResumeArgs {
                 target: "rex".into(),
+                headless: false,
+                headed: false,
             },
             false,
         )
@@ -251,7 +253,19 @@ async fn cli_resume_by_headed_opencode_session_keeps_that_exact_identity() {
     let target = registered.session_id.0.clone();
     let task =
         tokio::spawn(
-            async move { resume::resume(&store, &read, ResumeArgs { target }, false).await },
+            async move {
+                resume::resume(
+                    &store,
+                    &read,
+                    ResumeArgs {
+                        target,
+                        headless: false,
+                        headed: false,
+                    },
+                    false,
+                )
+                .await
+            },
         );
     let row = wait_for_nth_command(&state.store, 1).await;
     CommandIntents::new(&state.store)
@@ -283,7 +297,19 @@ async fn cli_resume_rejects_a_daemon_success_that_replaces_the_selected_session(
     let target = original.0.clone();
     let task =
         tokio::spawn(
-            async move { resume::resume(&store, &read, ResumeArgs { target }, true).await },
+            async move {
+                resume::resume(
+                    &store,
+                    &read,
+                    ResumeArgs {
+                        target,
+                        headless: false,
+                        headed: false,
+                    },
+                    true,
+                )
+                .await
+            },
         );
     let row = wait_for_nth_command(&state.store, 1).await;
     CommandIntents::new(&state.store)
@@ -335,6 +361,8 @@ async fn cli_resume_rejects_missing_resume_id_before_enqueue() {
         &read,
         ResumeArgs {
             target: "hugo".into(),
+            headless: false,
+            headed: false,
         },
         false,
     )
@@ -409,6 +437,8 @@ async fn t158_cli_resume_preserves_headless_acp_agy_transport_and_cwd() {
             &read,
             ResumeArgs {
                 target: "kane".into(),
+                headless: false,
+                headed: false,
             },
             false,
         )

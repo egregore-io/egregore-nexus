@@ -136,6 +136,11 @@ impl AppState {
                 };
                 let c = &mut plan.candidates[index];
                 if explicit_reset {
+                    if let Some(transport) =
+                        row.transport.as_deref().filter(|t| !t.trim().is_empty())
+                    {
+                        c.transport = transport.to_string();
+                    }
                     c.state = State::Adopted;
                     c.reason_code = None;
                     let report =
@@ -187,6 +192,45 @@ impl AppState {
         self.enroll_supervision_locked(row, false).await?;
         self.checkpoint_operator_supervision_locked(row, State::Adopted, Health::Watching)
             .await
+    }
+
+    /// Update an existing supervision candidate's persisted `transport` after a rolled-back mode
+    /// switch without enrolling a previously unsupervised runtime or clearing an operator stop.
+    pub(super) async fn sync_existing_supervision_transport_locked(
+        &self,
+        row: &SessionRow,
+    ) -> Result<(), NexusError> {
+        if !self.startup_revive.enabled {
+            return Ok(());
+        }
+        let Some(transport) = row.transport.as_deref().filter(|t| !t.trim().is_empty()) else {
+            return Ok(());
+        };
+        let aid = row.agent_id.as_deref().unwrap_or_default();
+        let ts = now();
+        let _ = self
+            .ds()
+            .mutate_startup_revive_checked_tx(
+                "supervision_transport_sync",
+                ts,
+                |plan, stopped| {
+                    if self.startup_revive.shutdown.is_cancelled()
+                        || stopped.contains(&row.session_id.0, aid)
+                    {
+                        return Ok(());
+                    }
+                    if let Some(c) = plan.as_mut().and_then(|p| {
+                        p.candidates
+                            .iter_mut()
+                            .find(|c| c.runtime_id == row.session_id.0 && c.agent_id == aid)
+                    }) {
+                        c.transport = transport.to_string();
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+        Ok(())
     }
 
     async fn checkpoint_operator_supervision_locked(
