@@ -210,7 +210,7 @@ async function materialize(
       const report = payload.modelReport == null ? undefined : parseRuntimeModelReport(payload.modelReport);
       const supervision = payload.supervisionReport == null ? undefined : parseRuntimeSupervisionReport(payload.supervisionReport);
       const previous = (await tx.execute({
-        sql: "SELECT agent_id, model_report_revision, model_report_json, supervision_revision, supervision_report_json FROM runtime_descriptors WHERE runtime_id = ?",
+        sql: "SELECT agent_id, session_id, started_at, model_report_revision, model_report_json, supervision_revision, supervision_report_json FROM runtime_descriptors WHERE runtime_id = ?",
         args: [runtimeId],
       })).rows[0];
       if (previous) {
@@ -225,6 +225,32 @@ async function materialize(
         if (stored && report && report.reportRevision < stored.reportRevision) return;
         if (stored && previous.agent_id !== agentId && (!report || report.reportRevision <= stored.reportRevision)) return;
       }
+      const sessionId = optionalString(payload.sessionId) ?? runtimeId;
+      const explicitStartedAt =
+        typeof payload.startedAt === "number" && Number.isFinite(payload.startedAt) && payload.startedAt > 0
+          ? payload.startedAt
+          : undefined;
+      const prevStartedAt =
+        previous?.started_at !== null && previous?.started_at !== undefined
+          ? Number(previous.started_at)
+          : undefined;
+      const validPrevStartedAt =
+        prevStartedAt !== undefined && Number.isFinite(prevStartedAt) && prevStartedAt > 0
+          ? prevStartedAt
+          : undefined;
+      const sameOwnerSession =
+        previous !== undefined
+        && String(previous.agent_id) === agentId
+        && (optionalString(previous.session_id) ?? runtimeId) === sessionId;
+      // Persist explicit canonical startedAt; otherwise preserve durable started_at on same-session
+      // updates, and only fall back to occurredAt on initial creation / new session_id. Legacy
+      // pre-migration rows without started_at keep NULL rather than fabricating a start from today.
+      const startedAt: number | null =
+        explicitStartedAt !== undefined
+          ? explicitStartedAt
+          : sameOwnerSession
+            ? (validPrevStartedAt ?? null)
+            : event.occurredAt;
       const mode = optionalString(payload.mode)
         ?? (transport === "pty" || transport === "codex-appserver" || transport === "opencode-plugin"
           ? "headed"
@@ -237,23 +263,24 @@ async function materialize(
       await tx.execute({
         sql: `INSERT INTO runtime_descriptors
               (runtime_id, agent_id, session_id, harness, mode, backend, cwd,
-               native_resume_key, status, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               native_resume_key, status, started_at, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT(runtime_id) DO UPDATE SET
                 agent_id = excluded.agent_id, session_id = excluded.session_id,
                 harness = excluded.harness, mode = excluded.mode, backend = excluded.backend,
                 cwd = excluded.cwd, native_resume_key = excluded.native_resume_key,
-                status = excluded.status, updated_at = excluded.updated_at`,
+                status = excluded.status, started_at = excluded.started_at, updated_at = excluded.updated_at`,
         args: [
           runtimeId,
           agentId,
-          optionalString(payload.sessionId) ?? runtimeId,
+          sessionId,
           optionalString(payload.harness) ?? "unknown",
           mode,
           projectedTransport,
           optionalString(payload.cwd),
           optionalString(payload.nativeResumeKey),
           payload.active === false ? "stopped" : optionalString(payload.presence) ?? "online",
+          startedAt,
           event.occurredAt,
         ],
       });

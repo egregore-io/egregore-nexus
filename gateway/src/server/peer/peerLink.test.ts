@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createGatewayStore } from "@server/store/client";
 import { gatewayChangeBus, GatewayChangeBus } from "@server/store/changeBus";
+import { applyCanonicalProjection } from "@server/projection/apply";
 import { handleWs } from "@server/agui/ws.mjs";
 import {
   canonicalAgentRuntimesFor,
@@ -1974,31 +1975,48 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
 
   it("preserves startedAt across telemetry/heartbeat updates for the same session_id and updates it on relaunch", async () => {
     const desk = await createNode("desk");
-    await desk.db.batch(
-      [
-        {
-          sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-                VALUES (?, ?, 'earl', 'agent', 'agent', ?, ?)`,
-          args: ["a_hb", "hb-agent", JSON.stringify({ kind: "local.agent", defaultHarness: "claude" }), 1000],
-        },
-        {
-          sql: `INSERT INTO runtime_descriptors
-                (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at)
-                VALUES (?, ?, ?, 'claude', 'headed', 'pty', '/work', NULL, 'online', ?)`,
-          args: ["s_hb_1", "a_hb", "s_hb_1", 1000],
-        },
-      ],
-      "write",
-    );
+    await applyCanonicalProjection(desk.db, {
+      eventId: "id:hb:1",
+      daemonEpoch: "boot-1",
+      seq: 1,
+      occurredAt: 900,
+      kind: "identity.upserted",
+      version: 1,
+      payload: { agentId: "a_hb", name: "hb-agent", project: "default", defaultHarness: "claude" },
+    });
+    await applyCanonicalProjection(desk.db, {
+      eventId: "rt:hb:1",
+      daemonEpoch: "boot-1",
+      seq: 2,
+      occurredAt: 1000,
+      kind: "runtime.upserted",
+      version: 1,
+      payload: {
+        runtimeId: "s_hb_1",
+        sessionId: "s_hb_1",
+        agentId: "a_hb",
+        harness: "claude",
+        transport: "pty",
+        cwd: "/work",
+        presence: "online",
+        active: true,
+        startedAt: 1000,
+      },
+    });
 
     const first = (await collectLocalAgentSnapshots(desk.db)).find((a) => a.agentId === "a_hb")!;
     expect(first.startedAt).toBe(1000);
     expect(first.lastHeartbeat).toBe(1000);
 
     // Heartbeat/telemetry tick advances runtime_descriptors.updated_at for the same session_id.
-    await desk.db.execute({
-      sql: "UPDATE runtime_descriptors SET status = 'busy', updated_at = ? WHERE runtime_id = ?",
-      args: [2000, "s_hb_1"],
+    await applyCanonicalProjection(desk.db, {
+      eventId: "pres:hb:1",
+      daemonEpoch: "boot-1",
+      seq: 3,
+      occurredAt: 2000,
+      kind: "presence.changed",
+      version: 1,
+      payload: { runtimeId: "s_hb_1", presence: "busy" },
     });
     const tick = (await collectLocalAgentSnapshots(desk.db)).find((a) => a.agentId === "a_hb")!;
     expect(tick.presence).toBe("busy");
@@ -2007,27 +2025,41 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
     expect(tick.updatedAt).toBe(2000);
 
     // Relaunch with a new session_id updates startedAt cleanly.
-    await desk.db.batch(
-      [
-        {
-          sql: "UPDATE runtime_descriptors SET status = 'stopped', updated_at = ? WHERE runtime_id = ?",
-          args: [2500, "s_hb_1"],
-        },
-        {
-          sql: `INSERT INTO runtime_descriptors
-                (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at)
-                VALUES (?, ?, ?, 'claude', 'headed', 'pty', '/work', NULL, 'online', ?)`,
-          args: ["s_hb_2", "a_hb", "s_hb_2", 3000],
-        },
-      ],
-      "write",
-    );
+    await applyCanonicalProjection(desk.db, {
+      eventId: "stop:hb:1",
+      daemonEpoch: "boot-1",
+      seq: 4,
+      occurredAt: 2500,
+      kind: "runtime.stopped",
+      version: 1,
+      payload: { runtimeId: "s_hb_1" },
+    });
+    await applyCanonicalProjection(desk.db, {
+      eventId: "rt:hb:2",
+      daemonEpoch: "boot-1",
+      seq: 5,
+      occurredAt: 3000,
+      kind: "runtime.upserted",
+      version: 1,
+      payload: {
+        runtimeId: "s_hb_2",
+        sessionId: "s_hb_2",
+        agentId: "a_hb",
+        harness: "claude",
+        transport: "pty",
+        cwd: "/work",
+        presence: "online",
+        active: true,
+        startedAt: 3000,
+      },
+    });
     const relaunched = (await collectLocalAgentSnapshots(desk.db)).find((a) => a.agentId === "a_hb")!;
     expect(relaunched.sessionId).toBe("s_hb_2");
     expect(relaunched.startedAt).toBe(3000);
     expect(relaunched.lastHeartbeat).toBe(3000);
 
-    // Fresh DB client recovers real startedAt from projection_events even if runtime_descriptors.updated_at already ticked.
+    // Legacy pre-migration DB client recovers later retained explicit startedAt from projection_events
+    // even if runtime_descriptors.started_at is NULL and runtime_descriptors.updated_at already ticked.
     const coldDb = await createGatewayStore({ url: ":memory:" });
     try {
       await coldDb.batch(
@@ -2039,13 +2071,18 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
           },
           {
             sql: `INSERT INTO projection_events (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
-                  VALUES ('rt-1', 'boot-1', 1, 'runtime.upserted', 1000, ?)`,
+                  VALUES ('rt-0', 'boot-1', 1, 'runtime.upserted', 1000, ?)`,
+            args: [JSON.stringify({ runtimeId: "s_cold_1", sessionId: "s_cold_1", agentId: "a_cold" })],
+          },
+          {
+            sql: `INSERT INTO projection_events (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
+                  VALUES ('rt-1', 'boot-1', 2, 'runtime.upserted', 1500, ?)`,
             args: [JSON.stringify({ runtimeId: "s_cold_1", sessionId: "s_cold_1", agentId: "a_cold", startedAt: 950 })],
           },
           {
             sql: `INSERT INTO runtime_descriptors
-                  (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at)
-                  VALUES ('s_cold_1', 'a_cold', 's_cold_1', 'codex', 'headless', 'native', '/work', NULL, 'busy', 2500)`,
+                  (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, started_at, updated_at)
+                  VALUES ('s_cold_1', 'a_cold', 's_cold_1', 'codex', 'headless', 'native', '/work', NULL, 'busy', NULL, 2500)`,
           },
         ],
         "write",
@@ -2203,6 +2240,151 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
     } finally {
       control.close();
       await control.closed;
+    }
+  });
+
+  it("retains durable local startedAt across complete projection_events pruning, cold Gateway reopen, and peer export without unbounded cache growth", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nexus-r1-durable-start-"));
+    const url = pathToFileURL(join(dir, "gateway.db")).toString();
+    const peerDb = await createGatewayStore({ url: ":memory:" });
+    let db1: Client | undefined;
+    let db2: Client | undefined;
+    try {
+      db1 = await createGatewayStore({ url });
+      await applyCanonicalProjection(db1, {
+        eventId: "id:pruned:1",
+        daemonEpoch: "boot-1",
+        seq: 1,
+        occurredAt: 900,
+        kind: "identity.upserted",
+        version: 1,
+        payload: { agentId: "a_durable", name: "durable-agent", project: "default", defaultHarness: "codex" },
+      });
+      await applyCanonicalProjection(db1, {
+        eventId: "rt:pruned:1",
+        daemonEpoch: "boot-1",
+        seq: 2,
+        occurredAt: 1000,
+        kind: "runtime.upserted",
+        version: 1,
+        payload: {
+          runtimeId: "r_durable",
+          sessionId: "s_durable_1",
+          agentId: "a_durable",
+          harness: "codex",
+          transport: "acp",
+          presence: "online",
+          active: true,
+          startedAt: 950,
+        },
+      });
+      // Advance telemetry/heartbeat and unrelated cursor head past the runtime upsert.
+      await applyCanonicalProjection(db1, {
+        eventId: "pres:pruned:1",
+        daemonEpoch: "boot-1",
+        seq: 3,
+        occurredAt: 2000,
+        kind: "presence.changed",
+        version: 1,
+        payload: { runtimeId: "r_durable", presence: "busy" },
+      });
+      await applyCanonicalProjection(db1, {
+        eventId: "msg:pruned:1",
+        daemonEpoch: "boot-1",
+        seq: 4,
+        occurredAt: 2500,
+        kind: "message.accepted",
+        version: 1,
+        payload: { messageId: "m_pruned_1", scope: "dm", body: "advance head", createdAt: 2500 },
+      });
+
+      // Prune ALL projection_events rows (removing every runtime.upserted witness).
+      await db1.execute("DELETE FROM projection_events");
+      expect(Number((await db1.execute("SELECT COUNT(*) AS count FROM projection_events")).rows[0]?.count)).toBe(0);
+      db1.close();
+      db1 = undefined;
+
+      // Reopen a brand-new cold Client and export to a fresh peer row.
+      db2 = await createGatewayStore({ url });
+      const snapshots = await collectLocalAgentSnapshots(db2);
+      const local = snapshots.find((a) => a.agentId === "a_durable")!;
+      expect(local.startedAt).toBe(950);
+      expect(local.updatedAt).toBe(2000);
+      expect(local.lastHeartbeat).toBe(2000);
+
+      await insertPeerLink(peerDb, {
+        node: "origin",
+        direction: "inbound",
+        mode: "owner",
+        approvalState: "approved",
+        token: "nxlink_origin_durable_start_123456",
+      });
+      await setPeerLinkStatus(peerDb, "origin", "connected", { expectedGeneration: 1, resetRosterSync: true });
+      expect(
+        await replacePeerRemoteAgents(peerDb, "origin", [local], { expectedGeneration: 1, revision: 1 }),
+      ).toBe(true);
+      const exported = (await listProjectedRemoteAgents(peerDb, { node: "origin" })).find((a) => a.agentId === "a_durable")!;
+      expect(exported.startedAt).toBe(950);
+      expect(exported.updatedAt).toBe(2000);
+
+      // Deleted, disabled, and non-local agents are filtered cleanly and never retained in any start cache.
+      for (const suffix of ["del", "dis", "human"]) {
+        const agentId = `a_churn_${suffix}`;
+        await applyCanonicalProjection(db2, {
+          eventId: `id:churn:${suffix}`,
+          daemonEpoch: "boot-1",
+          seq: suffix === "del" ? 5 : suffix === "dis" ? 6 : 7,
+          occurredAt: 3000,
+          kind: "identity.upserted",
+          version: 1,
+          payload: {
+            agentId,
+            name: `churn-${suffix}`,
+            project: "default",
+            kind: suffix === "human" ? "local.human" : "local.agent",
+            ...(suffix === "dis" ? { disabledAt: 3001 } : {}),
+          },
+        });
+        await applyCanonicalProjection(db2, {
+          eventId: `rt:churn:${suffix}`,
+          daemonEpoch: "boot-1",
+          seq: suffix === "del" ? 8 : suffix === "dis" ? 9 : 10,
+          occurredAt: 3100,
+          kind: "runtime.upserted",
+          version: 1,
+          payload: {
+            runtimeId: `r_churn_${suffix}`,
+            sessionId: `s_churn_${suffix}`,
+            agentId,
+            harness: "codex",
+            presence: "online",
+            active: true,
+            startedAt: 3050,
+          },
+        });
+      }
+      await applyCanonicalProjection(db2, {
+        eventId: "id:churn:del:removed",
+        daemonEpoch: "boot-1",
+        seq: 11,
+        occurredAt: 3200,
+        kind: "identity.removed",
+        version: 1,
+        payload: { agentId: "a_churn_del" },
+      });
+
+      const afterChurn = await collectLocalAgentSnapshots(db2);
+      expect(afterChurn.map((a) => a.agentId)).toEqual(["a_durable"]);
+      expect(
+        (await db2.execute("SELECT agent_id FROM runtime_descriptors WHERE agent_id LIKE 'a_churn_%' ORDER BY agent_id")).rows.map(
+          (row) => String(row.agent_id),
+        ),
+      ).toEqual(["a_churn_dis", "a_churn_human"]);
+    } finally {
+      db1?.close();
+      db2?.close();
+      peerDb.close();
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

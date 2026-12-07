@@ -3934,15 +3934,8 @@ export class PeerLinkManager {
   }
 }
 
-interface CachedSessionStart {
-  sessionId: string;
-  startedAt: number;
-}
-
-const localSessionStartCache = new WeakMap<Client, Map<string, CachedSessionStart>>();
-
 async function loadProjectedRuntimeStartTimes(db: Client): Promise<Map<string, number>> {
-  const startedAtBySession = new Map<string, number>();
+  const startedAtBySession = new Map<string, { value: number; explicit: boolean }>();
   try {
     const events = await db.execute(
       `SELECT occurred_at, payload_json
@@ -3962,17 +3955,28 @@ async function loadProjectedRuntimeStartTimes(db: Client): Promise<Map<string, n
       }
       const runtimeId = optionalString(payload.runtimeId);
       const sessionId = optionalString(payload.sessionId) ?? runtimeId;
-      if (!sessionId || startedAtBySession.has(sessionId)) continue;
+      if (!sessionId) continue;
       const explicitStartedAt =
         typeof payload.startedAt === "number" && Number.isFinite(payload.startedAt) && payload.startedAt > 0
           ? payload.startedAt
           : undefined;
-      startedAtBySession.set(sessionId, explicitStartedAt ?? Number(row.occurred_at ?? 0));
+      const prev = startedAtBySession.get(sessionId);
+      if (explicitStartedAt !== undefined) {
+        if (!prev || !prev.explicit) {
+          startedAtBySession.set(sessionId, { value: explicitStartedAt, explicit: true });
+        }
+      } else if (!prev) {
+        startedAtBySession.set(sessionId, { value: Number(row.occurred_at ?? 0), explicit: false });
+      }
     }
   } catch {
-    // Minimal test databases without projection_events fall back to the per-client cache.
+    // Minimal test databases without projection_events fall back to runtime updatedAt.
   }
-  return startedAtBySession;
+  const resolved = new Map<string, number>();
+  for (const [sessionId, entry] of startedAtBySession) {
+    resolved.set(sessionId, entry.value);
+  }
+  return resolved;
 }
 
 /**
@@ -3985,7 +3989,7 @@ export async function collectLocalAgentSnapshots(db: Client): Promise<PeerAgentS
   const result = await db.execute(`
     SELECT i.agent_id, i.name, i.tier, i.metadata_json, i.updated_at AS identity_updated_at,
            r.runtime_id, r.session_id, r.harness, r.mode, r.backend, r.cwd,
-           r.status, r.updated_at AS runtime_updated_at,
+           r.status, r.started_at AS runtime_started_at, r.updated_at AS runtime_updated_at,
            r.model_report_revision, r.model_report_json
     FROM identities i
     LEFT JOIN runtime_descriptors r ON r.agent_id = i.agent_id
@@ -3993,11 +3997,6 @@ export async function collectLocalAgentSnapshots(db: Client): Promise<PeerAgentS
       CASE WHEN lower(COALESCE(r.status, 'stopped')) = 'stopped' THEN 1 ELSE 0 END ASC,
       r.updated_at DESC
   `);
-  let sessionCache = localSessionStartCache.get(db);
-  if (!sessionCache) {
-    sessionCache = new Map<string, CachedSessionStart>();
-    localSessionStartCache.set(db, sessionCache);
-  }
   let projectedStartTimes: Map<string, number> | undefined;
   const seen = new Set<string>();
   const agents: PeerAgentSnapshot[] = [];
@@ -4026,19 +4025,19 @@ export async function collectLocalAgentSnapshots(db: Client): Promise<PeerAgentS
     const active = hasRuntime && rawStatus !== undefined && rawStatus.toLowerCase() !== "stopped";
     const updatedAt = Number(row.runtime_updated_at ?? row.identity_updated_at ?? 0);
 
-    let startedAt = updatedAt;
-    if (sessionId !== undefined) {
-      const cached = sessionCache.get(agentId);
-      if (cached && cached.sessionId === sessionId) {
-        startedAt = cached.startedAt;
-      } else {
-        projectedStartTimes ??= await loadProjectedRuntimeStartTimes(db);
-        startedAt = projectedStartTimes.get(sessionId) ?? updatedAt;
-        sessionCache.set(agentId, { sessionId, startedAt });
-      }
-    } else {
-      sessionCache.delete(agentId);
+    const rawRuntimeStartedAt =
+      row.runtime_started_at === null || row.runtime_started_at === undefined
+        ? undefined
+        : Number(row.runtime_started_at);
+    let startedAt =
+      rawRuntimeStartedAt !== undefined && Number.isFinite(rawRuntimeStartedAt) && rawRuntimeStartedAt > 0
+        ? rawRuntimeStartedAt
+        : undefined;
+    if (startedAt === undefined && sessionId !== undefined) {
+      projectedStartTimes ??= await loadProjectedRuntimeStartTimes(db);
+      startedAt = projectedStartTimes.get(sessionId);
     }
+    startedAt ??= updatedAt;
 
     let modelReport: unknown = undefined;
     let modelReportRevision: number | undefined = undefined;
