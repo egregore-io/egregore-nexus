@@ -1,0 +1,477 @@
+import type { Client } from "@libsql/client";
+import { z } from "zod";
+
+import type { ApiRequest, GatewayCallerIdentity } from "../api/http";
+import { bearerFromAuthorization, hasForwardedProxyHeaders } from "../auth/requestIdentity";
+import { parseCookies } from "../http/cookies";
+import { loadOrCreateNodeSigningIdentity, type NodeSigningIdentity } from "../peer/nodeIdentity";
+import {
+  DEVICE_AUTH_KINDS,
+  DEVICE_KINDS,
+  type WebAuthnAssertionInput,
+} from "./crypto";
+import { sharedDeviceSessionHub, type DeviceSessionHub } from "./sessionHub";
+import {
+  approveDeviceEnrollment,
+  claimDeviceEnrollment,
+  DeviceStoreError,
+  issueDeviceAuthChallenge,
+  issueDeviceEnrollment,
+  listDeviceEnrollments,
+  listOwnerDevices,
+  logoutDeviceSession,
+  readRemoteAccessPolicy,
+  refuseDeviceEnrollment,
+  revokeDevice,
+  updateDeviceGrants,
+  verifyDeviceAuthChallenge,
+  type RemoteAccessPolicyState,
+} from "./store";
+
+export const DEVICE_SESSION_COOKIE = "nexus_device_session";
+
+const createEnrollmentSchema = z
+  .object({
+    ttlMs: z.number().finite().optional(),
+  })
+  .strict();
+
+const approveEnrollmentSchema = z
+  .object({
+    confirmationCode: z.string().min(1),
+  })
+  .strict();
+
+const refuseEnrollmentSchema = z
+  .object({
+    reason: z.string().max(240).optional(),
+  })
+  .strict();
+
+const updateGrantsSchema = z
+  .object({
+    scopes: z.array(z.string()),
+  })
+  .strict();
+
+const revokeDeviceSchema = z
+  .object({
+    reason: z.string().max(240).optional(),
+  })
+  .strict();
+
+const assertionSchema = z
+  .object({
+    authenticatorDataB64: z.string().min(1),
+    clientDataJSONB64: z.string().min(1),
+    signatureB64: z.string().min(1),
+    type: z.enum(["webauthn.get", "webauthn.create"]).optional(),
+  })
+  .strict();
+
+const claimEnrollmentSchema = z
+  .object({
+    pairingCode: z.string().min(1),
+    label: z.string().min(1).max(80),
+    deviceKind: z.enum(DEVICE_KINDS),
+    authKind: z.enum(DEVICE_AUTH_KINDS),
+    publicKeySpkiB64: z.string().min(1),
+    credentialId: z.string().max(512).optional(),
+    proofSignatureB64: z.string().min(1).optional(),
+    proofAssertion: assertionSchema.optional(),
+  })
+  .strict();
+
+const challengeSchema = z
+  .object({
+    deviceId: z.string().min(1),
+  })
+  .strict();
+
+const verifySchema = z
+  .object({
+    deviceId: z.string().min(1),
+    challengeId: z.string().min(1),
+    keyEpoch: z.number().int().min(1),
+    signatureB64: z.string().min(1).optional(),
+    assertion: assertionSchema.optional(),
+  })
+  .strict();
+
+export interface DeviceRoutesDeps {
+  db: () => Promise<Client> | Client;
+  now?: () => number;
+  nodeSigningIdentity?: () => NodeSigningIdentity;
+  remoteAccessEnabled?: () => Promise<boolean> | boolean;
+  allowedWebAuthnOrigins?: (
+    request: Request,
+    policy: RemoteAccessPolicyState,
+  ) => readonly string[];
+  deviceSessionHub?: DeviceSessionHub;
+  isLocalAdmin: (request: Request, caller: GatewayCallerIdentity | undefined) => boolean;
+}
+
+export function isDeviceAuthPublicRoute(method: string, path: string): boolean {
+  const clean = path.replace(/\/+$/, "") || "/";
+  if (method.toUpperCase() !== "POST") return false;
+  return (
+    clean === "/api/v1/device-auth/enroll/claim" ||
+    clean === "/api/v1/device-auth/challenge" ||
+    clean === "/api/v1/device-auth/verify"
+  );
+}
+
+export function isDeviceAuthRoute(path: string): boolean {
+  const clean = path.replace(/\/+$/, "") || "/";
+  return clean === "/api/v1/device-auth" || clean.startsWith("/api/v1/device-auth/");
+}
+
+export function isDeviceAdminRoute(path: string): boolean {
+  const clean = path.replace(/\/+$/, "") || "/";
+  return clean === "/api/v1/devices" || clean.startsWith("/api/v1/devices/");
+}
+
+export function extractDeviceSessionToken(request: Request): string | undefined {
+  const bearer = bearerFromAuthorization(request.headers.get("authorization"));
+  if (bearer && bearer.startsWith("nx_dev_")) return bearer;
+  const cookieToken = parseCookies(request.headers.get("cookie")).get(DEVICE_SESSION_COOKIE);
+  if (cookieToken?.trim()) return cookieToken.trim();
+  return undefined;
+}
+
+export async function handleDeviceRoutes(
+  request: Request,
+  apiReq: ApiRequest,
+  caller: GatewayCallerIdentity | undefined,
+  deps: DeviceRoutesDeps,
+): Promise<Response | null> {
+  const path = apiReq.path.replace(/\/+$/, "") || "/";
+  const method = apiReq.method.toUpperCase();
+
+  if (isDeviceAdminRoute(path)) {
+    if (!deps.isLocalAdmin(request, caller)) {
+      return json(
+        {
+          error: {
+            code: "forbidden",
+            message: "owner device management requires a local human admin or local operator",
+          },
+        },
+        403,
+      );
+    }
+    try {
+      return await dispatchLocalDeviceAdmin(path, method, apiReq.body, caller, deps);
+    } catch (error) {
+      return deviceErrorResponse(error);
+    }
+  }
+
+  if (isDeviceAuthRoute(path)) {
+    try {
+      return await dispatchRemoteDeviceAuth(request, path, method, apiReq.body, deps);
+    } catch (error) {
+      return deviceErrorResponse(error);
+    }
+  }
+
+  return null;
+}
+
+async function dispatchLocalDeviceAdmin(
+  path: string,
+  method: string,
+  rawBody: unknown,
+  caller: GatewayCallerIdentity | undefined,
+  deps: DeviceRoutesDeps,
+): Promise<Response> {
+  const db = await deps.db();
+  const now = (deps.now ?? Date.now)();
+  const actorId = caller?.principalId ?? caller?.sessionId ?? caller?.name ?? "local-operator";
+  const signing = (deps.nodeSigningIdentity ?? (() => loadOrCreateNodeSigningIdentity()))();
+  const hub = deps.deviceSessionHub ?? sharedDeviceSessionHub;
+
+  if (path === "/api/v1/devices" && method === "GET") {
+    const [devices, enrollments, remoteAccess] = await Promise.all([
+      listOwnerDevices(db),
+      listDeviceEnrollments(db),
+      readRemoteAccessPolicy(db),
+    ]);
+    return json({
+      nodeId: signing.nodeId,
+      keyEpoch: signing.keyEpoch,
+      signingFingerprint: signing.fingerprint,
+      publicKeySpkiB64: signing.publicKeySpkiB64,
+      remoteAccess,
+      devices,
+      enrollments,
+    });
+  }
+
+  if (path === "/api/v1/devices/enrollments" && method === "POST") {
+    const body = parseZod(rawBody ?? {}, createEnrollmentSchema);
+    const issued = await issueDeviceEnrollment(db, {
+      actorId,
+      ttlMs: body.ttlMs,
+      now,
+    });
+    const policy = await readRemoteAccessPolicy(db);
+    const qrStatement = `nexus-enroll-qr-v1|${signing.nodeId}|${signing.keyEpoch}|${issued.enrollmentId}|${issued.expiresAt}`;
+    return json(
+      {
+        ...issued,
+        qrPayload: {
+          version: 1,
+          nodeId: signing.nodeId,
+          keyEpoch: signing.keyEpoch,
+          signingFingerprint: signing.fingerprint,
+          publicKeySpkiB64: signing.publicKeySpkiB64,
+          enrollmentId: issued.enrollmentId,
+          pairingCode: issued.pairingCode,
+          confirmationCode: issued.confirmationCode,
+          expiresAt: issued.expiresAt,
+          publicUrl: policy.publicUrl,
+          nodeSignature: signing.signNodeStatement(qrStatement),
+        },
+      },
+      201,
+    );
+  }
+
+  const approveMatch = /^\/api\/v1\/devices\/enrollments\/([^/]+)\/approve$/.exec(path);
+  if (approveMatch && method === "POST") {
+    const enrollmentId = decodeSegment(approveMatch[1]!);
+    const body = parseZod(rawBody ?? {}, approveEnrollmentSchema);
+    const result = await approveDeviceEnrollment(db, {
+      enrollmentId,
+      confirmationCode: body.confirmationCode,
+      keyEpoch: signing.keyEpoch,
+      actorId,
+      now,
+    });
+    return json({ ok: true, ...result });
+  }
+
+  const refuseMatch = /^\/api\/v1\/devices\/enrollments\/([^/]+)\/refuse$/.exec(path);
+  if (refuseMatch && method === "POST") {
+    const enrollmentId = decodeSegment(refuseMatch[1]!);
+    const body = parseZod(rawBody ?? {}, refuseEnrollmentSchema);
+    const result = await refuseDeviceEnrollment(db, {
+      enrollmentId,
+      reason: body.reason,
+      actorId,
+      now,
+    });
+    return json({ ok: true, ...result });
+  }
+
+  const grantsMatch = /^\/api\/v1\/devices\/([^/]+)\/grants$/.exec(path);
+  if (grantsMatch && method === "PUT") {
+    const deviceId = decodeSegment(grantsMatch[1]!);
+    const body = parseZod(rawBody ?? {}, updateGrantsSchema);
+    const result = await updateDeviceGrants(db, {
+      deviceId,
+      scopes: body.scopes,
+      actorId,
+      now,
+    });
+    return json({ ok: true, ...result });
+  }
+
+  const revokeMatch = /^\/api\/v1\/devices\/([^/]+)\/revoke$/.exec(path);
+  if (revokeMatch && method === "POST") {
+    const deviceId = decodeSegment(revokeMatch[1]!);
+    const body = parseZod(rawBody ?? {}, revokeDeviceSchema);
+    const result = await revokeDevice(db, {
+      deviceId,
+      reason: body.reason,
+      actorId,
+      now,
+    });
+    hub.closeDevice(deviceId, "device_revoked");
+    return json({ ok: true, ...result });
+  }
+
+  return json({ error: { code: "not_found", message: `no route for ${method} ${path}` } }, 404);
+}
+
+async function dispatchRemoteDeviceAuth(
+  request: Request,
+  path: string,
+  method: string,
+  rawBody: unknown,
+  deps: DeviceRoutesDeps,
+): Promise<Response> {
+  const db = await deps.db();
+  const policy = await readRemoteAccessPolicy(db);
+  const enabled = deps.remoteAccessEnabled
+    ? await Promise.resolve(deps.remoteAccessEnabled())
+    : policy.enabled;
+  if (!enabled) {
+    return json(
+      {
+        error: {
+          code: "remote_access_disabled",
+          message: "remote access is disabled on this node",
+        },
+      },
+      403,
+    );
+  }
+
+  const now = (deps.now ?? Date.now)();
+  const signing = (deps.nodeSigningIdentity ?? (() => loadOrCreateNodeSigningIdentity()))();
+  const allowedOrigins = resolveAllowedWebAuthnOrigins(request, policy, deps);
+  const hub = deps.deviceSessionHub ?? sharedDeviceSessionHub;
+
+  if (path === "/api/v1/device-auth/enroll/claim" && method === "POST") {
+    const body = parseZod(rawBody ?? {}, claimEnrollmentSchema);
+    const result = await claimDeviceEnrollment(db, {
+      pairingCode: body.pairingCode,
+      label: body.label,
+      deviceKind: body.deviceKind,
+      authKind: body.authKind,
+      publicKeySpkiB64: body.publicKeySpkiB64,
+      credentialId: body.credentialId,
+      nodeId: signing.nodeId,
+      proofSignatureB64: body.proofSignatureB64,
+      proofAssertion: body.proofAssertion as WebAuthnAssertionInput | undefined,
+      allowedOrigins,
+      now,
+    });
+    return json(result, 202);
+  }
+
+  if (path === "/api/v1/device-auth/challenge" && method === "POST") {
+    const body = parseZod(rawBody ?? {}, challengeSchema);
+    const result = await issueDeviceAuthChallenge(db, {
+      deviceId: body.deviceId,
+      nodeId: signing.nodeId,
+      keyEpoch: signing.keyEpoch,
+      now,
+    });
+    return json(result, 200);
+  }
+
+  if (path === "/api/v1/device-auth/verify" && method === "POST") {
+    const body = parseZod(rawBody ?? {}, verifySchema);
+    const result = await verifyDeviceAuthChallenge(db, {
+      deviceId: body.deviceId,
+      challengeId: body.challengeId,
+      nodeId: signing.nodeId,
+      expectedNodeKeyEpoch: signing.keyEpoch,
+      keyEpoch: body.keyEpoch,
+      signatureB64: body.signatureB64,
+      assertion: body.assertion as WebAuthnAssertionInput | undefined,
+      allowedOrigins,
+      now,
+    });
+    const isHttps = new URL(request.url).protocol === "https:";
+    const cookie = `${DEVICE_SESSION_COOKIE}=${result.token}; HttpOnly; SameSite=Lax; Path=/${isHttps ? "; Secure" : ""}`;
+    return new Response(JSON.stringify(result), {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        "set-cookie": cookie,
+      },
+    });
+  }
+
+  if (path === "/api/v1/device-auth/logout" && method === "POST") {
+    const token = extractDeviceSessionToken(request);
+    if (!token) {
+      return json({ error: { code: "unauthorized", message: "device session is required" } }, 401);
+    }
+    const result = await logoutDeviceSession(db, { token, now });
+    if (!result.revoked) {
+      return json({ error: { code: "unauthorized", message: "invalid device session" } }, 401);
+    }
+    if (result.deviceId && result.sessionId) {
+      hub.closeSession(result.deviceId, result.sessionId, "device_logout");
+    }
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        "set-cookie": `${DEVICE_SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`,
+      },
+    });
+  }
+
+  return json({ error: { code: "not_found", message: `no route for ${method} ${path}` } }, 404);
+}
+
+function resolveAllowedWebAuthnOrigins(
+  request: Request,
+  policy: RemoteAccessPolicyState,
+  deps: DeviceRoutesDeps,
+): readonly string[] {
+  if (deps.allowedWebAuthnOrigins) {
+    return deps.allowedWebAuthnOrigins(request, policy);
+  }
+  const origins = new Set<string>();
+  for (const candidate of [
+    policy.publicUrl,
+    process.env.NEXUS_WEB_PUBLIC_URL,
+    process.env.NEXUS_PUBLIC_URL,
+  ]) {
+    if (!candidate?.trim()) continue;
+    try {
+      origins.add(new URL(candidate.trim()).origin);
+    } catch {
+      // Ignore invalid configured URL.
+    }
+  }
+  if (!hasForwardedProxyHeaders(request.headers)) {
+    try {
+      origins.add(new URL(request.url).origin);
+    } catch {
+      // Ignore invalid request URL.
+    }
+  }
+  return [...origins];
+}
+
+function parseZod<T>(raw: unknown, schema: z.ZodType<T>): T {
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    const detail = parsed.error.issues
+      .map((i) => `${i.path.join(".") || "<root>"}: ${i.message}`)
+      .join("; ");
+    throw new DeviceStoreError(400, "bad_request", `invalid request body: ${detail}`);
+  }
+  return parsed.data;
+}
+
+function decodeSegment(raw: string): string {
+  try {
+    const decoded = decodeURIComponent(raw);
+    if (!decoded.trim()) {
+      throw new DeviceStoreError(400, "bad_request", "path parameter is required");
+    }
+    return decoded;
+  } catch (error) {
+    if (error instanceof DeviceStoreError) throw error;
+    throw new DeviceStoreError(400, "bad_request", "invalid path encoding");
+  }
+}
+
+function deviceErrorResponse(error: unknown): Response {
+  if (error instanceof DeviceStoreError) {
+    return json(
+      { error: { code: error.code, message: error.message } },
+      error.status,
+    );
+  }
+  return json(
+    { error: { code: "internal_error", message: "device operation failed" } },
+    500,
+  );
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}

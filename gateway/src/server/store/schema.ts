@@ -53,6 +53,12 @@ export const GATEWAY_CANONICAL_TABLES = [
   "mcp_acl",
   "mcp_acl_audit",
   "mcp_access_denials",
+  "owner_devices",
+  "device_enrollments",
+  "device_grants",
+  "device_challenges",
+  "device_sessions",
+  "access_audit",
 ] as const;
 
 export type GatewayCanonicalTable = (typeof GATEWAY_CANONICAL_TABLES)[number];

@@ -141,6 +141,14 @@ import {
   canObserveAgentSession,
   withAgentSessionBinding,
 } from "../agui.observe";
+import {
+  handleDeviceRoutes,
+  isDeviceAdminRoute,
+  isDeviceAuthRoute,
+} from "@server/devices/routes";
+import type { DeviceSessionHub } from "@server/devices/sessionHub";
+import type { RemoteAccessPolicyState } from "@server/devices/store";
+import type { NodeSigningIdentity } from "@server/peer/nodeIdentity";
 
 /** Methods that may carry a JSON body. */
 const BODY_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
@@ -324,6 +332,14 @@ export interface DispatchDeps {
   mcpAcl?: McpAclStore;
   /** Role lookup for `role:` ACL entries; default reads `agent_metadata` behind `db`. */
   mcpRoles?: McpRoleResolver;
+  /** Optional node signing identity seam for device enrollment/auth tests. */
+  nodeSigningIdentity?: () => NodeSigningIdentity;
+  /** Optional override for remote_access gate in unit tests. */
+  remoteAccessEnabled?: () => Promise<boolean> | boolean;
+  /** Optional WebAuthn origin allowlist resolver for tests. */
+  allowedWebAuthnOrigins?: (request: Request, policy: RemoteAccessPolicyState) => readonly string[];
+  /** Optional live remote-device WS/SSE teardown registry. */
+  deviceSessionHub?: DeviceSessionHub;
 }
 
 // ── lazy real webconsole DB (mirrors the lazy read-DB pattern) ────────────────
@@ -456,8 +472,12 @@ export function makeDispatch(deps: DispatchDeps) {
         && (apiReq.path === "/api/v1/health" || apiReq.path === "/api/v1/health/live");
       const identity = publicHealth ? { caller: undefined } : await resolveGatewayCaller(request, { ...deps, authMode: mode }, {
         rejectInvalidExplicit:
-          isCredentialManagementRoute(apiReq) || isSessionAcpRoute(apiReq) || isRelayAdminRoute(apiReq),
-        requireIdentity: !isBearerRefreshRoute(apiReq) && requiresHumanLogin(apiReq.method, apiReq.path),
+          isCredentialManagementRoute(apiReq) || isSessionAcpRoute(apiReq) || isRelayAdminRoute(apiReq)
+          || isDeviceAdminRoute(apiReq.path) || isDeviceAuthRoute(apiReq.path),
+        requireIdentity:
+          !isBearerRefreshRoute(apiReq)
+          && !isDeviceAuthRoute(apiReq.path)
+          && requiresHumanLogin(apiReq.method, apiReq.path),
         allowLocalIpc: isLocalIpcBusRoute(apiReq),
       });
       if ("rejection" in identity) return identity.rejection;
@@ -465,6 +485,17 @@ export function makeDispatch(deps: DispatchDeps) {
 
       const tokenRoute = await handleBearerTokenRoute(apiReq, deps);
       if (tokenRoute) return tokenRoute;
+
+      const deviceRoute = await handleDeviceRoutes(request, apiReq, apiReq.caller, {
+        db: () => Promise.resolve().then(() => (deps.canonicalDb ?? deps.db)()),
+        now: deps.now,
+        nodeSigningIdentity: deps.nodeSigningIdentity,
+        remoteAccessEnabled: deps.remoteAccessEnabled,
+        allowedWebAuthnOrigins: deps.allowedWebAuthnOrigins,
+        deviceSessionHub: deps.deviceSessionHub,
+        isLocalAdmin: (req, caller) => isLocalLinkAdminRequest(req, caller, deps),
+      });
+      if (deviceRoute) return deviceRoute;
 
       const policy = routePolicyFor(apiReq);
       if (policy.tier && !principalMeetsTier(apiReq.caller, policy.tier)) {

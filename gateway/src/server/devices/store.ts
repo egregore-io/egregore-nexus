@@ -1,0 +1,1332 @@
+import { randomBytes, randomInt, randomUUID } from "node:crypto";
+import type { Client, InStatement, Row } from "@libsql/client";
+
+import {
+  ALLOWED_DEVICE_SCOPES,
+  DEVICE_AUTH_KINDS,
+  DEVICE_KINDS,
+  normalizeAndValidateDevicePublicKey,
+  sha256Hex,
+  timingSafeEqualString,
+  verifyDeviceAuthProof,
+  verifyEnrollmentProof,
+  type DeviceAuthKind,
+  type DeviceKind,
+  type DeviceScope,
+  type WebAuthnAssertionInput,
+} from "./crypto";
+
+export const DEFAULT_ENROLLMENT_TTL_MS = 10 * 60_000;
+export const MIN_ENROLLMENT_TTL_MS = 30_000;
+export const MAX_ENROLLMENT_TTL_MS = 30 * 60_000;
+export const DEFAULT_CHALLENGE_TTL_MS = 2 * 60_000;
+export const DEFAULT_DEVICE_SESSION_TTL_MS = 8 * 60 * 60_000;
+
+export class DeviceStoreError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "DeviceStoreError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface OwnerDeviceRecord {
+  deviceId: string;
+  label: string;
+  deviceKind: DeviceKind;
+  authKind: DeviceAuthKind;
+  publicKeySpkiB64: string;
+  publicKeyFingerprint: string;
+  credentialId: string | null;
+  keyEpoch: number;
+  status: "active" | "revoked";
+  scopes: DeviceScope[];
+  createdAt: number;
+  approvedAt: number;
+  lastSeenAt: number | null;
+  revokedAt: number | null;
+  revokedReason: string | null;
+}
+
+export interface DeviceEnrollmentRecord {
+  enrollmentId: string;
+  confirmationCode: string;
+  label: string | null;
+  deviceKind: DeviceKind | null;
+  authKind: DeviceAuthKind | null;
+  publicKeyFingerprint: string | null;
+  credentialId: string | null;
+  status: "issued" | "claimed" | "approved" | "refused" | "expired";
+  expiresAt: number;
+  createdAt: number;
+  claimedAt: number | null;
+  resolvedAt: number | null;
+  approvedDeviceId: string | null;
+}
+
+export interface AccessAuditRecord {
+  id: number;
+  occurredAt: number;
+  eventType: string;
+  actorKind: string;
+  actorId: string | null;
+  deviceId: string | null;
+  targetScope: string | null;
+  outcome: string;
+  reason: string | null;
+}
+
+export interface RemoteAccessPolicyState {
+  enabled: boolean;
+  carrierMode: "none" | "direct" | "proxy" | "relay";
+  publicUrl: string | null;
+  relayUrl: string | null;
+  policyRevision: number;
+  updatedAt: number;
+}
+
+export interface ResolvedDeviceSession {
+  sessionId: string;
+  deviceId: string;
+  label: string;
+  deviceKind: DeviceKind;
+  authKind: DeviceAuthKind;
+  keyEpoch: number;
+  policyRevision: number;
+  expiresAt: number;
+  scopes: DeviceScope[];
+}
+
+export function validateRequestedDeviceScopes(raw: unknown): DeviceScope[] {
+  if (!Array.isArray(raw)) {
+    throw new DeviceStoreError(400, "invalid_device_scope", "scopes must be an array");
+  }
+  const seen = new Set<DeviceScope>();
+  for (const item of raw) {
+    if (typeof item !== "string" || !ALLOWED_DEVICE_SCOPES.includes(item as DeviceScope)) {
+      throw new DeviceStoreError(
+        400,
+        "invalid_device_scope",
+        `unsupported device scope: ${String(item)} (allowed: ${ALLOWED_DEVICE_SCOPES.join(", ")})`,
+      );
+    }
+    seen.add(item as DeviceScope);
+  }
+  return ALLOWED_DEVICE_SCOPES.filter((scope) => seen.has(scope));
+}
+
+export async function readRemoteAccessPolicy(db: Pick<Client, "execute">): Promise<RemoteAccessPolicyState> {
+  try {
+    const exists = await db.execute({
+      sql: "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'remote_access_policy' LIMIT 1",
+      args: [],
+    });
+    if (exists.rows.length === 0) {
+      return {
+        enabled: false,
+        carrierMode: "none",
+        publicUrl: null,
+        relayUrl: null,
+        policyRevision: 1,
+        updatedAt: 0,
+      };
+    }
+    const res = await db.execute(
+      "SELECT enabled, carrier_mode, public_url, relay_url, policy_revision, updated_at FROM remote_access_policy WHERE id = 1 LIMIT 1",
+    );
+    const row = res.rows[0];
+    if (!row) {
+      return {
+        enabled: false,
+        carrierMode: "none",
+        publicUrl: null,
+        relayUrl: null,
+        policyRevision: 1,
+        updatedAt: 0,
+      };
+    }
+    const carrierRaw = String(row.carrier_mode ?? "none");
+    const carrierMode =
+      carrierRaw === "direct" || carrierRaw === "proxy" || carrierRaw === "relay"
+        ? carrierRaw
+        : "none";
+    return {
+      enabled: Number(row.enabled) === 1,
+      carrierMode,
+      publicUrl: typeof row.public_url === "string" ? row.public_url : null,
+      relayUrl: typeof row.relay_url === "string" ? row.relay_url : null,
+      policyRevision: Number(row.policy_revision ?? 1),
+      updatedAt: Number(row.updated_at ?? 0),
+    };
+  } catch {
+    // Fail closed if policy storage cannot be read.
+    return {
+      enabled: false,
+      carrierMode: "none",
+      publicUrl: null,
+      relayUrl: null,
+      policyRevision: 1,
+      updatedAt: 0,
+    };
+  }
+}
+
+export async function recordAccessAudit(
+  db: Pick<Client, "execute">,
+  entry: {
+    occurredAt: number;
+    eventType: string;
+    actorKind: string;
+    actorId?: string | null;
+    deviceId?: string | null;
+    targetScope?: string | null;
+    outcome: string;
+    reason?: string | null;
+  },
+): Promise<void> {
+  await db.execute({
+    sql: `INSERT INTO access_audit
+            (occurred_at, event_type, actor_kind, actor_id, device_id, target_scope, outcome, reason)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    args: [
+      entry.occurredAt,
+      entry.eventType,
+      entry.actorKind,
+      entry.actorId ?? null,
+      entry.deviceId ?? null,
+      entry.targetScope ?? null,
+      entry.outcome,
+      entry.reason ?? null,
+    ],
+  });
+}
+
+function generateConfirmationCode(): string {
+  const digits = String(randomInt(0, 1_000_000)).padStart(6, "0");
+  return `${digits.slice(0, 3)}-${digits.slice(3, 6)}`;
+}
+
+export async function issueDeviceEnrollment(
+  db: Client,
+  options: {
+    actorId?: string;
+    ttlMs?: number;
+    now?: number;
+    pairingCode?: string;
+    confirmationCode?: string;
+  } = {},
+): Promise<{
+  enrollmentId: string;
+  pairingCode: string;
+  confirmationCode: string;
+  expiresAt: number;
+  createdAt: number;
+}> {
+  const now = options.now ?? Date.now();
+  const rawTtl = options.ttlMs ?? DEFAULT_ENROLLMENT_TTL_MS;
+  if (!Number.isFinite(rawTtl) || rawTtl < MIN_ENROLLMENT_TTL_MS || rawTtl > MAX_ENROLLMENT_TTL_MS) {
+    throw new DeviceStoreError(
+      400,
+      "invalid_enrollment_ttl",
+      `ttlMs must be between ${MIN_ENROLLMENT_TTL_MS} and ${MAX_ENROLLMENT_TTL_MS}`,
+    );
+  }
+  const enrollmentId = `denr_${randomUUID()}`;
+  const pairingCode = options.pairingCode ?? `nx_pair_${randomBytes(24).toString("base64url")}`;
+  const codeHash = sha256Hex(pairingCode);
+  const confirmationCode = options.confirmationCode ?? generateConfirmationCode();
+  const expiresAt = now + Math.floor(rawTtl);
+
+  const tx = await db.transaction("write");
+  let committed = false;
+  try {
+    await tx.execute({
+      sql: `INSERT INTO device_enrollments
+              (enrollment_id, code_hash, confirmation_code, status, expires_at, created_at)
+            VALUES (?, ?, ?, 'issued', ?, ?)`,
+      args: [enrollmentId, codeHash, confirmationCode, expiresAt, now],
+    });
+    await recordAccessAudit(tx, {
+      occurredAt: now,
+      eventType: "enrollment.issued",
+      actorKind: "local_admin",
+      actorId: options.actorId ?? "local-operator",
+      targetScope: "read",
+      outcome: "ok",
+      reason: enrollmentId,
+    });
+    await tx.commit();
+    committed = true;
+  } finally {
+    if (!committed) await tx.rollback().catch(() => undefined);
+  }
+
+  return {
+    enrollmentId,
+    pairingCode,
+    confirmationCode,
+    expiresAt,
+    createdAt: now,
+  };
+}
+
+export async function claimDeviceEnrollment(
+  db: Client,
+  params: {
+    pairingCode: string;
+    label: string;
+    deviceKind: DeviceKind;
+    authKind: DeviceAuthKind;
+    publicKeySpkiB64: string;
+    credentialId?: string;
+    nodeId: string;
+    proofSignatureB64?: string;
+    proofAssertion?: WebAuthnAssertionInput;
+    allowedOrigins: readonly string[];
+    now?: number;
+  },
+): Promise<{
+  status: "pending_approval";
+  enrollmentId: string;
+  confirmationCode: string;
+  expiresAt: number;
+}> {
+  const now = params.now ?? Date.now();
+  const label = params.label.trim();
+  if (!label || label.length > 80) {
+    throw new DeviceStoreError(400, "invalid_device_label", "label must be 1..80 characters");
+  }
+  if (!DEVICE_KINDS.includes(params.deviceKind)) {
+    throw new DeviceStoreError(400, "invalid_device_kind", "invalid deviceKind");
+  }
+  if (!DEVICE_AUTH_KINDS.includes(params.authKind)) {
+    throw new DeviceStoreError(400, "invalid_auth_kind", "invalid authKind");
+  }
+  const pairingCode = params.pairingCode.trim();
+  if (!pairingCode) {
+    throw new DeviceStoreError(400, "invalid_pairing_code", "pairingCode is required");
+  }
+
+  let normalizedPublicKey: string;
+  try {
+    normalizedPublicKey = normalizeAndValidateDevicePublicKey(
+      params.authKind,
+      params.publicKeySpkiB64,
+    ).spkiB64;
+  } catch (error) {
+    await recordAccessAudit(db, {
+      occurredAt: now,
+      eventType: "enrollment.claim_denied",
+      actorKind: "remote_device_candidate",
+      outcome: "denied",
+      reason: error instanceof Error ? error.message : "invalid_public_key",
+    });
+    throw new DeviceStoreError(
+      400,
+      "invalid_public_key",
+      error instanceof Error ? error.message : "invalid device public key",
+    );
+  }
+
+  const codeHash = sha256Hex(pairingCode);
+  const existing = await db.execute({
+    sql: `SELECT enrollment_id, confirmation_code, status, expires_at
+          FROM device_enrollments
+          WHERE code_hash = ?
+          LIMIT 1`,
+    args: [codeHash],
+  });
+  const row = existing.rows[0];
+  if (!row) {
+    await recordAccessAudit(db, {
+      occurredAt: now,
+      eventType: "enrollment.claim_denied",
+      actorKind: "remote_device_candidate",
+      outcome: "denied",
+      reason: "invalid_pairing_code",
+    });
+    throw new DeviceStoreError(401, "invalid_pairing_code", "invalid pairing code");
+  }
+
+  const enrollmentId = String(row.enrollment_id);
+  const status = String(row.status);
+  const expiresAt = Number(row.expires_at);
+  const confirmationCode = String(row.confirmation_code);
+
+  if (status !== "issued") {
+    await recordAccessAudit(db, {
+      occurredAt: now,
+      eventType: "enrollment.claim_denied",
+      actorKind: "remote_device_candidate",
+      outcome: "denied",
+      reason: `enrollment_status_${status}`,
+    });
+    throw new DeviceStoreError(409, "pairing_code_already_used", "pairing code has already been used");
+  }
+
+  if (expiresAt <= now) {
+    await db.execute({
+      sql: "UPDATE device_enrollments SET status = 'expired', resolved_at = ? WHERE enrollment_id = ? AND status = 'issued'",
+      args: [now, enrollmentId],
+    });
+    await recordAccessAudit(db, {
+      occurredAt: now,
+      eventType: "enrollment.claim_denied",
+      actorKind: "remote_device_candidate",
+      outcome: "denied",
+      reason: "pairing_code_expired",
+    });
+    throw new DeviceStoreError(410, "pairing_code_expired", "pairing code has expired");
+  }
+
+  const pop = verifyEnrollmentProof({
+    authKind: params.authKind,
+    publicKeySpkiB64: normalizedPublicKey,
+    nodeId: params.nodeId,
+    enrollmentCode: pairingCode,
+    proofSignatureB64: params.proofSignatureB64,
+    proofAssertion: params.proofAssertion,
+    allowedOrigins: params.allowedOrigins,
+  });
+  if (!pop.ok) {
+    await recordAccessAudit(db, {
+      occurredAt: now,
+      eventType: "enrollment.claim_denied",
+      actorKind: "remote_device_candidate",
+      outcome: "denied",
+      reason: pop.reason,
+    });
+    throw new DeviceStoreError(401, "invalid_proof_of_possession", `proof of possession failed: ${pop.reason}`);
+  }
+
+  const tx = await db.transaction("write");
+  let committed = false;
+  try {
+    const claimRes = await tx.execute({
+      sql: `UPDATE device_enrollments
+            SET status = 'claimed',
+                label = ?,
+                device_kind = ?,
+                auth_kind = ?,
+                public_key_spki_b64 = ?,
+                credential_id = ?,
+                claimed_at = ?
+            WHERE enrollment_id = ?
+              AND status = 'issued'
+              AND expires_at > ?`,
+      args: [
+        label,
+        params.deviceKind,
+        params.authKind,
+        normalizedPublicKey,
+        params.credentialId?.trim() || null,
+        now,
+        enrollmentId,
+        now,
+      ],
+    });
+    if (claimRes.rowsAffected !== 1) {
+      throw new DeviceStoreError(409, "pairing_code_already_used", "pairing code is no longer available");
+    }
+    await recordAccessAudit(tx, {
+      occurredAt: now,
+      eventType: "enrollment.claimed",
+      actorKind: "remote_device_candidate",
+      outcome: "ok",
+      reason: enrollmentId,
+    });
+    await tx.commit();
+    committed = true;
+  } finally {
+    if (!committed) await tx.rollback().catch(() => undefined);
+  }
+
+  return {
+    status: "pending_approval",
+    enrollmentId,
+    confirmationCode,
+    expiresAt,
+  };
+}
+
+export async function approveDeviceEnrollment(
+  db: Client,
+  params: {
+    enrollmentId: string;
+    confirmationCode: string;
+    keyEpoch: number;
+    actorId?: string;
+    now?: number;
+  },
+): Promise<{ device: OwnerDeviceRecord; grants: DeviceScope[] }> {
+  const now = params.now ?? Date.now();
+  const confirmationCode = params.confirmationCode.trim();
+  if (!confirmationCode) {
+    throw new DeviceStoreError(400, "confirmation_code_required", "confirmationCode is required");
+  }
+  const tx = await db.transaction("write");
+  let committed = false;
+  let deviceId = "";
+  let createdDevice: OwnerDeviceRecord | undefined;
+  try {
+    const res = await tx.execute({
+      sql: `SELECT enrollment_id, confirmation_code, label, device_kind, auth_kind,
+                   public_key_spki_b64, credential_id, status, expires_at
+            FROM device_enrollments
+            WHERE enrollment_id = ?
+            LIMIT 1`,
+      args: [params.enrollmentId],
+    });
+    const row = res.rows[0];
+    if (!row) {
+      throw new DeviceStoreError(404, "enrollment_not_found", "enrollment not found");
+    }
+    const status = String(row.status);
+    if (status !== "claimed") {
+      throw new DeviceStoreError(
+        409,
+        "enrollment_not_claimed",
+        `enrollment cannot be approved in status ${status}`,
+      );
+    }
+    if (Number(row.expires_at) <= now) {
+      await tx.execute({
+        sql: "UPDATE device_enrollments SET status = 'expired', resolved_at = ? WHERE enrollment_id = ? AND status = 'claimed'",
+        args: [now, params.enrollmentId],
+      });
+      await tx.commit();
+      committed = true;
+      throw new DeviceStoreError(410, "enrollment_expired", "enrollment has expired");
+    }
+    if (!timingSafeEqualString(String(row.confirmation_code), confirmationCode)) {
+      await recordAccessAudit(tx, {
+        occurredAt: now,
+        eventType: "enrollment.approve_denied",
+        actorKind: "local_admin",
+        actorId: params.actorId ?? "local-operator",
+        outcome: "denied",
+        reason: "confirmation_code_mismatch",
+      });
+      await tx.commit();
+      committed = true;
+      throw new DeviceStoreError(403, "confirmation_code_mismatch", "confirmation code does not match");
+    }
+
+    const label = String(row.label ?? "");
+    const deviceKind = String(row.device_kind ?? "") as DeviceKind;
+    const authKind = String(row.auth_kind ?? "") as DeviceAuthKind;
+    const publicKeySpkiB64 = String(row.public_key_spki_b64 ?? "");
+    const credentialId = typeof row.credential_id === "string" ? row.credential_id : null;
+    const fingerprint = normalizeAndValidateDevicePublicKey(authKind, publicKeySpkiB64).fingerprint;
+
+    deviceId = `dev_${randomUUID()}`;
+    const updateRes = await tx.execute({
+      sql: `UPDATE device_enrollments
+            SET status = 'approved',
+                resolved_at = ?,
+                approved_device_id = ?
+            WHERE enrollment_id = ?
+              AND status = 'claimed'
+              AND expires_at > ?`,
+      args: [now, deviceId, params.enrollmentId, now],
+    });
+    if (updateRes.rowsAffected !== 1) {
+      throw new DeviceStoreError(409, "enrollment_not_claimed", "enrollment state changed concurrently");
+    }
+
+    await tx.execute({
+      sql: `INSERT INTO owner_devices
+              (device_id, label, device_kind, auth_kind, public_key_spki_b64, credential_id,
+               key_epoch, status, created_at, approved_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+      args: [
+        deviceId,
+        label,
+        deviceKind,
+        authKind,
+        publicKeySpkiB64,
+        credentialId,
+        params.keyEpoch,
+        now,
+        now,
+      ],
+    });
+
+    // Newly approved owner devices strictly default to ["read"] ONLY.
+    await tx.execute({
+      sql: `INSERT INTO device_grants (device_id, scope, granted_at, updated_at)
+            VALUES (?, 'read', ?, ?)`,
+      args: [deviceId, now, now],
+    });
+
+    await recordAccessAudit(tx, {
+      occurredAt: now,
+      eventType: "enrollment.approved",
+      actorKind: "local_admin",
+      actorId: params.actorId ?? "local-operator",
+      deviceId,
+      targetScope: "read",
+      outcome: "ok",
+      reason: params.enrollmentId,
+    });
+
+    await tx.commit();
+    committed = true;
+    createdDevice = {
+      deviceId,
+      label,
+      deviceKind,
+      authKind,
+      publicKeySpkiB64,
+      publicKeyFingerprint: fingerprint,
+      credentialId,
+      keyEpoch: params.keyEpoch,
+      status: "active",
+      scopes: ["read"],
+      createdAt: now,
+      approvedAt: now,
+      lastSeenAt: null,
+      revokedAt: null,
+      revokedReason: null,
+    };
+  } finally {
+    if (!committed) await tx.rollback().catch(() => undefined);
+  }
+
+  return { device: createdDevice!, grants: ["read"] };
+}
+
+export async function refuseDeviceEnrollment(
+  db: Client,
+  params: {
+    enrollmentId: string;
+    actorId?: string;
+    reason?: string;
+    now?: number;
+  },
+): Promise<{ enrollmentId: string; status: "refused" }> {
+  const now = params.now ?? Date.now();
+  const tx = await db.transaction("write");
+  let committed = false;
+  try {
+    const res = await tx.execute({
+      sql: `UPDATE device_enrollments
+            SET status = 'refused', resolved_at = ?
+            WHERE enrollment_id = ?
+              AND status IN ('issued', 'claimed')`,
+      args: [now, params.enrollmentId],
+    });
+    if (res.rowsAffected !== 1) {
+      const check = await tx.execute({
+        sql: "SELECT status FROM device_enrollments WHERE enrollment_id = ? LIMIT 1",
+        args: [params.enrollmentId],
+      });
+      if (check.rows.length === 0) {
+        throw new DeviceStoreError(404, "enrollment_not_found", "enrollment not found");
+      }
+      throw new DeviceStoreError(
+        409,
+        "enrollment_already_resolved",
+        `enrollment already in status ${String(check.rows[0]!.status)}`,
+      );
+    }
+    await recordAccessAudit(tx, {
+      occurredAt: now,
+      eventType: "enrollment.refused",
+      actorKind: "local_admin",
+      actorId: params.actorId ?? "local-operator",
+      outcome: "ok",
+      reason: params.reason ?? params.enrollmentId,
+    });
+    await tx.commit();
+    committed = true;
+  } finally {
+    if (!committed) await tx.rollback().catch(() => undefined);
+  }
+  return { enrollmentId: params.enrollmentId, status: "refused" };
+}
+
+export async function updateDeviceGrants(
+  db: Client,
+  params: {
+    deviceId: string;
+    scopes: unknown;
+    actorId?: string;
+    now?: number;
+  },
+): Promise<{ deviceId: string; scopes: DeviceScope[] }> {
+  const scopes = validateRequestedDeviceScopes(params.scopes);
+  const now = params.now ?? Date.now();
+
+  const tx = await db.transaction("write");
+  let committed = false;
+  try {
+    const existing = await tx.execute({
+      sql: "SELECT status FROM owner_devices WHERE device_id = ? LIMIT 1",
+      args: [params.deviceId],
+    });
+    if (existing.rows.length === 0) {
+      throw new DeviceStoreError(404, "device_not_found", "device not found");
+    }
+    if (String(existing.rows[0]!.status) !== "active") {
+      throw new DeviceStoreError(409, "device_revoked", "cannot update grants on a revoked device");
+    }
+
+    const currentRows = await tx.execute({
+      sql: "SELECT scope FROM device_grants WHERE device_id = ?",
+      args: [params.deviceId],
+    });
+    const currentSet = new Set(currentRows.rows.map((r) => String(r.scope)));
+    const desiredSet = new Set<string>(scopes);
+
+    for (const current of currentSet) {
+      if (!desiredSet.has(current)) {
+        await tx.execute({
+          sql: "DELETE FROM device_grants WHERE device_id = ? AND scope = ?",
+          args: [params.deviceId, current],
+        });
+      }
+    }
+    for (const scope of scopes) {
+      if (currentSet.has(scope)) {
+        await tx.execute({
+          sql: "UPDATE device_grants SET updated_at = ? WHERE device_id = ? AND scope = ?",
+          args: [now, params.deviceId, scope],
+        });
+      } else {
+        await tx.execute({
+          sql: "INSERT INTO device_grants (device_id, scope, granted_at, updated_at) VALUES (?, ?, ?, ?)",
+          args: [params.deviceId, scope, now, now],
+        });
+      }
+    }
+
+    await recordAccessAudit(tx, {
+      occurredAt: now,
+      eventType: "device.grants_updated",
+      actorKind: "local_admin",
+      actorId: params.actorId ?? "local-operator",
+      deviceId: params.deviceId,
+      targetScope: scopes.join(",") || "none",
+      outcome: "ok",
+    });
+    await tx.commit();
+    committed = true;
+  } finally {
+    if (!committed) await tx.rollback().catch(() => undefined);
+  }
+
+  return { deviceId: params.deviceId, scopes };
+}
+
+export async function revokeDevice(
+  db: Client,
+  params: {
+    deviceId: string;
+    reason?: string;
+    actorId?: string;
+    now?: number;
+  },
+): Promise<{ deviceId: string; status: "revoked"; revokedSessions: number; policyRevision: number }> {
+  const now = params.now ?? Date.now();
+  const reason = params.reason?.trim() || "operator_revoked";
+  const tx = await db.transaction("write");
+  let committed = false;
+  let revokedSessions = 0;
+  let policyRevision = 1;
+  try {
+    const existing = await tx.execute({
+      sql: "SELECT status FROM owner_devices WHERE device_id = ? LIMIT 1",
+      args: [params.deviceId],
+    });
+    if (existing.rows.length === 0) {
+      throw new DeviceStoreError(404, "device_not_found", "device not found");
+    }
+
+    await tx.execute({
+      sql: `UPDATE owner_devices
+            SET status = 'revoked',
+                revoked_at = COALESCE(revoked_at, ?),
+                revoked_reason = COALESCE(?, revoked_reason)
+            WHERE device_id = ?`,
+      args: [now, reason, params.deviceId],
+    });
+
+    const sessionRes = await tx.execute({
+      sql: `UPDATE device_sessions
+            SET revoked_at = COALESCE(revoked_at, ?)
+            WHERE device_id = ? AND revoked_at IS NULL`,
+      args: [now, params.deviceId],
+    });
+    revokedSessions = sessionRes.rowsAffected;
+
+    policyRevision = await bumpPolicyRevisionInTx(tx, now);
+
+    await recordAccessAudit(tx, {
+      occurredAt: now,
+      eventType: "device.revoked",
+      actorKind: "local_admin",
+      actorId: params.actorId ?? "local-operator",
+      deviceId: params.deviceId,
+      outcome: "ok",
+      reason,
+    });
+    await tx.commit();
+    committed = true;
+  } finally {
+    if (!committed) await tx.rollback().catch(() => undefined);
+  }
+
+  return {
+    deviceId: params.deviceId,
+    status: "revoked",
+    revokedSessions,
+    policyRevision,
+  };
+}
+
+async function bumpPolicyRevisionInTx(
+  tx: { execute(stmt: InStatement): Promise<{ rows: Row[]; rowsAffected: number }> },
+  now: number,
+): Promise<number> {
+  const tableCheck = await tx.execute({
+    sql: "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'remote_access_policy' LIMIT 1",
+    args: [],
+  });
+  if (tableCheck.rows.length === 0) return 1;
+  await tx.execute({
+    sql: `INSERT INTO remote_access_policy (id, enabled, carrier_mode, policy_revision, updated_at)
+          VALUES (1, 0, 'none', 1, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            policy_revision = remote_access_policy.policy_revision + 1,
+            updated_at = excluded.updated_at`,
+    args: [now],
+  });
+  const revRes = await tx.execute({
+    sql: "SELECT policy_revision FROM remote_access_policy WHERE id = 1 LIMIT 1",
+    args: [],
+  });
+  return Number(revRes.rows[0]?.policy_revision ?? 1);
+}
+
+export async function issueDeviceAuthChallenge(
+  db: Client,
+  params: {
+    deviceId: string;
+    nodeId: string;
+    keyEpoch: number;
+    ttlMs?: number;
+    now?: number;
+  },
+): Promise<{
+  challengeId: string;
+  challengeB64: string;
+  deviceId: string;
+  nodeId: string;
+  keyEpoch: number;
+  expiresAt: number;
+}> {
+  const now = params.now ?? Date.now();
+  const deviceRes = await db.execute({
+    sql: "SELECT device_id, status, key_epoch FROM owner_devices WHERE device_id = ? LIMIT 1",
+    args: [params.deviceId],
+  });
+  const device = deviceRes.rows[0];
+  if (!device || String(device.status) !== "active") {
+    await recordAccessAudit(db, {
+      occurredAt: now,
+      eventType: "device.challenge_denied",
+      actorKind: "remote_device",
+      deviceId: params.deviceId,
+      outcome: "denied",
+      reason: !device ? "device_not_found" : "device_revoked",
+    });
+    throw new DeviceStoreError(403, "device_not_active", "device is not active");
+  }
+  if (Number(device.key_epoch) !== params.keyEpoch) {
+    await recordAccessAudit(db, {
+      occurredAt: now,
+      eventType: "device.challenge_denied",
+      actorKind: "remote_device",
+      deviceId: params.deviceId,
+      outcome: "denied",
+      reason: "key_epoch_mismatch",
+    });
+    throw new DeviceStoreError(409, "key_epoch_mismatch", "device key epoch does not match node signing epoch");
+  }
+
+  const challengeId = `dchg_${randomUUID()}`;
+  const challengeB64 = randomBytes(32).toString("base64url");
+  const expiresAt = now + (params.ttlMs ?? DEFAULT_CHALLENGE_TTL_MS);
+
+  await db.execute({
+    sql: `INSERT INTO device_challenges
+            (challenge_id, device_id, challenge_b64, expires_at, created_at)
+          VALUES (?, ?, ?, ?, ?)`,
+    args: [challengeId, params.deviceId, challengeB64, expiresAt, now],
+  });
+  await recordAccessAudit(db, {
+    occurredAt: now,
+    eventType: "device.challenge_issued",
+    actorKind: "remote_device",
+    deviceId: params.deviceId,
+    outcome: "ok",
+    reason: challengeId,
+  });
+
+  return {
+    challengeId,
+    challengeB64,
+    deviceId: params.deviceId,
+    nodeId: params.nodeId,
+    keyEpoch: params.keyEpoch,
+    expiresAt,
+  };
+}
+
+export async function verifyDeviceAuthChallenge(
+  db: Client,
+  params: {
+    deviceId: string;
+    challengeId: string;
+    nodeId: string;
+    expectedNodeKeyEpoch: number;
+    keyEpoch: number;
+    signatureB64?: string;
+    assertion?: WebAuthnAssertionInput;
+    allowedOrigins: readonly string[];
+    sessionTtlMs?: number;
+    now?: number;
+    genToken?: () => string;
+  },
+): Promise<{
+  sessionId: string;
+  token: string;
+  deviceId: string;
+  keyEpoch: number;
+  policyRevision: number;
+  expiresAt: number;
+  scopes: DeviceScope[];
+}> {
+  const now = params.now ?? Date.now();
+  const chgRes = await db.execute({
+    sql: `SELECT challenge_id, device_id, challenge_b64, expires_at, used_at
+          FROM device_challenges
+          WHERE challenge_id = ?
+          LIMIT 1`,
+    args: [params.challengeId],
+  });
+  const chg = chgRes.rows[0];
+  if (!chg) {
+    await recordAccessAudit(db, {
+      occurredAt: now,
+      eventType: "device.auth_denied",
+      actorKind: "remote_device",
+      deviceId: params.deviceId,
+      outcome: "denied",
+      reason: "invalid_challenge",
+    });
+    throw new DeviceStoreError(401, "invalid_challenge", "invalid authentication challenge");
+  }
+  if (String(chg.device_id) !== params.deviceId) {
+    await recordAccessAudit(db, {
+      occurredAt: now,
+      eventType: "device.auth_denied",
+      actorKind: "remote_device",
+      deviceId: params.deviceId,
+      outcome: "denied",
+      reason: "challenge_device_mismatch",
+    });
+    throw new DeviceStoreError(401, "challenge_device_mismatch", "challenge does not belong to device");
+  }
+  if (chg.used_at !== null && chg.used_at !== undefined) {
+    await recordAccessAudit(db, {
+      occurredAt: now,
+      eventType: "device.auth_denied",
+      actorKind: "remote_device",
+      deviceId: params.deviceId,
+      outcome: "denied",
+      reason: "challenge_already_used",
+    });
+    throw new DeviceStoreError(401, "challenge_already_used", "challenge has already been used");
+  }
+  if (Number(chg.expires_at) <= now) {
+    await recordAccessAudit(db, {
+      occurredAt: now,
+      eventType: "device.auth_denied",
+      actorKind: "remote_device",
+      deviceId: params.deviceId,
+      outcome: "denied",
+      reason: "challenge_expired",
+    });
+    throw new DeviceStoreError(401, "challenge_expired", "challenge has expired");
+  }
+
+  const devRes = await db.execute({
+    sql: `SELECT device_id, auth_kind, public_key_spki_b64, key_epoch, status
+          FROM owner_devices
+          WHERE device_id = ?
+          LIMIT 1`,
+    args: [params.deviceId],
+  });
+  const dev = devRes.rows[0];
+  if (!dev || String(dev.status) !== "active") {
+    await recordAccessAudit(db, {
+      occurredAt: now,
+      eventType: "device.auth_denied",
+      actorKind: "remote_device",
+      deviceId: params.deviceId,
+      outcome: "denied",
+      reason: !dev ? "device_not_found" : "device_revoked",
+    });
+    throw new DeviceStoreError(403, "device_not_active", "device is not active");
+  }
+
+  const deviceKeyEpoch = Number(dev.key_epoch);
+  if (params.keyEpoch !== deviceKeyEpoch || params.keyEpoch !== params.expectedNodeKeyEpoch) {
+    await recordAccessAudit(db, {
+      occurredAt: now,
+      eventType: "device.auth_denied",
+      actorKind: "remote_device",
+      deviceId: params.deviceId,
+      outcome: "denied",
+      reason: "key_epoch_mismatch",
+    });
+    throw new DeviceStoreError(401, "key_epoch_mismatch", "keyEpoch does not match active node/device epoch");
+  }
+
+  const proof = verifyDeviceAuthProof({
+    authKind: String(dev.auth_kind) as DeviceAuthKind,
+    publicKeySpkiB64: String(dev.public_key_spki_b64),
+    nodeId: params.nodeId,
+    deviceId: params.deviceId,
+    keyEpoch: params.keyEpoch,
+    challengeB64: String(chg.challenge_b64),
+    signatureB64: params.signatureB64,
+    assertion: params.assertion,
+    allowedOrigins: params.allowedOrigins,
+  });
+  if (!proof.ok) {
+    await recordAccessAudit(db, {
+      occurredAt: now,
+      eventType: "device.auth_denied",
+      actorKind: "remote_device",
+      deviceId: params.deviceId,
+      outcome: "denied",
+      reason: proof.reason,
+    });
+    throw new DeviceStoreError(401, "invalid_signature", `device verification failed: ${proof.reason}`);
+  }
+
+  const token = params.genToken?.() ?? `nx_dev_${randomBytes(32).toString("base64url")}`;
+  const tokenHash = sha256Hex(token);
+  const sessionId = `dvs_${randomUUID()}`;
+  const expiresAt = now + (params.sessionTtlMs ?? DEFAULT_DEVICE_SESSION_TTL_MS);
+
+  const tx = await db.transaction("write");
+  let committed = false;
+  let policyRevision = 1;
+  let scopes: DeviceScope[] = [];
+  try {
+    const consumeRes = await tx.execute({
+      sql: `UPDATE device_challenges
+            SET used_at = ?
+            WHERE challenge_id = ?
+              AND device_id = ?
+              AND used_at IS NULL
+              AND expires_at > ?`,
+      args: [now, params.challengeId, params.deviceId, now],
+    });
+    if (consumeRes.rowsAffected !== 1) {
+      throw new DeviceStoreError(401, "challenge_already_used", "challenge has already been used or expired");
+    }
+
+    const policy = await readRemoteAccessPolicy(tx);
+    policyRevision = policy.policyRevision;
+
+    await tx.execute({
+      sql: `INSERT INTO device_sessions
+              (session_id, token_hash, device_id, key_epoch, policy_revision, expires_at, created_at, last_seen_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [
+        sessionId,
+        tokenHash,
+        params.deviceId,
+        params.keyEpoch,
+        policyRevision,
+        expiresAt,
+        now,
+        now,
+      ],
+    });
+    await tx.execute({
+      sql: "UPDATE owner_devices SET last_seen_at = ? WHERE device_id = ?",
+      args: [now, params.deviceId],
+    });
+
+    const grantRows = await tx.execute({
+      sql: "SELECT scope FROM device_grants WHERE device_id = ?",
+      args: [params.deviceId],
+    });
+    scopes = validateRequestedDeviceScopes(grantRows.rows.map((r) => String(r.scope)));
+
+    await recordAccessAudit(tx, {
+      occurredAt: now,
+      eventType: "device.session_created",
+      actorKind: "remote_device",
+      actorId: sessionId,
+      deviceId: params.deviceId,
+      targetScope: scopes.join(",") || "none",
+      outcome: "ok",
+    });
+
+    await tx.commit();
+    committed = true;
+  } finally {
+    if (!committed) await tx.rollback().catch(() => undefined);
+  }
+
+  return {
+    sessionId,
+    token,
+    deviceId: params.deviceId,
+    keyEpoch: params.keyEpoch,
+    policyRevision,
+    expiresAt,
+    scopes,
+  };
+}
+
+export type ResolveDeviceSessionResult =
+  | { ok: true; session: ResolvedDeviceSession }
+  | { ok: false; reason: "remote_access_disabled" | "invalid_session" };
+
+export async function resolveActiveDeviceSession(
+  db: Client,
+  params: {
+    token: string;
+    now?: number;
+    enforceRemoteAccessEnabled?: boolean;
+  },
+): Promise<ResolveDeviceSessionResult> {
+  const now = params.now ?? Date.now();
+  const policy = await readRemoteAccessPolicy(db);
+  if (params.enforceRemoteAccessEnabled !== false && !policy.enabled) {
+    return { ok: false, reason: "remote_access_disabled" };
+  }
+
+  const token = params.token.trim();
+  if (!token.startsWith("nx_dev_") || token.length < 16) {
+    return { ok: false, reason: "invalid_session" };
+  }
+
+  const tokenHash = sha256Hex(token);
+  const res = await db.execute({
+    sql: `SELECT s.session_id, s.device_id, s.key_epoch AS session_key_epoch,
+                 s.policy_revision, s.expires_at, s.revoked_at,
+                 d.label, d.device_kind, d.auth_kind, d.key_epoch AS device_key_epoch, d.status
+          FROM device_sessions s
+          JOIN owner_devices d ON d.device_id = s.device_id
+          WHERE s.token_hash = ?
+          LIMIT 1`,
+    args: [tokenHash],
+  });
+  const row = res.rows[0];
+  if (!row) {
+    return { ok: false, reason: "invalid_session" };
+  }
+  if (
+    row.revoked_at !== null && row.revoked_at !== undefined ||
+    Number(row.expires_at) <= now ||
+    String(row.status) !== "active" ||
+    Number(row.session_key_epoch) !== Number(row.device_key_epoch) ||
+    Number(row.policy_revision) !== policy.policyRevision
+  ) {
+    return { ok: false, reason: "invalid_session" };
+  }
+
+  const deviceId = String(row.device_id);
+  const sessionId = String(row.session_id);
+  const grantRows = await db.execute({
+    sql: "SELECT scope FROM device_grants WHERE device_id = ?",
+    args: [deviceId],
+  });
+  const scopes = validateRequestedDeviceScopes(grantRows.rows.map((r) => String(r.scope)));
+
+  await Promise.all([
+    db.execute({
+      sql: "UPDATE device_sessions SET last_seen_at = ? WHERE session_id = ?",
+      args: [now, sessionId],
+    }).catch(() => undefined),
+    db.execute({
+      sql: "UPDATE owner_devices SET last_seen_at = ? WHERE device_id = ?",
+      args: [now, deviceId],
+    }).catch(() => undefined),
+  ]);
+
+  return {
+    ok: true,
+    session: {
+      sessionId,
+      deviceId,
+      label: String(row.label),
+      deviceKind: String(row.device_kind) as DeviceKind,
+      authKind: String(row.auth_kind) as DeviceAuthKind,
+      keyEpoch: Number(row.session_key_epoch),
+      policyRevision: Number(row.policy_revision),
+      expiresAt: Number(row.expires_at),
+      scopes,
+    },
+  };
+}
+
+export async function logoutDeviceSession(
+  db: Client,
+  params: { token: string; now?: number },
+): Promise<{ revoked: boolean; sessionId?: string; deviceId?: string }> {
+  const now = params.now ?? Date.now();
+  const token = params.token.trim();
+  if (!token.startsWith("nx_dev_")) return { revoked: false };
+  const tokenHash = sha256Hex(token);
+  const existing = await db.execute({
+    sql: "SELECT session_id, device_id, revoked_at FROM device_sessions WHERE token_hash = ? LIMIT 1",
+    args: [tokenHash],
+  });
+  const row = existing.rows[0];
+  if (!row) return { revoked: false };
+  const sessionId = String(row.session_id);
+  const deviceId = String(row.device_id);
+
+  await db.execute({
+    sql: "UPDATE device_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE session_id = ?",
+    args: [now, sessionId],
+  });
+  await recordAccessAudit(db, {
+    occurredAt: now,
+    eventType: "device.session_logout",
+    actorKind: "remote_device",
+    actorId: sessionId,
+    deviceId,
+    outcome: "ok",
+  });
+  return { revoked: true, sessionId, deviceId };
+}
+
+export async function listOwnerDevices(db: Pick<Client, "execute">): Promise<OwnerDeviceRecord[]> {
+  const [devRes, grantRes] = await Promise.all([
+    db.execute(
+      `SELECT device_id, label, device_kind, auth_kind, public_key_spki_b64, credential_id,
+              key_epoch, status, created_at, approved_at, last_seen_at, revoked_at, revoked_reason
+       FROM owner_devices
+       ORDER BY created_at DESC, device_id ASC`,
+    ),
+    db.execute("SELECT device_id, scope FROM device_grants"),
+  ]);
+  const grantsByDevice = new Map<string, DeviceScope[]>();
+  for (const row of grantRes.rows) {
+    const devId = String(row.device_id);
+    const scope = String(row.scope) as DeviceScope;
+    if (!ALLOWED_DEVICE_SCOPES.includes(scope)) continue;
+    const list = grantsByDevice.get(devId) ?? [];
+    list.push(scope);
+    grantsByDevice.set(devId, list);
+  }
+  return devRes.rows.map((row) => {
+    const deviceId = String(row.device_id);
+    const authKind = String(row.auth_kind) as DeviceAuthKind;
+    const publicKeySpkiB64 = String(row.public_key_spki_b64);
+    let fingerprint = "";
+    try {
+      fingerprint = normalizeAndValidateDevicePublicKey(authKind, publicKeySpkiB64).fingerprint;
+    } catch {
+      fingerprint = "";
+    }
+    const rawScopes = grantsByDevice.get(deviceId) ?? [];
+    return {
+      deviceId,
+      label: String(row.label),
+      deviceKind: String(row.device_kind) as DeviceKind,
+      authKind,
+      publicKeySpkiB64,
+      publicKeyFingerprint: fingerprint,
+      credentialId: typeof row.credential_id === "string" ? row.credential_id : null,
+      keyEpoch: Number(row.key_epoch),
+      status: String(row.status) as "active" | "revoked",
+      scopes: ALLOWED_DEVICE_SCOPES.filter((s) => rawScopes.includes(s)),
+      createdAt: Number(row.created_at),
+      approvedAt: Number(row.approved_at),
+      lastSeenAt: typeof row.last_seen_at === "number" ? row.last_seen_at : null,
+      revokedAt: typeof row.revoked_at === "number" ? row.revoked_at : null,
+      revokedReason: typeof row.revoked_reason === "string" ? row.revoked_reason : null,
+    };
+  });
+}
+
+export async function listDeviceEnrollments(
+  db: Pick<Client, "execute">,
+): Promise<DeviceEnrollmentRecord[]> {
+  const res = await db.execute(
+    `SELECT enrollment_id, confirmation_code, label, device_kind, auth_kind,
+            public_key_spki_b64, credential_id, status, expires_at, created_at,
+            claimed_at, resolved_at, approved_device_id
+     FROM device_enrollments
+     ORDER BY created_at DESC, enrollment_id ASC`,
+  );
+  return res.rows.map((row) => {
+    const authKind = typeof row.auth_kind === "string" ? (row.auth_kind as DeviceAuthKind) : null;
+    const pub = typeof row.public_key_spki_b64 === "string" ? row.public_key_spki_b64 : null;
+    let publicKeyFingerprint: string | null = null;
+    if (authKind && pub) {
+      try {
+        publicKeyFingerprint = normalizeAndValidateDevicePublicKey(authKind, pub).fingerprint;
+      } catch {
+        publicKeyFingerprint = null;
+      }
+    }
+    return {
+      enrollmentId: String(row.enrollment_id),
+      confirmationCode: String(row.confirmation_code),
+      label: typeof row.label === "string" ? row.label : null,
+      deviceKind: typeof row.device_kind === "string" ? (row.device_kind as DeviceKind) : null,
+      authKind,
+      publicKeyFingerprint,
+      credentialId: typeof row.credential_id === "string" ? row.credential_id : null,
+      status: String(row.status) as DeviceEnrollmentRecord["status"],
+      expiresAt: Number(row.expires_at),
+      createdAt: Number(row.created_at),
+      claimedAt: typeof row.claimed_at === "number" ? row.claimed_at : null,
+      resolvedAt: typeof row.resolved_at === "number" ? row.resolved_at : null,
+      approvedDeviceId:
+        typeof row.approved_device_id === "string" ? row.approved_device_id : null,
+    };
+  });
+}
+
+export async function listAccessAudit(
+  db: Pick<Client, "execute">,
+  limit = 100,
+): Promise<AccessAuditRecord[]> {
+  const bounded = Math.max(1, Math.min(500, Math.floor(limit)));
+  const res = await db.execute({
+    sql: `SELECT id, occurred_at, event_type, actor_kind, actor_id, device_id, target_scope, outcome, reason
+          FROM access_audit
+          ORDER BY id DESC
+          LIMIT ?`,
+    args: [bounded],
+  });
+  return res.rows.map((row) => ({
+    id: Number(row.id),
+    occurredAt: Number(row.occurred_at),
+    eventType: String(row.event_type),
+    actorKind: String(row.actor_kind),
+    actorId: typeof row.actor_id === "string" ? row.actor_id : null,
+    deviceId: typeof row.device_id === "string" ? row.device_id : null,
+    targetScope: typeof row.target_scope === "string" ? row.target_scope : null,
+    outcome: String(row.outcome),
+    reason: typeof row.reason === "string" ? row.reason : null,
+  }));
+}
