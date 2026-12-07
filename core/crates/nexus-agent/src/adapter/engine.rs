@@ -963,6 +963,9 @@ pub struct LaunchCtx {
     /// Optional scoped MCP Hub launch config replacing the legacy `nexus-bus` stdio server with
     /// a single `"nexus"` MCP entry (HTTP when `mcpCapabilities.http` is advertised, else `mcp-proxy`).
     pub mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
+    /// Extra workspace directories granted to the harness alongside `cwd` (for example,
+    /// Antigravity `--add-dir` targets preserved across headed -> headless mode switches).
+    pub extra_workspace_dirs: Vec<String>,
 }
 
 /// Per-turn streaming state, shared between the SDK notification handler and [`AcpEngine::inject`].
@@ -2102,6 +2105,12 @@ impl AcpEngine {
 
     pub fn is_turn_busy(&self) -> bool {
         self.turn_lock.try_lock().is_err()
+    }
+
+    /// Acquire exclusive ownership of `turn_lock` without blocking, for destructive lifecycle
+    /// teardown (such as mode switching) that must exclude concurrent turns while verifying idle.
+    pub fn try_lock_turn_owned(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.turn_lock.clone().try_lock_owned().ok()
     }
 
     /// Wait until any holder of `turn_lock` releases it.

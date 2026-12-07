@@ -123,6 +123,7 @@ impl AntigravityAdapter {
                 .push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "1".into()));
         }
         command.env.extend(ctx.env.iter().cloned());
+        append_extra_workspace_dirs(&mut command, &ctx);
         // `agy acp` does not accept `--settings` (flags provided but not defined: -settings), and
         // `agy` rejects unknown top-level `"mcp"` settings. ACP sessions receive the single hub
         // server directly in `session/new` / `session/load` (`mcpServers`); validate the hub
@@ -200,6 +201,34 @@ impl AntigravityAdapter {
     }
 }
 
+fn append_extra_workspace_dirs(command: &mut HarnessCommand, ctx: &LaunchCtx) {
+    if ctx.extra_workspace_dirs.is_empty() {
+        return;
+    }
+    let mut seen: std::collections::HashSet<String> = crate::headed::add_dir_targets(&command.args)
+        .into_iter()
+        .collect();
+    if let Some(cwd) = ctx.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        seen.insert(cwd.to_string());
+    }
+    let mut to_insert = Vec::new();
+    for raw in &ctx.extra_workspace_dirs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+            continue;
+        }
+        to_insert.push("--add-dir".to_string());
+        to_insert.push(trimmed.to_string());
+    }
+    if to_insert.is_empty() {
+        return;
+    }
+    if let Some(sep_idx) = command.args.iter().position(|a| a == "--") {
+        command.args.splice(sep_idx..sep_idx, to_insert);
+    } else {
+        command.args.extend(to_insert);
+    }
+}
 fn default_native_program() -> String {
     native_harness_program(crate::HARNESS_ID, NativeProcessPlatform::current())
         .expect("Antigravity has a native executable")
@@ -393,6 +422,12 @@ impl Adapter for AntigravityAdapter {
         self.engine.is_turn_busy()
     }
 
+    fn try_lock_turn_for_teardown(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        self.engine
+            .try_lock_turn_owned()
+            .map(|guard| Box::new(guard) as Box<dyn std::any::Any + Send + Sync>)
+    }
+
     async fn wait_for_turn_idle(&self) {
         self.engine.wait_for_turn_idle().await
     }
@@ -419,5 +454,65 @@ impl Adapter for AntigravityAdapter {
         self.engine
             .submit_prompt_for_acceptance(prompt, fence, session_scope)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_workspace_dirs_appends_deduped_add_dir_flags_skipping_cwd() {
+        let mut command = HarnessCommand {
+            program: "/usr/bin/agy".into(),
+            args: vec!["acp".into(), "--add-dir".into(), "/work/already".into()],
+            cwd: Some("/work/private-session".into()),
+            ..Default::default()
+        };
+        let ctx = LaunchCtx {
+            cwd: Some("/work/private-session".into()),
+            extra_workspace_dirs: vec![
+                "".into(),
+                "/work/private-session".into(),
+                "/work/already".into(),
+                "/work/repo-a".into(),
+                "/work/repo-a".into(),
+                "/work/repo-b".into(),
+            ],
+            ..Default::default()
+        };
+        append_extra_workspace_dirs(&mut command, &ctx);
+        assert_eq!(
+            command.args,
+            vec![
+                "acp",
+                "--add-dir",
+                "/work/already",
+                "--add-dir",
+                "/work/repo-a",
+                "--add-dir",
+                "/work/repo-b",
+            ]
+        );
+    }
+
+    #[test]
+    fn extra_workspace_dirs_inserts_before_double_dash() {
+        let mut command = HarnessCommand {
+            program: "/usr/bin/agy".into(),
+            args: vec!["acp".into(), "--".into(), "extra".into()],
+            cwd: Some("/work/private".into()),
+            ..Default::default()
+        };
+        let ctx = LaunchCtx {
+            cwd: Some("/work/private".into()),
+            extra_workspace_dirs: vec!["/work/repo".into()],
+            ..Default::default()
+        };
+        append_extra_workspace_dirs(&mut command, &ctx);
+        assert_eq!(
+            command.args,
+            vec!["acp", "--add-dir", "/work/repo", "--", "extra"]
+        );
     }
 }

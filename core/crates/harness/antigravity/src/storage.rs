@@ -647,6 +647,72 @@ impl<'a> AntigravityRuntimeStateRepo<'a> {
         })
     }
 
+    /// Advance an existing sidecar row's hook and transcript cursors to current file EOF before
+    /// re-attaching a headed native forwarder after a headless phase, preventing replay of turns
+    /// that were already emitted over ACP while headless.
+    pub async fn advance_cursors_to_eof_for_mode_switch(
+        &self,
+        runtime_id: &SessionId,
+        paths: &crate::native::bridge::AntigravityNativeBridgePaths,
+        known_session_id: &str,
+        brain_root: Option<&Path>,
+    ) -> Result<bool, NexusError> {
+        self.ensure_schema().await?;
+        let Some(existing) = self.find_by_runtime_id(runtime_id).await? else {
+            return Ok(false);
+        };
+        let hook_eof = regular_file_len(&paths.hook_log_path);
+        let transcript_path = existing
+            .transcript_path
+            .clone()
+            .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+            .or_else(|| {
+                let root = brain_root?;
+                let candidate = root
+                    .join(known_session_id)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript_full.jsonl");
+                crate::native::bridge::validate_transcript_path_under_brain_root(
+                    root,
+                    known_session_id,
+                    &candidate,
+                )
+                .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+            });
+        let transcript_eof = transcript_path.as_deref().map(regular_file_len);
+        if let (Some(path), Some(eof)) = (transcript_path.as_ref(), transcript_eof) {
+            if existing.transcript_path.is_none() {
+                self.set_transcript_path_and_cursor(runtime_id, path.clone(), eof)
+                    .await?;
+            }
+        }
+        self.set_cursors_with_tracking(
+            runtime_id,
+            Some(hook_eof),
+            false,
+            None,
+            transcript_eof,
+            false,
+            None,
+            Some(None),
+            Some(None),
+            Some(None),
+        )
+        .await?;
+        self.store
+            .conn
+            .execute(
+                "UPDATE antigravity_runtime_state
+                 SET resumed_origin = 1, updated_at = ?2
+                 WHERE runtime_id = ?1",
+                params![runtime_id.0.clone(), now()],
+            )
+            .await
+            .map_err(store_err)?;
+        Ok(true)
+    }
+
     /// Load persisted `(antigravity_session_id, add_dirs, execution_mode)` for revival, falling
     /// back to `<state_dir>/antigravity-sessions/<runtime_id>/bridge/launch_settings.json` when
     /// the volatile sidecar row was reset on daemon restart.

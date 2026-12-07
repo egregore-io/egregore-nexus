@@ -695,6 +695,7 @@ pub(crate) async fn route_request_with_sender_kind(
     let result = match req.method.as_str() {
         "launch" | "admin.spawn" => Box::pin(route_launch(state, &caller, &req)).await,
         "revive" => Box::pin(route_revive(state, &caller, &req)).await,
+        "switchMode" => Box::pin(route_switch_mode(state, &caller, &req)).await,
         "prompt" => Box::pin(route_prompt(state, &caller, &req, attempt)).await,
         "steer" => Box::pin(route_steer(state, &caller, &req, attempt)).await,
         "interrupt" => Box::pin(route_interrupt(state, &caller, &req)).await,
@@ -767,6 +768,38 @@ async fn route_revive(
     let request: nexus_contracts::ReviveRequest = parse(&req.params)?;
     let response = state
         .resume_registered_session(&request.session_id)
+        .await
+        .map_err(|error| contract_to_rpc(&error))?;
+    Ok(serde_json::to_value(response).unwrap())
+}
+
+/// Exact-session headed<->headless mode switch is operator-only before payload parsing or target
+/// lookup. Native identifiers and launch options are never accepted as substitutes for canonical
+/// identity.
+async fn route_switch_mode(
+    state: &AppState,
+    caller: &Option<Caller>,
+    req: &Request,
+) -> Result<Value, RpcError> {
+    let caller = require_admin(caller)?;
+    if caller.agent_id.is_some()
+        || (caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
+            && !is_local_operator_caller(caller))
+    {
+        return Err(unauthorized("mode switch requires a verified human operator"));
+    }
+    let kind = authenticated_caller_kind(state, caller).await?;
+    if !matches!(
+        nexus_contracts::entity_kind::parse(&kind),
+        Some((_, nexus_contracts::Kind::Human))
+    ) {
+        return Err(unauthorized(
+            "mode switch is an operator control; a human admin is required",
+        ));
+    }
+    let request: nexus_contracts::SwitchModeRequest = parse(&req.params)?;
+    let response = state
+        .switch_runtime_mode(request)
         .await
         .map_err(|error| contract_to_rpc(&error))?;
     Ok(serde_json::to_value(response).unwrap())

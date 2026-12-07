@@ -2782,6 +2782,28 @@ export interface SubscribeResponse {
 	cursor: number;
 }
 
+/**
+ * Switch one registered canonical Nexus agent runtime between headed (`pty`) and headless (`acp`)
+ * modes while preserving its exact agent identity, canonical Nexus session id, and native
+ * conversation. Operator lifecycle action; never mints a new session or guesses by mutable name.
+ */
+export interface SwitchModeRequest {
+	sessionId: SessionId;
+	headless: boolean;
+}
+
+/** Result of a canonical runtime mode switch (`harness.switch_mode`). */
+export interface SwitchModeResponse {
+	sessionId: SessionId;
+	agentId: AgentId;
+	name: string;
+	headless: boolean;
+	transport: string;
+	nativeSessionId: string;
+	attachCommand: string;
+	switched: boolean;
+}
+
 /** One member row in a channel-open header read. */
 export interface ThreadHeaderMember {
 	name: string;

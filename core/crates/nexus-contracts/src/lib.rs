@@ -120,6 +120,7 @@ pub use admin::{
     McpGrantEffectiveResponse, McpGrantEffectiveTool, McpGrantEntry, McpGrantListRequest,
     McpGrantListResponse, McpGrantMutationResponse, McpGrantResetRequest, McpGrantResetResponse,
     McpGrantSetRequest, MonitorRequest, RemoveRequest, RemoveResponse, ReviveRequest,
+    SwitchModeRequest, SwitchModeResponse,
     RouteForwardRequest, SpawnIdentityPolicy, SpawnRequest, SpawnResponse,
     StartupReviveCandidateSummary, StartupReviveStatus,
 };

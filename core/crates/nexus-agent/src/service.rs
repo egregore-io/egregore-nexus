@@ -131,6 +131,14 @@ pub struct SessionPublicationFence {
     binding: Option<Arc<SessionBinding>>,
 }
 
+/// Exclusive turn-lock guard proving a live ACP session was positively verified idle on its
+/// exact current binding and preventing any new turn from entering until destructive teardown
+/// completes.
+pub struct AcpIdleTeardownGuard {
+    _turn_guard: Box<dyn std::any::Any + Send + Sync>,
+    _binding: Arc<SessionBinding>,
+}
+
 /// Controls whether a failed ACP `session/resume` / `session/load` may fall back
 /// to `session/new` on the same connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -649,6 +657,42 @@ impl Agent {
             fallback,
             None,
             mcp_hub,
+            Vec::new(),
+        )
+        .await
+        .map_err(|(_, e)| e)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_unpublished_session_with_resume_policy_and_workspace_dirs(
+        &self,
+        session: SessionId,
+        name: &str,
+        project: &str,
+        prepared: PreparedAdapterFactory,
+        cwd: Option<String>,
+        env: Vec<(String, String)>,
+        resume_key: Option<&str>,
+        sink: Option<Arc<dyn ModelObservationSink>>,
+        resume_model: Option<crate::adapter::ResumeConfiguredModel>,
+        fallback: AcpResumeFallback,
+        mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
+        extra_workspace_dirs: Vec<String>,
+    ) -> Result<UnpublishedAcpSession, ContractError> {
+        self.open_unpublished_raw(
+            session,
+            name,
+            project,
+            prepared,
+            cwd,
+            env,
+            resume_key,
+            PendingObservation(sink),
+            resume_model,
+            fallback,
+            None,
+            mcp_hub,
+            extra_workspace_dirs,
         )
         .await
         .map_err(|(_, e)| e)
@@ -724,6 +768,44 @@ impl Agent {
             fallback,
             Some((shutdown, attempt)),
             mcp_hub,
+            Vec::new(),
+        )
+        .await
+        .map_err(|(_, e)| e)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_unpublished_session_with_resume_policy_cancellable_and_workspace_dirs(
+        &self,
+        session: SessionId,
+        name: &str,
+        project: &str,
+        prepared: PreparedAdapterFactory,
+        cwd: Option<String>,
+        env: Vec<(String, String)>,
+        resume_key: Option<&str>,
+        sink: Option<Arc<dyn ModelObservationSink>>,
+        resume_model: Option<crate::adapter::ResumeConfiguredModel>,
+        fallback: AcpResumeFallback,
+        shutdown: CancellationToken,
+        attempt: CancellationToken,
+        mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
+        extra_workspace_dirs: Vec<String>,
+    ) -> Result<UnpublishedAcpSession, ContractError> {
+        self.open_unpublished_raw(
+            session,
+            name,
+            project,
+            prepared,
+            cwd,
+            env,
+            resume_key,
+            PendingObservation(sink),
+            resume_model,
+            fallback,
+            Some((shutdown, attempt)),
+            mcp_hub,
+            extra_workspace_dirs,
         )
         .await
         .map_err(|(_, e)| e)
@@ -744,6 +826,7 @@ impl Agent {
         fallback: AcpResumeFallback,
         cancellation: Option<(CancellationToken, CancellationToken)>,
         mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
+        extra_workspace_dirs: Vec<String>,
     ) -> Result<UnpublishedAcpSession, (Option<Arc<dyn Adapter>>, ContractError)> {
         let restoring_model = resume_model.is_some();
         let host = self
@@ -765,6 +848,7 @@ impl Agent {
             memory_limits: resolved_memory.scope_limits(),
             env_remove: resolved_memory.unset_env,
             mcp_hub,
+            extra_workspace_dirs,
             ..Default::default()
         };
         let adapter = match &pending.0 {
@@ -977,6 +1061,7 @@ impl Agent {
                 AcpResumeFallback::AllowFreshSession,
                 None,
                 None,
+                Vec::new(),
             )
             .await
         {
@@ -1039,6 +1124,72 @@ impl Agent {
             removed.adapter.kill().await;
         }
         true
+    }
+
+    /// Acquire exclusive turn serialization for a live ACP session and positively verify that its
+    /// exact current binding is `VerifiedIdle` (refusing `NativeOpen`, `Unknown`, `Unavailable`,
+    /// busy turns, dead adapters, or replaced bindings).
+    pub fn try_acquire_idle_teardown_guard(
+        &self,
+        session: &SessionId,
+    ) -> Result<AcpIdleTeardownGuard, String> {
+        let (adapter, captured_binding) = {
+            let sessions = self.sessions.lock().unwrap();
+            let Some(entry) = sessions.get(session) else {
+                return Err(format!("live ACP session {} is not registered", session.0));
+            };
+            if !entry.ready() {
+                return Err(format!(
+                    "live ACP session {} is not ready for mode switch",
+                    session.0
+                ));
+            }
+            (entry.adapter.clone(), entry.binding.clone())
+        };
+        let Some(turn_guard) = adapter.try_lock_turn_for_teardown() else {
+            return Err(
+                "an active turn or operator prompt holds turn serialization; wait until the agent is idle"
+                    .into(),
+            );
+        };
+        // Re-validate exact binding identity, liveness, active turns, and positive VerifiedIdle
+        // observation while holding the exclusive turn guard.
+        {
+            let sessions = self.sessions.lock().unwrap();
+            let Some(entry) = sessions.get(session) else {
+                return Err("live ACP session binding disappeared before teardown admission".into());
+            };
+            if !Arc::ptr_eq(&entry.binding, &captured_binding) || !entry.ready() {
+                return Err("live ACP session binding changed before teardown admission".into());
+            }
+        }
+        if self.active_turns.sessions().contains(session) {
+            return Err(
+                "an active turn or operator prompt is in flight; wait until the agent is idle"
+                    .into(),
+            );
+        }
+        if !adapter.is_alive() {
+            return Err("live ACP adapter is no longer alive".into());
+        }
+        match adapter.observe_turn().state {
+            nexus_contracts::TurnState::VerifiedIdle => {}
+            nexus_contracts::TurnState::NativeOpen => {
+                return Err(
+                    "an active native turn is in flight; wait until the agent is idle".into(),
+                );
+            }
+            nexus_contracts::TurnState::Unknown | nexus_contracts::TurnState::Unavailable => {
+                return Err(
+                    "ACP turn state is unknown or unavailable; refusing mode switch without verified idle evidence"
+                        .into(),
+                );
+            }
+        }
+        Ok(AcpIdleTeardownGuard {
+            _turn_guard: turn_guard,
+            _binding: captured_binding,
+        })
     }
 
     /// Detach a specific session binding after the caller has already resolved the project-scoped

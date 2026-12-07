@@ -62,6 +62,8 @@ pub enum Command {
     // interactive attach
     /// Bring a stopped runtime back (headed or headless ACP) using its stored transport, mode, and native resume id, without attaching.
     Resume(commands::resume::ResumeArgs),
+    /// Switch a registered runtime between headed (PTY) and headless (ACP) modes in place without changing its identity or conversation.
+    Switch(commands::switch::SwitchArgs),
     Attach(commands::attach::AttachArgs),
     /// Attach the terminal (raw mode) to a daemon-owned PTY session (`nexus pty-attach <session>`),
     /// the operator-facing twin of `attach`, for the native harness TUI.
@@ -218,6 +220,17 @@ pub async fn run(cli: Cli) -> ExitCode {
                 Err(e) => return render::finish::<serde_json::Value>(Err(e), json),
             };
             commands::resume::resume(&store, &read, a, json).await
+        }
+        Command::Switch(a) => {
+            let store = match resolve_store_client().await {
+                Ok(store) => store,
+                Err(e) => return render::finish::<serde_json::Value>(Err(e), json),
+            };
+            let read = match resolve_read_client().await {
+                Ok(read) => read,
+                Err(e) => return render::finish::<serde_json::Value>(Err(e), json),
+            };
+            commands::switch::switch(&store, &read, a, json).await
         }
         Command::TerminalClient(a) => commands::terminal_client::terminal_client(a).await,
         Command::PtyAttach(a) => {

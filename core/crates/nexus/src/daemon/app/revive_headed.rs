@@ -343,6 +343,7 @@ pub(super) enum RevivePlan {
         Vec<(String, String)>,
         Option<nexus_agent::adapter::ResumeConfiguredModel>,
         AcpResumeFallback,
+        Vec<String>,
     ),
     CodexAppServer(
         PlanMeta,
@@ -577,13 +578,25 @@ impl AppState {
         // Capture intent before waiting behind another resurrection. A newer operator stop
         // must invalidate an older explicit-resume request, even if it was queued here.
         let lease = self.acquire_revive_gate(&row).await;
-        let mut revocation_epoch = lease.revocation_epoch();
+        let revocation_epoch = lease.revocation_epoch();
         drop(lease);
         let _spawn = self
             .runtime_revive_gate
             .acquire_spawn(&key, &self.startup_revive.shutdown)
             .await
             .ok_or_else(|| pty_err(OPERATOR_STOPPED_REVIVE_MESSAGE))?;
+        self.ensure_via_two_stage_holding_spawn(row, requested_key, authority, revocation_epoch)
+            .await
+    }
+
+    pub(super) async fn ensure_via_two_stage_holding_spawn(
+        &self,
+        row: SessionRow,
+        requested_key: Option<&str>,
+        authority: EnsureAuthority,
+        mut revocation_epoch: u64,
+    ) -> Result<(SessionId, EnsureOutcome), ContractError> {
+        let sid = row.session_id.clone();
         let mut lease = self.acquire_revive_gate(&row).await;
         let mut hold_logged = false;
         let (mut plan, _permit) = loop {
@@ -797,6 +810,26 @@ impl AppState {
         &self,
         row: &SessionRow,
     ) -> Result<(), &'static str> {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let hook = self
+                .startup_revive
+                .readiness_hook_for_test
+                .lock()
+                .unwrap()
+                .clone();
+            if let Some(hook) = hook {
+                return hook().await;
+            }
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if self
+            .startup_revive
+            .skip_readiness_for_test
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(());
+        }
         let kind = harness_from_token(row.agent.as_deref());
         tokio::time::timeout(
             std::time::Duration::from_secs(4),
@@ -1001,6 +1034,14 @@ impl AppState {
                     fresh_ck,
                     fresh_row.cwd.clone(),
                 );
+                let extra_workspace_dirs = if fresh_kind.as_str() == "agy" {
+                    self.antigravity_sidecar_revive_spec(&fresh_row.session_id)
+                        .await
+                        .map_err(PlanRejection::Ineligible)?
+                        .1
+                } else {
+                    Vec::new()
+                };
                 let mut acp_meta = meta(cwd.clone().unwrap_or_default(), None);
                 acp_meta.kind = fresh_kind;
                 acp_meta.row = fresh_row.clone();
@@ -1024,6 +1065,7 @@ impl AppState {
                     env,
                     resume_model,
                     fallback,
+                    extra_workspace_dirs,
                 ))
             }
             ReviveRoute::CodexAppServer => {
@@ -1587,7 +1629,16 @@ impl AppState {
         };
         match plan {
             RevivePlan::AlreadyLive => Ok(None),
-            RevivePlan::Acp(mut m, prep, obs, cwd, env, resume_model, fallback) => {
+            RevivePlan::Acp(
+                mut m,
+                prep,
+                obs,
+                cwd,
+                env,
+                resume_model,
+                fallback,
+                extra_workspace_dirs,
+            ) => {
                 let agent = self
                     .agent_concrete
                     .as_ref()
@@ -1595,7 +1646,7 @@ impl AppState {
                 let mcp_hub = m.mcp_hub.clone();
                 let res = if let Some((shutdown, attempt)) = cancellation {
                     agent
-                        .spawn_unpublished_session_with_resume_policy_cancellable_and_mcp_hub(
+                        .spawn_unpublished_session_with_resume_policy_cancellable_and_workspace_dirs(
                             m.row.session_id.clone(),
                             m.name(),
                             &m.row.project,
@@ -1609,11 +1660,12 @@ impl AppState {
                             shutdown,
                             attempt,
                             mcp_hub,
+                            extra_workspace_dirs,
                         )
                         .await
                 } else {
                     agent
-                        .spawn_unpublished_session_with_resume_policy_and_mcp_hub(
+                        .spawn_unpublished_session_with_resume_policy_and_workspace_dirs(
                             m.row.session_id.clone(),
                             m.name(),
                             &m.row.project,
@@ -1625,6 +1677,7 @@ impl AppState {
                             resume_model,
                             fallback,
                             mcp_hub,
+                            extra_workspace_dirs,
                         )
                         .await
                 };

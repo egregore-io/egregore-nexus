@@ -101,6 +101,101 @@ pub struct DeadBindingSnapshot {
     backend: Option<Arc<dyn PtyBackend>>,
 }
 
+/// Exclusive input-lane guard proving a live headed Antigravity runtime was positively verified
+/// idle with an empty main composer, no saved draft, and no recent human typing. Holding this
+/// guard across teardown prevents bus/operator input from racing in after final admission.
+pub(crate) struct HeadedAgyTeardownGuard {
+    _lane_guard: tokio::sync::OwnedMutexGuard<()>,
+    completion: Arc<AntigravityTurnCompletion>,
+    screen: Arc<ScreenModelBackend>,
+    captured_human_seq: u64,
+    captured_mux_viewer_seq: u64,
+}
+
+impl HeadedAgyTeardownGuard {
+    fn verify_screen_idle_and_empty(screen: &ScreenModelBackend) -> Result<(), String> {
+        if !TerminalBackend::saved_drafts(screen).is_empty() {
+            return Err(
+                "a saved human composer draft is present; preserve or clear it before switching mode"
+                    .into(),
+            );
+        }
+        if let Some((_, Some(last_key))) = TerminalBackend::key_input_snapshot(screen) {
+            if last_key.elapsed() < nexus_pty::HUMAN_TYPING_QUIET_WINDOW {
+                return Err(
+                    "recent human keyboard input is active; wait until typing pauses before switching mode"
+                        .into(),
+                );
+            }
+        }
+        let Some(full_screen) = screen.contents_for_input() else {
+            return Err("terminal screen evidence is unavailable; refusing mode switch".into());
+        };
+        if detect_headed_setup_screen(screen, TuiSubmitStrategy::Antigravity).is_some() {
+            return Err("headed setup or sign-in screen is open; refusing mode switch".into());
+        }
+        if TuiSubmitStrategy::Antigravity
+            .blocking_dialog(&full_screen)
+            .is_some()
+        {
+            return Err("an interactive terminal dialog is open; refusing mode switch".into());
+        }
+        let Some((full, non_dim)) =
+            screen.composer_panes_for_input(TuiSubmitStrategy::Antigravity)
+        else {
+            return Err("composer input ownership is unavailable; refusing mode switch".into());
+        };
+        if TuiSubmitStrategy::Antigravity.inspect_terminal_view(&full, &non_dim)
+            != nexus_pty::TerminalViewState::MainConversation
+        {
+            return Err(
+                "terminal is showing a subagent transcript view; refusing mode switch".into(),
+            );
+        }
+        match TuiSubmitStrategy::Antigravity.inspect_composer_draft(&full, &non_dim) {
+            nexus_pty::ComposerDraftState::Empty => Ok(()),
+            nexus_pty::ComposerDraftState::Readable(_) => Err(
+                "an active human composer draft is present; clear or submit it before switching mode"
+                    .into(),
+            ),
+            nexus_pty::ComposerDraftState::Uncertain(reason) => Err(format!(
+                "composer state is unreadable or uncertain ({reason}); refusing mode switch"
+            )),
+        }
+    }
+
+    /// Re-verify immediately before destructive teardown (with zero awaits after this call) that
+    /// no human keystroke, draft, dialog, or native turn arrived since the guard was captured.
+    pub(crate) fn verify_unchanged_before_teardown(&self) -> Result<(), String> {
+        if !self.completion.is_current() {
+            return Err("native headed binding changed before teardown".into());
+        }
+        match self.completion.observe_turn().state {
+            nexus_contracts::TurnState::VerifiedIdle => {}
+            nexus_contracts::TurnState::NativeOpen => {
+                return Err(
+                    "an active native turn started before teardown; wait until the agent is idle"
+                        .into(),
+                );
+            }
+            nexus_contracts::TurnState::Unknown | nexus_contracts::TurnState::Unavailable => {
+                return Err(
+                    "native turn state became unknown or unavailable before teardown".into(),
+                );
+            }
+        }
+        let current = self.screen.human_input_snapshot();
+        if current.seq != self.captured_human_seq
+            || current.mux_viewer_seq != self.captured_mux_viewer_seq
+        {
+            return Err(
+                "human terminal input arrived before teardown; refusing mode switch".into(),
+            );
+        }
+        Self::verify_screen_idle_and_empty(&self.screen)
+    }
+}
+
 /// Dropping a fresh launch before viewer attachment retires only its captured native owner.
 struct PendingCodexViewer {
     bridge: CodexBridge,
@@ -334,6 +429,14 @@ pub trait PtyBackend: Send + Sync {
     fn terminal_backend(&self) -> Arc<dyn TerminalBackend>;
     fn output(&self) -> broadcast::Receiver<Vec<u8>>;
     fn kill(&self) -> bool;
+    /// Async teardown that keeps the backend transport open long enough to flush `Kill` and
+    /// observe exit before dropping the handle.
+    fn kill_and_wait<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        let ok = self.kill();
+        Box::pin(async move { ok })
+    }
     /// Companion viewer liveness, not the upstream native conversation. Unknown is not dead.
     fn is_alive(&self) -> Option<bool> {
         None
@@ -428,6 +531,17 @@ impl PtyBackend for MuxPtyBackend {
 
     fn kill(&self) -> bool {
         self.harness.kill().is_ok()
+    }
+
+    fn kill_and_wait<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            self.harness
+                .kill_and_wait(Duration::from_secs(4))
+                .await
+                .is_ok()
+        })
     }
 
     fn is_alive(&self) -> Option<bool> {
@@ -8398,14 +8512,107 @@ impl PtySupervisor {
         self.terminal_screens.lock().unwrap().remove(id);
         self.setup_screen_kinds.lock().unwrap().remove(id);
         self.ctrl_c_guard.remove(id);
-        if let Some(backend) = self.pty_backends.lock().unwrap().remove(id) {
-            killed |= backend.kill();
+        let backend = self.pty_backends.lock().unwrap().remove(id);
+        if let Some(backend) = backend {
+            killed |= backend.kill_and_wait().await;
         }
         if let Some(bridge) = self.opencode_plugins.lock().unwrap().remove(id) {
             bridge.shutdown();
             killed = true;
         }
         killed | self.codex_bridge.kill_and_wait(id).await
+    }
+
+    /// Acquire exclusive input/dispatch ownership for a live headed Antigravity runtime and
+    /// positively verify `VerifiedIdle`, healthy input, empty main composer, no saved draft, and
+    /// no recent human typing.
+    pub(crate) fn try_acquire_headed_agy_teardown_guard(
+        &self,
+        id: &SessionId,
+    ) -> Result<HeadedAgyTeardownGuard, String> {
+        use nexus_contracts::AgentTurnExecutionPort as _;
+
+        let Some(binding) = self.transport.current_binding(id) else {
+            return Err(format!("live headed runtime {} is not bound", id.0));
+        };
+        if !binding.is_alive() {
+            return Err(format!("headed runtime {} is no longer alive", id.0));
+        }
+        let Some(completion) = self.antigravity_completions.lock().unwrap().get(id).cloned() else {
+            return Err(
+                "native Antigravity turn observer is unavailable; refusing mode switch".into(),
+            );
+        };
+        let Some(lane_guard) = completion.try_lock_operator_input() else {
+            return Err(
+                "an active turn or operator prompt holds the input lane; wait until the agent is idle"
+                    .into(),
+            );
+        };
+        // Re-validate exact binding identity, liveness, active turns, positive VerifiedIdle
+        // observation, input health, and empty composer while holding the exclusive input lane.
+        let still_current = self
+            .transport
+            .current_binding(id)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &binding));
+        if !still_current || !binding.is_alive() || !completion.is_current() {
+            return Err("headed runtime binding changed before teardown admission".into());
+        }
+        if self.transport.active_turn_sessions().contains(id) {
+            return Err(
+                "an active turn or operator prompt is in flight; wait until the agent is idle"
+                    .into(),
+            );
+        }
+        match completion.observe_turn().state {
+            nexus_contracts::TurnState::VerifiedIdle => {}
+            nexus_contracts::TurnState::NativeOpen => {
+                return Err(
+                    "an active native turn is in flight; wait until the agent is idle".into(),
+                );
+            }
+            nexus_contracts::TurnState::Unknown | nexus_contracts::TurnState::Unavailable => {
+                return Err(
+                    "native turn state is unknown or unavailable; refusing mode switch without verified idle evidence"
+                        .into(),
+                );
+            }
+        }
+        if binding.check_input_health() != nexus_pty::InputHealth::Healthy {
+            return Err(
+                "headed terminal input health is degraded or unresponsive; refusing mode switch"
+                    .into(),
+            );
+        }
+        let Some(screen) = self.terminal_screens.lock().unwrap().get(id).cloned() else {
+            return Err(
+                "headed terminal screen model is unavailable; refusing mode switch".into(),
+            );
+        };
+        HeadedAgyTeardownGuard::verify_screen_idle_and_empty(&screen)?;
+        let snap = screen.human_input_snapshot();
+        Ok(HeadedAgyTeardownGuard {
+            _lane_guard: lane_guard,
+            completion,
+            screen,
+            captured_human_seq: snap.seq,
+            captured_mux_viewer_seq: snap.mux_viewer_seq,
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn terminal_screen_for_test(&self, id: &SessionId) -> Option<Arc<ScreenModelBackend>> {
+        self.terminal_screens.lock().unwrap().get(id).cloned()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn antigravity_completion_for_test(
+        &self,
+        id: &SessionId,
+    ) -> Option<Arc<AntigravityTurnCompletion>> {
+        self.antigravity_completions.lock().unwrap().get(id).cloned()
     }
 
     /// Capture an exact incarnation witness for a session whose bound PTY harness is definitively

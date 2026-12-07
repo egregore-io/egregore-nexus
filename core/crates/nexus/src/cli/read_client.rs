@@ -1149,6 +1149,19 @@ impl ReadClient {
         }
     }
 
+    /// Resolve a target name, `a_*` agent id, or `s_*` session id to the exact canonical Nexus
+    /// session id for `nexus switch`. Refuses non-agent targets before submitting any command.
+    pub async fn resolve_switch_session(&self, target: &str) -> Result<SessionId, ContractError> {
+        let row = self.attach_row(target).await?;
+        if !row.is_agent() {
+            return Err(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: format!("{}:{} is not an agent runtime", row.display_name(), row.session_id.0),
+            });
+        }
+        Ok(row.session_id)
+    }
+
     async fn resolve_agent(&self, name: &str) -> Result<AgentRow, ContractError> {
         let agents = Agents::new(self.store());
         let agent_ref = AgentRef::parse(name);

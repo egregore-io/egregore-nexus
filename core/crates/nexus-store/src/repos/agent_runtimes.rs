@@ -45,6 +45,23 @@ pub enum ExpectedRuntimeBinding<'a> {
     Agent(&'a str),
 }
 
+/// Truthful committed-phase result of [`AgentRuntimes::switch_transport_mode`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportModeSwitchOutcome {
+    /// Identity store did not commit (identity/harness/capsule mismatch); neither store changed.
+    IdentityUnchanged,
+    /// Both identity store (`agent_runtimes` + `identity_sessions`) and compatibility `sessions`
+    /// committed the requested transport/mode tuple.
+    Committed,
+    /// Split-store partial commit: identity store ALREADY committed the target tuple, then
+    /// updating compatibility `sessions` failed or matched zero rows. Caller MUST reconcile or
+    /// compensate under lifecycle authority rather than treating this as an unchanged conflict.
+    IdentityCommittedSessionProjectionFailed {
+        reason: String,
+        missing_session_row: bool,
+    },
+}
+
 /// Durable outcome of an exact runtime stop attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExactRuntimeStop {
@@ -1473,6 +1490,203 @@ impl<'a> AgentRuntimes<'a> {
         } else {
             finish_model_tx(tx, result).await
         }
+    }
+
+    /// Switch a runtime's durable transport/mode (`pty`/`headed`/`mux` <->
+    /// `acp`/`headless`/`acp`) while preserving its canonical `runtime_id`, `agent_id`, `harness`,
+    /// `cwd`, `client_key`, and validated `native_resume_key`.
+    ///
+    /// In split-authority mode the identity store commits first and compatibility `sessions` is
+    /// projected second; any failure or zero-row match in the second transaction returns
+    /// [`TransportModeSwitchOutcome::IdentityCommittedSessionProjectionFailed`] so callers can
+    /// reconcile truthfully instead of mistaking a partial commit for an unchanged conflict.
+    ///
+    /// Caller must hold the canonical lifecycle lease and spawn guard for this runtime.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn switch_transport_mode(
+        &self,
+        runtime_id: &str,
+        agent_id: &str,
+        expected_harness: &str,
+        target_transport: &str,
+        target_mode: &str,
+        target_backend: &str,
+        native_resume_key: &str,
+    ) -> Result<TransportModeSwitchOutcome, NexusError> {
+        let valid_target = matches!(
+            (target_transport, target_mode, target_backend),
+            ("acp", "headless", "acp") | ("pty", "headed", "mux")
+        );
+        if !valid_target {
+            return Err(NexusError::Invalid(format!(
+                "invalid target runtime mode tuple ({target_transport:?}, {target_mode:?}, {target_backend:?})"
+            )));
+        }
+        if native_resume_key.is_empty()
+            || native_resume_key.len() > 1024
+            || native_resume_key
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(NexusError::Invalid(
+                "mode switch requires a valid non-empty native resume key".into(),
+            ));
+        }
+        let split = self.store.has_split_authority();
+        let ts = now();
+        let tx = self
+            .store
+            .begin_identity_write_txn("switch_runtime_transport_mode")
+            .await?;
+        let result = async {
+            let changed = tx
+                .execute(
+                    "UPDATE agent_runtimes
+                     SET transport = ?4
+                     WHERE runtime_id = ?1 AND agent_id = ?2 AND harness = ?3",
+                    params![runtime_id, agent_id, expected_harness, target_transport],
+                )
+                .await?;
+            if changed != 1 {
+                return Ok(false);
+            }
+            let capsule_exists = tx
+                .query(
+                    "SELECT 1 FROM identity_sessions WHERE runtime_id = ?1",
+                    params![runtime_id],
+                )
+                .await?
+                .next()
+                .await
+                .map_err(store_err)?
+                .is_some();
+            if capsule_exists {
+                let updated = tx
+                    .execute(
+                        "UPDATE identity_sessions
+                         SET mode = ?4, backend = ?5, native_resume_key = ?6, updated_at = ?7
+                         WHERE runtime_id = ?1 AND agent_id = ?2 AND harness = ?3",
+                        params![
+                            runtime_id,
+                            agent_id,
+                            expected_harness,
+                            target_mode,
+                            target_backend,
+                            native_resume_key,
+                            ts,
+                        ],
+                    )
+                    .await?;
+                if updated != 1 {
+                    return Ok(false);
+                }
+            } else if split {
+                return Ok(false);
+            }
+            if !split {
+                let updated = tx
+                    .execute(
+                        "UPDATE sessions
+                         SET transport = ?4, harness_session_id = ?5
+                         WHERE session_id = ?1 AND agent_id = ?2 AND agent = ?3",
+                        params![
+                            runtime_id,
+                            agent_id,
+                            expected_harness,
+                            target_transport,
+                            native_resume_key,
+                        ],
+                    )
+                    .await?;
+                if updated != 1 {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        .await;
+        if matches!(result, Ok(false)) {
+            tx.rollback(&NexusError::Invalid(
+                "runtime identity mismatch during mode switch".into(),
+            ))
+            .await?;
+            return Ok(TransportModeSwitchOutcome::IdentityUnchanged);
+        }
+        if !finish_model_tx(tx, result).await? {
+            return Ok(TransportModeSwitchOutcome::IdentityUnchanged);
+        }
+        if split {
+            // Identity store has ALREADY committed the target tuple. Any failure or zero-row
+            // projection in the compatibility sessions store MUST be returned as a partial-commit
+            // outcome so the caller reconciles rather than mistaking it for an unchanged conflict.
+            let proj_tx = match self
+                .store
+                .begin_write_txn("switch_runtime_transport_projection")
+                .await
+            {
+                Ok(tx) => tx,
+                Err(error) => {
+                    return Ok(
+                        TransportModeSwitchOutcome::IdentityCommittedSessionProjectionFailed {
+                            reason: format!("begin session projection txn failed: {error}"),
+                            missing_session_row: false,
+                        },
+                    );
+                }
+            };
+            let proj_result: Result<u64, NexusError> = proj_tx
+                .execute(
+                    "UPDATE sessions
+                     SET transport = ?4, harness_session_id = ?5
+                     WHERE session_id = ?1 AND agent_id = ?2 AND agent = ?3",
+                    params![
+                        runtime_id,
+                        agent_id,
+                        expected_harness,
+                        target_transport,
+                        native_resume_key,
+                    ],
+                )
+                .await;
+            match proj_result {
+                Ok(1) => {
+                    if let Err(error) = finish_model_tx(proj_tx, Ok(true)).await {
+                        return Ok(
+                            TransportModeSwitchOutcome::IdentityCommittedSessionProjectionFailed {
+                                reason: format!("commit session projection failed: {error}"),
+                                missing_session_row: false,
+                            },
+                        );
+                    }
+                }
+                Ok(updated) => {
+                    let _ = proj_tx
+                        .rollback(&NexusError::Invalid(
+                            "session projection mismatch during mode switch".into(),
+                        ))
+                        .await;
+                    return Ok(
+                        TransportModeSwitchOutcome::IdentityCommittedSessionProjectionFailed {
+                            reason: format!(
+                                "compatibility sessions UPDATE affected {updated} rows (expected 1)"
+                            ),
+                            missing_session_row: updated == 0,
+                        },
+                    );
+                }
+                Err(error) => {
+                    let _ = proj_tx.rollback(&error).await;
+                    return Ok(
+                        TransportModeSwitchOutcome::IdentityCommittedSessionProjectionFailed {
+                            reason: format!("compatibility sessions UPDATE failed: {error}"),
+                            missing_session_row: false,
+                        },
+                    );
+                }
+            }
+        }
+        self.store.events().session_lifecycle_changed().signal();
+        Ok(TransportModeSwitchOutcome::Committed)
     }
 
     /// Persist the OS process ids currently owned by this runtime.
