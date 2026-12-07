@@ -816,6 +816,102 @@ impl<'a> Inbox<'a> {
         Ok(effects)
     }
 
+    /// Drop ONLY the exact projected recipient `in_flight` row matching `effect` (`inFlightId`,
+    /// `messageId`, `attempt`, and terminal `state`), then delete the parent `messages` row only
+    /// when zero `in_flight` rows remain for that message.
+    ///
+    /// Scoped cleanup prevents one recipient's projection on a shared thread/topic broadcast from
+    /// erasing a sibling recipient's unprojected terminal row, and the exact attempt/state guard
+    /// prevents discarding a concurrently requeued retry.
+    pub async fn discard_projected_delivery_effect(
+        &self,
+        effect: &GatewayProjectionEffect,
+    ) -> Result<bool, NexusError> {
+        if !self.store.has_split_authority()
+            || effect.kind != GatewayProjectionKind::DeliverySettled
+        {
+            return Ok(false);
+        }
+        let Some(in_flight_id) = effect.payload.get("inFlightId").and_then(|v| v.as_str()) else {
+            return Ok(false);
+        };
+        let Some(message_id) = effect.payload.get("messageId").and_then(|v| v.as_str()) else {
+            return Ok(false);
+        };
+        let Some(attempt) = effect.payload.get("attempt").and_then(|v| v.as_i64()) else {
+            return Ok(false);
+        };
+        let Some(projected_state) = effect.payload.get("state").and_then(|v| v.as_str()) else {
+            return Ok(false);
+        };
+        if !matches!(projected_state, "delivered" | "acked" | "error" | "unknown") {
+            return Ok(false);
+        }
+
+        let txn = self
+            .store
+            .begin_write_txn("discard_projected_delivery_row")
+            .await?;
+        let result = async {
+            let changed = if projected_state == "unknown" {
+                txn.execute(
+                    "DELETE FROM in_flight \
+                     WHERE in_flight_id = ?1 \
+                       AND message_id = ?2 \
+                       AND attempt_count = ?3 \
+                       AND state = 'error' \
+                       AND error_code = ?4",
+                    params![
+                        in_flight_id,
+                        message_id,
+                        attempt,
+                        DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE
+                    ],
+                )
+                .await?
+            } else {
+                txn.execute(
+                    "DELETE FROM in_flight \
+                     WHERE in_flight_id = ?1 \
+                       AND message_id = ?2 \
+                       AND attempt_count = ?3 \
+                       AND state = ?4 \
+                       AND state IN ('delivered','acked','error') \
+                       AND (?4 != 'error' OR error_code IS NOT ?5)",
+                    params![
+                        in_flight_id,
+                        message_id,
+                        attempt,
+                        projected_state,
+                        DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE
+                    ],
+                )
+                .await?
+            };
+            if changed == 0 {
+                return Ok(false);
+            }
+            txn.execute(
+                "DELETE FROM messages WHERE message_id = ?1 \
+                 AND NOT EXISTS (SELECT 1 FROM in_flight WHERE message_id = ?1)",
+                params![message_id],
+            )
+            .await?;
+            Ok(true)
+        }
+        .await;
+        match result {
+            Ok(discarded) => {
+                txn.commit().await?;
+                Ok(discarded)
+            }
+            Err(error) => {
+                txn.rollback(&error).await?;
+                Err(error)
+            }
+        }
+    }
+
     /// Drop the boot-scoped rich message and recipient attempt rows once every recipient is
     /// terminal and the caller has copied the settlement into the Gateway projection backlog.
     /// Legacy single-store callers retain their historical rows for compatibility.
@@ -888,6 +984,11 @@ impl<'a> Inbox<'a> {
     /// Settle every still-eligible row for one runtime when the daemon cannot establish a
     /// delivery transport. This is the cold-target counterpart to per-message injection errors:
     /// the target failure is durable and the rows are no longer boot- or bell-retryable.
+    ///
+    /// Captures the exact mutated `(message_id, agent_id, runtime_id, attempt_count)` rows
+    /// atomically via `UPDATE ... RETURNING` inside the transport write transaction and retires
+    /// only those proven pending obligations before commit so concurrent `pending -> injecting`
+    /// transitions, newly admitted messages, and newer retry attempts are never mis-settled.
     pub async fn mark_recipient_pending_error(
         &self,
         recipient: &SessionId,
@@ -896,49 +997,60 @@ impl<'a> Inbox<'a> {
         details_json: Option<&str>,
     ) -> Result<u64, NexusError> {
         let agent_id = self.agent_id_for_runtime(recipient).await?;
-        let mut message_ids = Vec::new();
-        if self.store.has_split_authority() {
-            let mut rows = self
-                .store
-                .conn
-                .query(
-                    "SELECT message_id FROM in_flight \
-                     WHERE state IN ('pending','notified') AND (recipient_session = ?1 \
-                     OR (?2 IS NOT NULL AND recipient_agent_id = ?2))",
-                    params![recipient.0.clone(), agent_id.clone()],
-                )
-                .await
-                .map_err(store_err)?;
-            while let Some(row) = rows.next().await.map_err(store_err)? {
-                message_ids.push(get_text(&row, 0)?);
-            }
-        }
-        let changed = self
+        let txn = self
             .store
-            .conn
-            .execute(
-                "UPDATE in_flight SET state = 'error', failed_at = ?2, error_code = ?3, \
-                 error_reason = ?4, error_details_json = ?5, delivered_at = NULL, acked_at = NULL \
-                 WHERE state IN ('pending','notified') AND (recipient_session = ?1 \
-                 OR (?6 IS NOT NULL AND recipient_agent_id = ?6))",
-                params![
-                    recipient.0.clone(),
-                    now(),
-                    code,
-                    reason,
-                    details_json,
-                    agent_id
-                ],
-            )
-            .await
-            .map_err(store_err)?;
-        if changed > 0 && self.store.has_split_authority() {
-            let obligations = DeliveryObligations::new(self.store);
-            for message_id in message_ids {
-                obligations.remove_for_runtime(&message_id, &recipient.0).await?;
+            .begin_write_txn("mark_recipient_pending_error")
+            .await?;
+        let result = async {
+            let mut rows = txn
+                .query(
+                    "UPDATE in_flight SET state = 'error', failed_at = ?2, error_code = ?3, \
+                     error_reason = ?4, error_details_json = ?5, delivered_at = NULL, acked_at = NULL \
+                     WHERE state IN ('pending','notified') AND (recipient_session = ?1 \
+                     OR (?6 IS NOT NULL AND recipient_agent_id = ?6)) \
+                     RETURNING message_id, recipient_agent_id, recipient_session, attempt_count",
+                    params![
+                        recipient.0.clone(),
+                        now(),
+                        code,
+                        reason,
+                        details_json,
+                        agent_id
+                    ],
+                )
+                .await?;
+            let mut settled = Vec::new();
+            while let Some(row) = rows.next().await.map_err(store_err)? {
+                settled.push((
+                    get_text(&row, 0)?,
+                    get_opt_text(&row, 1)?,
+                    get_opt_text(&row, 2)?,
+                    get_opt_int(&row, 3)?.unwrap_or(0),
+                ));
+            }
+            drop(rows);
+            Ok(settled)
+        }
+        .await;
+        match result {
+            Ok(settled) => {
+                if !settled.is_empty() && self.store.has_split_authority() {
+                    if let Err(error) = DeliveryObligations::new(self.store)
+                        .settle_pending_recipients(&settled)
+                        .await
+                    {
+                        txn.rollback(&error).await?;
+                        return Err(error);
+                    }
+                }
+                txn.commit().await?;
+                Ok(settled.len() as u64)
+            }
+            Err(error) => {
+                txn.rollback(&error).await?;
+                Err(error)
             }
         }
-        Ok(changed)
     }
 
     /// Fail closed every attempt currently owned by a harness runtime that has exited.

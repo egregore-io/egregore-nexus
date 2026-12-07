@@ -36,14 +36,14 @@ impl AppState {
         let inbox = Inbox::new(&self.store);
         match inbox.gateway_delivery_effect(message_id, session).await {
             Ok(Some(effect)) => {
-                self.ws.project(effect).await;
-                if let Err(error) = inbox.discard_settled_message_if_complete(message_id).await {
+                self.ws.project(effect.clone()).await;
+                if let Err(error) = inbox.discard_projected_delivery_effect(&effect).await {
                     tracing::error!(
                         target: "nexus::delivery",
                         %error,
                         %session,
                         message = %message_id,
-                        "failed to discard completed boot-scoped delivery residue"
+                        "failed to discard projected boot-scoped delivery row"
                     );
                 }
             }
@@ -93,27 +93,38 @@ impl AppState {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn project_delivery_settlement_for_message_for_test(
+        &self,
+        message_id: &nexus_contracts::MessageId,
+        session: &SessionId,
+    ) {
+        self.project_delivery_settlement_for_message(message_id, session)
+            .await;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn project_delivery_settlements_for_recipient_for_test(&self, session: &SessionId) {
+        self.project_delivery_settlements_for_recipient(session)
+            .await;
+    }
+
     async fn project_delivery_effects_and_discard(
         &self,
         inbox: &Inbox<'_>,
         effects: Vec<GatewayProjectionEffect>,
     ) {
         for effect in effects {
-            let message_id = effect
-                .payload
-                .get("messageId")
-                .and_then(|v| v.as_str())
-                .map(|id| nexus_contracts::MessageId(id.to_string()));
-            self.ws.project(effect).await;
-            if let Some(message_id) = message_id {
-                if let Err(error) = inbox.discard_settled_message_if_complete(&message_id).await {
-                    tracing::error!(
-                        target: "nexus::delivery",
-                        %error,
-                        message = %message_id,
-                        "failed to discard completed boot-scoped delivery residue"
-                    );
-                }
+            self.ws.project(effect.clone()).await;
+            if let Err(error) = inbox.discard_projected_delivery_effect(&effect).await {
+                tracing::error!(
+                    target: "nexus::delivery",
+                    %error,
+                    event_id = %effect.event_id,
+                    "failed to discard projected boot-scoped delivery row"
+                );
             }
         }
     }

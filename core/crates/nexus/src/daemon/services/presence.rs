@@ -711,15 +711,8 @@ impl PresenceWriter {
         let inbox = Inbox::new(&self.store);
         if let Ok(effects) = inbox.gateway_delivery_effects_for_recipient(session).await {
             for effect in effects {
-                let message_id = effect
-                    .payload
-                    .get("messageId")
-                    .and_then(|v| v.as_str())
-                    .map(|id| nexus_contracts::MessageId(id.to_string()));
-                self.events.project(effect).await;
-                if let Some(message_id) = message_id {
-                    let _ = inbox.discard_settled_message_if_complete(&message_id).await;
-                }
+                self.events.project(effect.clone()).await;
+                let _ = inbox.discard_projected_delivery_effect(&effect).await;
             }
         }
     }

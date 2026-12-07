@@ -612,3 +612,465 @@ async fn t1098_noop_delivery_update_preserves_obligation_and_restart_injecting_p
     drop(daemon);
     cleanup_db(&path);
 }
+
+/// R1 barrier control:
+/// - A and B start pending with matching durable obligations.
+/// - While `mark_recipient_pending_error` waits on the transport write transaction,
+///   B transitions `pending -> injecting` (both `in_flight` and durable `delivery_obligations`),
+///   and a newly admitted pending message C is inserted.
+/// - On release, `mark_recipient_pending_error` settles ONLY A and C (deleting only A and C's
+///   obligations), leaving B's `injecting` row and durable obligation intact.
+/// - No-op repeat removes 0 obligations; stale-attempt cleanup does not touch a newer retry
+///   attempt; simulated daemon restart recovers B as `delivery_outcome_unknown` without
+///   resurrecting A or C.
+#[tokio::test]
+async fn t1098_r1_batch_pending_error_atomic_returning_and_attempt_fenced_cleanup() {
+    let path = unique_split_path("r1-batch-pending-barrier");
+    let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
+    let store = Arc::new(daemon.compatibility_store());
+    seed_headed_claude_runtime(&store, "a_r1", "r1-agent", "s_r1", "online").await;
+
+    let session = SessionId("s_r1".into());
+    enqueue_dm_with_obligation(&store, "m_r1_a", "paul", "r1-agent", "a_r1", "s_r1", "msg A").await;
+    enqueue_dm_with_obligation(&store, "m_r1_b", "paul", "r1-agent", "a_r1", "s_r1", "msg B").await;
+
+    // Hold the transport write transaction so `mark_recipient_pending_error` queues behind it.
+    let barrier = store.begin_write_txn("r1_test_barrier").await.unwrap();
+    let store_for_task = store.clone();
+    let session_for_task = session.clone();
+    let batch_task = tokio::spawn(async move {
+        Inbox::new(&store_for_task)
+            .mark_recipient_pending_error(
+                &session_for_task,
+                TARGET_UNREACHABLE_ERROR_CODE,
+                "transport unavailable",
+                None,
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !batch_task.is_finished(),
+        "mark_recipient_pending_error must serialize on the transport write transaction"
+    );
+
+    // Inside the barrier: transition B to `injecting` (attempt 1) in both transport & durable store.
+    barrier
+        .execute(
+            "UPDATE in_flight SET state = 'injecting', attempt_count = 1, attempt_started_at = ?1 \
+             WHERE message_id = 'm_r1_b' AND recipient_session = 's_r1'",
+            libsql::params![now()],
+        )
+        .await
+        .unwrap();
+    DeliveryObligations::new(&store)
+        .insert(NewDeliveryObligation {
+            message_id: "m_r1_b".into(),
+            recipient_agent_id: "a_r1".into(),
+            recipient_runtime_id: Some("s_r1".into()),
+            payload_json: "{}".into(),
+            dedupe_key: "delivery:m_r1_b:a_r1".into(),
+            attempt: 1,
+            state: "injecting".into(),
+            created_at: now(),
+        })
+        .await
+        .unwrap();
+
+    // Also admit brand-new pending message C before releasing the barrier.
+    let ts = now();
+    barrier
+        .execute(
+            "INSERT INTO messages (message_id, from_name, kind, body, project, created_at) \
+             VALUES ('m_r1_c', 'paul', 'dm', 'msg C', 'default', ?1)",
+            libsql::params![ts],
+        )
+        .await
+        .unwrap();
+    barrier
+        .execute(
+            "INSERT INTO in_flight (in_flight_id, message_id, recipient_session, recipient_agent_id, \
+             state, attempt_count, delivery_timing) \
+             VALUES ('if_r1_c', 'm_r1_c', 's_r1', 'a_r1', 'pending', 0, 'yield_turn')",
+            (),
+        )
+        .await
+        .unwrap();
+    DeliveryObligations::new(&store)
+        .insert(NewDeliveryObligation {
+            message_id: "m_r1_c".into(),
+            recipient_agent_id: "a_r1".into(),
+            recipient_runtime_id: Some("s_r1".into()),
+            payload_json: "{}".into(),
+            dedupe_key: "delivery:m_r1_c:a_r1".into(),
+            attempt: 0,
+            state: "pending".into(),
+            created_at: ts,
+        })
+        .await
+        .unwrap();
+
+    // Release barrier: `mark_recipient_pending_error` runs atomically on {A, C} and skips B.
+    barrier.commit().await.unwrap();
+    let changed = batch_task.await.unwrap().unwrap();
+    assert_eq!(changed, 2, "must settle exactly A and newly admitted C");
+
+    let inbox = Inbox::new(&store);
+    let obligations = DeliveryObligations::new(&store).pending().await.unwrap();
+    assert_eq!(
+        obligations.len(),
+        1,
+        "only B's injecting obligation must survive; got {obligations:?}"
+    );
+    assert_eq!(obligations[0].message_id, "m_r1_b");
+    assert_eq!(obligations[0].state, "injecting");
+    assert_eq!(obligations[0].attempt, 1);
+
+    // Verify transport states directly: A & C are error; B stays injecting.
+    let mut rows = store
+        .conn
+        .query(
+            "SELECT message_id, state FROM in_flight WHERE recipient_session = 's_r1' ORDER BY message_id",
+            (),
+        )
+        .await
+        .unwrap();
+    let mut states = Vec::new();
+    while let Some(r) = rows.next().await.unwrap() {
+        states.push((r.get::<String>(0).unwrap(), r.get::<String>(1).unwrap()));
+    }
+    assert_eq!(
+        states,
+        vec![
+            ("m_r1_a".into(), "error".into()),
+            ("m_r1_b".into(), "injecting".into()),
+            ("m_r1_c".into(), "error".into()),
+        ]
+    );
+
+    // No-op repeat affects 0 rows and preserves B's injecting obligation.
+    assert_eq!(
+        inbox
+            .mark_recipient_pending_error(&session, TARGET_UNREACHABLE_ERROR_CODE, "noop", None)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(DeliveryObligations::new(&store).pending().await.unwrap().len(), 1);
+
+    // Explicit retry / new-attempt negative control: requeue A at attempt 1, verify stale
+    // attempt=0 cleanup leaves A's current retry obligation intact.
+    DeliveryObligations::new(&store)
+        .insert(NewDeliveryObligation {
+            message_id: "m_r1_a".into(),
+            recipient_agent_id: "a_r1".into(),
+            recipient_runtime_id: Some("s_r1".into()),
+            payload_json: "{}".into(),
+            dedupe_key: "delivery:m_r1_a:a_r1".into(),
+            attempt: 1,
+            state: "pending".into(),
+            created_at: now(),
+        })
+        .await
+        .unwrap();
+    let stale_removed = DeliveryObligations::new(&store)
+        .settle_pending_recipients(&[("m_r1_a".into(), Some("a_r1".into()), Some("s_r1".into()), 0)])
+        .await
+        .unwrap();
+    assert_eq!(stale_removed, 0, "stale attempt=0 cleanup must not delete attempt=1 retry");
+    let after_stale = DeliveryObligations::new(&store).pending().await.unwrap();
+    assert!(after_stale.iter().any(|o| o.message_id == "m_r1_a" && o.attempt == 1));
+    assert_eq!(
+        DeliveryObligations::new(&store)
+            .settle_pending_recipients(&[(
+                "m_r1_a".into(),
+                Some("a_r1".into()),
+                Some("s_r1".into()),
+                1,
+            )])
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Restart recovery: drop old volatile transport, reopen split store, boot daemon ->
+    // B must recover and project `delivery_outcome_unknown`, while A and C do NOT resurrect.
+    drop(store);
+    drop(daemon);
+
+    let daemon2 = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
+    let store2 = Arc::new(daemon2.compatibility_store());
+    let publisher = GatewayStreamPublisher::new(64);
+    let mut rx = publisher.subscribe();
+    let state2 = AppState::wire_pty_with_gateway_stream(
+        store2.clone(),
+        &unsupervised_config(),
+        Some(publisher),
+    );
+    state2.wait_for_runtime_identity_ready().await.unwrap();
+
+    let mut seen_ids = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(80), rx.recv()).await {
+            Ok(Ok(GatewayStreamFrame::Projection { event }))
+                if event.kind == GatewayProjectionKind::DeliverySettled =>
+            {
+                let mid = event.payload["messageId"].as_str().unwrap().to_string();
+                if mid == "m_r1_b" {
+                    assert_eq!(event.payload["state"], "unknown");
+                    assert_eq!(
+                        event.payload["errorCode"],
+                        DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE
+                    );
+                }
+                seen_ids.push(mid);
+                if seen_ids.iter().any(|m| m == "m_r1_b") {
+                    break;
+                }
+            }
+            Ok(Ok(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        seen_ids.iter().any(|m| m == "m_r1_b"),
+        "restart recovery must recover B's preserved injecting obligation as unknown; got {seen_ids:?}"
+    );
+    assert!(
+        !seen_ids.iter().any(|m| m == "m_r1_a" || m == "m_r1_c"),
+        "settled A and C must not resurrect on restart"
+    );
+
+    state2.shutdown_startup_revive_coordinator().await;
+    drop(state2);
+    drop(store2);
+    drop(daemon2);
+    cleanup_db(&path);
+}
+
+/// R2 shared-message two-recipient barrier control:
+/// On a shared broadcast message M with terminal rows for both A and B (both `error` and
+/// `unknown`), holding A while B projects and discards B must NOT delete A's `in_flight` row
+/// or parent `messages` row. When A resumes, A still reads and projects its own outcome to
+/// Gateway, repeated projection/discard is idempotent, and parent `messages` is discarded only
+/// after the last recipient row has been projected.
+#[tokio::test]
+async fn t1098_r2_shared_message_projection_is_recipient_scoped_and_idempotent() {
+    let path = unique_split_path("r2-shared-message-barrier");
+    let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
+    let store = Arc::new(daemon.compatibility_store());
+    seed_headed_claude_runtime(&store, "a_r2_a", "r2-a", "s_r2_a", "online").await;
+    seed_headed_claude_runtime(&store, "a_r2_b", "r2-b", "s_r2_b", "online").await;
+
+    let publisher = GatewayStreamPublisher::new(64);
+    let mut rx = publisher.subscribe();
+    let state = AppState::wire_pty_with_gateway_stream(
+        store.clone(),
+        &unsupervised_config(),
+        Some(publisher),
+    );
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    // Seed two shared multi-recipient messages: one settled as dead/unreachable error, one unknown.
+    let ts = now();
+    for (mid, kind) in [("m_r2_err", "post"), ("m_r2_unk", "post")] {
+        store
+            .conn
+            .execute(
+                "INSERT INTO messages (message_id, from_name, kind, thread_id, body, project, created_at) \
+                 VALUES (?1, 'paul', ?2, 't_shared', 'broadcast', 'default', ?3)",
+                libsql::params![mid, kind, ts],
+            )
+            .await
+            .unwrap();
+        for (aid, sid) in [("a_r2_a", "s_r2_a"), ("a_r2_b", "s_r2_b")] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO in_flight (in_flight_id, message_id, recipient_session, recipient_agent_id, \
+                     state, attempt_count, delivery_timing) \
+                     VALUES (?1, ?2, ?3, ?4, 'pending', 0, 'yield_turn')",
+                    libsql::params![format!("if_{mid}_{aid}"), mid, sid, aid],
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    let inbox = Inbox::new(&store);
+    let sa = SessionId("s_r2_a".into());
+    let sb = SessionId("s_r2_b".into());
+    let m_err = MessageId("m_r2_err".into());
+    let m_unk = MessageId("m_r2_unk".into());
+
+    // Both A and B commit terminal mutations before either reads its projection.
+    assert_eq!(
+        inbox
+            .mark_delivery_error(&m_err, &sa, TARGET_DEAD_ERROR_CODE, "A dead", None)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        inbox
+            .mark_delivery_error(&m_err, &sb, TARGET_UNREACHABLE_ERROR_CODE, "B unreachable", None)
+            .await
+            .unwrap(),
+        1
+    );
+    for s in [&sa, &sb] {
+        inbox.mark_notified(s).await.unwrap();
+        assert_eq!(inbox.mark_injecting(&m_unk, s).await.unwrap(), 1);
+        assert_eq!(
+            inbox
+                .mark_delivery_error(
+                    &m_unk,
+                    s,
+                    DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE,
+                    "harness died",
+                    None,
+                )
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    // Hold A before its effect read; let B project and discard B first.
+    let eff_b_err_snapshot = inbox
+        .gateway_delivery_effect(&m_err, &sb)
+        .await
+        .unwrap()
+        .expect("B error effect must exist before B projection");
+    state
+        .project_delivery_settlement_for_message_for_test(&m_err, &sb)
+        .await;
+    state
+        .project_delivery_settlements_for_recipient_for_test(&sb)
+        .await;
+
+    // Repeated discard of B's already-projected effect is an idempotent no-op.
+    assert!(
+        !inbox
+            .discard_projected_delivery_effect(&eff_b_err_snapshot)
+            .await
+            .unwrap(),
+        "second discard of B's projected row must be idempotent no-op"
+    );
+
+    // CRITICAL R2 ASSERTION: A's terminal rows and parent `messages` MUST still exist!
+    assert!(
+        inbox.gateway_delivery_effect(&m_err, &sa).await.unwrap().is_some(),
+        "B's projection must not erase A's unprojected error row on shared message"
+    );
+    assert!(
+        inbox.gateway_delivery_effect(&m_unk, &sa).await.unwrap().is_some(),
+        "B's projection must not erase A's unprojected unknown row on shared message"
+    );
+    let msg_count: i64 = store
+        .conn
+        .query(
+            "SELECT COUNT(*) FROM messages WHERE message_id IN ('m_r2_err','m_r2_unk')",
+            (),
+        )
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(msg_count, 2, "parent messages must remain until A projects");
+
+    // Now release A and project A's outcomes.
+    state
+        .project_delivery_settlement_for_message_for_test(&m_err, &sa)
+        .await;
+    state
+        .project_delivery_settlements_for_recipient_for_test(&sa)
+        .await;
+
+    // Collect all projected DeliverySettled frames and verify BOTH A and B outcomes arrived.
+    let mut observed = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(40), rx.recv()).await {
+            Ok(Ok(GatewayStreamFrame::Projection { event }))
+                if event.kind == GatewayProjectionKind::DeliverySettled =>
+            {
+                observed.push((
+                    event.payload["messageId"].as_str().unwrap().to_string(),
+                    event.payload["recipientAgentId"].as_str().unwrap().to_string(),
+                    event.payload["state"].as_str().unwrap().to_string(),
+                    event.payload["errorCode"].as_str().unwrap().to_string(),
+                ));
+            }
+            Ok(Ok(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(observed.contains(&(
+        "m_r2_err".into(),
+        "a_r2_b".into(),
+        "error".into(),
+        TARGET_UNREACHABLE_ERROR_CODE.into(),
+    )));
+    assert!(observed.contains(&(
+        "m_r2_err".into(),
+        "a_r2_a".into(),
+        "error".into(),
+        TARGET_DEAD_ERROR_CODE.into(),
+    )));
+    assert!(observed.contains(&(
+        "m_r2_unk".into(),
+        "a_r2_b".into(),
+        "unknown".into(),
+        DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE.into(),
+    )));
+    assert!(observed.contains(&(
+        "m_r2_unk".into(),
+        "a_r2_a".into(),
+        "unknown".into(),
+        DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE.into(),
+    )));
+
+    // After BOTH recipients projected, parent `messages` and `in_flight` are cleanly discarded.
+    let remaining_if: i64 = store
+        .conn
+        .query(
+            "SELECT COUNT(*) FROM in_flight WHERE message_id IN ('m_r2_err','m_r2_unk')",
+            (),
+        )
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    let remaining_msg: i64 = store
+        .conn
+        .query(
+            "SELECT COUNT(*) FROM messages WHERE message_id IN ('m_r2_err','m_r2_unk')",
+            (),
+        )
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(remaining_if, 0);
+    assert_eq!(remaining_msg, 0);
+
+    state.shutdown_startup_revive_coordinator().await;
+    drop(state);
+    drop(store);
+    drop(daemon);
+    cleanup_db(&path);
+}
