@@ -5718,4 +5718,247 @@ describe("AG-UI ACP lane bridge integration", () => {
       await control.closed;
     }
   });
+
+  it("backs off to 60s idle cadence when commands are terminal even with nativeQueued: true", async () => {
+    vi.useFakeTimers();
+    const { CommandQueueHub } = await loadWs();
+    let snapshotReads = 0;
+    let eventsQueue: Array<Record<string, unknown>> = [];
+    let latestSeq = 2;
+    let commands: Array<Record<string, unknown>> = [
+      { commandId: "cmd_done", state: "completed", nativeQueued: true, revision: 2, seq: 2 },
+    ];
+
+    const hub = new CommandQueueHub({
+      commandQueueEventPollMs: 250,
+      commandQueueObservationPollMs: 1_000,
+      commandQueueIdleObservationPollMs: 60_000,
+      commandQueueObservationConnector: null,
+      fetchHandler: async (request: Request) => {
+        if (new URL(request.url).searchParams.has("eventsAfter")) {
+          const events = eventsQueue;
+          eventsQueue = [];
+          return Response.json({ events, latestSeq, nextSeq: latestSeq, gap: false });
+        }
+        snapshotReads += 1;
+        return Response.json({
+          target: "otto",
+          sessionId: "s_otto",
+          turnActive: false,
+          steerCapability: "native_steer",
+          seq: latestSeq,
+          revision: latestSeq,
+          commands,
+          observation: {
+            sessionId: "s_otto",
+            state: "verifiedIdle",
+            owner: "daemon",
+            revision: 1,
+            steerCapability: "native_steer",
+          },
+        });
+      },
+    });
+
+    const snapshots: Array<Record<string, unknown>> = [];
+    const transitions: Array<Record<string, unknown>> = [];
+    const off = hub.subscribe(
+      new Request("http://localhost/api/agui/ws?session=otto&agentId=a_otto"),
+      { name: "otto", agentId: "a_otto", expectedSessionId: "s_otto" },
+      {
+        onSnapshot: (snapshot) => snapshots.push(snapshot as Record<string, unknown>),
+        onTransition: (event) => transitions.push(event as Record<string, unknown>),
+        onError: vi.fn(),
+      },
+    );
+
+    try {
+      // 1. Initial hydrate has a completed command with nativeQueued: true and !turnActive.
+      await vi.advanceTimersByTimeAsync(5);
+      expect(snapshotReads).toBe(1);
+      expect(snapshots).toHaveLength(1);
+
+      // Must NOT stay pinned at 1 Hz: 59s produces 0 extra snapshot reads, 60s fires 1.
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(snapshotReads).toBe(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(snapshotReads).toBe(2);
+
+      // 2. Non-terminal command queued -> transitions to completed with nativeQueued: true.
+      latestSeq = 3;
+      commands = [
+        { commandId: "cmd_done", state: "completed", nativeQueued: true, revision: 2, seq: 2 },
+        { commandId: "cmd_two", state: "queued", revision: 1, seq: 3 },
+      ];
+      eventsQueue = [{
+        seq: 3,
+        sessionId: "s_otto",
+        commandId: "cmd_two",
+        state: "queued",
+        mode: "queue",
+        revision: 1,
+      }];
+      await vi.advanceTimersByTimeAsync(300);
+      expect(snapshotReads).toBe(3);
+      expect(snapshots).toHaveLength(2);
+
+      // While cmd_two is queued, active 1s cadence applies.
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(snapshotReads).toBe(5);
+
+      // Transition cmd_two to completed with nativeQueued: true; snapshot also reflects completed.
+      latestSeq = 4;
+      commands = [
+        { commandId: "cmd_done", state: "completed", nativeQueued: true, revision: 2, seq: 2 },
+        { commandId: "cmd_two", state: "completed", nativeQueued: true, revision: 2, seq: 4 },
+      ];
+      eventsQueue = [{
+        seq: 4,
+        sessionId: "s_otto",
+        commandId: "cmd_two",
+        state: "completed",
+        nativeQueued: true,
+        mode: "queue",
+        revision: 2,
+      }];
+      await vi.advanceTimersByTimeAsync(300);
+      expect(transitions.at(-1)).toMatchObject({ commandId: "cmd_two", state: "completed", nativeQueued: true });
+      const settledReads = snapshotReads;
+
+      // Once completed (even with nativeQueued: true), cadence backs off to 60s (0 reads in 59s, 1 at 60s).
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(snapshotReads).toBe(settledReads);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(snapshotReads).toBe(settledReads + 1);
+    } finally {
+      off();
+      vi.useRealTimers();
+    }
+  });
+
+  it("suppresses duplicate unchanged queue.snapshot emissions on routine refreshes while emitting genuine changes and gap rehydrates", async () => {
+    vi.useFakeTimers();
+    const { CommandQueueHub } = await loadWs();
+    const changeBus = new GatewayChangeBus();
+    let snapshotReads = 0;
+    let gapNext = false;
+    let seq = 1;
+    let revision = 1;
+    let turnActive = false;
+    let obsState = "verifiedIdle";
+    let obsRevision = 1;
+    let commands: Array<Record<string, unknown>> = [];
+
+    const hub = new CommandQueueHub({
+      changeBus,
+      commandQueueEventPollMs: 250,
+      commandQueueObservationPollMs: 1_000,
+      commandQueueIdleObservationPollMs: 60_000,
+      commandQueueObservationConnector: null,
+      fetchHandler: async (request: Request) => {
+        if (new URL(request.url).searchParams.has("eventsAfter")) {
+          if (gapNext) {
+            gapNext = false;
+            return Response.json({ events: [], nextSeq: seq, latestSeq: seq, gap: true });
+          }
+          return Response.json({ events: [], nextSeq: seq, latestSeq: seq, gap: false });
+        }
+        snapshotReads += 1;
+        return Response.json({
+          target: "otto",
+          sessionId: "s_otto",
+          turnActive,
+          steerCapability: "native_steer",
+          seq,
+          revision,
+          commands,
+          observation: {
+            sessionId: "s_otto",
+            state: obsState,
+            owner: "daemon",
+            revision: obsRevision,
+            steerCapability: "native_steer",
+          },
+        });
+      },
+    });
+
+    const snapshots: Array<Record<string, unknown>> = [];
+    const off = hub.subscribe(
+      new Request("http://localhost/api/agui/ws?session=otto&agentId=a_otto"),
+      { name: "otto", agentId: "a_otto", expectedSessionId: "s_otto" },
+      {
+        onSnapshot: (snapshot) => snapshots.push(snapshot as Record<string, unknown>),
+        onTransition: vi.fn(),
+        onError: vi.fn(),
+      },
+    );
+
+    try {
+      // 1. Initial hydrate always emits once.
+      await vi.advanceTimersByTimeAsync(5);
+      expect(snapshotReads).toBe(1);
+      expect(snapshots).toHaveLength(1);
+
+      // 2. Repeated refreshes returning identical snapshot must NOT emit duplicate onSnapshot frames.
+      changeBus.publish("agent-runtimes:a_otto");
+      await vi.advanceTimersByTimeAsync(5);
+      expect(snapshotReads).toBe(2);
+      expect(snapshots).toHaveLength(1);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(snapshotReads).toBe(3);
+      expect(snapshots).toHaveLength(1);
+
+      // 3. Command added immediately emits.
+      seq = 2;
+      revision = 2;
+      commands = [{ commandId: "cmd_1", text: "hello", state: "queued", revision: 1, seq: 2 }];
+      changeBus.publish("agent-runtimes:a_otto");
+      await vi.advanceTimersByTimeAsync(5);
+      expect(snapshotReads).toBe(4);
+      expect(snapshots).toHaveLength(2);
+      expect(snapshots.at(-1)?.commands).toHaveLength(1);
+
+      // 4. Command status changed immediately emits.
+      seq = 3;
+      revision = 3;
+      commands = [{ commandId: "cmd_1", text: "hello", state: "started", revision: 2, seq: 2 }];
+      changeBus.publish("agent-runtimes:a_otto");
+      await vi.advanceTimersByTimeAsync(5);
+      expect(snapshotReads).toBe(5);
+      expect(snapshots).toHaveLength(3);
+      expect(snapshots.at(-1)?.commands).toMatchObject([{ commandId: "cmd_1", state: "started" }]);
+
+      // 5. Observation changed immediately emits.
+      turnActive = true;
+      obsState = "nativeOpen";
+      obsRevision = 2;
+      changeBus.publish("agent-runtimes:a_otto");
+      await vi.advanceTimersByTimeAsync(5);
+      expect(snapshotReads).toBe(6);
+      expect(snapshots).toHaveLength(4);
+      expect(snapshots.at(-1)?.observation).toMatchObject({ state: "nativeOpen", revision: 2 });
+
+      // 6. Unchanged active 1s poll reads again but suppresses duplicate emit.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(snapshotReads).toBe(7);
+      expect(snapshots).toHaveLength(4);
+
+      // 7. Gap re-hydration ALWAYS emits even when snapshot content is identical.
+      gapNext = true;
+      await vi.advanceTimersByTimeAsync(250);
+      expect(snapshotReads).toBe(8);
+      expect(snapshots).toHaveLength(5);
+
+      // 8. Subsequent unchanged routine refresh is suppressed again.
+      changeBus.publish("agent-runtimes:a_otto");
+      await vi.advanceTimersByTimeAsync(5);
+      expect(snapshotReads).toBe(9);
+      expect(snapshots).toHaveLength(5);
+    } finally {
+      off();
+      vi.useRealTimers();
+    }
+  });
 });

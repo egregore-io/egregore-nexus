@@ -1166,6 +1166,7 @@ export class CommandQueueHub {
       lastObservationRefreshAt: performance.now(),
       dirtyGeneration: 0,
       satisfiedGeneration: 0,
+      lastEmittedSnapshotKey: null,
     };
     this.#subscribers.add(subscriber);
     this.#subscribeObservationWakes(subscriber);
@@ -1427,6 +1428,7 @@ export class CommandQueueHub {
           };
         }
       }
+      subscriber.lastEmittedSnapshotKey = snapshotFingerprint(deliveredSnapshot);
       subscriber.handlers.onSnapshot(deliveredSnapshot);
       const snapshotSeq = nonNegativeInteger(deliveredSnapshot?.seq) ?? 0;
       subscriber.cursor = snapshotSeq;
@@ -1580,27 +1582,33 @@ export class CommandQueueHub {
       snapshot = this.#projectObservation(active[0], snapshot, observationRevision, true,
         (observation) => { freshObservation = observation; });
       const sessionId = stringField(snapshot?.sessionId);
+      const nextSnapshotKey = snapshotFingerprint(snapshot);
       const now = performance.now();
       for (const subscriber of live) {
         subscriber.satisfiedGeneration = startDirtyGens.get(subscriber);
         subscriber.sessionId = sessionId;
         updateSubscriberWorkState(subscriber, snapshot);
         subscriber.lastObservationRefreshAt = now;
-        subscriber.handlers.onSnapshot(snapshot);
-        if (snapshot?.nativeQueue) {
-          this.#maybeEmitSendNow(subscriber, snapshot.nativeQueue);
-        }
-        const wake = subscriber.lastObservationWake;
-        if (observationWake && freshObservation?.state === "verifiedIdle" &&
-            wake?.owner === freshObservation.owner && freshObservation.revision >= wake.revision) {
-          logStopTiming({
-            phase: "stop.gateway_verified_idle_snapshot_push",
-            session_id: sessionId,
-            ...(wake.stopId ? { stop_id: wake.stopId } : {}),
-            observation_owner: freshObservation.owner,
-            observation_revision: freshObservation.revision,
-            boundary: "snapshot_dispatch",
-          });
+        const snapshotChanged = nextSnapshotKey === null
+          || subscriber.lastEmittedSnapshotKey !== nextSnapshotKey;
+        if (snapshotChanged) {
+          subscriber.lastEmittedSnapshotKey = nextSnapshotKey;
+          subscriber.handlers.onSnapshot(snapshot);
+          if (snapshot?.nativeQueue) {
+            this.#maybeEmitSendNow(subscriber, snapshot.nativeQueue);
+          }
+          const wake = subscriber.lastObservationWake;
+          if (observationWake && freshObservation?.state === "verifiedIdle" &&
+              wake?.owner === freshObservation.owner && freshObservation.revision >= wake.revision) {
+            logStopTiming({
+              phase: "stop.gateway_verified_idle_snapshot_push",
+              session_id: sessionId,
+              ...(wake.stopId ? { stop_id: wake.stopId } : {}),
+              observation_owner: freshObservation.owner,
+              observation_revision: freshObservation.revision,
+              boundary: "snapshot_dispatch",
+            });
+          }
         }
         this.#queueRestored(
           subscriber,
@@ -1693,6 +1701,7 @@ export class CommandQueueHub {
         for (const subscriber of affected) {
           subscriber.ready = false;
           subscriber.buffered = [];
+          subscriber.lastEmittedSnapshotKey = null;
           subscriber.hydrationGeneration += 1;
           void this.#hydrate(
             subscriber,
@@ -1867,6 +1876,31 @@ function removeSubscriberFromPendingMap(pendingMap, key, subscriber) {
   if (entries.size === 0) pendingMap.delete(key);
 }
 
+function canonicalJsonValue(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => (item === undefined ? null : canonicalJsonValue(item)));
+  }
+  if (value && typeof value === "object") {
+    const sorted = {};
+    for (const key of Object.keys(value).sort()) {
+      if (value[key] !== undefined) {
+        sorted[key] = canonicalJsonValue(value[key]);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function snapshotFingerprint(snapshot) {
+  try {
+    const serialized = JSON.stringify(canonicalJsonValue(snapshot));
+    return typeof serialized === "string" ? serialized : null;
+  } catch {
+    return null;
+  }
+}
+
 function updateSubscriberWorkState(subscriber, snapshot) {
   subscriber.turnActive = snapshot?.turnActive === true
     || snapshot?.observation?.state === "nativeOpen";
@@ -1880,7 +1914,7 @@ function updateSubscriberWorkState(subscriber, snapshot) {
     const state = commandQueueState(command?.state);
     if (
       typeof command?.commandId === "string"
-      && (["queued", "claimed", "started"].includes(state) || command?.nativeQueued === true)
+      && ["queued", "claimed", "started"].includes(state)
     ) {
       subscriber.activeCommandIds.add(command.commandId);
     }
@@ -1891,10 +1925,7 @@ function applyTransitionWorkState(subscriber, event) {
   const state = commandQueueState(event?.state);
   const commandId = stringField(event?.commandId);
   if (!commandId) return;
-  if (
-    ["queued", "claimed", "started"].includes(state)
-    || (state === "completed" && event?.nativeQueued === true)
-  ) {
+  if (["queued", "claimed", "started"].includes(state)) {
     subscriber.activeCommandIds.add(commandId);
   } else if (["completed", "failed", "cancelled"].includes(state)) {
     subscriber.activeCommandIds.delete(commandId);
