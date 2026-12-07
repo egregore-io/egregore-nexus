@@ -3,26 +3,57 @@ name: npm-native-artifacts
 on:
   workflow_dispatch:
     inputs:
+      include_macos:
+        description: Include macOS native builds (darwin-arm64, darwin-x64) and ~3m candidate install smoke (opt-in; false burns 0 Mac minutes)
+        required: false
+        default: false
+        type: boolean
+      run_macos_smoke:
+        description: Run the ~3m macOS candidate install-and-run smoke after npm-tarballs (use with reuse_native_run_id or Linux-built darwin binaries)
+        required: false
+        default: false
+        type: boolean
+      run_macos_upgrade_smoke:
+        description: Run the arm64 0.2.3 -> candidate upgrade smoke inside macos-candidate-install (opt-in)
+        required: false
+        default: false
+        type: boolean
       reuse_native_run_id:
-        description: Optional completed npm-native-artifacts run ID whose native tarballs should be reused
+        description: Optional completed npm-native-artifacts run ID whose native tarballs should be reused (skips all native builds)
         required: false
         default: ''
         type: string
-  push:
-    branches:
-      - main
-      - ci/t955-nexus-0.2.0
-      - ci/t955-t964-npm-0.2.1
-      - 'ci/nexus-*'
+
+concurrency:
+  group: npm-native-artifacts-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
   actions: read
 
 jobs:
+  preflight:
+    name: Ubuntu release preflight
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: gateway/pnpm-lock.yaml
+      - name: Run Linux-only release preflight before any Mac or Windows runner starts
+        shell: bash
+        run: scripts/nexus-release-preflight --with-gateway
+
   native:
-    if: ${{ (inputs.reuse_native_run_id || '') == '' }}
     name: ${{ matrix.target }} (${{ matrix.support }})
+    needs: preflight
+    if: ${{ (inputs.reuse_native_run_id || '') == '' }}
     env:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 0
@@ -46,16 +77,6 @@ jobs:
             runner: windows-latest
             rust_target: x86_64-pc-windows-msvc
             executable: nexus.exe
-          - target: darwin-arm64
-            support: release baseline
-            runner: macos-15
-            rust_target: aarch64-apple-darwin
-            executable: nexus
-          - target: darwin-x64
-            support: release baseline
-            runner: macos-15-intel
-            rust_target: x86_64-apple-darwin
-            executable: nexus
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -78,11 +99,19 @@ jobs:
         if: matrix.target == 'win32-x64-msvc'
         with:
           version: 11
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/target
+          key: cargo-native-${{ matrix.target }}-${{ hashFiles('core/Cargo.lock') }}
+          restore-keys: |
+            cargo-native-${{ matrix.target }}-
       - name: Select native Rust target
         shell: bash
         run: rustup target add "${{ matrix.rust_target }}"
       - name: Verify native harness command contracts
-        if: ${{ !startsWith(matrix.target, 'darwin-') }}
         shell: bash
         run: |
           cargo test --locked --manifest-path core/Cargo.toml \
@@ -121,16 +150,6 @@ jobs:
         run: |
           cargo test --locked --manifest-path core/Cargo.toml -p egregore-nexus \
             --test daemon_readiness --test npm_upgrade_cli --test gateway_node_pin --test service_upgrade
-      - name: Verify macOS native lifecycle and release contracts
-        if: startsWith(matrix.target, 'darwin-')
-        shell: bash
-        env:
-          RUST_TARGET: ${{ matrix.rust_target }}
-        run: |
-          export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${HOME}=/build-home"
-          cargo test --locked --release --target "$RUST_TARGET" --manifest-path core/Cargo.toml \
-            -p egregore-nexus --test daemon_service_install --test gateway_service \
-            --test webconsole_lifecycle --test cli_release_surface --test update_package_manager
       - name: Verify Windows local transport
         if: matrix.target == 'win32-x64-msvc'
         shell: bash
@@ -162,16 +181,92 @@ jobs:
             --output "$assembly"
           "$assembly/bin/${{ matrix.executable }}" --version
           "$assembly/bin/${{ matrix.executable }}" link --help
-          if [ "$RUNNER_OS" != macOS ]; then
-            "$assembly/bin/${{ matrix.executable }}" daemon install --help
-          fi
+          "$assembly/bin/${{ matrix.executable }}" daemon install --help
           mkdir -p dist/native-npm
           npm pack "./$assembly" --ignore-scripts --pack-destination dist/native-npm --silent
       - name: Verify packaged Linux glibc baseline
         if: startsWith(matrix.target, 'linux-')
         run: node scripts/nexus-linux-abi.mjs dist/platform/${{ matrix.target }}/bin/nexus
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexus-native-${{ matrix.target }}
+          path: dist/native-npm/*.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  native-macos:
+    name: ${{ matrix.target }} (${{ matrix.support }})
+    needs: preflight
+    if: ${{ inputs.include_macos && (inputs.reuse_native_run_id || '') == '' }}
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            support: release baseline
+            runner: macos-15
+            rust_target: aarch64-apple-darwin
+            executable: nexus
+          - target: darwin-x64
+            support: release baseline
+            runner: macos-15-intel
+            rust_target: x86_64-apple-darwin
+            executable: nexus
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify distribution version
+        shell: bash
+        run: node scripts/nexus-version check
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/target
+          key: cargo-native-${{ matrix.target }}-${{ hashFiles('core/Cargo.lock') }}
+          restore-keys: |
+            cargo-native-${{ matrix.target }}-
+      - name: Select native Rust target
+        shell: bash
+        run: rustup target add "${{ matrix.rust_target }}"
+      - name: Verify macOS native lifecycle and release contracts
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${HOME}=/build-home"
+          cargo test --locked --release --target "$RUST_TARGET" --manifest-path core/Cargo.toml \
+            -p egregore-nexus --test daemon_service_install --test gateway_service \
+            --test webconsole_lifecycle --test cli_release_surface --test update_package_manager
+      - name: Build native Nexus
+        shell: bash
+        run: |
+          export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${HOME}=/build-home"
+          cargo build --locked --release --manifest-path core/Cargo.toml \
+            -p egregore-nexus --bin nexus --target "${{ matrix.rust_target }}"
+      - name: Stage and execute the exact platform package binary
+        shell: bash
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+        run: |
+          assembly="dist/platform/$NATIVE_TARGET"
+          scripts/nexus-pack-native-npm --platform-package \
+            --target "$NATIVE_TARGET" \
+            --binary "core/target/${{ matrix.rust_target }}/release/${{ matrix.executable }}" \
+            --output "$assembly"
+          "$assembly/bin/${{ matrix.executable }}" --version
+          "$assembly/bin/${{ matrix.executable }}" link --help
+          mkdir -p dist/native-npm
+          npm pack "./$assembly" --ignore-scripts --pack-destination dist/native-npm --silent
       - name: Verify and archive the signed macOS release executable
-        if: startsWith(matrix.target, 'darwin-')
         shell: bash
         env:
           NATIVE_TARGET: ${{ matrix.target }}
@@ -189,7 +284,6 @@ jobs:
           tar -czf "dist/native/$archive" -C "$staging" nexus SHA256SUMS
           (cd dist/native && shasum -a 256 "$archive" > "$archive.sha256")
       - uses: actions/upload-artifact@v4
-        if: startsWith(matrix.target, 'darwin-')
         with:
           name: nexus-release-${{ matrix.target }}
           path: |
@@ -205,8 +299,11 @@ jobs:
 
   npm-tarballs:
     name: Eight public npm tarballs
-    needs: native
-    if: ${{ !cancelled() && (needs.native.result == 'success' || ((inputs.reuse_native_run_id || '') != '' && needs.native.result == 'skipped')) }}
+    needs:
+      - preflight
+      - native
+      - native-macos
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.native.result == 'success' || ((inputs.reuse_native_run_id || '') != '' && needs.native.result == 'skipped')) && (needs.native-macos.result == 'success' || needs.native-macos.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -236,26 +333,20 @@ jobs:
         run: node --test packages/nexus-cli/tests/*.test.mjs
       - name: Build Gateway and WebUI
         run: pnpm --dir gateway install --frozen-lockfile
-      - name: Verify peer identity, name collision and Talk linking
-        run: |
-          pnpm --dir gateway exec vitest run src/server/peer/peerLink.test.ts src/server/peer/sessionProxy.test.ts \
-            src/server/peer/busBridge.test.ts src/server/peer/talkOnly.test.ts \
-            src/server/peer/ownerLinkRemoteThreads.test.ts src/server/peer/nodeIdentity.test.ts \
-            src/server/peer/t994LinkPolicy.test.ts src/server/peer/t994Messaging.test.ts \
-            src/server/api/peerMessagingControls.test.ts src/server/store/migrations.test.ts
-          node --test gateway/scripts/nexus-link.test.mjs
-      - name: Verify buffered projection across late subscription
-        run: |
-          pnpm --dir gateway exec vitest run src/server/projection/lateSubscribeBacklog.test.ts \
-            src/server/agui/daemonPushRelay.test.ts
       - name: Pack and verify the eight-package inventory
         shell: bash
+        env:
+          FULL_RELEASE_PACKET: ${{ inputs.include_macos || (inputs.reuse_native_run_id || '') != '' }}
         run: |
           VERSION=$(tr -d '\n' < VERSION)
           npm pack ./packages/nexus-cli --pack-destination dist/npm --silent
           npm pack ./gateway --pack-destination dist/npm --silent
           npm pack ./packages/nexus --pack-destination dist/npm --silent
-          node scripts/nexus-npm-packet.mjs dist/npm "$VERSION" > dist/npm/nexus-package-inventory.json
+          if [ "$FULL_RELEASE_PACKET" = "true" ]; then
+            node scripts/nexus-npm-packet.mjs dist/npm "$VERSION" > dist/npm/nexus-package-inventory.json
+          else
+            echo "Non-Mac dry-run (include_macos=false): skipping 8-package inventory check (macOS tarballs omitted)."
+          fi
       - name: Smoke complete umbrella install from the assembled registry
         shell: bash
         run: |
@@ -290,6 +381,7 @@ jobs:
           HOME="$private/home" bash --noprofile --rcfile "$private/home/.bashrc" \
             -ic 'test "$(command -v nexus)" = "$npm_config_prefix/bin/nexus" && nexus daemon install --help'
       - uses: actions/upload-artifact@v4
+        if: ${{ inputs.include_macos || (inputs.reuse_native_run_id || '') != '' }}
         with:
           name: nexus-npm
           path: |
@@ -301,7 +393,7 @@ jobs:
   macos-candidate-install:
     name: Mac candidate install and runtime (${{ matrix.arch }})
     needs: npm-tarballs
-    if: ${{ !cancelled() && needs.npm-tarballs.result == 'success' }}
+    if: ${{ !cancelled() && needs.npm-tarballs.result == 'success' && (inputs.include_macos || inputs.run_macos_smoke) }}
     strategy:
       fail-fast: false
       matrix:
@@ -331,13 +423,13 @@ jobs:
             --version "$(tr -d '\r\n' < VERSION)" --arch "${{ matrix.arch }}" \
             --tarballs dist/npm --runtime launchd-e2e --output "dist/macos-candidate-${{ matrix.arch }}.json"
       - name: Verify plain Nexus update from 0.2.3 across the native package split
-        if: matrix.arch == 'arm64'
+        if: matrix.arch == 'arm64' && inputs.run_macos_upgrade_smoke
         shell: bash
         run: |
           node scripts/nexus-macos-npm-update-smoke.mjs dist/npm \
             "$(tr -d '\r\n' < VERSION)" dist/macos-npm-upgrade-arm64.json
       - uses: actions/upload-artifact@v4
-        if: matrix.arch == 'arm64'
+        if: matrix.arch == 'arm64' && inputs.run_macos_upgrade_smoke
         with:
           name: macos-npm-upgrade-arm64
           path: dist/macos-npm-upgrade-arm64.json
