@@ -1657,7 +1657,6 @@ async fn handle_inject_error(
             .mark_delivery_error(id, session, code, &reason, details.as_deref())
             .await
         {
-            Ok(1) if code == DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE => {}
             Ok(1) => project_delivery_settlement(session, deps, inbox, id).await,
             Ok(affected) => tracing::error!(
                 %session,

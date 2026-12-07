@@ -47,11 +47,15 @@ impl AppState {
                     // previous daemon process. Its outcome is unknowable after restart, so fail closed:
                     // terminal DLQ evidence, never an automatic duplicate prompt.
                     match Inbox::new(&st.store).recover_stale_injecting().await {
-                        Ok(recovered) if recovered.count > 0 => tracing::warn!(
-                            target: "nexus::delivery",
-                            count = recovered.count,
-                            "settled stale delivery attempts as delivery_outcome_unknown"
-                        ),
+                        Ok(recovered) if recovered.count > 0 => {
+                            st.project_delivery_settlements_for_ids(&recovered.in_flight_ids)
+                                .await;
+                            tracing::warn!(
+                                target: "nexus::delivery",
+                                count = recovered.count,
+                                "settled stale delivery attempts as delivery_outcome_unknown"
+                            );
+                        }
                         Ok(_) => {}
                         Err(error) => tracing::error!(
                             target: "nexus::delivery",

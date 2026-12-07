@@ -317,6 +317,10 @@ impl ClaudeAcceptedInputRegistration {
         self.accepted.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn has_bound_receipt(&self) -> bool {
+        self.receipt_bound.load(Ordering::SeqCst)
+    }
+
     /// Mark the prompt tracked by this registration as having been written/submitted to the
     /// TUI so a subsequent Stop before reply recognizes it even after the registration drops.
     pub(crate) fn mark_delivered_to_tui(&self, was_native_queued: bool) {
@@ -1972,11 +1976,18 @@ impl ClaudeTurnCompletion {
                     let mut inputs = self.accepted_inputs.lock().unwrap();
                     accepted.store(true, Ordering::SeqCst);
                     let mut resolved_orig = None;
+                    let mut remove_completed = false;
                     if let Some(pending) = inputs.iter_mut().find(|pending| pending.id == id) {
                         pending.accepted_at = Some(std::time::Instant::now());
                         if let Some(link) = pending.linked_orig.take() {
                             resolved_orig = Some(link);
                         }
+                        if pending.hook_absorbed && pending.retained_after_queue_admission {
+                            remove_completed = true;
+                        }
+                    }
+                    if remove_completed {
+                        inputs.retain(|pending| pending.id != id);
                     }
                     if let Some((orig_id, orig_override)) = resolved_orig {
                         *orig_override.lock().unwrap() = Some(Ok(()));

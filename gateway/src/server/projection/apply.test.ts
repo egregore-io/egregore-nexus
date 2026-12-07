@@ -1134,4 +1134,98 @@ describe("canonical Gateway projection application", () => {
       { message_id: "m_ack_same_ms", state: "acked", settled_at: 500, last_event_id: "delivery:ack_same_ms:1:acked" },
     ]);
   });
+
+  it("T-1098: projects delivery_outcome_unknown as state='unknown' without peer failure, and lets same-ms delivered supersede it", async () => {
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "delivery:unk_1:1:unknown",
+        daemonEpoch: "boot-t1098",
+        seq: 1,
+        occurredAt: 500,
+        kind: "delivery.settled",
+        version: 1,
+        payload: {
+          inFlightId: "unk_1",
+          messageId: "m_unk_peer",
+          recipientAgentId: "a_trisha",
+          recipientSessionId: "s_trisha",
+          state: "unknown",
+          attempt: 1,
+          failedAt: 500,
+          errorCode: "delivery_outcome_unknown",
+          errorReason: "headed_delivery_uncertain: composer unreadable after Enter",
+          errorDetails: null,
+        },
+      }),
+    ).resolves.toBe("applied");
+
+    expect(
+      (await db.execute(
+        "SELECT state, settled_at, error_json, last_event_id FROM delivery_outcomes WHERE message_id = 'm_unk_peer'",
+      )).rows,
+    ).toEqual([
+      {
+        state: "unknown",
+        settled_at: 500,
+        error_json: JSON.stringify({
+          code: "delivery_outcome_unknown",
+          reason: "headed_delivery_uncertain: composer unreadable after Enter",
+          details: null,
+        }),
+        last_event_id: "delivery:unk_1:1:unknown",
+      },
+    ]);
+    expect(
+      (await db.execute("SELECT COUNT(*) AS n FROM peer_delivery_failures")).rows[0]?.n,
+    ).toBe(0);
+
+    // Same-ms delivered must supersede unknown (phase rank 3 > 2).
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "delivery:unk_1:1:delivered",
+        daemonEpoch: "boot-t1098",
+        seq: 2,
+        occurredAt: 500,
+        kind: "delivery.settled",
+        version: 1,
+        payload: {
+          inFlightId: "unk_1",
+          messageId: "m_unk_peer",
+          recipientAgentId: "a_trisha",
+          recipientSessionId: "s_trisha",
+          state: "delivered",
+          attempt: 1,
+          deliveredAt: 500,
+        },
+      }),
+    ).resolves.toBe("applied");
+
+    // Stale replay of unknown must not regress delivered back to unknown.
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "delivery:unk_1:1:unknown",
+        daemonEpoch: "boot-t1098-b",
+        seq: 1,
+        occurredAt: 500,
+        kind: "delivery.settled",
+        version: 1,
+        payload: {
+          inFlightId: "unk_1",
+          messageId: "m_unk_peer",
+          recipientAgentId: "a_trisha",
+          recipientSessionId: "s_trisha",
+          state: "unknown",
+          attempt: 1,
+          failedAt: 500,
+          errorCode: "delivery_outcome_unknown",
+          errorReason: "headed_delivery_uncertain: composer unreadable after Enter",
+          errorDetails: null,
+        },
+      }),
+    ).resolves.toBe("duplicate");
+
+    expect(
+      (await db.execute("SELECT state FROM delivery_outcomes WHERE message_id = 'm_unk_peer'")).rows,
+    ).toEqual([{ state: "delivered" }]);
+  });
 });

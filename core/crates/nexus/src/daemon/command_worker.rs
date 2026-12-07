@@ -1394,6 +1394,9 @@ async fn drive_verified_notification_routes(
         {
             continue;
         }
+        if state.handle_supervision_owned_wake(&target).await {
+            continue;
+        }
         let revival = match target.agent_id.as_deref() {
             Some(agent_id) => state.ensure_alive_agent(agent_id).await,
             None => state.ensure_alive(recipient, &target.project).await,
@@ -1402,7 +1405,7 @@ async fn drive_verified_notification_routes(
             continue;
         };
         if state
-            .is_operator_stopped_revive_error(
+            .is_non_terminal_revive_hold_error(
                 &revival_error,
                 &target.session_id.0,
                 target.agent_id.as_deref(),
@@ -1452,7 +1455,7 @@ async fn drive_verified_notification_routes(
         } else {
             nexus_store::repos::inbox::TARGET_UNREACHABLE_ERROR_CODE
         };
-        Inbox::new(&state.store)
+        let changed = Inbox::new(&state.store)
             .mark_delivery_error(
                 &message_id,
                 &target.session_id,
@@ -1465,6 +1468,11 @@ async fn drive_verified_notification_routes(
             )
             .await
             .map_err(|error| error.to_contract_error())?;
+        if changed > 0 {
+            state
+                .project_delivery_settlement_for_message(&message_id, &target.session_id)
+                .await;
+        }
     }
     Ok(())
 }

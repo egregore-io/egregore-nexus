@@ -118,13 +118,21 @@ fn delivery_effect_from_row(row: &libsql::Row) -> Result<GatewayProjectionEffect
     let delivered_at = get_opt_int(row, 6)?;
     let acked_at = get_opt_int(row, 7)?;
     let failed_at = get_opt_int(row, 8)?;
+    let error_code = get_opt_text(row, 9)?;
+    let projected_state = if state == "error"
+        && error_code.as_deref() == Some(DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE)
+    {
+        "unknown".to_string()
+    } else {
+        state
+    };
     let occurred_at = acked_at.or(delivered_at).or(failed_at).unwrap_or_else(now);
     let error_details = get_opt_text(row, 11)?.map(|raw| {
         serde_json::from_str::<serde_json::Value>(&raw)
             .unwrap_or_else(|_| serde_json::json!({ "unparsed": raw }))
     });
     Ok(GatewayProjectionEffect {
-        event_id: format!("delivery:{in_flight_id}:{attempt_count}:{state}"),
+        event_id: format!("delivery:{in_flight_id}:{attempt_count}:{projected_state}"),
         occurred_at,
         kind: GatewayProjectionKind::DeliverySettled,
         payload: serde_json::json!({
@@ -132,12 +140,12 @@ fn delivery_effect_from_row(row: &libsql::Row) -> Result<GatewayProjectionEffect
             "messageId": message_id,
             "recipientSessionId": get_opt_text(row, 2)?,
             "recipientAgentId": get_opt_text(row, 3)?,
-            "state": state,
+            "state": projected_state,
             "attempt": attempt_count,
             "deliveredAt": delivered_at,
             "ackedAt": acked_at,
             "failedAt": failed_at,
-            "errorCode": get_opt_text(row, 9)?,
+            "errorCode": error_code,
             "errorReason": get_opt_text(row, 10)?,
             "errorDetails": error_details,
         }),
@@ -541,7 +549,7 @@ impl<'a> Inbox<'a> {
             )
             .await
             .map_err(store_err)?;
-        if self.store.has_split_authority() {
+        if changed > 0 && self.store.has_split_authority() {
             DeliveryObligations::new(self.store)
                 .remove_for_runtime(&message.0, &recipient.0)
                 .await?;
@@ -655,7 +663,7 @@ impl<'a> Inbox<'a> {
             )
             .await
             .map_err(store_err)?;
-        if self.store.has_split_authority() {
+        if changed > 0 && self.store.has_split_authority() {
             DeliveryObligations::new(self.store)
                 .remove_for_runtime(&message.0, &recipient.0)
                 .await?;
@@ -744,7 +752,7 @@ impl<'a> Inbox<'a> {
                  error_details_json FROM in_flight WHERE message_id = ?1 \
                  AND (recipient_session = ?2 OR (?3 IS NOT NULL AND recipient_agent_id = ?3)) \
                  AND state IN ('delivered','acked','error') \
-                 AND error_code IS NOT 'delivery_outcome_unknown' ORDER BY rowid DESC LIMIT 1",
+                 ORDER BY rowid DESC LIMIT 1",
                 params![message.0.clone(), recipient.0.clone(), agent_id],
             )
             .await
@@ -770,7 +778,7 @@ impl<'a> Inbox<'a> {
                  error_details_json FROM in_flight WHERE (recipient_session = ?1 OR \
                  (?2 IS NOT NULL AND recipient_agent_id = ?2)) \
                  AND state IN ('delivered','acked','error') \
-                 AND error_code IS NOT 'delivery_outcome_unknown' ORDER BY rowid",
+                 ORDER BY rowid",
                 params![recipient.0.clone(), agent_id],
             )
             .await
@@ -798,7 +806,7 @@ impl<'a> Inbox<'a> {
                  error_details_json FROM in_flight WHERE in_flight_id IN \
                  (SELECT value FROM json_each(?1)) \
                  AND state IN ('delivered','acked','error') \
-                 AND error_code IS NOT 'delivery_outcome_unknown' ORDER BY rowid",
+                 ORDER BY rowid",
                 params![ids_json],
             ).await.map_err(store_err)?;
             while let Some(row) = rows.next().await.map_err(store_err)? {
@@ -888,7 +896,25 @@ impl<'a> Inbox<'a> {
         details_json: Option<&str>,
     ) -> Result<u64, NexusError> {
         let agent_id = self.agent_id_for_runtime(recipient).await?;
-        self.store
+        let mut message_ids = Vec::new();
+        if self.store.has_split_authority() {
+            let mut rows = self
+                .store
+                .conn
+                .query(
+                    "SELECT message_id FROM in_flight \
+                     WHERE state IN ('pending','notified') AND (recipient_session = ?1 \
+                     OR (?2 IS NOT NULL AND recipient_agent_id = ?2))",
+                    params![recipient.0.clone(), agent_id.clone()],
+                )
+                .await
+                .map_err(store_err)?;
+            while let Some(row) = rows.next().await.map_err(store_err)? {
+                message_ids.push(get_text(&row, 0)?);
+            }
+        }
+        let changed = self
+            .store
             .conn
             .execute(
                 "UPDATE in_flight SET state = 'error', failed_at = ?2, error_code = ?3, \
@@ -905,7 +931,14 @@ impl<'a> Inbox<'a> {
                 ],
             )
             .await
-            .map_err(store_err)
+            .map_err(store_err)?;
+        if changed > 0 && self.store.has_split_authority() {
+            let obligations = DeliveryObligations::new(self.store);
+            for message_id in message_ids {
+                obligations.remove_for_runtime(&message_id, &recipient.0).await?;
+            }
+        }
+        Ok(changed)
     }
 
     /// Fail closed every attempt currently owned by a harness runtime that has exited.

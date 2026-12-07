@@ -204,23 +204,6 @@ async fn in_flight_state_and_code(
     Some((state, code))
 }
 
-async fn wait_until<F, Fut>(timeout: Duration, mut pred: F) -> bool
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if pred().await {
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
 /// Repro for `m_42e36ed9` (2026-12-07 01:16:08 `paul -> trisha`):
 /// While `trisha` is owned by continuous supervision in `not_responding` / backoff with no live PTY,
 /// sending 3+ DMs must preserve ALL of them in `in_flight` (`pending`) and `delivery_obligations`.
@@ -373,17 +356,8 @@ async fn t1098_pre_injection_dead_and_unreachable_settlements_project_delivery_s
         MessageId("m_dead_dm".into()),
     );
 
-    assert!(
-        wait_until(Duration::from_secs(2), || async {
-            in_flight_state_and_code(&store, "m_dead_dm").await
-                == Some(("error".into(), Some(TARGET_DEAD_ERROR_CODE.into())))
-        })
-        .await,
-        "dead target DM should settle to target_dead"
-    );
-
     let mut settled_dead = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
             Ok(Ok(GatewayStreamFrame::Projection { event }))
@@ -396,12 +370,21 @@ async fn t1098_pre_injection_dead_and_unreachable_settlements_project_delivery_s
                 break;
             }
             Ok(Ok(_)) => continue,
-            _ => break,
+            _ => continue,
         }
     }
     assert!(
         settled_dead,
         "settle_delivery_if_target_dead must project delivery.settled to Gateway"
+    );
+    assert!(
+        DeliveryObligations::new(&store)
+            .pending()
+            .await
+            .unwrap()
+            .iter()
+            .all(|o| o.message_id != "m_dead_dm"),
+        "settled dead-target DM must clear its delivery obligation"
     );
 
     // Verify `record_revive_failure_or_terminalize` (when genuinely unsupervised & exhausted) also projects.
@@ -413,6 +396,14 @@ async fn t1098_pre_injection_dead_and_unreachable_settlements_project_delivery_s
         "offline",
     )
     .await;
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET cwd = '/nonexistent-t1098-cwd' WHERE session_id = 's_unreach_t1098'",
+            (),
+        )
+        .await
+        .unwrap();
     enqueue_dm_with_obligation(
         &store,
         "m_unreach_dm",
@@ -426,8 +417,34 @@ async fn t1098_pre_injection_dead_and_unreachable_settlements_project_delivery_s
     // Advance backoff to 2 prior failures, then hit the 3rd failure on `m_unreach_dm`.
     state.record_pending_respawn_failure(&SessionId("s_unreach_t1098".into()), now());
     state.record_pending_respawn_failure(&SessionId("s_unreach_t1098".into()), now());
-    // Trigger wake_dm_agent on an unrevivable runtime (no claude binary / harness launch fails in test,
-    // or directly invoke explicit requeue / wake): check via `Inbox::mark_delivery_error` parity.
+    state.wake_dm_agent(
+        Some("unreach-agent".into()),
+        Some(AgentId("a_unreach_t1098".into())),
+        "default".into(),
+        MessageId("m_unreach_dm".into()),
+    );
+
+    let mut settled_unreach = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+            Ok(Ok(GatewayStreamFrame::Projection { event }))
+                if event.kind == GatewayProjectionKind::DeliverySettled
+                    && event.payload["messageId"] == "m_unreach_dm" =>
+            {
+                assert_eq!(event.payload["state"], "error");
+                assert_eq!(event.payload["errorCode"], TARGET_UNREACHABLE_ERROR_CODE);
+                settled_unreach = true;
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            _ => continue,
+        }
+    }
+    assert!(
+        settled_unreach,
+        "record_revive_failure_or_terminalize must project delivery.settled (target_unreachable) to Gateway"
+    );
     state.shutdown_startup_revive_coordinator().await;
     drop(state);
     drop(store);
@@ -492,4 +509,106 @@ async fn t1098_delivery_outcome_unknown_produces_gateway_unknown_effect() {
     );
     assert_eq!(effect.payload["messageId"], "m_unk_t1098");
     let _ = TARGET_UNREACHABLE_ERROR_CODE;
+}
+
+/// Regression control: a no-op `mark_delivered` (`changed == 0` because row is still `pending`)
+/// must NEVER remove an active `delivery_obligations` continuity row, and boot recovery of an
+/// `injecting` obligation must project `delivery.settled` with `state = "unknown"`.
+#[tokio::test]
+async fn t1098_noop_delivery_update_preserves_obligation_and_restart_injecting_projects_unknown() {
+    let path = unique_split_path("obligation-guard-and-restart");
+    let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
+    let store = Arc::new(daemon.compatibility_store());
+    seed_headed_claude_runtime(&store, "a_guard", "guard-agent", "s_guard", "online").await;
+    DaemonState::new(&store)
+        .set_boot_epoch("boot_t1098_3", now())
+        .await
+        .unwrap();
+
+    enqueue_dm_with_obligation(
+        &store,
+        "m_guard_pending",
+        "paul",
+        "guard-agent",
+        "a_guard",
+        "s_guard",
+        "pending row must keep obligation on noop mark_delivered",
+    )
+    .await;
+    let inbox = Inbox::new(&store);
+    assert_eq!(
+        inbox
+            .mark_delivered(
+                &MessageId("m_guard_pending".into()),
+                &SessionId("s_guard".into()),
+            )
+            .await
+            .unwrap(),
+        0,
+        "pending row is not injecting so mark_delivered must affect 0 rows"
+    );
+    assert_eq!(
+        DeliveryObligations::new(&store)
+            .pending()
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "noop mark_delivered (changed == 0) must not delete the active delivery obligation"
+    );
+
+    // Seed an `injecting` obligation and verify boot recovery projects `delivery.settled (unknown)`.
+    DeliveryObligations::new(&store)
+        .insert(NewDeliveryObligation {
+            message_id: "m_restart_inj".into(),
+            recipient_agent_id: "a_guard".into(),
+            recipient_runtime_id: Some("s_guard".into()),
+            payload_json: "{}".into(),
+            dedupe_key: "delivery:m_restart_inj:a_guard".into(),
+            attempt: 1,
+            state: "injecting".into(),
+            created_at: now(),
+        })
+        .await
+        .unwrap();
+
+    let publisher = GatewayStreamPublisher::new(64);
+    let mut rx = publisher.subscribe();
+    let state = AppState::wire_pty_with_gateway_stream(
+        store.clone(),
+        &unsupervised_config(),
+        Some(publisher),
+    );
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    let mut saw_restart_unknown = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+            Ok(Ok(GatewayStreamFrame::Projection { event }))
+                if event.kind == GatewayProjectionKind::DeliverySettled
+                    && event.payload["messageId"] == "m_restart_inj" =>
+            {
+                assert_eq!(event.payload["state"], "unknown");
+                assert_eq!(
+                    event.payload["errorCode"],
+                    DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE
+                );
+                saw_restart_unknown = true;
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        saw_restart_unknown,
+        "restore_unsettled_delivery_obligations_once must project delivery.settled (unknown) for injecting rows"
+    );
+
+    state.shutdown_startup_revive_coordinator().await;
+    drop(state);
+    drop(store);
+    drop(daemon);
+    cleanup_db(&path);
 }

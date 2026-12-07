@@ -4,6 +4,7 @@
 //! that happen while establishing a recipient transport, before user input can cross that boundary.
 
 use super::*;
+use nexus_contracts::{GatewayProjectionEffect, GatewayProjectionKind};
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +26,98 @@ fn decode_delivery_obligation(
 }
 
 impl AppState {
+    /// Emit the committed Gateway `delivery.settled` projection for one settled recipient row and
+    /// discard boot-scoped transport residue once every recipient is complete.
+    pub(crate) async fn project_delivery_settlement_for_message(
+        &self,
+        message_id: &nexus_contracts::MessageId,
+        session: &SessionId,
+    ) {
+        let inbox = Inbox::new(&self.store);
+        match inbox.gateway_delivery_effect(message_id, session).await {
+            Ok(Some(effect)) => {
+                self.ws.project(effect).await;
+                if let Err(error) = inbox.discard_settled_message_if_complete(message_id).await {
+                    tracing::error!(
+                        target: "nexus::delivery",
+                        %error,
+                        %session,
+                        message = %message_id,
+                        "failed to discard completed boot-scoped delivery residue"
+                    );
+                }
+            }
+            Ok(None) => tracing::error!(
+                target: "nexus::delivery",
+                %session,
+                message = %message_id,
+                "terminal delivery row committed without a projection snapshot"
+            ),
+            Err(error) => tracing::error!(
+                target: "nexus::delivery",
+                %error,
+                %session,
+                message = %message_id,
+                "failed to build committed delivery projection"
+            ),
+        }
+    }
+
+    /// Emit committed Gateway `delivery.settled` projections for all settled rows of one recipient.
+    pub(crate) async fn project_delivery_settlements_for_recipient(&self, session: &SessionId) {
+        let inbox = Inbox::new(&self.store);
+        match inbox.gateway_delivery_effects_for_recipient(session).await {
+            Ok(effects) => self.project_delivery_effects_and_discard(&inbox, effects).await,
+            Err(error) => tracing::error!(
+                target: "nexus::delivery",
+                %error,
+                %session,
+                "failed to build recipient delivery projections"
+            ),
+        }
+    }
+
+    /// Emit committed Gateway `delivery.settled` projections for exact `in_flight` row ids.
+    pub(crate) async fn project_delivery_settlements_for_ids(&self, in_flight_ids: &[String]) {
+        if in_flight_ids.is_empty() {
+            return;
+        }
+        let inbox = Inbox::new(&self.store);
+        match inbox.gateway_delivery_effects_for_ids(in_flight_ids).await {
+            Ok(effects) => self.project_delivery_effects_and_discard(&inbox, effects).await,
+            Err(error) => tracing::error!(
+                target: "nexus::delivery",
+                %error,
+                "failed to build batch delivery projections"
+            ),
+        }
+    }
+
+    async fn project_delivery_effects_and_discard(
+        &self,
+        inbox: &Inbox<'_>,
+        effects: Vec<GatewayProjectionEffect>,
+    ) {
+        for effect in effects {
+            let message_id = effect
+                .payload
+                .get("messageId")
+                .and_then(|v| v.as_str())
+                .map(|id| nexus_contracts::MessageId(id.to_string()));
+            self.ws.project(effect).await;
+            if let Some(message_id) = message_id {
+                if let Err(error) = inbox.discard_settled_message_if_complete(&message_id).await {
+                    tracing::error!(
+                        target: "nexus::delivery",
+                        %error,
+                        message = %message_id,
+                        "failed to discard completed boot-scoped delivery residue"
+                    );
+                }
+            }
+        }
+    }
+
     /// Settle one accepted delivery immediately when its durable agent identity is explicitly
     /// dead. This check must run before pull-consumer and harness ownership routing: DEAD is a
     /// terminal identity fact, not a transport-selection hint.
@@ -50,7 +143,7 @@ impl AppState {
         }
 
         let details = serde_json::json!({ "source": source }).to_string();
-        if let Err(error) = Inbox::new(&self.store)
+        match Inbox::new(&self.store)
             .mark_delivery_error(
                 message_id,
                 &target.session_id,
@@ -60,13 +153,20 @@ impl AppState {
             )
             .await
         {
-            tracing::error!(
-                target: "nexus::delivery",
-                %error,
-                message = %message_id,
-                session = %target.session_id,
-                "failed to persist dead-target delivery error"
-            );
+            Ok(changed) if changed > 0 => {
+                self.project_delivery_settlement_for_message(message_id, &target.session_id)
+                    .await;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::error!(
+                    target: "nexus::delivery",
+                    %error,
+                    message = %message_id,
+                    session = %target.session_id,
+                    "failed to persist dead-target delivery error"
+                );
+            }
         }
         true
     }
@@ -137,6 +237,32 @@ impl AppState {
                     "daemon restarted before the native input receipt settled",
                 )
                 .await?;
+                let attempt = obligation.attempt.max(1);
+                let occurred_at = now();
+                self.ws
+                    .project(GatewayProjectionEffect {
+                        event_id: format!(
+                            "delivery:{}:{}:{attempt}:unknown",
+                            obligation.message_id, obligation.recipient_agent_id
+                        ),
+                        occurred_at,
+                        kind: GatewayProjectionKind::DeliverySettled,
+                        payload: serde_json::json!({
+                            "inFlightId": format!("{}:{}", obligation.message_id, obligation.recipient_agent_id),
+                            "messageId": obligation.message_id,
+                            "recipientSessionId": obligation.recipient_runtime_id,
+                            "recipientAgentId": obligation.recipient_agent_id,
+                            "state": "unknown",
+                            "attempt": attempt,
+                            "deliveredAt": serde_json::Value::Null,
+                            "ackedAt": serde_json::Value::Null,
+                            "failedAt": occurred_at,
+                            "errorCode": nexus_store::repos::inbox::DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE,
+                            "errorReason": "daemon restarted before the native input receipt settled",
+                            "errorDetails": serde_json::json!({ "source": "daemon_restart_obligation" }),
+                        }),
+                    })
+                    .await;
                 DeliveryObligations::new(&self.store)
                     .remove(&obligation.message_id, &obligation.recipient_agent_id)
                     .await?;
@@ -285,14 +411,27 @@ impl AppState {
                         .await
                 }
             };
-            if let Err(error) = result {
-                tracing::error!(
-                    target: "nexus::delivery",
-                    %error,
-                    %session,
-                    failures = backoff.failures,
-                    "failed to persist exhausted revive delivery outcome"
-                );
+            match result {
+                Ok(changed) if changed > 0 => match message_id {
+                    Some(message_id) => {
+                        self.project_delivery_settlement_for_message(message_id, session)
+                            .await;
+                    }
+                    None => {
+                        self.project_delivery_settlements_for_recipient(session)
+                            .await;
+                    }
+                },
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::error!(
+                        target: "nexus::delivery",
+                        %error,
+                        %session,
+                        failures = backoff.failures,
+                        "failed to persist exhausted revive delivery outcome"
+                    );
+                }
             }
         }
         tracing::warn!(

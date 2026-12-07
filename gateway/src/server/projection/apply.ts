@@ -564,6 +564,7 @@ function deliveryStatePhaseRank(state: string): number | null {
       return 1;
     case "failed":
     case "dead_letter":
+    case "unknown":
       return 2;
     case "delivered":
       return 3;

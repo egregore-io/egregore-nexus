@@ -380,6 +380,8 @@ pub(super) enum UnpublishedRuntime {
 }
 
 pub(crate) const OPERATOR_STOPPED_REVIVE_MESSAGE: &str = "runtime was stopped by operator";
+pub(crate) const SUPERVISION_OWNED_REVIVE_MESSAGE: &str =
+    "runtime recovery is owned by the durable supervisor";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EnsureAuthority {
@@ -494,6 +496,68 @@ impl AppState {
             || self.is_stopped(rid, aid.unwrap_or_default()).await
     }
 
+    /// True when an automatic wake refusal must preserve pending mail without counting a revive
+    /// failure or tombstoning the delivery (operator stop or continuous-supervision ownership).
+    pub(crate) async fn is_non_terminal_revive_hold_error(
+        &self,
+        err: &ContractError,
+        rid: &str,
+        aid: Option<&str>,
+    ) -> bool {
+        err.message == SUPERVISION_OWNED_REVIVE_MESSAGE
+            || self.is_operator_stopped_revive_error(err, rid, aid).await
+    }
+
+    /// Mirror `respawn_pending_agents`: preserve mail for degraded sessions (`not_responding` /
+    /// `needs_setup`) and route daemon-owned continuous-supervision transports exclusively through
+    /// the durable supervisor so incoming wakes never accumulate secondary `pending_respawn_backoff`
+    /// failures or tombstone pending deliveries.
+    pub(crate) async fn handle_supervision_owned_wake(&self, row: &SessionRow) -> bool {
+        if matches!(
+            row.presence.as_deref(),
+            Some("not_responding") | Some("needs_setup")
+        ) {
+            tracing::debug!(
+                target: "nexus::revive",
+                session = %row.session_id,
+                presence = ?row.presence,
+                "preserving pending mail on degraded session until operator or supervision recovery"
+            );
+            return true;
+        }
+        if self.startup_revive.enabled
+            && row.is_agent()
+            && matches!(
+                row.transport.as_deref(),
+                Some("acp" | "pty" | "codex-appserver" | "opencode-plugin")
+            )
+        {
+            match self.admit_supervision_failure(row).await {
+                Ok(true) => {
+                    if self.supervised_process_alive(row) {
+                        self.make_live_agent_wakeable(
+                            &row.session_id,
+                            &row.project,
+                            row.paused,
+                        )
+                        .await;
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        target: "nexus::revive",
+                        session = %row.session_id,
+                        %error,
+                        "wake supervision admission failed closed"
+                    );
+                }
+            }
+            return true;
+        }
+        false
+    }
+
     pub(crate) async fn ensure_via_two_stage(
         &self,
         row: SessionRow,
@@ -503,9 +567,7 @@ impl AppState {
         if authority == EnsureAuthority::AutomaticWake
             && self.hold_automatic_supervision(&row).await?
         {
-            return Err(pty_err(
-                "runtime recovery is owned by the durable supervisor",
-            ));
+            return Err(pty_err(SUPERVISION_OWNED_REVIVE_MESSAGE));
         }
         let sid = row.session_id.clone();
         let key = crate::daemon::runtime_revive_gate::LifecycleKey::for_runtime(

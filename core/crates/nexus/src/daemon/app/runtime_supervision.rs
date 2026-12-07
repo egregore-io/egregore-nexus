@@ -733,12 +733,18 @@ impl AppState {
                     if !self.startup_revive.shutdown.is_cancelled()
                         && !self.presence.is_background_offline_fenced()
                     {
-                        let _ = nexus_store::repos::Inbox::new(&self.store)
+                        if let Ok(changed) = nexus_store::repos::Inbox::new(&self.store)
                             .mark_recipient_injecting_outcome_unknown(
                                 &current.session_id,
                                 "delivery outcome unknown because the harness became unresponsive or exited",
                             )
-                            .await;
+                            .await
+                        {
+                            if changed > 0 {
+                                self.project_delivery_settlements_for_recipient(&current.session_id)
+                                    .await;
+                            }
+                        }
                     }
                     if !self.startup_revive.shutdown.is_cancelled()
                         && !self.presence.is_background_offline_fenced()
