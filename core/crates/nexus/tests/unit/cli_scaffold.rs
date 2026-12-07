@@ -79,6 +79,13 @@ fn clap_parses_every_documented_subcommand() {
     parse(&["mcp-hub", "run", "--bind", "127.0.0.1:4102"]);
     parse(&["mcp-hub", "run", "--bind", "127.0.0.1:4102", "--allow-stub-broker"]);
     parse(&["mcp-hub", "doctor"]);
+    parse(&["mcp-hub", "install"]);
+    parse(&["mcp-hub", "install", "--bind", "127.0.0.1:4102", "--no-playwright"]);
+    parse(&["mcp-hub", "uninstall"]);
+    parse(&["mcp-hub", "start"]);
+    parse(&["mcp-hub", "stop"]);
+    parse(&["mcp-hub", "restart"]);
+    parse(&["mcp-hub", "status"]);
     parse(&["--json", "whoami"]);
 }
 
