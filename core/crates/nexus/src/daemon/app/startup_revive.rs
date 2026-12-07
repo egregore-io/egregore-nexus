@@ -484,9 +484,8 @@ impl AppState {
         for id in ids {
             eligible.insert(id.clone(), self.is_agent_revive_eligible(&id).await?);
         }
-        let capture_ts = now();
         self.ds()
-            .mutate_startup_revive_checked_tx(label, capture_ts, |plan, stopped| {
+            .mutate_startup_revive_checked_tx(label, now(), |plan, stopped| {
                 let boot_epoch = if is_boot {
                     epoch
                 } else {
@@ -504,8 +503,6 @@ impl AppState {
                         &eligible,
                         is_boot,
                         enabled,
-                        capture_ts,
-                        self.startup_revive.crash_loop_window_ms,
                     ),
                 };
                 for c in &mut frozen.candidates {
@@ -961,17 +958,25 @@ impl AppState {
             && cand.supervision.as_ref().is_some_and(|s| {
                 s.report.state == Health::Backoff && s.report.next_retry_at_ms.is_some()
             });
-        // Check whether the runtime is already live or adoptable before enforcing the
-        // cold-spawn attempt cap so live/idle runtimes are never kicked into backoff.
-        let plan_result = self
-            .build_revive_plan_locked_with_key(&lease, &row, None)
-            .await;
-        if let Ok(RevivePlan::AlreadyLive) = &plan_result {
+        // Read-only liveness/adoptable peek BEFORE enforcing the cold-spawn cap so live or
+        // adoptable mux runtimes never hit `max_attempts_exceeded`, while capped cold spawns
+        // still return before any side-effectful plan preparation (observer claims, dirs, etc.).
+        if self.is_runtime_alive_for_revive(&row) {
             return self
                 .mark_terminal_locked(&lease, epoch, rid, aid, CState::Adopted, None)
                 .await;
         }
-        let adopt_mux = matches!(&plan_result, Ok(RevivePlan::AdoptMux(_)));
+        let adopt_mux_live = if revive_route(row.transport.as_deref()) == ReviveRoute::Pty {
+            match &self.pty {
+                Some(sup) => matches!(
+                    sup.probe_mux_owner(&row.session_id).await,
+                    nexus_mux::MuxOwnerProbe::LiveVerified { .. }
+                ),
+                None => false,
+            }
+        } else {
+            false
+        };
         if cand.attempts == u32::MAX {
             return self
                 .mark_terminal_locked(
@@ -984,7 +989,7 @@ impl AppState {
                 )
                 .await;
         }
-        if cand.attempts >= max_att && !paced && !adopt_mux {
+        if cand.attempts >= max_att && !paced && !adopt_mux_live {
             return self
                 .mark_terminal_locked(
                     &lease,
@@ -996,8 +1001,15 @@ impl AppState {
                 )
                 .await;
         }
-        let plan = match plan_result {
-            Ok(RevivePlan::AlreadyLive) => unreachable!("handled above"),
+        let plan = match self
+            .build_revive_plan_locked_with_key(&lease, &row, None)
+            .await
+        {
+            Ok(RevivePlan::AlreadyLive) => {
+                return self
+                    .mark_terminal_locked(&lease, epoch, rid, aid, CState::Adopted, None)
+                    .await
+            }
             Ok(plan) => plan,
             Err(super::revive_headed::PlanRejection::ReadinessHold(reason)) => {
                 self.update_cand(
@@ -1029,6 +1041,19 @@ impl AppState {
                     .await
             }
         };
+        let adopt_mux = matches!(&plan, RevivePlan::AdoptMux(_));
+        if cand.attempts >= max_att && !paced && !adopt_mux {
+            return self
+                .mark_terminal_locked(
+                    &lease,
+                    epoch,
+                    rid,
+                    aid,
+                    CState::Failed,
+                    Some("max_attempts_exceeded"),
+                )
+                .await;
+        }
         let cancel = lease.arm_attempt_cancel();
         let generation = cand.supervision.as_ref().map(|s| s.generation);
         let claimed_generation = generation.unwrap_or(1);
@@ -2292,6 +2317,267 @@ mod t1096_tests {
         );
 
         state.shutdown_startup_revive_coordinator().await;
+        drop(state);
+        drop(store);
+        drop(daemon);
+        cleanup_db(&path);
+    }
+
+    /// R1 positive control:
+    /// When an already-live runtime carrying stale `attempts = 4` is adopted (`AlreadyLive`,
+    /// zero new spawns) AND this daemon actively observes it stay continuously alive across the
+    /// monotonic `crash_loop_window_ms`, `certify_adopted_stability` resets `attempts = 0` so a
+    /// subsequent reboot respawns immediately with zero backoff.
+    #[tokio::test]
+    async fn t1096_observed_stable_adoption_certifies_zero_and_respawns_immediately_on_reboot() {
+        let path = unique_split_path("observed-stable-adopt-reboot");
+        let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
+        let store = Arc::new(daemon.compatibility_store());
+        let (aid, sid) = ("a_t1096_obs", "s_t1096_obs");
+        seed_live_acp(&store, aid, "pa-observed", sid).await;
+
+        let recent_ts = now();
+        DaemonState::new(&store)
+            .update_startup_revive_state("seed_stale_adopted_obs", recent_ts, |plan| {
+                *plan = Some(StartupReviveState {
+                    boot_epoch: "boot_prev".into(),
+                    candidates: vec![StartupReviveCandidate {
+                        runtime_id: sid.into(),
+                        agent_id: aid.into(),
+                        session_id: sid.into(),
+                        harness: "other".into(),
+                        transport: "acp".into(),
+                        state: CState::Adopted,
+                        attempts: 4,
+                        notice_status: StartupReviveNoticeStatus::None,
+                        reason_code: None,
+                        supervision: Some(HarnessSupervision {
+                            desired: HarnessDesiredState::Running,
+                            generation: 1,
+                            report: RuntimeSupervisionReport {
+                                revision: 10,
+                                state: Health::Watching,
+                                restart_attempts: 4,
+                                attempt_limit: 3,
+                                reason: None,
+                                next_retry_at_ms: None,
+                                updated_at_ms: recent_ts,
+                            },
+                        }),
+                    }],
+                });
+            })
+            .await
+            .unwrap();
+        DaemonState::new(&store)
+            .set_boot_epoch("boot_t1096_obs_1", now())
+            .await
+            .unwrap();
+
+        let probe1 = ProbeState::default();
+        let mut cfg = fast_config();
+        cfg.revive_crash_loop_window_ms = 250;
+        let state1 = AppState::wire_with_registry(
+            store.clone(),
+            &cfg,
+            registry_with_probe(probe1.clone()),
+        );
+        state1.hold_automatic_supervision_for_test().await.unwrap();
+        state1
+            .agent_concrete
+            .as_ref()
+            .unwrap()
+            .open_session_for(
+                SessionId(sid.into()),
+                "pa-observed",
+                "proj",
+                HarnessId::new("other").unwrap(),
+                Some("/tmp".into()),
+                Vec::new(),
+                Some("native_s_t1096_obs"),
+            )
+            .await
+            .expect("pre-open live adapter");
+        assert_eq!(probe1.spawns.load(Ordering::SeqCst), 1);
+
+        state1
+            .startup_revive
+            .supervision_started
+            .store(false, Ordering::SeqCst);
+        state1.start_startup_revive_coordinator().await;
+
+        // Wait for active monotonic observation to certify stability (`attempts: 4 -> 0`).
+        wait_for(Duration::from_secs(4), || async {
+            DaemonState::new(&store)
+                .startup_revive_state()
+                .await
+                .ok()
+                .flatten()
+                .and_then(|p| p.candidates.into_iter().find(|c| c.runtime_id == sid))
+                .is_some_and(|c| {
+                    c.state == CState::Adopted
+                        && c.attempts == 0
+                        && c.supervision
+                            .as_ref()
+                            .is_some_and(|s| s.report.restart_attempts == 0)
+                })
+        })
+        .await;
+        assert_eq!(
+            probe1.spawns.load(Ordering::SeqCst),
+            1,
+            "observed adoption stability certification must not spawn any process"
+        );
+
+        state1.shutdown_startup_revive_coordinator().await;
+        drop(state1);
+
+        // Simulate full machine reboot (new boot epoch, no live process): must respawn immediately!
+        DaemonState::new(&store)
+            .set_boot_epoch("boot_t1096_obs_2", now())
+            .await
+            .unwrap();
+        let probe2 = ProbeState::default();
+        let state2 = AppState::wire_with_registry(
+            store.clone(),
+            &cfg,
+            registry_with_probe(probe2.clone()),
+        );
+        state2.wait_for_runtime_identity_ready().await.unwrap();
+        wait_for(Duration::from_secs(4), || async {
+            DaemonState::new(&store)
+                .startup_revive_state()
+                .await
+                .ok()
+                .flatten()
+                .and_then(|p| p.candidates.into_iter().find(|c| c.runtime_id == sid))
+                .is_some_and(|c| c.state == CState::Respawned)
+        })
+        .await;
+
+        let after_reboot = DaemonState::new(&store)
+            .startup_revive_state()
+            .await
+            .unwrap()
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|c| c.runtime_id == sid)
+            .unwrap();
+        assert_eq!(after_reboot.state, CState::Respawned);
+        assert_eq!(after_reboot.attempts, 1);
+        assert_eq!(probe2.spawns.load(Ordering::SeqCst), 1);
+
+        state2.shutdown_startup_revive_coordinator().await;
+        drop(state2);
+        drop(store);
+        drop(daemon);
+        cleanup_db(&path);
+    }
+
+    /// R1 negative control (fresh adopt -> immediate shutdown before crash_loop_window_ms):
+    /// Shutting down before the monotonic watch completes must leave prior failures intact on disk.
+    #[tokio::test]
+    async fn t1096_fresh_adopt_immediate_shutdown_preserves_prior_failures() {
+        let path = unique_split_path("fresh-adopt-immediate-shutdown");
+        let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
+        let store = Arc::new(daemon.compatibility_store());
+        let (aid, sid) = ("a_t1096_short", "s_t1096_short");
+        seed_live_acp(&store, aid, "pa-short", sid).await;
+
+        let recent_ts = now();
+        DaemonState::new(&store)
+            .update_startup_revive_state("seed_short_adopted", recent_ts, |plan| {
+                *plan = Some(StartupReviveState {
+                    boot_epoch: "boot_prev".into(),
+                    candidates: vec![StartupReviveCandidate {
+                        runtime_id: sid.into(),
+                        agent_id: aid.into(),
+                        session_id: sid.into(),
+                        harness: "other".into(),
+                        transport: "acp".into(),
+                        state: CState::Adopted,
+                        attempts: 2,
+                        notice_status: StartupReviveNoticeStatus::None,
+                        reason_code: None,
+                        supervision: Some(HarnessSupervision {
+                            desired: HarnessDesiredState::Running,
+                            generation: 1,
+                            report: RuntimeSupervisionReport {
+                                revision: 5,
+                                state: Health::Watching,
+                                restart_attempts: 2,
+                                attempt_limit: 3,
+                                reason: None,
+                                next_retry_at_ms: None,
+                                updated_at_ms: recent_ts,
+                            },
+                        }),
+                    }],
+                });
+            })
+            .await
+            .unwrap();
+        DaemonState::new(&store)
+            .set_boot_epoch("boot_t1096_short", now())
+            .await
+            .unwrap();
+
+        let probe = ProbeState::default();
+        let mut cfg = fast_config();
+        cfg.revive_crash_loop_window_ms = 60_000;
+        let state =
+            AppState::wire_with_registry(store.clone(), &cfg, registry_with_probe(probe.clone()));
+        state.hold_automatic_supervision_for_test().await.unwrap();
+        state
+            .agent_concrete
+            .as_ref()
+            .unwrap()
+            .open_session_for(
+                SessionId(sid.into()),
+                "pa-short",
+                "proj",
+                HarnessId::new("other").unwrap(),
+                Some("/tmp".into()),
+                Vec::new(),
+                Some("native_s_t1096_short"),
+            )
+            .await
+            .expect("pre-open live adapter");
+        state
+            .startup_revive
+            .supervision_started
+            .store(false, Ordering::SeqCst);
+        state.start_startup_revive_coordinator().await;
+
+        wait_for(Duration::from_secs(4), || async {
+            DaemonState::new(&store)
+                .startup_revive_state()
+                .await
+                .ok()
+                .flatten()
+                .and_then(|p| p.candidates.into_iter().find(|c| c.runtime_id == sid))
+                .is_some_and(|c| c.state == CState::Adopted)
+        })
+        .await;
+
+        // Shut down immediately (well before 60s window).
+        state.shutdown_startup_revive_coordinator().await;
+        let cand = DaemonState::new(&store)
+            .startup_revive_state()
+            .await
+            .unwrap()
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|c| c.runtime_id == sid)
+            .unwrap();
+        assert_eq!(cand.state, CState::Adopted);
+        assert_eq!(
+            cand.attempts, 2,
+            "immediate shutdown before crash_loop_window_ms must preserve prior failures"
+        );
+
         drop(state);
         drop(store);
         drop(daemon);

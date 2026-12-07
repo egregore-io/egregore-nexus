@@ -1,8 +1,8 @@
-//! T-1096 repro and regression coverage (public integration surface):
-//! An `Adopted` runtime that has been stably `Watching` for `>= crash_loop_window_ms` must reset
-//! stale `attempts` to `0` on a fresh boot/reboot so it respawns immediately instead of entering
-//! 10-20 min backoff, while freshly-adopted (`< crash_loop_window_ms`) runtimes still preserve
-//! prior failure counts (repro of `PA` / `paul` at 2026-12-07 10:32:22).
+//! T-1096 regression coverage (public integration surface):
+//! Downtime and wall-clock jumps between boots must NEVER reset an uncertified `Adopted`
+//! candidate's failure budget (`attempts`). Only positive in-process observation while live
+//! (`certify_adopted_stability`) or a completed `Respawned` watch may reset the crash-loop
+//! budget.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -214,48 +214,48 @@ where
     panic!("condition not met within {timeout:?}");
 }
 
-/// Repro (`PA` / `paul` at 2026-12-07 10:32:22 reboot):
-/// An `Adopted` runtime that was stably `Watching` for `>= crash_loop_window_ms` must reset
-/// `attempts = 0` on reboot so it respawns immediately, while a freshly-adopted runtime
-/// (`< crash_loop_window_ms`) still preserves prior failures.
+/// R1 negative control (downtime & forward wall-clock jump):
+/// An uncertified `Adopted` runtime carrying prior failures (`attempts > 0`) must NOT have its
+/// failure budget reset on boot merely because wall-clock time advanced by more than
+/// `crash_loop_window_ms` while the daemon or machine was powered off.
 #[tokio::test]
-async fn t1096_stable_adopted_runtime_resets_attempts_on_reboot_while_fresh_adopted_preserves() {
-    let path = unique_split_path("stable-adopted-reboot");
+async fn t1096_downtime_and_clock_jump_do_not_reset_uncertified_adopted_failures() {
+    let path = unique_split_path("downtime-preserves-adopted-failures");
     let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
     let store = Arc::new(daemon.compatibility_store());
-    seed_live_acp(&store, "a_stable", "pa-stable", "s_stable").await;
-    seed_live_acp(&store, "a_fresh", "pa-fresh", "s_fresh").await;
+    seed_live_acp(&store, "a_capped", "downtime-capped", "s_capped").await;
+    seed_live_acp(&store, "a_partial", "downtime-partial", "s_partial").await;
 
     let ts = now();
-    let long_ago = ts - 600_000; // 10 min of healthy Watching >> crash_loop_window_ms (200ms)
+    let long_downtime = ts - 3_600_000; // 1 hour wall-clock gap (downtime or clock jump)
     DaemonState::new(&store)
-        .update_startup_revive_state("seed_adopted_pair", ts, |plan| {
+        .update_startup_revive_state("seed_uncertified_adopted", ts, |plan| {
             *plan = Some(StartupReviveState {
                 boot_epoch: "boot_prev".into(),
                 candidates: vec![
                     StartupReviveCandidate {
-                        runtime_id: "s_stable".into(),
-                        agent_id: "a_stable".into(),
-                        session_id: "s_stable".into(),
+                        runtime_id: "s_capped".into(),
+                        agent_id: "a_capped".into(),
+                        session_id: "s_capped".into(),
                         harness: "other".into(),
                         transport: "acp".into(),
                         state: CState::Adopted,
                         attempts: 5,
                         notice_status: StartupReviveNoticeStatus::None,
                         reason_code: None,
-                        supervision: Some(watching_supervision(5, long_ago)),
+                        supervision: Some(watching_supervision(5, long_downtime)),
                     },
                     StartupReviveCandidate {
-                        runtime_id: "s_fresh".into(),
-                        agent_id: "a_fresh".into(),
-                        session_id: "s_fresh".into(),
+                        runtime_id: "s_partial".into(),
+                        agent_id: "a_partial".into(),
+                        session_id: "s_partial".into(),
                         harness: "other".into(),
                         transport: "acp".into(),
                         state: CState::Adopted,
-                        attempts: 5,
+                        attempts: 2,
                         notice_status: StartupReviveNoticeStatus::None,
                         reason_code: None,
-                        supervision: Some(watching_supervision(5, ts + 60_000)),
+                        supervision: Some(watching_supervision(2, long_downtime)),
                     },
                 ],
             });
@@ -263,13 +263,14 @@ async fn t1096_stable_adopted_runtime_resets_attempts_on_reboot_while_fresh_adop
         .await
         .unwrap();
     DaemonState::new(&store)
-        .set_boot_epoch("boot_t1096_reboot", now())
+        .set_boot_epoch("boot_t1096_downtime", now())
         .await
         .unwrap();
 
     let probe = ProbeState::default();
     let cfg = fast_config();
-    let state = AppState::wire_with_registry(store.clone(), &cfg, registry_with_probe(probe.clone()));
+    let state =
+        AppState::wire_with_registry(store.clone(), &cfg, registry_with_probe(probe.clone()));
     state.wait_for_runtime_identity_ready().await.unwrap();
 
     wait_for(Duration::from_secs(5), || async {
@@ -281,17 +282,17 @@ async fn t1096_stable_adopted_runtime_resets_attempts_on_reboot_while_fresh_adop
         else {
             return false;
         };
-        let stable_done = plan
+        let capped_done = plan
             .candidates
             .iter()
-            .find(|c| c.runtime_id == "s_stable")
+            .find(|c| c.runtime_id == "s_capped")
             .is_some_and(|c| matches!(c.state, CState::Respawned | CState::Failed));
-        let fresh_done = plan
+        let partial_done = plan
             .candidates
             .iter()
-            .find(|c| c.runtime_id == "s_fresh")
+            .find(|c| c.runtime_id == "s_partial")
             .is_some_and(|c| matches!(c.state, CState::Respawned | CState::Failed));
-        stable_done && fresh_done
+        capped_done && partial_done
     })
     .await;
 
@@ -300,32 +301,34 @@ async fn t1096_stable_adopted_runtime_resets_attempts_on_reboot_while_fresh_adop
         .await
         .unwrap()
         .unwrap();
-    let stable = plan
+    let capped = plan
         .candidates
         .iter()
-        .find(|c| c.runtime_id == "s_stable")
+        .find(|c| c.runtime_id == "s_capped")
         .unwrap();
     assert_eq!(
-        stable.state,
-        CState::Respawned,
-        "stably watching Adopted runtime must reset attempts on reboot and respawn immediately (got {:?}, att={}, reason={:?})",
-        stable.state,
-        stable.attempts,
-        stable.reason_code
-    );
-    assert_eq!(stable.attempts, 1);
-
-    let fresh = plan
-        .candidates
-        .iter()
-        .find(|c| c.runtime_id == "s_fresh")
-        .unwrap();
-    assert_eq!(
-        fresh.state,
+        capped.state,
         CState::Failed,
-        "freshly adopted runtime without sustained stability must preserve prior failure budget"
+        "uncertified Adopted runtime must NOT reset attempts from downtime/clock jump"
     );
-    assert_eq!(fresh.attempts, 5);
+    assert_eq!(capped.attempts, 5);
+    assert_eq!(capped.reason_code.as_deref(), Some("max_attempts_exceeded"));
+
+    let partial = plan
+        .candidates
+        .iter()
+        .find(|c| c.runtime_id == "s_partial")
+        .unwrap();
+    assert_eq!(partial.state, CState::Respawned);
+    assert_eq!(
+        partial.attempts, 3,
+        "partial prior failures (2) must be preserved across downtime (+1 cold spawn -> 3)"
+    );
+    assert_eq!(
+        probe.spawns.load(Ordering::SeqCst),
+        1,
+        "only the uncapped runtime should cold-spawn"
+    );
 
     state.shutdown_startup_revive_coordinator().await;
     drop(state);
