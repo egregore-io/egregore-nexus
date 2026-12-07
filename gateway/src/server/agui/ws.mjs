@@ -1270,7 +1270,24 @@ export class CommandQueueHub {
       || !Number.isSafeInteger(nativeQueue.revision)
       || nativeQueue.revision < 0
     ) return;
-    const owner = typeof nativeQueue.owner === "string" ? nativeQueue.owner : undefined;
+    const owner = typeof nativeQueue.owner === "string" && nativeQueue.owner.trim()
+      ? nativeQueue.owner
+      : undefined;
+    const fencedOwner = subscriber.observationFence?.fields?.observation?.owner;
+    if (fencedOwner && owner && owner !== fencedOwner) {
+      const group = this.#groups.get(subscriber.authKey);
+      if (group) {
+        const key = sessionTargetKey(subscriber.target);
+        let entries = group.observationWakes.get(key);
+        if (!entries) group.observationWakes.set(key, entries = new Set());
+        for (const entry of this.#subscribers) {
+          if (!entry.closed && !entry.failed && entry.authKey === subscriber.authKey
+              && sessionTargetKey(entry.target) === key) entries.add(entry);
+        }
+        this.#scheduleObservationWakes(subscriber.authKey, group);
+      }
+      return;
+    }
     const seen = subscriber.lastNativeQueue;
     if (seen && owner && seen.owner === owner && nativeQueue.revision <= seen.revision) return;
     subscriber.lastNativeQueue = { owner, revision: nativeQueue.revision };

@@ -2364,3 +2364,57 @@ async fn t1095_r2_agy_tray_delivered_auto_alt_m_at_10_overflow_past_16_and_queue
         ]
     );
 }
+
+#[tokio::test]
+async fn t1095_mixed_coalesced_batch_and_terminal_rows_count_additively_for_auto_alt_m() {
+    let rig = agy_rig_sized(
+        true,
+        &[
+            "terminal prompt one",
+            "terminal prompt two",
+            "terminal prompt three",
+        ],
+        false,
+        false,
+        (AGY_TEST_COLS as u16, 48),
+        None,
+    )
+    .await;
+    let transport = PtyTransport::default();
+    let session = SessionId("s_t1095_mixed".into());
+    transport.bind(session.clone(), rig.harness.clone());
+    let observer = Arc::new(CountAcceptance::default());
+
+    let mut batch = String::from("<nexus-batch>");
+    for i in 1..=8 {
+        batch.push_str(&format!("<nexus id=\"m_mix_{i:02}\">msg {i}</nexus>"));
+    }
+    batch.push_str("</nexus-batch>");
+
+    let admission = tokio::time::timeout(
+        Duration::from_secs(3),
+        rig.harness
+            .submit_bus_prompt_observed(&batch, observer.clone()),
+    )
+    .await
+    .expect("mixed batch admission returns quickly")
+    .expect("mixed batch admission succeeds");
+    assert!(matches!(
+        admission,
+        nexus_contracts::BusPromptAdmission::Submitted
+    ));
+
+    let observed = transport
+        .observe_native_queue(&session)
+        .expect("headed agy publishes NativeQueueState");
+    assert_eq!(observed.tray_count, 4);
+    assert_eq!(
+        observed.tray_message_count, 11,
+        "1 tracked 8-message bus batch + 3 terminal rows must count as 11 waiting messages"
+    );
+    assert_eq!(
+        rig.fake.snapshot(|s| (s.queue.len(), s.send_now)),
+        (4, 1),
+        "crossing 10 waiting messages via mixed batch + terminal rows must trigger auto-Alt+M once"
+    );
+}

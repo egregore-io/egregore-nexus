@@ -785,14 +785,11 @@ impl AntigravityTurnCompletion {
     /// coalesced bus batch by its message count, each operator prompt as 1, and any extra visible
     /// TUI rows typed directly in the terminal).
     pub(crate) fn tray_waiting_message_count(&self) -> usize {
-        self.sweep_retained_queue_receipts();
-        let screen = self.native_queue_screen_state();
-        let visible_rows = screen.as_ref().map_or(0, |s| s.entries.len());
-        if screen.as_ref().is_some_and(|s| s.entries.is_empty()) {
-            return 0;
+        let observed = self.observe_native_queue("");
+        if observed.tray_observable {
+            return observed.tray_message_count as usize;
         }
-        let tracked_messages: usize = self
-            .accepted_inputs
+        self.accepted_inputs
             .lock()
             .unwrap()
             .iter()
@@ -802,8 +799,7 @@ impl AntigravityTurnCompletion {
                     && !pending.accepted.load(Ordering::SeqCst)
             })
             .map(pending_message_count)
-            .sum();
-        tracked_messages.max(visible_rows)
+            .sum()
     }
 
     /// Whether Nexus should automatically press `Alt+M` right now (tray at or above threshold,
@@ -1003,6 +999,9 @@ impl AntigravityTurnCompletion {
         }
         let base = self.observe_native_queue(&session.0);
         let mut state = enrich_native_queue_state(store, session, base, None).await;
+        if !self.is_current() {
+            return;
+        }
         let fp = NativeQueueFingerprint {
             tray_observable: state.tray_observable,
             sending: state.sending,

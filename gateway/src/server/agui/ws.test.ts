@@ -5592,12 +5592,14 @@ describe("AG-UI ACP lane bridge integration", () => {
       overflowCount: 0,
       overflow: [],
     };
+    let snapshotReads = 0;
     const fetchHandler = async (request: Request) => {
       const url = new URL(request.url);
       if (url.pathname === "/api/conversation/prompt" && url.searchParams.has("eventsAfter")) {
         return Response.json({ events: [], nextSeq: 1, latestSeq: 1, gap: false });
       }
       if (url.pathname === "/api/conversation/prompt") {
+        snapshotReads += 1;
         return Response.json({
           target: "agy",
           sessionId: "s_agy",
@@ -5684,6 +5686,32 @@ describe("AG-UI ACP lane bridge integration", () => {
           },
         ]);
       });
+
+      // Stale/different-owner queue.state must NOT be forwarded or emit queue.send_now,
+      // and must schedule an authoritative snapshot refresh to reconcile owner handoff.
+      const readsBeforeStale = snapshotReads;
+      onDaemonFrame?.({
+        t: "queue.state",
+        sessionId: "s_agy",
+        nativeQueue: {
+          ...nativeQueue,
+          owner: "owner-stale",
+          revision: 99,
+          lastSendNow: {
+            seq: 99,
+            trigger: "manual",
+            trayCount: 1,
+            messageCount: 1,
+            triggeredAt: 1700000000999,
+          },
+        },
+      });
+      await vi.waitFor(() => {
+        expect(snapshotReads).toBeGreaterThan(readsBeforeStale);
+      });
+      const framesAfterStale = socket.sent.map((raw) => JSON.parse(raw));
+      expect(framesAfterStale.some((f) => f.t === "queue.state" && f.owner === "owner-stale")).toBe(false);
+      expect(framesAfterStale.filter((f) => f.t === "queue.send_now")).toHaveLength(1);
     } finally {
       source.close();
       control.close();
