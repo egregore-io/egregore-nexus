@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { createServer, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,7 +10,8 @@ import WebSocket, { WebSocketServer } from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createGatewayStore } from "@server/store/client";
-import { GatewayChangeBus } from "@server/store/changeBus";
+import { gatewayChangeBus, GatewayChangeBus } from "@server/store/changeBus";
+import { handleWs } from "@server/agui/ws.mjs";
 import {
   canonicalAgentRuntimesFor,
   canonicalAgentShow,
@@ -37,6 +39,7 @@ import {
   getPeerLinkByRemoteNodeId,
   getPeerSharedThread,
   insertPeerLink,
+  listProjectedRemoteAgents,
   markAllPeerLinksDisconnected,
   pinPeerRemoteNodeId,
   replacePeerRemoteAgents,
@@ -68,11 +71,11 @@ afterEach(async () => {
 
 async function createNode(
   name: string,
-  options: { allowTalkMode?: boolean; now?: () => number; pingIntervalMs?: number } = {},
+  options: { allowTalkMode?: boolean; now?: () => number; pingIntervalMs?: number; changeBus?: GatewayChangeBus } = {},
 ): Promise<NodeHarness> {
   const folder = await mkdtemp(join(tmpdir(), `nexus-peer-${name}-`));
   const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
-  const bus = new GatewayChangeBus();
+  const bus = options.changeBus ?? new GatewayChangeBus();
   const manager = new PeerLinkManager({
     db: () => db,
     localNodeName: name,
@@ -1966,6 +1969,240 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
       for (const s of sockets) s.terminate();
       infoSpy.mockRestore();
       vi.unstubAllEnvs();
+    }
+  });
+
+  it("preserves startedAt across telemetry/heartbeat updates for the same session_id and updates it on relaunch", async () => {
+    const desk = await createNode("desk");
+    await desk.db.batch(
+      [
+        {
+          sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
+                VALUES (?, ?, 'earl', 'agent', 'agent', ?, ?)`,
+          args: ["a_hb", "hb-agent", JSON.stringify({ kind: "local.agent", defaultHarness: "claude" }), 1000],
+        },
+        {
+          sql: `INSERT INTO runtime_descriptors
+                (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at)
+                VALUES (?, ?, ?, 'claude', 'headed', 'pty', '/work', NULL, 'online', ?)`,
+          args: ["s_hb_1", "a_hb", "s_hb_1", 1000],
+        },
+      ],
+      "write",
+    );
+
+    const first = (await collectLocalAgentSnapshots(desk.db)).find((a) => a.agentId === "a_hb")!;
+    expect(first.startedAt).toBe(1000);
+    expect(first.lastHeartbeat).toBe(1000);
+
+    // Heartbeat/telemetry tick advances runtime_descriptors.updated_at for the same session_id.
+    await desk.db.execute({
+      sql: "UPDATE runtime_descriptors SET status = 'busy', updated_at = ? WHERE runtime_id = ?",
+      args: [2000, "s_hb_1"],
+    });
+    const tick = (await collectLocalAgentSnapshots(desk.db)).find((a) => a.agentId === "a_hb")!;
+    expect(tick.presence).toBe("busy");
+    expect(tick.startedAt).toBe(1000);
+    expect(tick.lastHeartbeat).toBe(2000);
+    expect(tick.updatedAt).toBe(2000);
+
+    // Relaunch with a new session_id updates startedAt cleanly.
+    await desk.db.batch(
+      [
+        {
+          sql: "UPDATE runtime_descriptors SET status = 'stopped', updated_at = ? WHERE runtime_id = ?",
+          args: [2500, "s_hb_1"],
+        },
+        {
+          sql: `INSERT INTO runtime_descriptors
+                (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at)
+                VALUES (?, ?, ?, 'claude', 'headed', 'pty', '/work', NULL, 'online', ?)`,
+          args: ["s_hb_2", "a_hb", "s_hb_2", 3000],
+        },
+      ],
+      "write",
+    );
+    const relaunched = (await collectLocalAgentSnapshots(desk.db)).find((a) => a.agentId === "a_hb")!;
+    expect(relaunched.sessionId).toBe("s_hb_2");
+    expect(relaunched.startedAt).toBe(3000);
+    expect(relaunched.lastHeartbeat).toBe(3000);
+
+    // Fresh DB client recovers real startedAt from projection_events even if runtime_descriptors.updated_at already ticked.
+    const coldDb = await createGatewayStore({ url: ":memory:" });
+    try {
+      await coldDb.batch(
+        [
+          {
+            sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
+                  VALUES (?, ?, 'earl', 'agent', 'agent', ?, ?)`,
+            args: ["a_cold", "cold-agent", JSON.stringify({ kind: "local.agent", defaultHarness: "codex" }), 900],
+          },
+          {
+            sql: `INSERT INTO projection_events (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
+                  VALUES ('rt-1', 'boot-1', 1, 'runtime.upserted', 1000, ?)`,
+            args: [JSON.stringify({ runtimeId: "s_cold_1", sessionId: "s_cold_1", agentId: "a_cold", startedAt: 950 })],
+          },
+          {
+            sql: `INSERT INTO runtime_descriptors
+                  (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at)
+                  VALUES ('s_cold_1', 'a_cold', 's_cold_1', 'codex', 'headless', 'native', '/work', NULL, 'busy', 2500)`,
+          },
+        ],
+        "write",
+      );
+      const coldSnap = (await collectLocalAgentSnapshots(coldDb)).find((a) => a.agentId === "a_cold")!;
+      expect(coldSnap.startedAt).toBe(950);
+      expect(coldSnap.updatedAt).toBe(2500);
+    } finally {
+      coldDb.close();
+    }
+
+    // replacePeerRemoteAgents preserves started_at for the same session_id and updates on new session_id.
+    const { link } = await desk.manager.createInboundLink("box2", undefined, "owner");
+    await setPeerLinkStatus(desk.db, "box2", "connected", {
+      expectedGeneration: link.generation,
+      resetRosterSync: true,
+    });
+    expect(
+      await replacePeerRemoteAgents(
+        desk.db,
+        "box2",
+        [
+          {
+            agentId: "a_box2_1",
+            name: "claude",
+            sessionId: "s_box2_1",
+            runtimeId: "s_box2_1",
+            harness: "claude",
+            mode: "headed",
+            presence: "online",
+            active: true,
+            startedAt: 1000,
+            lastHeartbeat: 1000,
+            updatedAt: 1000,
+          },
+        ],
+        { expectedGeneration: link.generation, revision: 1 },
+      ),
+    ).toBe(true);
+    expect(
+      await replacePeerRemoteAgents(
+        desk.db,
+        "box2",
+        [
+          {
+            agentId: "a_box2_1",
+            name: "claude",
+            sessionId: "s_box2_1",
+            runtimeId: "s_box2_1",
+            harness: "claude",
+            mode: "headed",
+            presence: "busy",
+            active: true,
+            startedAt: 2000,
+            lastHeartbeat: 2000,
+            updatedAt: 2000,
+          },
+        ],
+        { expectedGeneration: link.generation, revision: 2 },
+      ),
+    ).toBe(true);
+    const sameSession = (await listProjectedRemoteAgents(desk.db, { node: "box2" }))[0]!;
+    expect(sameSession.startedAt).toBe(1000);
+    expect(sameSession.updatedAt).toBe(2000);
+    expect(sameSession.presence).toBe("busy");
+
+    expect(
+      await replacePeerRemoteAgents(
+        desk.db,
+        "box2",
+        [
+          {
+            agentId: "a_box2_1",
+            name: "claude",
+            sessionId: "s_box2_2",
+            runtimeId: "s_box2_2",
+            harness: "claude",
+            mode: "headed",
+            presence: "online",
+            active: true,
+            startedAt: 3000,
+            lastHeartbeat: 3000,
+            updatedAt: 3000,
+          },
+        ],
+        { expectedGeneration: link.generation, revision: 3 },
+      ),
+    ).toBe(true);
+    const relaunchedRemote = (await listProjectedRemoteAgents(desk.db, { node: "box2" }))[0]!;
+    expect(relaunchedRemote.sessionId).toBe("s_box2_2");
+    expect(relaunchedRemote.startedAt).toBe(3000);
+  });
+
+  it("emits a sys.fleet.status resync event to connected WS clients when remote roster.snapshot triggers notifyRosterChanged", async () => {
+    const desk = await createNode("desk", { changeBus: gatewayChangeBus });
+    const box2 = await createNode("box2");
+    await seedLocalAgent(box2.db, box2.bus, {
+      agentId: "a_vox",
+      name: "vox",
+      sessionId: "s_vox",
+      harness: "claude",
+    });
+
+    class WsSocket extends EventEmitter {
+      sent: string[] = [];
+      send(value: string) {
+        this.sent.push(String(value));
+      }
+      close() {
+        this.emit("close");
+      }
+    }
+
+    const wsSocket = new WsSocket();
+    const control = handleWs(wsSocket, new Request("http://localhost/api/agui/ws"), {
+      daemonFleetStatusEvents: { subscribe: () => () => {} },
+    });
+    try {
+      wsSocket.emit("message", JSON.stringify({ t: "subscribe", topic: "sys.fleet.status", afterSeq: 5 }));
+      await waitFor(() =>
+        wsSocket.sent.some((raw) => (JSON.parse(raw) as { t?: string }).t === "subscribe.ack"),
+      );
+
+      const { token } = await desk.manager.createInboundLink("box2", undefined, "owner");
+      await box2.manager.addOutboundLink("desk", desk.url, token, "owner");
+
+      await waitFor(async () =>
+        (await canonicalMembers(desk.db)).some((m) => m.name === "vox@box2" && m.presence === "online"),
+      );
+
+      await waitFor(() =>
+        wsSocket.sent
+          .map((raw) => JSON.parse(raw) as { type?: string; event?: Record<string, unknown> })
+          .some(
+            (frame) =>
+              frame.type === "developer.event" &&
+              frame.event?.topic === "sys.fleet.status" &&
+              frame.event?.lifecycle === "resync" &&
+              (frame.event?.data as { reason?: string } | undefined)?.reason === "peer_roster",
+          ),
+      );
+      const resyncEvents = wsSocket.sent
+        .map((raw) => JSON.parse(raw) as { type?: string; event?: Record<string, unknown> })
+        .filter((frame) => frame.type === "developer.event");
+      expect(resyncEvents[0]).toMatchObject({
+        type: "developer.event",
+        event: {
+          kind: "agent_lifecycle",
+          topic: "sys.fleet.status",
+          lifecycle: "resync",
+          seq: 5,
+          data: { reason: "peer_roster", source: "members" },
+        },
+      });
+    } finally {
+      control.close();
+      await control.closed;
     }
   });
 });

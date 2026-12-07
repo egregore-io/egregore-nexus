@@ -8,8 +8,7 @@ use nexus_contracts::events::WsEvent;
 use nexus_contracts::ids::{AgentId, SessionId, ThreadId};
 use nexus_contracts::ports::{Caller, EventSink, IdentityPort};
 use nexus_contracts::register::{RegisterRequest, RenameRequest, StatusRequest, StatusState};
-use nexus_contracts::HarnessId;
-use nexus_contracts::MemberListRequest;
+use nexus_contracts::{GatewayProjectionEffect, GatewayProjectionKind, HarnessId, MemberListRequest};
 use nexus_identity::{tier_guard, Identity};
 use nexus_store::repos::{
     AgentCredentials, AgentGroups, AgentRuntimes, Agents, DeveloperEvents, NewAgent,
@@ -22,12 +21,17 @@ use nexus_store::{DaemonStore, Store};
 struct RecordingSink {
     events: Mutex<Vec<WsEvent>>,
     bindings: Mutex<Vec<(SessionId, AgentId)>>,
+    projections: Mutex<Vec<GatewayProjectionEffect>>,
 }
 
 #[async_trait]
 impl EventSink for RecordingSink {
     async fn emit(&self, event: WsEvent) {
         self.events.lock().unwrap().push(event);
+    }
+
+    async fn project(&self, effect: GatewayProjectionEffect) {
+        self.projections.lock().unwrap().push(effect);
     }
 
     async fn project_runtime_binding(&self, session: &SessionId, agent: &AgentId) {
@@ -1721,6 +1725,52 @@ async fn admin_rename_first_names_staged_agent_without_session() {
         .expect("agent-only first-name publishes lifecycle event");
     assert_eq!(rename.agent_name.as_deref(), Some("zelda"));
     assert_eq!(rename.session_id, None);
+}
+
+#[tokio::test]
+async fn admin_rename_with_no_session_emits_identity_upserted_projection() {
+    let (identity, store, sink) = fixture().await;
+    create_staged_agent(&store, "a_unbound").await;
+
+    let first = identity
+        .admin_rename(
+            &caller(Tier::Admin),
+            AdminRenameRequest {
+                source: "a_unbound".into(),
+                target: "zelda".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.session_id, None);
+    assert_eq!(first.name, "zelda");
+
+    let second = identity
+        .admin_rename(
+            &caller(Tier::Admin),
+            AdminRenameRequest {
+                source: "zelda".into(),
+                target: "zelda-two".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.previous.as_deref(), Some("zelda"));
+    assert_eq!(second.session_id, None);
+    assert_eq!(second.name, "zelda-two");
+
+    assert!(
+        sink.events.lock().unwrap().is_empty(),
+        "unbound admin_rename must not emit session-scoped WsEvent::AgentSpawned"
+    );
+    let projections = sink.projections.lock().unwrap();
+    assert_eq!(projections.len(), 2);
+    assert_eq!(projections[0].kind, GatewayProjectionKind::IdentityUpserted);
+    assert_eq!(projections[0].payload["agentId"], "a_unbound");
+    assert_eq!(projections[0].payload["name"], "zelda");
+    assert_eq!(projections[1].kind, GatewayProjectionKind::IdentityUpserted);
+    assert_eq!(projections[1].payload["agentId"], "a_unbound");
+    assert_eq!(projections[1].payload["name"], "zelda-two");
 }
 
 #[tokio::test]

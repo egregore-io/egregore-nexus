@@ -66,6 +66,14 @@ const RUNTIME_SNAPSHOT_EVENT_KINDS: ReadonlySet<CanonicalProjectionEvent["kind"]
   "runtime.supervision.changed",
 ]);
 
+const FLEET_ROSTER_EVENT_KINDS: ReadonlySet<CanonicalProjectionEvent["kind"]> = new Set([
+  "identity.upserted",
+  "identity.removed",
+  "runtime.upserted",
+  "runtime.stopped",
+  "presence.changed",
+]);
+
 export interface GatewayStorageDiagnostics {
   dbBytes: number;
   freelistBytes: number;
@@ -286,8 +294,9 @@ export class GatewayProjectionService {
             changeBus.publish("runtime-snapshots");
           }
           // A pre-commit fleet wake can reread the old roster. Reconcile mounted
-          // clients only after the durable canonical deletion is visible.
-          if (event.kind === "identity.removed") changeBus.publish("fleet-roster");
+          // clients only after the durable canonical identity/runtime change is visible.
+          if (FLEET_ROSTER_EVENT_KINDS.has(event.kind)) changeBus.publish("fleet-roster");
+          if (event.kind === "identity.removed") changeBus.publish("identity-removed");
           for (const key of projectionChangeKeys(event)) changeBus.publish(key);
         }
       },
@@ -603,6 +612,7 @@ export class GatewayProjectionService {
     if (!this.closed && result.status === "ok" && result.droppedAgentIds.length > 0) {
       this.changeBus.publish("runtime-snapshots");
       this.changeBus.publish("fleet-roster");
+      this.changeBus.publish("identity-removed");
       this.changeBus.publish("runtimes");
       for (const agentId of result.droppedAgentIds) {
         this.changeBus.publish(`agent-runtimes:${agentId}`);

@@ -1479,7 +1479,14 @@ export async function replacePeerRemoteAgents(
                 current_work = excluded.current_work,
                 model_report_revision = excluded.model_report_revision,
                 model_report_json = excluded.model_report_json,
-                started_at = excluded.started_at,
+                started_at = CASE
+                  WHEN peer_remote_agents.session_id IS NOT NULL
+                   AND excluded.session_id IS NOT NULL
+                   AND peer_remote_agents.session_id = excluded.session_id
+                   AND peer_remote_agents.started_at > 0
+                  THEN peer_remote_agents.started_at
+                  ELSE excluded.started_at
+                END,
                 stopped_at = excluded.stopped_at,
                 last_heartbeat = excluded.last_heartbeat,
                 updated_at = excluded.updated_at`,

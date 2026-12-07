@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use nexus_common::{hash_runtime_credential, now, Config, NexusError};
+use nexus_common::{hash_runtime_credential, new_binding_id, now, Config, NexusError};
 use nexus_contracts::admin::AssignProjectResponse;
 use nexus_contracts::admin::AssignRoleResponse;
 use nexus_contracts::admin::{
@@ -21,6 +21,7 @@ use nexus_contracts::enums::{Kind, Locality, Presence};
 use nexus_contracts::events::WsEvent;
 use nexus_contracts::ids::{AgentId, SessionId};
 use nexus_contracts::ports::{Caller, EventSink, IdentityPort, PortResult};
+use nexus_contracts::{GatewayProjectionEffect, GatewayProjectionKind};
 use nexus_contracts::register::{
     HeartbeatResponse, MemberListRequest, MemberListResponse, MemberSummary, RegisterRequest,
     RegisterResponse, RenameRequest, RenameResponse, StatusRequest, StatusResponse, StatusState,
@@ -34,8 +35,9 @@ use nexus_store::repos::sessions::{
     CapturedStagedSession, SelectedStagedSessionCleanup, SelectedStagedSessionStamp,
 };
 use nexus_store::repos::{
-    AgentCredentials, AgentRef, AgentRuntimes, Agents, DeveloperEvents, IdentitySessions, NewAgent,
-    NewAgentRuntime, NewDeveloperEvent, Sessions, AGENT_LIFECYCLE_TOPIC,
+    AgentAccessGrants, AgentCredentials, AgentRef, AgentRuntimes, Agents, DeveloperEvents,
+    IdentitySessions, NewAgent, NewAgentRuntime, NewDeveloperEvent, Sessions,
+    AGENT_LIFECYCLE_TOPIC,
 };
 use nexus_store::types::{AgentRow, SessionRow};
 use nexus_store::Store;
@@ -1106,6 +1108,85 @@ impl Identity {
             Some(row) => Ok(Some(row)),
             None => sessions.find_by_agent_id(agent_id).await,
         }
+    }
+
+    async fn project_identity_upserted_best_effort(
+        &self,
+        agent_id: &str,
+        fallback_agent: &AgentRow,
+        new_name: &str,
+    ) {
+        let agent = match Agents::new(&self.store).find_by_id(agent_id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(
+                    target: "nexus::gateway_projection",
+                    agent_id,
+                    %error,
+                    "failed to reload renamed identity projection payload"
+                );
+                fallback_agent.clone()
+            }
+        };
+        let access_grants = match AgentAccessGrants::new(&self.store)
+            .list_for_agent(agent_id)
+            .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "principalProject": row.principal_project,
+                        "principalName": row.principal_name,
+                        "principalSessionId": row.principal_session_id,
+                        "principalAgentId": row.principal_agent_id,
+                        "role": row.role,
+                    })
+                })
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                tracing::warn!(
+                    target: "nexus::gateway_projection",
+                    agent_id,
+                    %error,
+                    "failed to load renamed identity access grants"
+                );
+                Vec::new()
+            }
+        };
+        let agent_metadata = agent
+            .metadata_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .filter(|value| value.is_object())
+            .unwrap_or_else(|| serde_json::json!({}));
+        let payload = serde_json::json!({
+            "agentId": agent.agent_id,
+            "name": new_name,
+            "kind": "local.agent",
+            "project": agent.project,
+            "defaultHarness": agent.default_harness,
+            "role": agent.role,
+            "tier": agent.tier,
+            "owner": agent.owner_name,
+            "ownerProject": agent.owner_project,
+            "ownerSessionId": agent.owner_session_id,
+            "ownerAgentId": agent.owner_agent_id,
+            "accessGrants": access_grants,
+            "disabledAt": agent.disabled_at,
+            "createdAt": agent.created_at,
+            "agentMetadata": agent_metadata,
+            "metadataRevision": agent.metadata_revision,
+        });
+        self.events
+            .project(GatewayProjectionEffect {
+                event_id: format!("identity:{agent_id}:{}", new_binding_id()),
+                occurred_at: now(),
+                kind: GatewayProjectionKind::IdentityUpserted,
+                payload,
+            })
+            .await;
     }
 
     /// Resolve an admin-facing token once, with immutable ids taking precedence over mutable
@@ -2248,6 +2329,9 @@ impl IdentityPort for Identity {
                         name: Some(new_name.clone()),
                         agent_id: Some(agent_id.0.clone()),
                     })
+                    .await;
+            } else {
+                self.project_identity_upserted_best_effort(&agent_id.0, &agent, &new_name)
                     .await;
             }
 
