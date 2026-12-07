@@ -759,6 +759,8 @@ describe("Gateway v0.1.0 store baseline", () => {
       expect((await db.execute("SELECT row_count FROM projection_events_stats WHERE id = 1")).rows[0]?.row_count).toBe(0);
 
       // Fail closed if a required column is missing on projection_events_stats.
+      await db.execute("DROP TRIGGER IF EXISTS trg_projection_events_stats_insert");
+      await db.execute("DROP TRIGGER IF EXISTS trg_projection_events_stats_delete");
       await db.execute("ALTER TABLE projection_events_stats DROP COLUMN row_count");
       await expect(migrateGatewayStore(db)).rejects.toThrow("projection_events_stats.row_count");
     } finally {
