@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nexus_contracts::{StartupReviveCandidateSummary, StartupReviveStatus};
+use nexus_contracts::{
+    RuntimeSupervisionState as Health, StartupReviveCandidateSummary, StartupReviveStatus,
+};
 use nexus_store::repos::{
     StartupReviveCandidate, StartupReviveCandidateState as CState,
     StartupReviveNoticeStatus as NStatus, StartupReviveOperatorStopped, StartupReviveState,
@@ -80,6 +82,8 @@ pub(super) fn merge_candidates(
     eligible: &HashMap<String, bool>,
     is_boot: bool,
     enabled: bool,
+    now_ms: i64,
+    crash_loop_window_ms: u64,
 ) -> Vec<StartupReviveCandidate> {
     let (mut out, mut seen_rt, mut seen_ag) = (Vec::new(), HashSet::new(), HashSet::new());
     // The inventory is newest-first. A replacement invalidates old supervision without
@@ -131,9 +135,16 @@ pub(super) fn merge_candidates(
                     || c.reason_code.as_deref() == Some("disabled_by_config");
                 if eligible_skip && enabled {
                     // Respawned certifies the supervisor's native stability interval.
-                    // Adoption alone proves no stability: preserve its prior failures
-                    // across reboot instead of granting a fresh crash-loop budget.
-                    if c.state == CState::Respawned {
+                    // Adopted certifies stability once it has stayed Watching across the
+                    // crash-loop window; freshly-adopted runtimes still preserve prior
+                    // failures across reboot instead of granting a fresh crash-loop budget.
+                    let adopted_stable = c.state == CState::Adopted
+                        && c.supervision.as_ref().is_some_and(|s| {
+                            s.report.state == Health::Watching
+                                && now_ms.saturating_sub(s.report.updated_at_ms)
+                                    >= i64::try_from(crash_loop_window_ms).unwrap_or(i64::MAX)
+                        });
+                    if c.state == CState::Respawned || adopted_stable {
                         c.attempts = 0;
                     }
                     c.state = CState::Pending;
