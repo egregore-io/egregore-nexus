@@ -1,6 +1,6 @@
 {
   "name": "@egregore/nexus-cli-linux-x64-gnu",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "private": false,
   "license": "Apache-2.0",
   "description": "Egregore Nexus native CLI and daemon binary for linux-x64-gnu.",
