@@ -4846,6 +4846,58 @@ fn antigravity_send_queued_now_ready(
 const ANTIGRAVITY_NATIVE_QUEUE_RECEIPT_WAIT: Duration = Duration::from_secs(3600);
 /// After agy's own receipt is seen, the acceptance callback finishes within this bound.
 const ANTIGRAVITY_ACCEPTANCE_CALLBACK_WAIT: Duration = Duration::from_secs(30);
+/// Brief render settle before retrying automatic `Alt+M` once if agy painted the tray row one
+/// frame before `(alt+m to send immediately)`.
+const ANTIGRAVITY_AUTO_SEND_NOW_RETRY_DELAY: Duration = Duration::from_millis(150);
+
+async fn try_auto_send_now_holding_lane(
+    input: &Arc<dyn HarnessInput>,
+    completion: &Arc<AntigravityTurnCompletion>,
+    already_receipted: &(dyn Fn() -> bool + Send + Sync),
+) {
+    if !completion.should_auto_send_now() {
+        return;
+    }
+    let before = completion.observe_native_queue("");
+    let tray_count = before.tray_count;
+    let message_count = before.tray_message_count.max(tray_count);
+    let mut pressed = input.send_queued_now().await;
+    if matches!(pressed, Ok(false)) && !already_receipted() && completion.is_current() {
+        tokio::time::sleep(ANTIGRAVITY_AUTO_SEND_NOW_RETRY_DELAY).await;
+        if !already_receipted() && completion.should_auto_send_now() {
+            pressed = input.send_queued_now().await;
+        }
+    }
+    match pressed {
+        Ok(true) => {
+            completion.record_send_now(
+                nexus_contracts::NativeQueueSendNowTrigger::AutoThreshold,
+                tray_count,
+                message_count,
+            );
+            completion.request_fast_observation_poll();
+            tracing::info!(
+                target: "nexus::pty_supervisor",
+                tray_count,
+                message_count,
+                "auto-pressed Alt+M after headed agy queue tray reached 10 waiting messages"
+            );
+        }
+        Ok(false) => {
+            tracing::debug!(
+                target: "nexus::pty_supervisor",
+                "agy send-now hint unavailable when tray reached threshold; keeping items in tray"
+            );
+        }
+        Err(error) => {
+            tracing::debug!(
+                target: "nexus::pty_supervisor",
+                %error,
+                "skipped automatic Alt+M due to safety fence; keeping items in tray"
+            );
+        }
+    }
+}
 
 impl AntigravityNativeHarness {
     /// Fast pre-lane check for an interactive setup/sign-in/trust screen.
@@ -4990,8 +5042,12 @@ impl AntigravityNativeHarness {
             ));
         }
         // Pre-write refusal: never evict an admitted queue receipt to make room. Bus backlog has
-        // its own capacity, so it never refuses a Lens prompt.
+        // its own capacity, so it never refuses a Lens prompt. If the tray is already full and
+        // auto-Alt+M is eligible (e.g. a prior draft fence cleared), nudge Alt+M before deferring
+        // #17+ into Nexus's FIFO overflow queue.
         if bus && self.completion.bus_native_queue_is_full() {
+            try_auto_send_now_holding_lane(&self.input, &self.completion, &|| false).await;
+            self.completion.notify_queue_state_changed();
             return Err(nexus_pty::headed_pre_entry_deferred_error(
                 "agy's native queue receipt capacity for bus input is reached; nothing was written",
             ));
@@ -5070,7 +5126,20 @@ impl AntigravityNativeHarness {
         }
         let queued = !receipt();
         if operator && queued {
-            return Ok(if retain_agy_operator(accepted, observer.clone()) {
+            let retained = retain_agy_operator(accepted, observer.clone());
+            if retained {
+                if self.completion.should_auto_send_now() {
+                    if let Ok(_send_now_lane) =
+                        tokio::time::timeout(SEND_NOW_LANE_WAIT, self.completion.lock_operator_input())
+                            .await
+                    {
+                        try_auto_send_now_holding_lane(&self.input, &self.completion, &|| false)
+                            .await;
+                    }
+                }
+                self.completion.notify_queue_state_changed();
+            }
+            return Ok(if retained {
                 ObservedAdmission::Retained
             } else {
                 ObservedAdmission::Submitted
@@ -5095,9 +5164,15 @@ impl AntigravityNativeHarness {
         Ok(ObservedAdmission::Submitted)
     }
 
-    /// Bus input: written holding the lane through agy's receipt or queue row, and returned at
-    /// once with a settlement when the composer driver holds after its paste with no deadline
-    /// (see the Claude counterpart).
+    /// Bus input: written holding the lane through agy's receipt or queue row.
+    ///
+    /// Per T-1095, a bus batch confirmed in agy's native queue tray counts as DELIVERED
+    /// immediately (send -> tray), while staying retained in `completion` so:
+    /// 1. the 16-item tray cap still protects agy and holds #17+ in Nexus's FIFO overflow queue;
+    /// 2. reaching 10 waiting messages in the tray automatically presses `Alt+M` under full
+    ///    composer/dialog safety fences;
+    /// 3. `PreInvocation` / transcript acceptance still emits `user_input` once without double-echo
+    ///    and clears the tray entry for Lens (`T-1120`).
     async fn submit_bus(
         &self,
         text: &str,
@@ -5108,33 +5183,42 @@ impl AntigravityNativeHarness {
     ) -> Result<ObservedAdmission, String> {
         let input = self.input.clone();
         let owned_text = text.to_owned();
+        let completion = self.completion.clone();
         let parked = ParkedLane::new(self.completion.bus_lane_putbacks());
         let park = parked.clone();
         let delivery = run_held_delivery(None, None, async move {
             let admission = input
                 .submit_bus_prompt_with_receipt(&owned_text, probe.as_ref())
                 .await;
-            park.park_if_unsubmitted(lane, &admission);
-            admission
+            match admission {
+                Ok(_) => {
+                    if !receipt() {
+                        let _ = accepted.retain_bus_after_queue_admission();
+                        try_auto_send_now_holding_lane(&input, &completion, receipt.as_ref()).await;
+                        completion.notify_queue_state_changed();
+                        drop(lane);
+                        Ok(())
+                    } else {
+                        drop(lane);
+                        Self::settle_written(&accepted, false).await?;
+                        completion.notify_queue_state_changed();
+                        Ok(())
+                    }
+                }
+                Err(error) => {
+                    let result: Result<(), String> = Err(error);
+                    park.park_if_unsubmitted(lane, &result);
+                    result
+                }
+            }
         });
         match delivery.await {
             HeldDelivery::Finished(admission) => {
                 admission?;
-                Ok(
-                    match settle_agy_bus_admission(accepted, !receipt()).await? {
-                        None => ObservedAdmission::Submitted,
-                        Some(settlement) => ObservedAdmission::Queued(settlement),
-                    },
-                )
+                Ok(ObservedAdmission::Submitted)
             }
             HeldDelivery::Held(delivery) => Ok(ObservedAdmission::Queued(
-                parked.keep_until_dropped(Box::pin(async move {
-                    delivery.finish().await?;
-                    match settle_agy_bus_admission(accepted, !receipt()).await? {
-                        None => Ok(()),
-                        Some(settlement) => settlement.await,
-                    }
-                })),
+                parked.keep_until_dropped(Box::pin(async move { delivery.finish().await })),
             )),
         }
     }
@@ -5169,24 +5253,6 @@ async fn finish_held_agy_operator_prompt(
             observer.delivery_unknown(&error).await;
         }
     }
-}
-
-/// After the composer driver finished an agy bus input: `None` when agy's receipt arrived
-/// (delivered once its acceptance callback finished), or the settlement of agy's queue row.
-async fn settle_agy_bus_admission(
-    accepted: crate::daemon::antigravity_native_forwarder::AntigravityAcceptedInputRegistration,
-    queued: bool,
-) -> Result<Option<nexus_contracts::NativeQueueSettlement>, String> {
-    if queued {
-        let settlement = accepted.queued_settlement();
-        if accepted.retain_bus_after_queue_admission() {
-            return Ok(Some(settlement));
-        }
-        // agy's receipt arrived meanwhile: its acceptance already finished.
-        return Ok(None);
-    }
-    AntigravityNativeHarness::settle_written(&accepted, false).await?;
-    Ok(None)
 }
 
 #[async_trait]
@@ -5401,7 +5467,17 @@ impl HarnessInput for AntigravityNativeHarness {
         if !self.completion.is_current() {
             return Err("native binding was replaced".into());
         }
-        self.input.send_queued_now().await
+        let before = self.completion.observe_native_queue("");
+        let sent = self.input.send_queued_now().await?;
+        if sent {
+            self.completion.record_send_now(
+                nexus_contracts::NativeQueueSendNowTrigger::Manual,
+                before.tray_count,
+                before.tray_message_count.max(before.tray_count),
+            );
+            self.completion.request_fast_observation_poll();
+        }
+        Ok(sent)
     }
 
     fn supports_background_active_task(&self) -> bool {
@@ -5428,6 +5504,10 @@ impl HarnessInput for AntigravityNativeHarness {
 
     fn observe_turn(&self) -> nexus_contracts::TurnObservation {
         self.completion.observe_turn()
+    }
+
+    fn observe_native_queue(&self, session_id: &str) -> Option<nexus_contracts::NativeQueueState> {
+        Some(self.completion.observe_native_queue(session_id))
     }
 
     fn has_observed_open_turn(&self) -> bool {
@@ -7250,13 +7330,30 @@ impl PtySupervisor {
                 .get()
                 .is_some_and(|broker| broker.has_pending_for_session(&probe_session))
         }));
-        // Retained queue receipts expire once agy's native queue no longer shows them.
+        // Retained queue receipts expire once agy's native queue no longer shows them, and
+        // live TUI tray + Sending-to-agent state is published for Lens (T-1095/T-1120).
         let screens = self.terminal_screens.clone();
         let queue_session = session.clone();
         owner.set_queue_rows_probe(Arc::new(move || {
             let terminal = screens.lock().unwrap().get(&queue_session).cloned()?;
             native_queue_rows(&terminal, TuiSubmitStrategy::Antigravity)
         }));
+        let screen_state_screens = self.terminal_screens.clone();
+        let screen_state_session = session.clone();
+        owner.set_queue_screen_probe(Arc::new(move || {
+            let terminal = screen_state_screens
+                .lock()
+                .unwrap()
+                .get(&screen_state_session)
+                .cloned()?;
+            let screen = terminal.contents_for_input()?;
+            Some(
+                nexus_harness_antigravity::native::input_queue::native_queue_screen_state(&screen),
+            )
+        }));
+        if let Some(publisher) = self.gateway_stream.clone() {
+            owner.set_queue_state_publisher(publisher);
+        }
         let terminal = self.terminal_screen(session);
         self.with_antigravity_owner(session, &owner, || {
             self.transport.bind(

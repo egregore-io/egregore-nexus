@@ -237,6 +237,7 @@ impl<'a> CommandQueue<'a> {
             revision: seq,
             commands,
             observation: None,
+            native_queue: None,
         })
     }
 

@@ -617,9 +617,9 @@ class DaemonPushConnection {
       for (const handlers of [...this.#projectionHandlers]) handlers.onFrame(frame);
       return;
     }
-    if (frame.t !== "agent.update" && frame.t !== "raw" && frame.t !== "developer.event" && frame.t !== "turn.observation" && frame.t !== "gap") return;
+    if (frame.t !== "agent.update" && frame.t !== "raw" && frame.t !== "developer.event" && frame.t !== "turn.observation" && frame.t !== "queue.state" && frame.t !== "gap") return;
     if (!frame.sessionId) return;
-    const lane = frame.t === "turn.observation" || (frame.t === "gap" && frame.lane === "turn_observation")
+    const lane = frame.t === "turn.observation" || frame.t === "queue.state" || (frame.t === "gap" && frame.lane === "turn_observation")
       ? "turn_observation"
       : frame.t === "developer.event" || frame.lane === "developer_event"
       ? "developer_event"

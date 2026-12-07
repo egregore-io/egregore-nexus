@@ -323,10 +323,8 @@ pub async fn handle_session_queue_request(
             match snapshot {
                 Ok(mut snapshot) => {
                     if let Some(session) = snapshot.session_id.clone() {
-                        let observed = authority
-                            .state
-                            .agent
-                            .observe_turn(&SessionId(session.clone()));
+                        let sid = SessionId(session.clone());
+                        let observed = authority.state.agent.observe_turn(&sid);
                         snapshot.steer_capability = observed.steer_capability;
                         match observed.state {
                             TurnState::VerifiedIdle => snapshot.turn_active = false,
@@ -335,6 +333,19 @@ pub async fn handle_session_queue_request(
                         }
                         snapshot.observation =
                             Some(QueueTurnObservation::from_observation(session, observed));
+                        if let Some(native_queue) =
+                            authority.state.agent.observe_native_queue(&sid)
+                        {
+                            snapshot.native_queue = Some(
+                                crate::daemon::antigravity_native_forwarder::enrich_native_queue_state(
+                                    &authority.state.store,
+                                    &sid,
+                                    native_queue,
+                                    Some(&snapshot.commands),
+                                )
+                                .await,
+                            );
+                        }
                     }
                     let value = serde_json::to_value(snapshot).map_err(|_| {
                         error(codes::INTERNAL_ERROR, "failed to serialize queue snapshot")

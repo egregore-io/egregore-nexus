@@ -191,10 +191,11 @@ pub use prompt::{
     BusPromptAdmission, CommandExpectedRevision, CommandQueueAction, CommandQueueEntry,
     CommandQueueMutationRequest, CommandQueueMutationResponse, CommandQueueReceipt,
     CommandQueueSnapshot, CommandQueueState, CommandQueueTransition, CompactRequest,
-    CompactResponse, InterruptRequest, InterruptResponse, NativeQueueSettlement,
-    OperatorPromptAdmission, PromptRequest, PromptResponse, SteerCapability, SteerDelivery,
-    SteerRequest, SteerResponse, TurnObservation, TurnObservationStamp, TurnState, WarmRequest,
-    WarmResponse,
+    CompactResponse, InterruptRequest, InterruptResponse, NativeQueueItemOrigin,
+    NativeQueueOverflowItem, NativeQueueSendNowEvent, NativeQueueSendNowTrigger,
+    NativeQueueSettlement, NativeQueueState, NativeQueueTrayItem, OperatorPromptAdmission,
+    PromptRequest, PromptResponse, SteerCapability, SteerDelivery, SteerRequest, SteerResponse,
+    TurnObservation, TurnObservationStamp, TurnState, WarmRequest, WarmResponse,
 };
 pub use register::{
     HeartbeatRequest, HeartbeatResponse, MemberListRequest, MemberListResponse, MemberSummary,

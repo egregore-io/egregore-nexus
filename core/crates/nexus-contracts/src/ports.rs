@@ -991,6 +991,12 @@ pub trait AgentTurnExecutionPort: Send + Sync {
         }
     }
 
+    /// Observe live TUI native queue tray and send-now state for headed harnesses (T-1095/T-1120).
+    /// Returns `None` for harnesses without a TUI queue tray.
+    fn observe_native_queue(&self, _recipient: &SessionId) -> Option<crate::NativeQueueState> {
+        None
+    }
+
     /// Request a bounded, observation-only native reread after an explicit control action.
     /// This must not submit input, change turn state, or infer idle from a deadline. Backends
     /// without a polling observer need no wake; their protocol events remain authoritative.

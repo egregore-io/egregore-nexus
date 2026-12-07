@@ -59,6 +59,11 @@ const FAST_OBSERVATION_WINDOW: Duration = Duration::from_secs(2);
 /// Operator prompts agy has queued natively and whose receipt is still owed, per binding. Beyond
 /// this a new queued admission is refused before any write; admitted ones are never evicted.
 pub(crate) const MAX_RETAINED_NATIVE_QUEUE_INPUTS: usize = 16;
+/// Number of waiting messages in headed agy's queue tray that triggers automatic `Alt+M`
+/// (send immediately) so busy bursts never wait indefinitely for turn end (T-1095).
+pub(crate) const ANTIGRAVITY_AUTO_SEND_NOW_THRESHOLD: usize = 10;
+/// Minimum cooldown before re-pressing automatic `Alt+M` if agy has not yet started draining.
+const AUTO_SEND_NOW_COOLDOWN: Duration = Duration::from_secs(3);
 pub(crate) const ANTIGRAVITY_NATIVE_QUEUE_FULL: &str =
     "Antigravity native queue receipt capacity reached; input was not submitted";
 /// An input accepted from agy's transcript stays registered this long so the same submit's late
@@ -122,6 +127,20 @@ pub struct AntigravityTurnCompletion {
     question_probe: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
     /// Whether agy's native queue shows any row above its composer; `None` when unknown.
     queue_probe: Mutex<Option<Arc<dyn Fn() -> Option<Vec<String>> + Send + Sync>>>,
+    /// Structured live TUI queue tray probe (entries + `Sending to agent...` state).
+    queue_screen_probe: Mutex<
+        Option<
+            Arc<
+                dyn Fn() -> Option<nexus_harness_antigravity::native::input_queue::NativeQueueScreenState>
+                    + Send
+                    + Sync,
+            >,
+        >,
+    >,
+    /// Live TUI queue-state revision, send-now history, and auto-Alt+M debounce state.
+    native_queue_tracking: Mutex<AntigravityNativeQueueTracking>,
+    /// Optional Gateway push publisher for live `queue.state` updates (T-1120).
+    queue_state_publisher: Mutex<Option<GatewayStreamPublisher>>,
     /// Until this instant a Lens prompt that is being retried keeps its place ahead of bus input
     /// (see the Claude counterpart).
     operator_retry_until: Mutex<Option<std::time::Instant>>,
@@ -140,6 +159,26 @@ struct AntigravitySubagentTracker {
     runtime_id: String,
     agent_id: Option<String>,
     registry: Arc<RuntimeSubagentRegistry>,
+}
+
+#[derive(Default)]
+struct AntigravityNativeQueueTracking {
+    revision: u64,
+    next_send_now_seq: u64,
+    last_send_now: Option<nexus_contracts::NativeQueueSendNowEvent>,
+    last_auto_send_now_at: Option<std::time::Instant>,
+    auto_send_now_armed: bool,
+    last_published_fingerprint: Option<NativeQueueFingerprint>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NativeQueueFingerprint {
+    tray_observable: bool,
+    sending: bool,
+    send_now_available: bool,
+    tray: Vec<(String, bool, bool, nexus_contracts::NativeQueueItemOrigin, u32, Vec<String>)>,
+    overflow_ids: Vec<String>,
+    last_send_now_seq: Option<u64>,
 }
 
 struct AntigravityActivity {
@@ -519,6 +558,12 @@ impl AntigravityTurnCompletion {
             operator_notify: tokio::sync::Notify::new(),
             question_probe: Mutex::new(None),
             queue_probe: Mutex::new(None),
+            queue_screen_probe: Mutex::new(None),
+            native_queue_tracking: Mutex::new(AntigravityNativeQueueTracking {
+                auto_send_now_armed: true,
+                ..Default::default()
+            }),
+            queue_state_publisher: Mutex::new(None),
             operator_retry_until: Mutex::new(None),
             bus_lane_putbacks: Arc::new(AtomicU64::new(0)),
             setup_kick: Mutex::new(None),
@@ -676,9 +721,320 @@ impl AntigravityTurnCompletion {
         *self.queue_probe.lock().unwrap() = Some(probe);
     }
 
+    pub(crate) fn set_queue_screen_probe(
+        &self,
+        probe: Arc<
+            dyn Fn() -> Option<nexus_harness_antigravity::native::input_queue::NativeQueueScreenState>
+                + Send
+                + Sync,
+        >,
+    ) {
+        *self.queue_screen_probe.lock().unwrap() = Some(probe);
+    }
+
+    pub(crate) fn set_queue_state_publisher(&self, publisher: GatewayStreamPublisher) {
+        *self.queue_state_publisher.lock().unwrap() = Some(publisher);
+    }
+
+    /// Wake the forwarder promptly so a fresh `queue.state` frame is pushed to Gateway/Lens.
+    pub(crate) fn notify_queue_state_changed(&self) {
+        {
+            let mut tracking = self.native_queue_tracking.lock().unwrap();
+            tracking.revision = tracking.revision.saturating_add(1);
+        }
+        self.receipt_poll_wake.notify_one();
+    }
+
+    fn native_queue_screen_state(
+        &self,
+    ) -> Option<nexus_harness_antigravity::native::input_queue::NativeQueueScreenState> {
+        if let Some(probe) = self.queue_screen_probe.lock().unwrap().clone() {
+            return probe();
+        }
+        // Fallback for unit tests that only installed `set_queue_rows_probe`.
+        self.native_queue_rows().map(|rows| {
+            let count = rows.len();
+            nexus_harness_antigravity::native::input_queue::NativeQueueScreenState {
+                entries: rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, preview)| nexus_harness_antigravity::native::input_queue::QueueEntry {
+                        preview,
+                        truncated: false,
+                        send_now: idx + 1 == count,
+                    })
+                    .collect(),
+                sending: false,
+            }
+        })
+    }
+
     fn native_queue_rows(&self) -> Option<Vec<String>> {
-        let probe = self.queue_probe.lock().unwrap().clone();
-        probe.and_then(|probe| probe())
+        if let Some(probe) = self.queue_probe.lock().unwrap().clone() {
+            return probe();
+        }
+        self.queue_screen_probe
+            .lock()
+            .unwrap()
+            .clone()
+            .and_then(|probe| probe())
+            .map(|state| state.entries.into_iter().map(|entry| entry.preview).collect())
+    }
+
+    /// Total logical messages currently waiting in agy's native TUI queue tray (counting each
+    /// coalesced bus batch by its message count, each operator prompt as 1, and any extra visible
+    /// TUI rows typed directly in the terminal).
+    pub(crate) fn tray_waiting_message_count(&self) -> usize {
+        self.sweep_retained_queue_receipts();
+        let screen = self.native_queue_screen_state();
+        let visible_rows = screen.as_ref().map_or(0, |s| s.entries.len());
+        if screen.as_ref().is_some_and(|s| s.entries.is_empty()) {
+            return 0;
+        }
+        let tracked_messages: usize = self
+            .accepted_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|pending| {
+                pending.owner == self.owner
+                    && pending.retained_after_queue_admission
+                    && !pending.accepted.load(Ordering::SeqCst)
+            })
+            .map(pending_message_count)
+            .sum();
+        tracked_messages.max(visible_rows)
+    }
+
+    /// Whether Nexus should automatically press `Alt+M` right now (tray at or above threshold,
+    /// not already actively `Sending to agent...`, and not within cooldown of a prior auto-press).
+    pub(crate) fn should_auto_send_now(&self) -> bool {
+        if !self.is_current() {
+            return false;
+        }
+        let waiting = self.tray_waiting_message_count();
+        let screen = self.native_queue_screen_state();
+        let sending = screen.as_ref().is_some_and(|s| s.sending);
+        let mut tracking = self.native_queue_tracking.lock().unwrap();
+        if waiting < ANTIGRAVITY_AUTO_SEND_NOW_THRESHOLD {
+            tracking.auto_send_now_armed = true;
+            return false;
+        }
+        if sending {
+            tracking.auto_send_now_armed = false;
+            return false;
+        }
+        if !tracking.auto_send_now_armed {
+            if tracking
+                .last_auto_send_now_at
+                .is_some_and(|at| at.elapsed() < AUTO_SEND_NOW_COOLDOWN)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Record a completed `Alt+M` send-now press (manual or automatic at 10 waiting).
+    pub(crate) fn record_send_now(
+        &self,
+        trigger: nexus_contracts::NativeQueueSendNowTrigger,
+        tray_count: u32,
+        message_count: u32,
+    ) -> nexus_contracts::NativeQueueSendNowEvent {
+        let mut tracking = self.native_queue_tracking.lock().unwrap();
+        tracking.next_send_now_seq = tracking.next_send_now_seq.saturating_add(1);
+        tracking.revision = tracking.revision.saturating_add(1);
+        if trigger == nexus_contracts::NativeQueueSendNowTrigger::AutoThreshold {
+            tracking.last_auto_send_now_at = Some(std::time::Instant::now());
+            tracking.auto_send_now_armed = false;
+        }
+        let event = nexus_contracts::NativeQueueSendNowEvent {
+            seq: tracking.next_send_now_seq,
+            trigger,
+            tray_count,
+            message_count,
+            triggered_at: nexus_common::now(),
+        };
+        tracking.last_send_now = Some(event.clone());
+        drop(tracking);
+        self.receipt_poll_wake.notify_one();
+        event
+    }
+
+    /// Build the live TUI tray + send-now snapshot (before store overflow/command enrichment).
+    pub(crate) fn observe_native_queue(
+        &self,
+        session_id: &str,
+    ) -> nexus_contracts::NativeQueueState {
+        use nexus_contracts::{NativeQueueItemOrigin, NativeQueueState, NativeQueueTrayItem};
+        use nexus_harness_antigravity::native::input_queue::queue_entry_shows_with_kind;
+
+        self.sweep_retained_queue_receipts();
+        let screen = self.native_queue_screen_state();
+        let tray_observable = screen.is_some();
+        let (entries, sending) = match screen {
+            Some(s) => (s.entries, s.sending),
+            None => (Vec::new(), false),
+        };
+        let send_now_available = !sending && entries.iter().any(|entry| entry.send_now);
+
+        struct TrackedCandidate {
+            text: String,
+            kind: InputReceiptKind,
+            bus: bool,
+            message_count: u32,
+            message_ids: Vec<String>,
+            used: bool,
+        }
+        let mut candidates: Vec<TrackedCandidate> = {
+            let inputs = self.accepted_inputs.lock().unwrap();
+            inputs
+                .iter()
+                .filter(|pending| {
+                    pending.owner == self.owner
+                        && pending.retained_after_queue_admission
+                        && !pending.accepted.load(Ordering::SeqCst)
+                })
+                .map(|pending| {
+                    let message_ids = match &pending.receipt_kind {
+                        InputReceiptKind::BusEnvelope { expected_ids } => expected_ids.clone(),
+                        InputReceiptKind::ExactPrompt => Vec::new(),
+                    };
+                    TrackedCandidate {
+                        text: pending.text.clone(),
+                        kind: pending.receipt_kind.clone(),
+                        bus: pending.bus_queue,
+                        message_count: pending_message_count(pending) as u32,
+                        message_ids,
+                        used: false,
+                    }
+                })
+                .collect()
+        };
+
+        let mut tray = Vec::with_capacity(entries.len());
+        for (idx, entry) in entries.into_iter().enumerate() {
+            let matched_idx = candidates
+                .iter()
+                .position(|c| !c.used && queue_entry_shows_with_kind(&entry, &c.text, &c.kind))
+                .or_else(|| {
+                    candidates.iter().position(|c| {
+                        !c.used && queue_preview_prefix(&c.text, &entry.preview).is_some()
+                    })
+                });
+            let (origin, message_count, message_ids) = if let Some(pos) = matched_idx {
+                let cand = &mut candidates[pos];
+                cand.used = true;
+                let origin = if cand.bus {
+                    NativeQueueItemOrigin::Bus
+                } else {
+                    NativeQueueItemOrigin::Operator
+                };
+                (origin, cand.message_count.max(1), cand.message_ids.clone())
+            } else {
+                let mut ids: Vec<String> = record_ids(&entry.preview)
+                    .into_iter()
+                    .map(|id| match id {
+                        nexus_common::input_receipt::InputId::Bus(raw) => raw.to_string(),
+                    })
+                    .collect();
+                ids.sort();
+                if !ids.is_empty() || entry.preview.trim_start().starts_with("<nexus") {
+                    (
+                        NativeQueueItemOrigin::Bus,
+                        (ids.len().max(1)) as u32,
+                        ids,
+                    )
+                } else {
+                    (NativeQueueItemOrigin::Terminal, 1, Vec::new())
+                }
+            };
+            tray.push(NativeQueueTrayItem {
+                index: idx as u32,
+                preview: entry.preview,
+                truncated: entry.truncated,
+                send_now: entry.send_now,
+                origin,
+                message_count,
+                message_ids,
+                command_id: None,
+                client_message_id: None,
+            });
+        }
+        let tray_count = tray.len() as u32;
+        let tray_message_count: u32 = tray.iter().map(|item| item.message_count).sum();
+        let (revision, last_send_now) = {
+            let mut tracking = self.native_queue_tracking.lock().unwrap();
+            if tray_message_count < ANTIGRAVITY_AUTO_SEND_NOW_THRESHOLD as u32 && !sending {
+                tracking.auto_send_now_armed = true;
+            }
+            (tracking.revision, tracking.last_send_now.clone())
+        };
+        NativeQueueState {
+            session_id: session_id.to_string(),
+            owner: self.is_current().then(|| self.owner.to_string()),
+            revision,
+            tray_observable,
+            tray_count,
+            tray_message_count,
+            tray_capacity: MAX_RETAINED_NATIVE_QUEUE_INPUTS as u32,
+            auto_send_now_threshold: ANTIGRAVITY_AUTO_SEND_NOW_THRESHOLD as u32,
+            send_now_available,
+            sending,
+            tray,
+            overflow_count: 0,
+            overflow: Vec::new(),
+            last_send_now,
+        }
+    }
+
+    /// Re-read live tray + Nexus overflow state and publish `queue.state` when anything changed.
+    pub(crate) async fn publish_native_queue_if_changed(
+        &self,
+        store: &Store,
+        session: &SessionId,
+    ) {
+        let Some(publisher) = self.queue_state_publisher.lock().unwrap().clone() else {
+            return;
+        };
+        if !self.is_current() {
+            return;
+        }
+        let base = self.observe_native_queue(&session.0);
+        let mut state = enrich_native_queue_state(store, session, base, None).await;
+        let fp = NativeQueueFingerprint {
+            tray_observable: state.tray_observable,
+            sending: state.sending,
+            send_now_available: state.send_now_available,
+            tray: state
+                .tray
+                .iter()
+                .map(|item| {
+                    (
+                        item.preview.clone(),
+                        item.truncated,
+                        item.send_now,
+                        item.origin,
+                        item.message_count,
+                        item.message_ids.clone(),
+                    )
+                })
+                .collect(),
+            overflow_ids: state.overflow.iter().map(|item| item.id.clone()).collect(),
+            last_send_now_seq: state.last_send_now.as_ref().map(|e| e.seq),
+        };
+        let revision = {
+            let mut tracking = self.native_queue_tracking.lock().unwrap();
+            if tracking.last_published_fingerprint.as_ref() == Some(&fp) {
+                return;
+            }
+            tracking.revision = tracking.revision.saturating_add(1);
+            tracking.last_published_fingerprint = Some(fp);
+            tracking.revision
+        };
+        state.revision = revision;
+        publisher.publish_native_queue_state(&session.0, state);
     }
 
     pub(crate) fn has_unique_queue_prefix(&self, written: &str, prefix: &str) -> bool {
@@ -2272,7 +2628,11 @@ pub fn spawn_antigravity_native_forwarder_with_approval_tracker(
             {
                 Ok(stats) => {
                     if let Some(completion) = completion.as_ref() {
+                        let had_full_bus_queue = completion.bus_native_queue_is_full();
                         completion.accept_drained_inputs().await;
+                        if had_full_bus_queue && !completion.bus_native_queue_is_full() {
+                            bell.ring(&session);
+                        }
                     }
                     spawn_archive_for_lifecycle_stats(store.clone(), session.clone(), stats);
                     if should_ring_delivery_for_stats(stats) {
@@ -2308,6 +2668,9 @@ pub fn spawn_antigravity_native_forwarder_with_approval_tracker(
             }
             if let Some(tracker) = approval_tracker.as_mut() {
                 tracker.poll_once().await;
+            }
+            if let Some(owner) = completion.as_ref() {
+                owner.publish_native_queue_if_changed(&store, &session).await;
             }
             if let Some(owner) = completion.as_ref() {
                 if owner.should_poll_fast() {
@@ -2469,4 +2832,104 @@ fn bound_subagent_task(raw: &str) -> Option<String> {
     let mut s: String = collapsed.chars().take(159).collect();
     s.push('…');
     Some(s)
+}
+
+fn pending_message_count(pending: &PendingAcceptedInput) -> usize {
+    match &pending.receipt_kind {
+        InputReceiptKind::BusEnvelope { expected_ids } => expected_ids.len().max(1),
+        InputReceiptKind::ExactPrompt => 1,
+    }
+}
+
+fn single_line_preview(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let mut out: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Enrich a live TUI [`nexus_contracts::NativeQueueState`] with Nexus's durable overflow queue
+/// (waiting bus inbox rows + queued operator commands) and correlate `commandId` /
+/// `clientMessageId` onto operator tray entries (T-1095/T-1120).
+pub(crate) async fn enrich_native_queue_state(
+    store: &Store,
+    session: &SessionId,
+    mut state: nexus_contracts::NativeQueueState,
+    commands: Option<&[nexus_contracts::CommandQueueEntry]>,
+) -> nexus_contracts::NativeQueueState {
+    use nexus_contracts::{CommandQueueState, NativeQueueItemOrigin, NativeQueueOverflowItem};
+    use nexus_harness_antigravity::native::input_queue::{queue_entry_shows, QueueEntry};
+
+    let mut overflow = Vec::new();
+    if let Ok(rows) = nexus_store::repos::Inbox::new(store)
+        .pending_timed_for(session, "", 100)
+        .await
+    {
+        for row in rows {
+            overflow.push(NativeQueueOverflowItem {
+                index: 0,
+                origin: NativeQueueItemOrigin::Bus,
+                id: row.message.id.0,
+                from: (!row.message.from.is_empty()).then_some(row.message.from),
+                preview: single_line_preview(&row.message.body, 140),
+                created_at: row.message.created_at,
+                client_message_id: None,
+            });
+        }
+    }
+
+    if let Some(commands) = commands {
+        let mut native_queued_cmds: Vec<(&nexus_contracts::CommandQueueEntry, bool)> = commands
+            .iter()
+            .filter(|cmd| cmd.native_queued == Some(true))
+            .map(|cmd| (cmd, false))
+            .collect();
+
+        for item in &mut state.tray {
+            if item.origin == NativeQueueItemOrigin::Bus || item.command_id.is_some() {
+                continue;
+            }
+            let entry = QueueEntry {
+                preview: item.preview.clone(),
+                truncated: item.truncated,
+                send_now: item.send_now,
+            };
+            if let Some((cmd, used)) = native_queued_cmds.iter_mut().find(|(cmd, used)| {
+                !*used
+                    && (queue_entry_shows(&entry, &cmd.text)
+                        || queue_preview_prefix(&cmd.text, &item.preview).is_some())
+            }) {
+                *used = true;
+                item.origin = NativeQueueItemOrigin::Operator;
+                item.command_id = Some(cmd.command_id.clone());
+                item.client_message_id = cmd.client_message_id.clone();
+            }
+        }
+
+        for cmd in commands
+            .iter()
+            .filter(|cmd| cmd.state == CommandQueueState::Queued)
+        {
+            overflow.push(NativeQueueOverflowItem {
+                index: 0,
+                origin: NativeQueueItemOrigin::Operator,
+                id: cmd.command_id.clone(),
+                from: None,
+                preview: single_line_preview(&cmd.text, 140),
+                created_at: cmd.created_at,
+                client_message_id: cmd.client_message_id.clone(),
+            });
+        }
+    }
+
+    overflow.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    for (idx, item) in overflow.iter_mut().enumerate() {
+        item.index = idx as u32;
+    }
+    state.overflow_count = overflow.len() as u32;
+    state.overflow = overflow;
+    state
 }

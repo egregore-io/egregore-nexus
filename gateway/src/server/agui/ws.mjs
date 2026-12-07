@@ -920,6 +920,8 @@ class SessionCommandQueue {
       this.#target,
       {
         onSnapshot: (snapshot) => sendJson(this.#socket, { t: "queue.snapshot", ...snapshot }),
+        onNativeQueueState: (nativeQueue) => sendJson(this.#socket, { t: "queue.state", ...nativeQueue }),
+        onSendNow: (payload) => sendJson(this.#socket, { t: "queue.send_now", ...payload }),
         onTransition: (transition) => {
           sendJson(this.#socket, { t: "command.transition", ...transition });
           const receipt = completedCommandReceipt(transition);
@@ -1156,6 +1158,9 @@ export class CommandQueueHub {
       observationWakeOff: undefined,
       lastObservationWake: undefined,
       pendingObservationWake: undefined,
+      lastNativeQueue: undefined,
+      lastSendNow: undefined,
+      nativeQueueActive: false,
       turnActive: false,
       activeCommandIds: new Set(),
       lastObservationRefreshAt: performance.now(),
@@ -1217,6 +1222,10 @@ export class CommandQueueHub {
   #observeNativeWake(subscriber, frame) {
     if (subscriber.closed || subscriber.failed) return;
     const expected = subscriber.target.expectedSessionId;
+    if (frame?.t === "queue.state" && frame.sessionId === expected) {
+      this.#observeNativeQueueState(subscriber, frame.nativeQueue);
+      return;
+    }
     const observation = frame?.observation;
     if (frame?.t !== "turn.observation" || frame.sessionId !== expected ||
         observation?.sessionId !== expected || observation.state !== "verifiedIdle" ||
@@ -1250,6 +1259,54 @@ export class CommandQueueHub {
           sessionTargetKey(entry.target) === key) entries.add(entry);
     }
     this.#scheduleObservationWakes(subscriber.authKey, group);
+  }
+
+  #observeNativeQueueState(subscriber, nativeQueue) {
+    const expected = subscriber.target.expectedSessionId;
+    if (
+      !nativeQueue
+      || typeof nativeQueue !== "object"
+      || nativeQueue.sessionId !== expected
+      || !Number.isSafeInteger(nativeQueue.revision)
+      || nativeQueue.revision < 0
+    ) return;
+    const owner = typeof nativeQueue.owner === "string" ? nativeQueue.owner : undefined;
+    const seen = subscriber.lastNativeQueue;
+    if (seen && owner && seen.owner === owner && nativeQueue.revision <= seen.revision) return;
+    subscriber.lastNativeQueue = { owner, revision: nativeQueue.revision };
+    subscriber.nativeQueueActive = (nativeQueue.trayCount ?? 0) > 0
+      || (nativeQueue.overflowCount ?? 0) > 0
+      || nativeQueue.sending === true;
+    if (subscriber.ready) {
+      subscriber.handlers.onNativeQueueState?.(nativeQueue);
+      this.#maybeEmitSendNow(subscriber, nativeQueue);
+    }
+    const group = this.#groups.get(subscriber.authKey);
+    if (!group) return;
+    const key = sessionTargetKey(subscriber.target);
+    let entries = group.observationWakes.get(key);
+    if (!entries) group.observationWakes.set(key, entries = new Set());
+    for (const entry of this.#subscribers) {
+      if (!entry.closed && !entry.failed && entry.authKey === subscriber.authKey
+          && sessionTargetKey(entry.target) === key) entries.add(entry);
+    }
+    this.#scheduleObservationWakes(subscriber.authKey, group);
+  }
+
+  #maybeEmitSendNow(subscriber, nativeQueue) {
+    const event = nativeQueue?.lastSendNow;
+    if (!event || typeof event !== "object" || !Number.isSafeInteger(event.seq) || event.seq <= 0) {
+      return;
+    }
+    const owner = typeof nativeQueue.owner === "string" ? nativeQueue.owner : undefined;
+    const prev = subscriber.lastSendNow;
+    if (prev && prev.owner === owner && event.seq <= prev.seq) return;
+    subscriber.lastSendNow = { owner, seq: event.seq };
+    subscriber.handlers.onSendNow?.({
+      sessionId: nativeQueue.sessionId,
+      ...(owner ? { owner } : {}),
+      event,
+    });
   }
 
   #scheduleObservationWakes(authKey, group) {
@@ -1342,6 +1399,16 @@ export class CommandQueueHub {
         subscriber.satisfiedGeneration = readDirtyGeneration;
         updateSubscriberWorkState(subscriber, deliveredSnapshot);
         subscriber.lastObservationRefreshAt = performance.now();
+      }
+      if (deliveredSnapshot?.nativeQueue?.lastSendNow) {
+        const nq = deliveredSnapshot.nativeQueue;
+        const seq = nonNegativeInteger(nq.lastSendNow.seq);
+        if (seq && seq > 0) {
+          subscriber.lastSendNow = {
+            owner: typeof nq.owner === "string" ? nq.owner : undefined,
+            seq,
+          };
+        }
       }
       subscriber.handlers.onSnapshot(deliveredSnapshot);
       const snapshotSeq = nonNegativeInteger(deliveredSnapshot?.seq) ?? 0;
@@ -1503,6 +1570,9 @@ export class CommandQueueHub {
         updateSubscriberWorkState(subscriber, snapshot);
         subscriber.lastObservationRefreshAt = now;
         subscriber.handlers.onSnapshot(snapshot);
+        if (snapshot?.nativeQueue) {
+          this.#maybeEmitSendNow(subscriber, snapshot.nativeQueue);
+        }
         const wake = subscriber.lastObservationWake;
         if (observationWake && freshObservation?.state === "verifiedIdle" &&
             wake?.owner === freshObservation.owner && freshObservation.revision >= wake.revision) {
@@ -1724,7 +1794,7 @@ export class CommandQueueHub {
   #subscriberObservationIntervalMs(subscriber) {
     const fencedActive = subscriber.observationFence?.fields?.observation?.state === "nativeOpen"
       || subscriber.observationFence?.fields?.turnActive === true;
-    if (subscriber.turnActive || fencedActive || subscriber.activeCommandIds.size > 0) {
+    if (subscriber.turnActive || fencedActive || subscriber.activeCommandIds.size > 0 || subscriber.nativeQueueActive) {
       return this.#observationMs;
     }
     if (this.#idleObservationMs === 0) return undefined;
@@ -1783,6 +1853,10 @@ function removeSubscriberFromPendingMap(pendingMap, key, subscriber) {
 function updateSubscriberWorkState(subscriber, snapshot) {
   subscriber.turnActive = snapshot?.turnActive === true
     || snapshot?.observation?.state === "nativeOpen";
+  const nq = snapshot?.nativeQueue;
+  subscriber.nativeQueueActive = Boolean(
+    nq && ((nq.trayCount ?? 0) > 0 || (nq.overflowCount ?? 0) > 0 || nq.sending === true),
+  );
   subscriber.activeCommandIds.clear();
   if (!Array.isArray(snapshot?.commands)) return;
   for (const command of snapshot.commands) {
@@ -1995,6 +2069,9 @@ class CommandFrames {
           target,
           descriptor.class === "gateway" ? body?.result : body?.modelSwitch ? body : body?.receipt,
         );
+        if (name === "send_now") {
+          this.#deps.commandQueueHub?.requestRefresh?.(target);
+        }
       }
       done = response.ok
         ? { t: "command.done", clientCommandId, ok: true }
