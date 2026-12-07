@@ -73,6 +73,10 @@ impl AppState {
             code: nexus_contracts::codes::CONFLICT,
             message: format!("cannot switch mode for {session}: {reason}"),
         };
+        let internal = |reason: &str| ContractError {
+            code: nexus_contracts::codes::INTERNAL_ERROR,
+            message: format!("cannot switch mode for {session}: {reason}"),
+        };
 
         let initial_row = Sessions::new(&self.store)
             .find_by_session_id(session)
@@ -119,7 +123,180 @@ impl AppState {
                 }
             })?;
 
+        enum LiveTeardownGuard {
+            None,
+            Acp(nexus_agent::AcpIdleTeardownGuard),
+            HeadedAgy(crate::daemon::pty_supervisor::HeadedAgyTeardownGuard),
+        }
+
+        let acquire_live_teardown_guard = |currently_headless: bool,
+                                           currently_live: bool|
+         -> Result<LiveTeardownGuard, ContractError> {
+            if !currently_live {
+                return Ok(LiveTeardownGuard::None);
+            }
+            if currently_headless {
+                let Some(agent_concrete) = &self.agent_concrete else {
+                    return Err(conflict(
+                        "ACP transport is unavailable for live teardown admission",
+                    ));
+                };
+                let guard = agent_concrete
+                    .try_acquire_idle_teardown_guard(session)
+                    .map_err(|msg| conflict(&msg))?;
+                Ok(LiveTeardownGuard::Acp(guard))
+            } else {
+                let Some(pty) = &self.pty else {
+                    return Err(conflict(
+                        "PTY supervisor is unavailable for live teardown admission",
+                    ));
+                };
+                let guard = pty
+                    .try_acquire_headed_agy_teardown_guard(session)
+                    .map_err(|msg| conflict(&msg))?;
+                Ok(LiveTeardownGuard::HeadedAgy(guard))
+            }
+        };
+
+        let (target_transport, target_mode, target_backend) = if req.headless {
+            ("acp", "headless", "acp")
+        } else {
+            ("pty", "headed", "mux")
+        };
+
+        let initial_revocation_epoch = {
+            let lease = self.acquire_revive_gate(&initial_row).await;
+            let pre_row = Sessions::new(&self.store)
+                .find_by_session_id(session)
+                .await
+                .map_err(|error| error.to_contract_error())?
+                .ok_or_else(|| {
+                    NexusError::NotFound(format!("switch target session {session}"))
+                        .to_contract_error()
+                })?;
+            if !pre_row.is_agent() || pre_row.agent_id.as_deref() != Some(initial_agent_id.as_str())
+            {
+                return Err(conflict("runtime identity changed before mode switch"));
+            }
+            let pre_identity = nexus_store::repos::Agents::new(&self.store)
+                .find_by_id(&initial_agent_id)
+                .await
+                .map_err(|error| error.to_contract_error())?
+                .ok_or_else(|| invalid("agent identity is absent"))?;
+            if pre_identity.disabled_at.is_some() {
+                return Err(invalid("agent identity is disabled"));
+            }
+            let pre_kind = harness_from_token(pre_row.agent.as_deref());
+            if pre_kind.as_str() != "agy" {
+                return Err(invalid(&format!(
+                    "mode switching is currently supported only for agy (got {})",
+                    pre_kind.as_str()
+                )));
+            }
+            let pre_headless = match pre_row.transport.as_deref() {
+                Some("acp") => true,
+                Some("pty") => false,
+                other => {
+                    return Err(invalid(&format!(
+                        "unsupported current transport {other:?} for mode switch"
+                    )));
+                }
+            };
+            let pre_live = if pre_headless {
+                self.agent_concrete
+                    .as_ref()
+                    .is_some_and(|agent| agent.is_live(session))
+            } else {
+                self.agent.is_harness_alive(session) == Some(true)
+                    || self
+                        .pty
+                        .as_ref()
+                        .is_some_and(|pty| pty.bound_harness_alive(session) == Some(true))
+            };
+            let pre_display_name = pre_row
+                .name
+                .clone()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| pre_identity.display_name());
+            let pre_attach_command = if req.headless {
+                String::new()
+            } else {
+                format!("nexus attach {}", session.0)
+            };
+            let pre_capsule = self.find_identity_capsule(session).await?;
+            let pre_native_key = self
+                .explicit_headed_resume_key(&pre_row, &pre_kind, pre_capsule.as_ref(), None)
+                .await?;
+            if !nexus_harness_antigravity::native::bridge::validate_conversation_id(&pre_native_key)
+            {
+                return Err(invalid(&format!(
+                    "invalid Antigravity conversation id {pre_native_key:?}"
+                )));
+            }
+            if pre_headless == req.headless && pre_live {
+                return Ok(nexus_contracts::SwitchModeResponse {
+                    session_id: session.clone(),
+                    agent_id: nexus_contracts::AgentId(initial_agent_id),
+                    name: pre_display_name,
+                    headless: req.headless,
+                    transport: target_transport.to_string(),
+                    native_session_id: pre_native_key,
+                    attach_command: pre_attach_command,
+                    switched: false,
+                });
+            }
+            // Fast-fail obvious busy/unknown/draft/subagent states before running the readiness
+            // probe; authoritative teardown admission is re-acquired and held AFTER readiness.
+            {
+                let _pre_guard = acquire_live_teardown_guard(pre_headless, pre_live)?;
+                if self.agent.bus_delivery_held(session) {
+                    return Err(conflict(
+                        "a bus delivery or operator prompt is held; wait until the agent is idle",
+                    ));
+                }
+            }
+            let pre_roots: Vec<(String, u32)> = AgentRuntimes::new(&self.store)
+                .find_by_runtime_id(&session.0)
+                .await
+                .map_err(|error| error.to_contract_error())?
+                .and_then(|rt| rt.os_pid)
+                .and_then(|pid| u32::try_from(pid).ok())
+                .filter(|pid| *pid > 0)
+                .map(|pid| vec![(session.0.clone(), pid)])
+                .unwrap_or_default();
+            if self
+                .subagents
+                .snapshot_for_runtime(&session.0, &pre_roots)
+                .iter()
+                .any(|sub| sub.live)
+            {
+                return Err(conflict(
+                    "live subagents are running; wait until the agent and its subagents are idle",
+                ));
+            }
+            lease.revocation_epoch()
+            // Drop `lease` before awaiting readiness so operator stop/remove can preempt cleanly.
+        };
+
+        // Verify harness revival prerequisites (e.g. desktop login keyring for agy) BEFORE final
+        // teardown admission so a locked desktop never leaves a running agent stopped.
+        if let Err(reason) = self.revive_readiness_for_row(&initial_row).await {
+            return Err(conflict(&format!(
+                "runtime readiness prerequisite unavailable ({reason}); live runtime left untouched"
+            )));
+        }
+
+        // Re-acquire the lifecycle lease and perform authoritative final admission AFTER all
+        // awaited prerequisites.
         let lease = self.acquire_revive_gate(&initial_row).await;
+        if self.startup_revive.shutdown.is_cancelled()
+            || lease.revocation_epoch() != initial_revocation_epoch
+        {
+            return Err(ContractError {
+                code: -32004,
+                message: super::revive_headed::OPERATOR_STOPPED_REVIVE_MESSAGE.into(),
+            });
+        }
         let fresh_row = Sessions::new(&self.store)
             .find_by_session_id(session)
             .await
@@ -157,11 +334,6 @@ impl AppState {
                     )));
                 }
             };
-        let (target_transport, target_mode, target_backend) = if req.headless {
-            ("acp", "headless", "acp")
-        } else {
-            ("pty", "headed", "mux")
-        };
 
         let currently_live = if currently_headless {
             self.agent_concrete
@@ -186,8 +358,9 @@ impl AppState {
             format!("nexus attach {}", session.0)
         };
 
-        // Validate owned durable native conversation id strictly BEFORE tearing down any live
-        // process so a runtime without a persisted conversation id fails closed without harm.
+        // Re-validate durable native conversation id and fresh runtime root PID BEFORE acquiring
+        // the final non-blocking teardown exclusion (so zero awaits occur between acquiring the
+        // input/turn exclusion guard and starting destructive teardown).
         let capsule = self.find_identity_capsule(session).await?;
         let native_key = self
             .explicit_headed_resume_key(&fresh_row, &kind, capsule.as_ref(), None)
@@ -197,6 +370,15 @@ impl AppState {
                 "invalid Antigravity conversation id {native_key:?}"
             )));
         }
+        let runtime_roots: Vec<(String, u32)> = AgentRuntimes::new(&self.store)
+            .find_by_runtime_id(&session.0)
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .and_then(|rt| rt.os_pid)
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid > 0)
+            .map(|pid| vec![(session.0.clone(), pid)])
+            .unwrap_or_default();
 
         let same_mode_stopped = currently_headless == req.headless && !currently_live;
         if currently_headless == req.headless && currently_live {
@@ -212,45 +394,22 @@ impl AppState {
             });
         }
 
-        // Refuse switching while an active turn, unanswered operator prompt, or live subagent is
-        // in flight.
-        let busy = self.agent.observe_turn(session).state == nexus_contracts::TurnState::NativeOpen
-            || self.agent.active_turn_sessions().contains(session)
-            || self.agent.bus_delivery_held(session);
-        if busy {
-            return Err(conflict(
-                "an active turn or operator prompt is in flight; wait until the agent is idle",
-            ));
-        }
-        let runtime_roots: Vec<(String, u32)> = AgentRuntimes::new(&self.store)
-            .find_by_runtime_id(&session.0)
-            .await
-            .map_err(|error| error.to_contract_error())?
-            .and_then(|rt| rt.os_pid)
-            .and_then(|pid| u32::try_from(pid).ok())
-            .filter(|pid| *pid > 0)
-            .map(|pid| vec![(session.0.clone(), pid)])
-            .unwrap_or_default();
-        if self
-            .subagents
-            .snapshot_for_runtime(&session.0, &runtime_roots)
-            .iter()
-            .any(|sub| sub.live)
-        {
-            return Err(conflict(
-                "live subagents are running; wait until the agent and its subagents are idle",
-            ));
-        }
-
-        // Verify harness revival prerequisites (e.g. desktop login keyring for agy) BEFORE tearing
-        // down the live process so a locked desktop never leaves a running agent stopped.
-        if let Err(reason) = self.revive_readiness_for_row(&fresh_row).await {
-            return Err(conflict(&format!(
-                "runtime readiness prerequisite unavailable ({reason}); live runtime left untouched"
-            )));
-        }
-
         if same_mode_stopped {
+            if self.agent.bus_delivery_held(session) {
+                return Err(conflict(
+                    "a bus delivery or operator prompt is held; wait until the agent is idle",
+                ));
+            }
+            if self
+                .subagents
+                .snapshot_for_runtime(&session.0, &runtime_roots)
+                .iter()
+                .any(|sub| sub.live)
+            {
+                return Err(conflict(
+                    "live subagents are running; wait until the agent and its subagents are idle",
+                ));
+            }
             let revocation_epoch = lease.revocation_epoch();
             drop(lease);
             let (resumed_sid, _) = self
@@ -278,9 +437,44 @@ impl AppState {
             });
         }
 
-        // Tear down the current live runtime cleanly without setting an operator_stopped
-        // tombstone and without altering agent identity or bus memberships.
+        // Final fenced teardown admission (ZERO awaits between guard acquisition and teardown):
+        // hold exact turn/input exclusion, re-verify positive VerifiedIdle + empty composer +
+        // no bus hold + no live subagents + no operator revocation, and retain the guard through
+        // `teardown_harness_row`.
+        let teardown_guard = acquire_live_teardown_guard(currently_headless, currently_live)?;
+        if self.agent.bus_delivery_held(session) {
+            return Err(conflict(
+                "a bus delivery or operator prompt is held; wait until the agent is idle",
+            ));
+        }
+        if self
+            .subagents
+            .snapshot_for_runtime(&session.0, &runtime_roots)
+            .iter()
+            .any(|sub| sub.live)
+        {
+            return Err(conflict(
+                "live subagents are running; wait until the agent and its subagents are idle",
+            ));
+        }
+        if self.startup_revive.shutdown.is_cancelled()
+            || lease.revocation_epoch() != initial_revocation_epoch
+        {
+            return Err(ContractError {
+                code: -32004,
+                message: super::revive_headed::OPERATOR_STOPPED_REVIVE_MESSAGE.into(),
+            });
+        }
+        if let LiveTeardownGuard::HeadedAgy(ref guard) = teardown_guard {
+            guard
+                .verify_unchanged_before_teardown()
+                .map_err(|msg| conflict(&msg))?;
+        }
+
+        // Tear down the current live runtime cleanly while holding `teardown_guard`, without
+        // setting an operator_stopped tombstone or altering agent identity / bus memberships.
         let teardown_outcome = self.teardown_harness_row(&fresh_row).await;
+        drop(teardown_guard);
         if teardown_outcome == super::teardown::HarnessTeardownOutcome::Unconfirmed {
             return Err(conflict(
                 "previous runtime teardown was not confirmed; mode switch aborted",
@@ -366,7 +560,8 @@ impl AppState {
                 .map_err(|error| error.to_contract_error())?;
         }
 
-        let flipped = AgentRuntimes::new(&self.store)
+        use nexus_store::repos::TransportModeSwitchOutcome;
+        let forward_outcome = AgentRuntimes::new(&self.store)
             .switch_transport_mode(
                 &session.0,
                 &initial_agent_id,
@@ -378,10 +573,94 @@ impl AppState {
             )
             .await
             .map_err(|error| error.to_contract_error())?;
-        if !flipped {
-            return Err(conflict(
-                "runtime durable identity changed before transport conversion could commit",
-            ));
+        match forward_outcome {
+            TransportModeSwitchOutcome::Committed => {}
+            TransportModeSwitchOutcome::IdentityUnchanged => {
+                return Err(conflict(
+                    "runtime durable identity changed before transport conversion could commit",
+                ));
+            }
+            TransportModeSwitchOutcome::IdentityCommittedSessionProjectionFailed {
+                reason,
+                missing_session_row,
+            } => {
+                // Split-store partial commit: identity ALREADY switched to target while
+                // compatibility `sessions` failed or matched zero rows. Compensate under the
+                // held lifecycle lease and never report an ordinary identity-unchanged conflict.
+                let comp = AgentRuntimes::new(&self.store)
+                    .switch_transport_mode(
+                        &session.0,
+                        &initial_agent_id,
+                        "agy",
+                        prev_transport,
+                        prev_mode,
+                        prev_backend,
+                        &native_key,
+                    )
+                    .await;
+                match comp {
+                    Ok(TransportModeSwitchOutcome::Committed) => {
+                        if let Ok(Some(reconciled_row)) =
+                            Sessions::new(&self.store).find_by_session_id(session).await
+                        {
+                            let _ = self
+                                .sync_existing_supervision_transport_locked(&reconciled_row)
+                                .await;
+                        }
+                        return Err(internal(&format!(
+                            "split-store mode switch aborted: compatibility session projection failed ({reason}); durable identity and session reconciled back to {prev_mode}"
+                        )));
+                    }
+                    Ok(TransportModeSwitchOutcome::IdentityCommittedSessionProjectionFailed {
+                        reason: rb_reason,
+                        missing_session_row: rb_missing,
+                    }) => {
+                        if missing_session_row || rb_missing {
+                            if let Err(rehydrate_err) =
+                                self.restore_runtime_identity_sessions_once().await
+                            {
+                                return Err(internal(&format!(
+                                    "split-store mode switch partial commit: forward projection failed ({reason}); identity rolled back to {prev_mode}, rollback projection failed ({rb_reason}), and compatibility session restore failed ({rehydrate_err})"
+                                )));
+                            }
+                        }
+                        match Sessions::new(&self.store).find_by_session_id(session).await {
+                            Ok(Some(srow))
+                                if srow.transport.as_deref() == Some(prev_transport)
+                                    && srow.harness_session_id.as_deref()
+                                        == Some(native_key.as_str()) =>
+                            {
+                                let _ = self
+                                    .sync_existing_supervision_transport_locked(&srow)
+                                    .await;
+                                return Err(internal(&format!(
+                                    "split-store mode switch aborted: compatibility session projection failed ({reason}); durable identity rolled back to {prev_mode} and matches compatibility session (rollback projection note: {rb_reason})"
+                                )));
+                            }
+                            Ok(_) => {
+                                return Err(internal(&format!(
+                                    "split-store mode switch partial commit: forward projection failed ({reason}); identity rolled back to {prev_mode} but compatibility session reconciliation failed ({rb_reason})"
+                                )));
+                            }
+                            Err(read_err) => {
+                                return Err(internal(&format!(
+                                    "split-store mode switch partial commit: forward projection failed ({reason}); identity rolled back to {prev_mode}, rollback projection failed ({rb_reason}), and compatibility session verification failed ({read_err})"
+                                )));
+                            }
+                        }
+                    }
+                    Ok(TransportModeSwitchOutcome::IdentityUnchanged) => {
+                        return Err(internal(&format!(
+                            "split-store mode switch partial commit: forward projection failed ({reason}) and rollback compensation found changed identity"
+                        )));
+                    }
+                    Err(comp_err) => {
+                        return Err(internal(&format!(
+                            "split-store mode switch partial commit: forward projection failed ({reason}) and rollback compensation errored ({comp_err})"
+                        )));
+                    }
+                }
+            }
         }
 
         let switched_row = Sessions::new(&self.store)
@@ -428,7 +707,8 @@ impl AppState {
             }
             Err(error) => {
                 // Roll back the durable transport/mode tuple when no target transport bound so
-                // the runtime stays truthfully offline-resumable in its previous mode.
+                // the runtime stays truthfully offline-resumable in its previous mode. Never
+                // silently discard rollback/projection errors.
                 let _rollback_lease = self.acquire_revive_gate(&initial_row).await;
                 let target_bound = if req.headless {
                     self.agent_concrete
@@ -442,7 +722,7 @@ impl AppState {
                             .is_some_and(|pty| pty.bound_harness_alive(session) == Some(true))
                 };
                 if !target_bound {
-                    let _ = AgentRuntimes::new(&self.store)
+                    match AgentRuntimes::new(&self.store)
                         .switch_transport_mode(
                             &session.0,
                             &initial_agent_id,
@@ -452,13 +732,58 @@ impl AppState {
                             prev_backend,
                             &native_key,
                         )
-                        .await;
-                    if let Ok(Some(rolled_back_row)) =
-                        Sessions::new(&self.store).find_by_session_id(session).await
+                        .await
                     {
-                        let _ = self
-                            .sync_existing_supervision_transport_locked(&rolled_back_row)
-                            .await;
+                        Ok(TransportModeSwitchOutcome::Committed) => {
+                            if let Ok(Some(rolled_back_row)) =
+                                Sessions::new(&self.store).find_by_session_id(session).await
+                            {
+                                let _ = self
+                                    .sync_existing_supervision_transport_locked(&rolled_back_row)
+                                    .await;
+                            }
+                        }
+                        Ok(TransportModeSwitchOutcome::IdentityCommittedSessionProjectionFailed {
+                            reason: rb_reason,
+                            missing_session_row,
+                        }) => {
+                            let mut reconciled = false;
+                            if missing_session_row
+                                && self.restore_runtime_identity_sessions_once().await.is_ok()
+                            {
+                                if let Ok(Some(srow)) =
+                                    Sessions::new(&self.store).find_by_session_id(session).await
+                                {
+                                    if srow.transport.as_deref() == Some(prev_transport)
+                                        && srow.harness_session_id.as_deref()
+                                            == Some(native_key.as_str())
+                                    {
+                                        let _ = self
+                                            .sync_existing_supervision_transport_locked(&srow)
+                                            .await;
+                                        reconciled = true;
+                                    }
+                                }
+                            }
+                            if !reconciled {
+                                return Err(internal(&format!(
+                                    "{}; rollback committed durable identity back to {prev_mode} but compatibility session projection failed ({rb_reason})",
+                                    error.message
+                                )));
+                            }
+                        }
+                        Ok(TransportModeSwitchOutcome::IdentityUnchanged) => {
+                            return Err(internal(&format!(
+                                "{}; rollback compensation failed: durable runtime identity changed",
+                                error.message
+                            )));
+                        }
+                        Err(rb_err) => {
+                            return Err(internal(&format!(
+                                "{}; rollback compensation failed: {rb_err}",
+                                error.message
+                            )));
+                        }
                     }
                 }
                 Err(error)

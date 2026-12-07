@@ -1956,6 +1956,12 @@ impl AcpEngine {
         self.turn_lock.try_lock().is_err()
     }
 
+    /// Acquire exclusive ownership of `turn_lock` without blocking, for destructive lifecycle
+    /// teardown (such as mode switching) that must exclude concurrent turns while verifying idle.
+    pub fn try_lock_turn_owned(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.turn_lock.clone().try_lock_owned().ok()
+    }
+
     /// Wait until any holder of `turn_lock` releases it.
     pub async fn wait_for_turn_idle(&self) {
         let _ = self.turn_lock.lock().await;

@@ -715,6 +715,13 @@ pub trait Adapter: Send + Sync {
         false
     }
 
+    /// Non-blocking exclusive turn lock for destructive lifecycle transitions (e.g. mode switch).
+    /// Returns `None` if a turn currently holds serialization or if the adapter does not expose a
+    /// turn exclusion lock (fail closed).
+    fn try_lock_turn_for_teardown(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        None
+    }
+
     /// Wait until any in-flight native turn lock has been released. Default no-op.
     async fn wait_for_turn_idle(&self) {}
 

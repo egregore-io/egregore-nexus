@@ -23,7 +23,7 @@ use nexus_harness_antigravity::AntigravityAdapter;
 use nexus_store::command_kinds;
 use nexus_store::repos::{
     AgentRuntimes, CommandIntents, IdentitySessions, NewCommandIntent, NewIdentitySession,
-    Sessions, Threads,
+    Sessions, Threads, TransportModeSwitchOutcome,
 };
 use nexus_store::DaemonStore;
 use serde_json::{json, Value};
@@ -92,8 +92,11 @@ impl Drop for EnvGuard {
 
 fn write_fake_agy_script(dir: &Path, args_log: &Path) -> PathBuf {
     let script = dir.join("fake-agy.sh");
+    // Render a minimal valid empty Antigravity composer box with visible cursor inside `> `
+    // so `ScreenModelBackend` + `TuiSubmitStrategy::Antigravity` positively observe an empty
+    // focused composer without bypassing production draft/composer checks.
     let body = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nwhile true; do sleep 60; done\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nprintf '\\033[2J\\033[H────────────────────\\r\\n> \\r\\n────────────────────\\033[2;3H'\nwhile true; do sleep 60; done\n",
         args_log.display()
     );
     std::fs::write(&script, body).unwrap();
@@ -101,6 +104,76 @@ fn write_fake_agy_script(dir: &Path, args_log: &Path) -> PathBuf {
     perms.set_mode(0o755);
     std::fs::set_permissions(&script, perms).unwrap();
     script
+}
+
+async fn wait_for_headed_composer_ready(state: &AppState, sid: &SessionId) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(pty) = state.pty_supervisor_for_test() {
+            if let Some(screen) = pty.terminal_screen_for_test(sid) {
+                if let Some((full, non_dim)) =
+                    screen.composer_panes_for_input(nexus_pty::TuiSubmitStrategy::Antigravity)
+                {
+                    if nexus_pty::TuiSubmitStrategy::Antigravity
+                        .inspect_composer_draft(&full, &non_dim)
+                        == nexus_pty::ComposerDraftState::Empty
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for fake headed agy empty composer screen on {sid}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+async fn emit_fake_agy_session_start_and_wait_idle(
+    state: &AppState,
+    nexus_home: &Path,
+    sid: &SessionId,
+    native_key: &str,
+) {
+    use std::io::Write;
+    let paths = nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths::new(
+        nexus_home, sid,
+    );
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&paths.hook_log_path)
+        .unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({
+            "event": "SessionStart",
+            "payload": {
+                "hookEventName": "SessionStart",
+                "conversationId": native_key
+            }
+        })
+    )
+    .unwrap();
+    file.flush().unwrap();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if state.agent.observe_turn(sid).state == TurnState::VerifiedIdle {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for headed agy VerifiedIdle after SessionStart on {sid} (state={:?})",
+            state.agent.observe_turn(sid).state
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    wait_for_headed_composer_ready(state, sid).await;
 }
 
 #[derive(Default)]
@@ -118,6 +191,9 @@ struct RecordingAgyAcpAdapter {
     native_root: Mutex<Option<String>>,
     fail_resume: Arc<AtomicBool>,
     busy_turn: Arc<AtomicBool>,
+    turn_state_override: Arc<Mutex<Option<TurnState>>>,
+    turn_lock: Arc<tokio::sync::Mutex<()>>,
+    inject_hold: Arc<Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>>,
 }
 
 impl RecordingAgyAcpAdapter {
@@ -126,12 +202,33 @@ impl RecordingAgyAcpAdapter {
         fail_resume: Arc<AtomicBool>,
         busy_turn: Arc<AtomicBool>,
     ) -> Self {
+        Self::new_with_controls(
+            log,
+            fail_resume,
+            busy_turn,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        )
+    }
+
+    fn new_with_controls(
+        log: Arc<Mutex<AcpSwitchLog>>,
+        fail_resume: Arc<AtomicBool>,
+        busy_turn: Arc<AtomicBool>,
+        turn_state_override: Arc<Mutex<Option<TurnState>>>,
+        inject_hold: Arc<
+            Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
+        >,
+    ) -> Self {
         Self {
             inner: MockAdapter::new(),
             log,
             native_root: Mutex::new(None),
             fail_resume,
             busy_turn,
+            turn_state_override,
+            turn_lock: Arc::new(tokio::sync::Mutex::new(())),
+            inject_hold,
         }
     }
 }
@@ -156,7 +253,16 @@ impl Adapter for RecordingAgyAcpAdapter {
     }
 
     async fn inject(&self, prompt: String) -> Result<(), AdapterInjectError> {
-        self.inner.inject(prompt).await
+        let _turn_guard = self.turn_lock.clone().lock_owned().await;
+        self.busy_turn.store(true, Ordering::SeqCst);
+        let hold = self.inject_hold.lock().unwrap().take();
+        if let Some((entered_tx, release_rx)) = hold {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+        }
+        let res = self.inner.inject(prompt).await;
+        self.busy_turn.store(false, Ordering::SeqCst);
+        res
     }
 
     async fn stream_updates(&self) -> Result<Vec<StreamEvent>, NexusError> {
@@ -173,6 +279,13 @@ impl Adapter for RecordingAgyAcpAdapter {
     }
 
     fn observe_turn(&self) -> TurnObservation {
+        if let Some(state) = *self.turn_state_override.lock().unwrap() {
+            return TurnObservation {
+                state,
+                steer_capability: SteerCapability::InterruptAndSend,
+                ..Default::default()
+            };
+        }
         if self.busy_turn.load(Ordering::SeqCst) {
             TurnObservation {
                 state: TurnState::NativeOpen,
@@ -189,7 +302,18 @@ impl Adapter for RecordingAgyAcpAdapter {
     }
 
     fn is_turn_busy(&self) -> bool {
-        self.busy_turn.load(Ordering::SeqCst)
+        self.busy_turn.load(Ordering::SeqCst) || self.turn_lock.try_lock().is_err()
+    }
+
+    fn try_lock_turn_for_teardown(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        if self.busy_turn.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.turn_lock
+            .clone()
+            .try_lock_owned()
+            .ok()
+            .map(|guard| Box::new(guard) as Box<dyn std::any::Any + Send + Sync>)
     }
 }
 
@@ -531,6 +655,7 @@ async fn t663_agy_bidirectional_switch_preserves_identity_conversation_workspace
     );
 
     // 5. Switch back HEADED -> HEADLESS (live headed teardown + ACP re-resume).
+    emit_fake_agy_session_start_and_wait_idle(&state, &nexus_home, &sid, native_key).await;
     let back_to_headless = invoke_switch(
         &state,
         Some(operator()),
@@ -932,4 +1057,1119 @@ fn t663_cli_switch_requires_exactly_one_mode_flag() {
         other => panic!("expected Resume, got {other:?}"),
     }
     assert!(Cli::try_parse_from(["nexus", "resume", "alice", "--headless", "--headed"]).is_err());
+}
+
+fn single_dm_batch(id: &str, body: &str) -> NexusBatch {
+    let mid = MessageId(id.into());
+    NexusBatch {
+        counts: BatchCounts {
+            dms: 1,
+            thread: 0,
+            total: 1,
+        },
+        dms: vec![BatchMessage {
+            id: mid.clone(),
+            from: "operator".into(),
+            kind: Kind::Human,
+            scope: Scope::Dm,
+            thread: None,
+            topic: None,
+            body: body.into(),
+            truncated: false,
+            auto_reply: false,
+        }],
+        threads: vec![],
+        dm_message_ids: vec![mid.clone()],
+        thread_message_ids: vec![],
+        message_ids: vec![mid],
+    }
+}
+
+/// R1 ACP control:
+/// 1. Initial `TurnState::Unknown` / `Unavailable` refuses mode switch without killing or switching.
+/// 2. From verified idle, holding the readiness probe after the initial idle check and starting an
+///    ACTUAL owned ACP turn (locking `turn_lock`) refuses final teardown admission when released —
+///    with 0 kills, unchanged durable mode (`acp`/`headless`), and unchanged transcript cursor.
+/// 3. Once the owned turn finishes, verified-idle switch succeeds cleanly.
+#[tokio::test]
+async fn t663_r1_acp_readiness_barrier_refuses_concurrent_owned_turn_and_unknown_state() {
+    let root = tempfile::tempdir().unwrap();
+    let nexus_home = root.path().join("nexus-home");
+    std::fs::create_dir_all(&nexus_home).unwrap();
+    let args_log = root.path().join("fake-agy-args.log");
+    let fake_agy = write_fake_agy_script(root.path(), &args_log);
+    let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
+
+    let daemon_store =
+        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+            .await
+            .unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+
+    let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
+    let fail_resume = Arc::new(AtomicBool::new(false));
+    let busy_turn = Arc::new(AtomicBool::new(false));
+    let turn_state_override: Arc<Mutex<Option<TurnState>>> = Arc::new(Mutex::new(None));
+    let inject_hold: Arc<
+        Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
+    > = Arc::new(Mutex::new(None));
+
+    let mut registry = AdapterRegistry::new();
+    {
+        let log_f = log.clone();
+        let fail_f = fail_resume.clone();
+        let busy_f = busy_turn.clone();
+        let state_f = turn_state_override.clone();
+        let hold_f = inject_hold.clone();
+        registry.register_observed(
+            &hid("agy"),
+            Arc::new(move |_| {
+                Arc::new(RecordingAgyAcpAdapter::new_with_controls(
+                    log_f.clone(),
+                    fail_f.clone(),
+                    busy_f.clone(),
+                    state_f.clone(),
+                    hold_f.clone(),
+                ))
+            }),
+            AntigravityAdapter::model_reporting_profile(),
+        );
+    }
+
+    let state = Arc::new(
+        AppState::wire_pty_with_registry(store.clone(), &Config::default(), registry)
+            .with_nexus_home(nexus_home.to_string_lossy().into_owned()),
+    );
+    state.skip_revive_readiness_for_test();
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    let sid_str = "s_r1_acp";
+    let aid = "a_r1_acp";
+    let native_key = "aaaaaaaa-1111-2222-3333-444444444444";
+    let sid = register_split_agy_runtime(
+        &state,
+        sid_str,
+        aid,
+        "r1-acp",
+        "/tmp",
+        "pty",
+        "headed",
+        "mux",
+        Some(native_key),
+    )
+    .await;
+
+    let bridge_dir = nexus_home
+        .join("antigravity-sessions")
+        .join(sid_str)
+        .join("bridge");
+    std::fs::create_dir_all(&bridge_dir).unwrap();
+    let transcript_path = root.path().join("r1_transcript.jsonl");
+    std::fs::write(&transcript_path, "{\"turn\":1}\n{\"turn\":2}\n").unwrap();
+    let repo = AntigravityRuntimeStateRepo::new(&store);
+    repo.upsert_launch(AntigravityRuntimeLaunch {
+        runtime_id: sid.clone(),
+        bridge_dir,
+        antigravity_session_id: Some(native_key.into()),
+        launch_cwd: PathBuf::from("/tmp"),
+        transcript_path: Some(transcript_path.clone()),
+        bridge_pid: None,
+        add_dirs: vec![],
+        execution_mode: Some("auto".into()),
+    })
+    .await
+    .unwrap();
+    repo.set_transcript_path_and_cursor(&sid, transcript_path, 5)
+        .await
+        .unwrap();
+
+    // Bring up live headless ACP first from stopped headed state.
+    AgentRuntimes::new(&store).stop(&sid.0).await.unwrap();
+    Sessions::new(&store)
+        .set_presence(&sid, Presence::Offline)
+        .await
+        .unwrap();
+    let to_acp = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": true }),
+    )
+    .await;
+    assert!(to_acp.error.is_none(), "{:?}", to_acp.error);
+
+    // 1. Unknown / Unavailable initial turn observation MUST fail closed without killing or switching.
+    for state_val in [TurnState::Unknown, TurnState::Unavailable] {
+        *turn_state_override.lock().unwrap() = Some(state_val);
+        let resp = invoke_switch(
+            &state,
+            Some(operator()),
+            json!({ "sessionId": sid.0, "headless": false }),
+        )
+        .await;
+        let err = resp
+            .error
+            .expect("Unknown/Unavailable turn state must refuse mode switch");
+        assert_eq!(err.code, codes::CONFLICT);
+        assert_eq!(log.lock().unwrap().kills, 0, "must not kill on {state_val:?}");
+        assert_eq!(
+            repo.find_by_runtime_id(&sid).await.unwrap().unwrap().transcript_cursor,
+            5,
+            "must not advance transcript cursor on refused switch"
+        );
+    }
+    *turn_state_override.lock().unwrap() = None;
+
+    // 2. Hold readiness probe after initial VerifiedIdle check, start an ACTUAL owned ACP turn
+    //    (locking `turn_lock`), then release readiness -> MUST refuse without killing or changing mode!
+    let (ready_entered_tx, ready_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_release_tx, ready_release_rx) = tokio::sync::oneshot::channel::<()>();
+    let ready_entered = Arc::new(Mutex::new(Some(ready_entered_tx)));
+    let ready_release = Arc::new(Mutex::new(Some(ready_release_rx)));
+    state.set_revive_readiness_hook_for_test(Some(Arc::new(move || {
+        let entered = ready_entered.lock().unwrap().take();
+        let release = ready_release.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(tx) = entered {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release {
+                let _ = rx.await;
+            }
+            Ok(())
+        })
+    })));
+
+    let state_for_switch = state.clone();
+    let sid_for_switch = sid.clone();
+    let switch_task = tokio::spawn(async move {
+        invoke_switch(
+            &state_for_switch,
+            Some(operator()),
+            json!({ "sessionId": sid_for_switch.0, "headless": false }),
+        )
+        .await
+    });
+
+    // Wait deterministically until switch_runtime_mode is paused inside revive_readiness_for_row.
+    tokio::time::timeout(std::time::Duration::from_secs(5), ready_entered_rx)
+        .await
+        .expect("timed out waiting for readiness hook entry")
+        .unwrap();
+
+    // Start an actual owned ACP turn while readiness is held.
+    let (turn_entered_tx, turn_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (turn_release_tx, turn_release_rx) = tokio::sync::oneshot::channel::<()>();
+    *inject_hold.lock().unwrap() = Some((turn_entered_tx, turn_release_rx));
+    let state_for_turn = state.clone();
+    let sid_for_turn = sid.clone();
+    let turn_task = tokio::spawn(async move {
+        state_for_turn
+            .agent
+            .inject_turn(&sid_for_turn, &single_dm_batch("m_r1_live", "real turn"))
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), turn_entered_rx)
+        .await
+        .expect("timed out waiting for owned ACP turn entry")
+        .unwrap();
+
+    // Release readiness probe -> final fenced admission MUST see the live turn and refuse!
+    ready_release_tx.send(()).unwrap();
+    let refused = switch_task.await.unwrap();
+    let err = refused
+        .error
+        .expect("concurrent owned ACP turn during readiness must refuse mode switch");
+    assert_eq!(err.code, codes::CONFLICT);
+    assert_eq!(
+        log.lock().unwrap().kills,
+        0,
+        "refused switch must not kill live ACP adapter"
+    );
+    assert_eq!(
+        Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .transport
+            .as_deref(),
+        Some("acp")
+    );
+    assert_eq!(
+        AgentRuntimes::new(&store)
+            .find_by_runtime_id(&sid.0)
+            .await
+            .unwrap()
+            .unwrap()
+            .transport
+            .as_deref(),
+        Some("acp")
+    );
+    assert_eq!(
+        IdentitySessions::new(&store)
+            .find(&sid.0)
+            .await
+            .unwrap()
+            .unwrap()
+            .mode,
+        "headless"
+    );
+    assert_eq!(
+        repo.find_by_runtime_id(&sid).await.unwrap().unwrap().transcript_cursor,
+        5,
+        "refused switch must not advance transcript cursor"
+    );
+
+    // Finish the owned turn and clear readiness hook -> switch succeeds cleanly from verified idle.
+    turn_release_tx.send(()).unwrap();
+    turn_task.await.unwrap().unwrap();
+    state.set_revive_readiness_hook_for_test(None);
+
+    let ok_resp = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": false }),
+    )
+    .await;
+    assert!(ok_resp.error.is_none(), "{:?}", ok_resp.error);
+    assert_eq!(log.lock().unwrap().kills, 1);
+
+    state.teardown_owned_transports_for_shutdown().await;
+}
+
+/// R1 Headed control:
+/// 1. From verified idle live headed `agy`, hold readiness probe -> type a real human draft into
+///    the attached terminal -> release -> MUST refuse (`CONFLICT`) without killing or changing mode.
+/// 2. From verified idle live headed `agy`, hold readiness probe -> register a live subagent during
+///    the wait -> release -> MUST refuse (`CONFLICT`) without killing or changing mode.
+/// 3. Once the subagent clears, verified-idle switch succeeds cleanly.
+#[tokio::test]
+async fn t663_r1_headed_readiness_barrier_refuses_human_draft_and_live_subagent() {
+    use nexus_pty::TerminalBackend;
+
+    let root = tempfile::tempdir().unwrap();
+    let nexus_home = root.path().join("nexus-home");
+    std::fs::create_dir_all(&nexus_home).unwrap();
+    let args_log = root.path().join("fake-agy-args.log");
+    let fake_agy = write_fake_agy_script(root.path(), &args_log);
+    let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
+
+    let daemon_store =
+        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+            .await
+            .unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+
+    let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
+    let fail_resume = Arc::new(AtomicBool::new(false));
+    let busy_turn = Arc::new(AtomicBool::new(false));
+    let mut registry = AdapterRegistry::new();
+    {
+        let log_f = log.clone();
+        let fail_f = fail_resume.clone();
+        let busy_f = busy_turn.clone();
+        registry.register_observed(
+            &hid("agy"),
+            Arc::new(move |_| {
+                Arc::new(RecordingAgyAcpAdapter::new(
+                    log_f.clone(),
+                    fail_f.clone(),
+                    busy_f.clone(),
+                ))
+            }),
+            AntigravityAdapter::model_reporting_profile(),
+        );
+    }
+
+    let state = Arc::new(
+        AppState::wire_pty_with_registry(store.clone(), &Config::default(), registry)
+            .with_nexus_home(nexus_home.to_string_lossy().into_owned()),
+    );
+    state.skip_revive_readiness_for_test();
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    // Launch a live headed agy runtime via stopped-same-mode switch.
+    let sid_draft = register_split_agy_runtime(
+        &state,
+        "s_r1_headed_draft",
+        "a_r1_headed_draft",
+        "r1-draft",
+        "/tmp",
+        "pty",
+        "headed",
+        "mux",
+        Some("bbbbbbbb-1111-2222-3333-444444444444"),
+    )
+    .await;
+    AgentRuntimes::new(&store).stop(&sid_draft.0).await.unwrap();
+    Sessions::new(&store)
+        .set_presence(&sid_draft, Presence::Offline)
+        .await
+        .unwrap();
+    let start_headed = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid_draft.0, "headless": false }),
+    )
+    .await;
+    assert!(start_headed.error.is_none(), "{:?}", start_headed.error);
+    wait_for_headed_composer_ready(&state, &sid_draft).await;
+
+    // 0. Before SessionStart establishes VerifiedIdle, headed TurnState::Unknown MUST fail closed!
+    assert_eq!(state.agent.observe_turn(&sid_draft).state, TurnState::Unknown);
+    let unknown_headed = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid_draft.0, "headless": true }),
+    )
+    .await;
+    assert_eq!(
+        unknown_headed
+            .error
+            .expect("Unknown headed turn state must refuse mode switch")
+            .code,
+        codes::CONFLICT
+    );
+    assert_eq!(state.agent.is_harness_alive(&sid_draft), Some(true));
+
+    // Now emit authentic SessionStart hook so headed agy reaches VerifiedIdle.
+    emit_fake_agy_session_start_and_wait_idle(
+        &state,
+        &nexus_home,
+        &sid_draft,
+        "bbbbbbbb-1111-2222-3333-444444444444",
+    )
+    .await;
+
+    // 1. Hold readiness probe -> type real human draft via attached terminal writer -> release!
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered = Arc::new(Mutex::new(Some(entered_tx)));
+    let release = Arc::new(Mutex::new(Some(release_rx)));
+    state.set_revive_readiness_hook_for_test(Some(Arc::new(move || {
+        let e = entered.lock().unwrap().take();
+        let r = release.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(tx) = e {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = r {
+                let _ = rx.await;
+            }
+            Ok(())
+        })
+    })));
+
+    let st_switch = state.clone();
+    let sid_switch = sid_draft.clone();
+    let switch_task = tokio::spawn(async move {
+        invoke_switch(
+            &st_switch,
+            Some(operator()),
+            json!({ "sessionId": sid_switch.0, "headless": true }),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("timed out waiting for headed draft readiness hook entry")
+        .unwrap();
+
+    // Type an unsent human draft into the real attached ScreenModelBackend!
+    let screen = state
+        .pty_supervisor_for_test()
+        .unwrap()
+        .terminal_screen_for_test(&sid_draft)
+        .expect("headed terminal screen must exist");
+    let attachment = screen.attach();
+    attachment
+        .writer
+        .write_bytes(b"unsent human draft")
+        .expect("write human draft keystrokes");
+    // Wait briefly for PTY echo to appear in the screen model (and keystroke timestamp is already recorded).
+    let echo_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < echo_deadline {
+        if screen
+            .contents_for_input()
+            .is_some_and(|s| s.contains("unsent human draft"))
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+
+    release_tx.send(()).unwrap();
+    let draft_resp = switch_task.await.unwrap();
+    let draft_err = draft_resp
+        .error
+        .expect("human draft typed during readiness must refuse mode switch");
+    assert_eq!(draft_err.code, codes::CONFLICT);
+    assert_eq!(
+        state.agent.is_harness_alive(&sid_draft),
+        Some(true),
+        "live headed process must remain alive when human draft refuses switch"
+    );
+    assert_eq!(
+        Sessions::new(&store)
+            .find_by_session_id(&sid_draft)
+            .await
+            .unwrap()
+            .unwrap()
+            .transport
+            .as_deref(),
+        Some("pty")
+    );
+    assert_eq!(log.lock().unwrap().resumes.len(), 0);
+    state.set_revive_readiness_hook_for_test(None);
+
+    // 2. Live subagent appearing during readiness wait -> MUST refuse without killing!
+    let sid_sub = register_split_agy_runtime(
+        &state,
+        "s_r1_headed_sub",
+        "a_r1_headed_sub",
+        "r1-sub",
+        "/tmp",
+        "pty",
+        "headed",
+        "mux",
+        Some("cccccccc-1111-2222-3333-444444444444"),
+    )
+    .await;
+    AgentRuntimes::new(&store).stop(&sid_sub.0).await.unwrap();
+    Sessions::new(&store)
+        .set_presence(&sid_sub, Presence::Offline)
+        .await
+        .unwrap();
+    let start_sub = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid_sub.0, "headless": false }),
+    )
+    .await;
+    assert!(start_sub.error.is_none(), "{:?}", start_sub.error);
+    emit_fake_agy_session_start_and_wait_idle(
+        &state,
+        &nexus_home,
+        &sid_sub,
+        "cccccccc-1111-2222-3333-444444444444",
+    )
+    .await;
+
+    let (entered_tx2, entered_rx2) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx2, release_rx2) = tokio::sync::oneshot::channel::<()>();
+    let entered2 = Arc::new(Mutex::new(Some(entered_tx2)));
+    let release2 = Arc::new(Mutex::new(Some(release_rx2)));
+    state.set_revive_readiness_hook_for_test(Some(Arc::new(move || {
+        let e = entered2.lock().unwrap().take();
+        let r = release2.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(tx) = e {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = r {
+                let _ = rx.await;
+            }
+            Ok(())
+        })
+    })));
+
+    let st_sub = state.clone();
+    let sid_sub_clone = sid_sub.clone();
+    let sub_switch_task = tokio::spawn(async move {
+        invoke_switch(
+            &st_sub,
+            Some(operator()),
+            json!({ "sessionId": sid_sub_clone.0, "headless": true }),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx2)
+        .await
+        .expect("timed out waiting for headed subagent readiness hook entry")
+        .unwrap();
+
+    state.subagents.upsert(
+        &sid_sub.0,
+        Some("a_r1_headed_sub"),
+        RuntimeSubagentSummary {
+            id: "sub_during_readiness".into(),
+            who: "worker".into(),
+            kind: RuntimeSubagentKind::AgySubagent,
+            task: Some("mid-readiness worker".into()),
+            started_at: nexus_common::now(),
+            model: None,
+            live: true,
+        },
+    );
+    release_tx2.send(()).unwrap();
+    let sub_resp = sub_switch_task.await.unwrap();
+    let sub_err = sub_resp
+        .error
+        .expect("live subagent appearing during readiness must refuse mode switch");
+    assert_eq!(sub_err.code, codes::CONFLICT);
+    assert_eq!(
+        state.agent.is_harness_alive(&sid_sub),
+        Some(true),
+        "live headed process must remain alive when live subagent refuses switch"
+    );
+    assert_eq!(log.lock().unwrap().resumes.len(), 0);
+
+    // Clear subagent + readiness hook -> verified-idle switch succeeds cleanly.
+    assert!(state.subagents.remove(&sid_sub.0, "sub_during_readiness"));
+    state.set_revive_readiness_hook_for_test(None);
+    let ok_sub = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid_sub.0, "headless": true }),
+    )
+    .await;
+    assert!(ok_sub.error.is_none(), "{:?}", ok_sub.error);
+    assert_eq!(log.lock().unwrap().resumes.len(), 1);
+
+    state.teardown_owned_transports_for_shutdown().await;
+}
+
+/// R2 Forward split-store controls:
+/// 1. SQLite trigger error on `sessions` UPDATE after identity commit -> returns truthful
+///    `INTERNAL_ERROR` (NOT ordinary identity-unchanged `CONFLICT`), reconciles identity back to
+///    `pty`/`headed`/`mux` matching `sessions`, and restart + explicit resume launches once in
+///    headed mode with 0 ACP launches.
+/// 2. Zero-row mismatch on `sessions` UPDATE after identity commit (via `BEFORE UPDATE` row delete
+///    trigger) -> returns `TransportModeSwitchOutcome::IdentityCommittedSessionProjectionFailed {
+///    missing_session_row: true }` -> caller rolls back identity AND restores compatibility session
+///    so BOTH stores agree on `pty`/`headed`/`mux`!
+#[tokio::test]
+async fn t663_r2_split_store_forward_projection_trigger_and_zero_row_reconcile_and_resume() {
+    let root = tempfile::tempdir().unwrap();
+    let nexus_home = root.path().join("nexus-home");
+    std::fs::create_dir_all(&nexus_home).unwrap();
+    let args_log = root.path().join("fake-agy-args.log");
+    let fake_agy = write_fake_agy_script(root.path(), &args_log);
+    let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
+
+    let id_db = root.path().join("identity.db");
+    let daemon_store = DaemonStore::open(id_db.to_str().unwrap()).await.unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+
+    let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
+    let fail_resume = Arc::new(AtomicBool::new(false));
+    let busy_turn = Arc::new(AtomicBool::new(false));
+    let mut registry = AdapterRegistry::new();
+    {
+        let log_f = log.clone();
+        let fail_f = fail_resume.clone();
+        let busy_f = busy_turn.clone();
+        registry.register_observed(
+            &hid("agy"),
+            Arc::new(move |_| {
+                Arc::new(RecordingAgyAcpAdapter::new(
+                    log_f.clone(),
+                    fail_f.clone(),
+                    busy_f.clone(),
+                ))
+            }),
+            AntigravityAdapter::model_reporting_profile(),
+        );
+    }
+
+    let state = AppState::wire_pty_with_registry(store.clone(), &Config::default(), registry)
+        .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    state.skip_revive_readiness_for_test();
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    // --- Subcase A: SQLite trigger error on compatibility `sessions` UPDATE after identity commit ---
+    let key_a = "dddddddd-1111-2222-3333-444444444444";
+    let sid_a = register_split_agy_runtime(
+        &state,
+        "s_r2_fwd_trig",
+        "a_r2_fwd_trig",
+        "r2-trig",
+        "/tmp",
+        "pty",
+        "headed",
+        "mux",
+        Some(key_a),
+    )
+    .await;
+    AgentRuntimes::new(&store).stop(&sid_a.0).await.unwrap();
+    Sessions::new(&store)
+        .set_presence(&sid_a, Presence::Offline)
+        .await
+        .unwrap();
+
+    // Install trigger ONLY on compatibility `store.conn` (identity store commits first!).
+    store
+        .conn
+        .execute(
+            "CREATE TRIGGER fail_r2_fwd_sessions
+             BEFORE UPDATE ON sessions
+             WHEN NEW.session_id = 's_r2_fwd_trig' AND NEW.transport = 'acp'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated_sessions_projection_fault');
+             END",
+            (),
+        )
+        .await
+        .unwrap();
+
+    let trig_resp = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid_a.0, "headless": true }),
+    )
+    .await;
+    let trig_err = trig_resp
+        .error
+        .expect("sessions projection trigger error must fail switch");
+    assert_eq!(
+        trig_err.code,
+        codes::INTERNAL_ERROR,
+        "partial-commit projection fault must not masquerade as unchanged CONFLICT: {trig_err:?}"
+    );
+    assert!(
+        trig_err.message.contains("simulated_sessions_projection_fault"),
+        "must surface exact projection failure: {}",
+        trig_err.message
+    );
+    store
+        .conn
+        .execute("DROP TRIGGER fail_r2_fwd_sessions", ())
+        .await
+        .unwrap();
+
+    // BOTH stores must agree on `pty`/`headed`/`mux` with exact native_key and 0 ACP launches!
+    assert_eq!(
+        AgentRuntimes::new(&store)
+            .find_by_runtime_id(&sid_a.0)
+            .await
+            .unwrap()
+            .unwrap()
+            .transport
+            .as_deref(),
+        Some("pty")
+    );
+    assert_eq!(
+        IdentitySessions::new(&store)
+            .find(&sid_a.0)
+            .await
+            .unwrap()
+            .unwrap()
+            .mode,
+        "headed"
+    );
+    assert_eq!(
+        Sessions::new(&store)
+            .find_by_session_id(&sid_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .transport
+            .as_deref(),
+        Some("pty")
+    );
+    assert_eq!(log.lock().unwrap().resumes.len(), 0);
+
+    // --- Subcase B: Zero-row mismatch on compatibility `sessions` UPDATE after identity commit ---
+    let key_b = "eeeeeeee-1111-2222-3333-444444444444";
+    let sid_b = register_split_agy_runtime(
+        &state,
+        "s_r2_fwd_zero",
+        "a_r2_fwd_zero",
+        "r2-zero",
+        "/tmp",
+        "pty",
+        "headed",
+        "mux",
+        Some(key_b),
+    )
+    .await;
+    AgentRuntimes::new(&store).stop(&sid_b.0).await.unwrap();
+    Sessions::new(&store)
+        .set_presence(&sid_b, Presence::Offline)
+        .await
+        .unwrap();
+
+    // Direct repo-level verification of `IdentityCommittedSessionProjectionFailed { missing_session_row: true }`.
+    store
+        .conn
+        .execute("DELETE FROM sessions WHERE session_id = 's_r2_fwd_zero'", ())
+        .await
+        .unwrap();
+    let repo_zero = AgentRuntimes::new(&store)
+        .switch_transport_mode(&sid_b.0, "a_r2_fwd_zero", "agy", "acp", "headless", "acp", key_b)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            repo_zero,
+            TransportModeSwitchOutcome::IdentityCommittedSessionProjectionFailed {
+                missing_session_row: true,
+                ..
+            }
+        ),
+        "expected missing_session_row partial commit, got {repo_zero:?}"
+    );
+    // Reconcile identity back to headed and rehydrate sessions so we also test end-to-end zero-row in switch_mode!
+    let _ = AgentRuntimes::new(&store)
+        .switch_transport_mode(&sid_b.0, "a_r2_fwd_zero", "agy", "pty", "headed", "mux", key_b)
+        .await
+        .unwrap();
+    state.restore_runtime_identity_sessions_once().await.unwrap();
+    // BEFORE UPDATE trigger deletes the row so SQLite `UPDATE sessions` returns Ok(0) rows!
+    store
+        .conn
+        .execute(
+            "CREATE TRIGGER zero_row_r2_fwd_sessions
+             BEFORE UPDATE ON sessions
+             WHEN NEW.session_id = 's_r2_fwd_zero' AND NEW.transport = 'acp'
+             BEGIN
+                 DELETE FROM sessions WHERE session_id = OLD.session_id;
+             END",
+            (),
+        )
+        .await
+        .unwrap();
+
+    let zero_resp = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid_b.0, "headless": true }),
+    )
+    .await;
+    let zero_err = zero_resp
+        .error
+        .expect("zero-row sessions projection must fail switch");
+    assert_eq!(zero_err.code, codes::INTERNAL_ERROR);
+    assert!(
+        zero_err.message.contains("affected 0 rows"),
+        "must report zero-row projection failure truthfully: {}",
+        zero_err.message
+    );
+    // Identity rolled back to headed AND compatibility session restored so BOTH stores agree!
+    assert_eq!(
+        AgentRuntimes::new(&store)
+            .find_by_runtime_id(&sid_b.0)
+            .await
+            .unwrap()
+            .unwrap()
+            .transport
+            .as_deref(),
+        Some("pty")
+    );
+    assert_eq!(
+        IdentitySessions::new(&store)
+            .find(&sid_b.0)
+            .await
+            .unwrap()
+            .unwrap()
+            .mode,
+        "headed"
+    );
+    assert_eq!(
+        Sessions::new(&store)
+            .find_by_session_id(&sid_b)
+            .await
+            .unwrap()
+            .unwrap()
+            .transport
+            .as_deref(),
+        Some("pty")
+    );
+
+    state.teardown_owned_transports_for_shutdown().await;
+    drop(state);
+    drop(store);
+    drop(daemon_store);
+
+    // --- Restart daemon and resume retained identity: BOTH stores agree, single headed launch! ---
+    let daemon_store2 = DaemonStore::open(id_db.to_str().unwrap()).await.unwrap();
+    let store2 = Arc::new(daemon_store2.compatibility_store());
+    let log2 = Arc::new(Mutex::new(AcpSwitchLog::default()));
+    let mut registry2 = AdapterRegistry::new();
+    {
+        let log_f = log2.clone();
+        let fail_f = Arc::new(AtomicBool::new(false));
+        let busy_f = Arc::new(AtomicBool::new(false));
+        registry2.register_observed(
+            &hid("agy"),
+            Arc::new(move |_| {
+                Arc::new(RecordingAgyAcpAdapter::new(
+                    log_f.clone(),
+                    fail_f.clone(),
+                    busy_f.clone(),
+                ))
+            }),
+            AntigravityAdapter::model_reporting_profile(),
+        );
+    }
+    let state2 = AppState::wire_pty_with_registry(store2.clone(), &Config::default(), registry2)
+        .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    state2.skip_revive_readiness_for_test();
+    state2.wait_for_runtime_identity_ready().await.unwrap();
+
+    for (sid, key) in [(&sid_a, key_a), (&sid_b, key_b)] {
+        assert_eq!(
+            Sessions::new(&store2)
+                .find_by_session_id(sid)
+                .await
+                .unwrap()
+                .unwrap()
+                .transport
+                .as_deref(),
+            Some("pty")
+        );
+        assert_eq!(
+            AgentRuntimes::new(&store2)
+                .find_by_runtime_id(&sid.0)
+                .await
+                .unwrap()
+                .unwrap()
+                .transport
+                .as_deref(),
+            Some("pty")
+        );
+        assert_eq!(
+            IdentitySessions::new(&store2)
+                .find(&sid.0)
+                .await
+                .unwrap()
+                .unwrap()
+                .native_resume_key
+                .as_deref(),
+            Some(key)
+        );
+    }
+
+    // Explicit resume of sid_a launches headed once, 0 ACP launches.
+    let resume_resp = invoke_switch(
+        &state2,
+        Some(operator()),
+        json!({ "sessionId": sid_a.0, "headless": false }),
+    )
+    .await;
+    assert!(resume_resp.error.is_none(), "{:?}", resume_resp.error);
+    wait_for_headed_composer_ready(&state2, &sid_a).await;
+    assert_eq!(log2.lock().unwrap().resumes.len(), 0);
+    assert_eq!(log2.lock().unwrap().opens, 0);
+    let logged = std::fs::read_to_string(&args_log).unwrap();
+    let launches: Vec<_> = logged.lines().filter(|l| l.contains(key_a)).collect();
+    assert_eq!(
+        launches.len(),
+        1,
+        "must launch exactly once in agreed headed mode, got {launches:?}"
+    );
+
+    state2.teardown_owned_transports_for_shutdown().await;
+}
+
+/// R2 Rollback second-store failure control:
+/// Forward conversion commits BOTH stores (`pty -> acp`), ACP resume fails, rollback commits
+/// identity back to `pty`/`headed`/`mux` while rollback's compatibility `sessions` UPDATE fails
+/// via SQLite trigger. Caller MUST NOT discard the rollback projection error (returns
+/// `INTERNAL_ERROR` naming BOTH failures), and restarting the daemon reconciles compatibility
+/// `sessions` from authoritative identity so BOTH stores agree on `pty`/`headed`/`mux` and resume
+/// launches once in headed mode with 0 wrong-mode launches.
+#[tokio::test]
+async fn t663_r2_split_store_rollback_second_store_failure_surfaces_error_and_restart_agrees() {
+    let root = tempfile::tempdir().unwrap();
+    let nexus_home = root.path().join("nexus-home");
+    std::fs::create_dir_all(&nexus_home).unwrap();
+    let args_log = root.path().join("fake-agy-args.log");
+    let fake_agy = write_fake_agy_script(root.path(), &args_log);
+    let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
+
+    let id_db = root.path().join("identity.db");
+    let daemon_store = DaemonStore::open(id_db.to_str().unwrap()).await.unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+
+    let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
+    let fail_resume = Arc::new(AtomicBool::new(true));
+    let busy_turn = Arc::new(AtomicBool::new(false));
+    let mut registry = AdapterRegistry::new();
+    {
+        let log_f = log.clone();
+        let fail_f = fail_resume.clone();
+        let busy_f = busy_turn.clone();
+        registry.register_observed(
+            &hid("agy"),
+            Arc::new(move |_| {
+                Arc::new(RecordingAgyAcpAdapter::new(
+                    log_f.clone(),
+                    fail_f.clone(),
+                    busy_f.clone(),
+                ))
+            }),
+            AntigravityAdapter::model_reporting_profile(),
+        );
+    }
+
+    let state = AppState::wire_pty_with_registry(store.clone(), &Config::default(), registry)
+        .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    state.skip_revive_readiness_for_test();
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    let key = "ffffffff-1111-2222-3333-444444444444";
+    let sid = register_split_agy_runtime(
+        &state,
+        "s_r2_rb_fault",
+        "a_r2_rb_fault",
+        "r2-rb",
+        "/tmp",
+        "pty",
+        "headed",
+        "mux",
+        Some(key),
+    )
+    .await;
+    AgentRuntimes::new(&store).stop(&sid.0).await.unwrap();
+    Sessions::new(&store)
+        .set_presence(&sid, Presence::Offline)
+        .await
+        .unwrap();
+
+    // Forward `pty -> acp` succeeds on both stores; rollback `acp -> pty` fails on `sessions`!
+    store
+        .conn
+        .execute(
+            "CREATE TRIGGER fail_r2_rollback_sessions
+             BEFORE UPDATE ON sessions
+             WHEN NEW.session_id = 's_r2_rb_fault' AND OLD.transport = 'acp' AND NEW.transport = 'pty'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated_rollback_projection_fault');
+             END",
+            (),
+        )
+        .await
+        .unwrap();
+
+    let resp = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": true }),
+    )
+    .await;
+    let err = resp
+        .error
+        .expect("failed resume + rollback projection fault must return error");
+    assert_eq!(err.code, codes::INTERNAL_ERROR);
+    assert!(
+        err.message.contains("simulated agy acp session/resume failure"),
+        "must preserve original revive error: {}",
+        err.message
+    );
+    assert!(
+        err.message.contains("simulated_rollback_projection_fault"),
+        "must NOT silently discard rollback second-store projection error: {}",
+        err.message
+    );
+
+    // Durable identity store committed rollback back to `pty`/`headed`/`mux`.
+    assert_eq!(
+        AgentRuntimes::new(&store)
+            .find_by_runtime_id(&sid.0)
+            .await
+            .unwrap()
+            .unwrap()
+            .transport
+            .as_deref(),
+        Some("pty")
+    );
+    assert_eq!(
+        IdentitySessions::new(&store)
+            .find(&sid.0)
+            .await
+            .unwrap()
+            .unwrap()
+            .mode,
+        "headed"
+    );
+
+    state.teardown_owned_transports_for_shutdown().await;
+    drop(state);
+    drop(store);
+    drop(daemon_store);
+
+    // Restart daemon -> volatile `sessions` is rebuilt from authoritative identity (`pty`/`headed`)!
+    let daemon_store2 = DaemonStore::open(id_db.to_str().unwrap()).await.unwrap();
+    let store2 = Arc::new(daemon_store2.compatibility_store());
+    let log2 = Arc::new(Mutex::new(AcpSwitchLog::default()));
+    let mut registry2 = AdapterRegistry::new();
+    {
+        let log_f = log2.clone();
+        let fail_f = Arc::new(AtomicBool::new(false));
+        let busy_f = Arc::new(AtomicBool::new(false));
+        registry2.register_observed(
+            &hid("agy"),
+            Arc::new(move |_| {
+                Arc::new(RecordingAgyAcpAdapter::new(
+                    log_f.clone(),
+                    fail_f.clone(),
+                    busy_f.clone(),
+                ))
+            }),
+            AntigravityAdapter::model_reporting_profile(),
+        );
+    }
+    let state2 = AppState::wire_pty_with_registry(store2.clone(), &Config::default(), registry2)
+        .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    state2.skip_revive_readiness_for_test();
+    state2.wait_for_runtime_identity_ready().await.unwrap();
+
+    // BOTH stores now agree on `pty`/`headed`/`mux` with exact conversation key!
+    let s2 = Sessions::new(&store2)
+        .find_by_session_id(&sid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s2.transport.as_deref(), Some("pty"));
+    assert_eq!(s2.harness_session_id.as_deref(), Some(key));
+    assert_eq!(
+        AgentRuntimes::new(&store2)
+            .find_by_runtime_id(&sid.0)
+            .await
+            .unwrap()
+            .unwrap()
+            .transport
+            .as_deref(),
+        Some("pty")
+    );
+    assert_eq!(
+        IdentitySessions::new(&store2)
+            .find(&sid.0)
+            .await
+            .unwrap()
+            .unwrap()
+            .mode,
+        "headed"
+    );
+
+    // Resuming the retained identity via bare transport-preserving `revive` launches once in headed
+    // mode with 0 ACP launches!
+    let revive_resp = route_request(
+        &state2,
+        Some(operator()),
+        serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "revive",
+            "params": { "sessionId": sid.0 }
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert!(revive_resp.error.is_none(), "{:?}", revive_resp.error);
+    let spawned: SpawnResponse = serde_json::from_value(revive_resp.result.unwrap()).unwrap();
+    assert_eq!(spawned.session_id, sid);
+    wait_for_headed_composer_ready(&state2, &sid).await;
+    assert_eq!(log2.lock().unwrap().resumes.len(), 0);
+    assert_eq!(log2.lock().unwrap().opens, 0);
+    let logged = std::fs::read_to_string(&args_log).unwrap();
+    let launches: Vec<_> = logged.lines().filter(|l| l.contains(key)).collect();
+    assert_eq!(
+        launches.len(),
+        1,
+        "restart/resume must launch exactly once in agreed headed mode, got {launches:?}"
+    );
+
+    state2.teardown_owned_transports_for_shutdown().await;
 }

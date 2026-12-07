@@ -40,7 +40,7 @@ pub mod transcript_archive;
 pub use agent_access_grants::{AgentAccessGrants, NewAgentAccessGrant, ROLE_CO_OWNER, ROLE_VIEWER};
 pub use agent_credentials::{AgentCredentials, NewAgentCredential};
 pub use agent_groups::AgentGroups;
-pub use agent_runtimes::{AgentRuntimes, NewAgentRuntime};
+pub use agent_runtimes::{AgentRuntimes, NewAgentRuntime, TransportModeSwitchOutcome};
 pub use agent_session_messages::{
     AgentSessionMessageRow, AgentSessionMessages, AgentSessionTurnRow, NewAgentSessionMessage,
 };

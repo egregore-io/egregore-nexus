@@ -64,6 +64,17 @@ pub(crate) struct StartupReviveCoordinator {
     pub(super) readiness_poll_ms: AtomicU64,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) skip_readiness_for_test: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) readiness_hook_for_test: Mutex<
+        Option<
+            Arc<
+                dyn Fn() -> std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Result<(), &'static str>> + Send>,
+                    > + Send
+                    + Sync,
+            >,
+        >,
+    >,
     pub(super) supervision_poll_ms: AtomicU64,
     pub(super) supervision_changed: tokio::sync::Notify,
     pub(super) supervision_started: AtomicBool,
@@ -129,6 +140,8 @@ impl StartupReviveCoordinator {
             readiness_poll_ms: AtomicU64::new(5_000),
             #[cfg(any(test, feature = "test-support"))]
             skip_readiness_for_test: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            readiness_hook_for_test: Mutex::new(None),
             supervision_poll_ms: AtomicU64::new(60_000),
             supervision_changed: tokio::sync::Notify::new(),
             supervision_started: AtomicBool::new(false),
@@ -1639,6 +1652,28 @@ impl AppState {
         self.startup_revive
             .skip_readiness_for_test
             .store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_revive_readiness_hook_for_test(
+        &self,
+        hook: Option<
+            Arc<
+                dyn Fn() -> std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Result<(), &'static str>> + Send>,
+                    > + Send
+                    + Sync,
+            >,
+        >,
+    ) {
+        *self.startup_revive.readiness_hook_for_test.lock().unwrap() = hook;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn pty_supervisor_for_test(&self) -> Option<&crate::daemon::pty_supervisor::PtySupervisor> {
+        self.pty.as_deref()
     }
 
     #[cfg(any(test, feature = "test-support"))]

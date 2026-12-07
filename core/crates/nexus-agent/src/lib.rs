@@ -31,4 +31,4 @@ pub use adapter::{
 pub use error::AgentError;
 pub use launcher::Launcher;
 pub use registry::{AdapterFactory, AdapterRegistry};
-pub use service::Agent;
+pub use service::{AcpIdleTeardownGuard, Agent};

@@ -749,6 +749,18 @@ impl AppState {
         row: &SessionRow,
     ) -> Result<(), &'static str> {
         #[cfg(any(test, feature = "test-support"))]
+        {
+            let hook = self
+                .startup_revive
+                .readiness_hook_for_test
+                .lock()
+                .unwrap()
+                .clone();
+            if let Some(hook) = hook {
+                return hook().await;
+            }
+        }
+        #[cfg(any(test, feature = "test-support"))]
         if self
             .startup_revive
             .skip_readiness_for_test
