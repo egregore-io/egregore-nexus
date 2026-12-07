@@ -9,6 +9,9 @@
 /// Hint agy paints on the queue entry Alt+M sends now.
 pub const SEND_NOW_HINT: &str = "(alt+m to send immediately)";
 
+/// Footer agy paints beneath the queue tray while `Alt+M` is actively flushing queued items.
+pub const SENDING_TO_AGENT_HINT: &str = "Sending to agent...";
+
 /// Alt+M ("send immediately") as a terminal key: ESC followed by `m`.
 pub const SEND_NOW_KEY: &[u8] = b"\x1bm";
 
@@ -24,6 +27,14 @@ pub struct QueueEntry {
     pub truncated: bool,
     /// The entry carries agy's send-now hint.
     pub send_now: bool,
+}
+
+/// Live TUI queue tray parsed directly above agy's composer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeQueueScreenState {
+    pub entries: Vec<QueueEntry>,
+    /// True while agy displays `⎿  Sending to agent...` directly beneath the tray after `Alt+M`.
+    pub sending: bool,
 }
 
 fn is_rule(line: &str) -> bool {
@@ -81,15 +92,32 @@ fn parse_entry(rows: &[&str]) -> QueueEntry {
     }
 }
 
-/// Native queue entries above the live composer, top to bottom. A soft-wrapped entry's
-/// continuation rows (indented, without a bullet) are joined to it.
-pub fn native_queue_entries(screen: &str) -> Vec<QueueEntry> {
+fn is_sending_indicator(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.eq_ignore_ascii_case(SENDING_TO_AGENT_HINT) {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix('⎿') {
+        let rest = rest.trim();
+        return rest.eq_ignore_ascii_case(SENDING_TO_AGENT_HINT)
+            || rest.eq_ignore_ascii_case("Sending to agent");
+    }
+    false
+}
+
+/// Native queue tray entries and sending-now indicator above the live composer, top to bottom.
+pub fn native_queue_screen_state(screen: &str) -> NativeQueueScreenState {
     let lines: Vec<&str> = screen.lines().collect();
     let Some(border) = composer_top_border(&lines) else {
-        return Vec::new();
+        return NativeQueueScreenState::default();
     };
     let mut idx = border;
     while idx > 0 && lines[idx - 1].trim().is_empty() {
+        idx -= 1;
+    }
+    let mut sending = false;
+    while idx > 0 && is_sending_indicator(lines[idx - 1]) {
+        sending = true;
         idx -= 1;
     }
     let mut entries = Vec::new();
@@ -108,7 +136,13 @@ pub fn native_queue_entries(screen: &str) -> Vec<QueueEntry> {
         idx -= 1;
     }
     entries.reverse();
-    entries
+    NativeQueueScreenState { entries, sending }
+}
+
+/// Native queue entries above the live composer, top to bottom. A soft-wrapped entry's
+/// continuation rows (indented, without a bullet) are joined to it.
+pub fn native_queue_entries(screen: &str) -> Vec<QueueEntry> {
+    native_queue_screen_state(screen).entries
 }
 
 fn ink(text: &str) -> String {
@@ -172,9 +206,8 @@ pub fn queued_entries_showing_with_kind(
         .count()
 }
 
-/// Whether agy currently offers Alt+M for a queued input.
+/// Whether agy currently offers Alt+M for a queued input (false while already sending).
 pub fn send_now_available(screen: &str) -> bool {
-    native_queue_entries(screen)
-        .iter()
-        .any(|entry| entry.send_now)
+    let state = native_queue_screen_state(screen);
+    !state.sending && state.entries.iter().any(|entry| entry.send_now)
 }

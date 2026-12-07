@@ -1041,6 +1041,107 @@ export interface QueueTurnObservation {
 	steerCapability: SteerCapability;
 }
 
+export enum NativeQueueItemOrigin {
+	/** Operator prompt sent via Lens / WebUI / `nexus prompt`. */
+	Operator = "operator",
+	/** Agent-to-agent bus message or coalesced bus batch. */
+	Bus = "bus",
+	/** Input typed directly in the TUI terminal (not originated through Nexus). */
+	Terminal = "terminal",
+}
+
+/** One entry visibly waiting in a headed harness's native TUI queue tray. */
+export interface NativeQueueTrayItem {
+	/** 0-based position in the TUI tray, top to bottom (oldest to newest). */
+	index: number;
+	/** Visible preview text painted in the TUI tray (without bullet or send-now hint). */
+	preview: string;
+	/** True when the TUI truncated the preview with `...`. */
+	truncated: boolean;
+	/** True on the entry carrying the TUI's send-now hint (`(alt+m to send immediately)`). */
+	sendNow: boolean;
+	/** Correlated origin (`operator`, `bus`, or `terminal`). */
+	origin: NativeQueueItemOrigin;
+	/** Number of logical messages carried by this tray row (`>= 1`; `> 1` for a coalesced batch). */
+	messageCount: number;
+	/** Bus message IDs carried by this tray row when `origin == "bus"`. */
+	messageIds?: string[];
+	/** Correlated operator `command_intents.id` when known. */
+	commandId?: string;
+	/** Correlated operator `client_message_id` when known. */
+	clientMessageId?: string;
+}
+
+/** One message waiting in Nexus's overflow queue (past the harness's tray cap or deferred). */
+export interface NativeQueueOverflowItem {
+	/** 0-based FIFO position in Nexus's overflow queue. */
+	index: number;
+	/** Origin (`bus` for inbox overflow, `operator` for pending operator command overflow). */
+	origin: NativeQueueItemOrigin;
+	/** Stable durable identifier (`message_id` for bus, `command_id` for operator). */
+	id: string;
+	/** Sender name for bus messages when available. */
+	from?: string;
+	/** Short single-line preview of the waiting message. */
+	preview: string;
+	/** Creation timestamp (epoch ms). */
+	createdAt: number;
+	/** Correlated `clientMessageId` for operator overflow items when known. */
+	clientMessageId?: string;
+}
+
+export enum NativeQueueSendNowTrigger {
+	/** Operator clicked Send now in Lens / invoked `send_now`. */
+	Manual = "manual",
+	/** Nexus automatically pressed `Alt+M` when waiting messages reached the threshold (`10`). */
+	AutoThreshold = "auto_threshold",
+}
+
+/** Most recent send-now (`Alt+M`) event observed on the current native binding. */
+export interface NativeQueueSendNowEvent {
+	/** Monotonic sequence number within the current native binding (starts at `1`). */
+	seq: number;
+	/** Whether manual or automatic (threshold = `10`). */
+	trigger: NativeQueueSendNowTrigger;
+	/** Number of visible TUI tray entries right before `Alt+M` was pressed. */
+	trayCount: number;
+	/** Number of logical waiting messages right before `Alt+M` was pressed. */
+	messageCount: number;
+	/** Wall-clock timestamp (epoch ms). */
+	triggeredAt: number;
+}
+
+/** Authoritative snapshot of a headed harness's TUI queue tray, Nexus overflow queue, and send-now state. */
+export interface NativeQueueState {
+	sessionId: string;
+	/** Binding owner ID (changes on respawn/restart so stale events never cross bindings). */
+	owner?: string;
+	/** Monotonic revision bumped whenever tray, sending, overflow, or send-now state changes. */
+	revision: number;
+	/** True when the live TUI tray screen could be read. */
+	trayObservable: boolean;
+	/** Number of visible rows currently in the TUI tray (`tray.length`). */
+	trayCount: number;
+	/** Total logical messages currently in the TUI tray (sum of `tray[i].messageCount`). */
+	trayMessageCount: number;
+	/** Harness tray capacity before Nexus holds overflow (`16` for headed agy). */
+	trayCapacity: number;
+	/** Waiting message threshold that triggers automatic `Alt+M` (`10` for headed agy). */
+	autoSendNowThreshold: number;
+	/** True when the TUI currently offers `(alt+m to send immediately)` and is not already sending. */
+	sendNowAvailable: boolean;
+	/** True when the TUI is actively painting `Sending to agent...` after `Alt+M`. */
+	sending: boolean;
+	/** Ordered entries currently visible in the agent's TUI queue tray (oldest to newest). */
+	tray: NativeQueueTrayItem[];
+	/** Number of messages waiting in Nexus's overflow queue (`overflow.length`). */
+	overflowCount: number;
+	/** Ordered messages waiting in Nexus's overflow queue (FIFO). */
+	overflow: NativeQueueOverflowItem[];
+	/** Most recent `Alt+M` send-now event on this binding, if any. */
+	lastSendNow?: NativeQueueSendNowEvent;
+}
+
 /** Reconnect snapshot for one daemon-owned session lane. */
 export interface CommandQueueSnapshot {
 	target: string;
@@ -1055,6 +1156,8 @@ export interface CommandQueueSnapshot {
 	commands: CommandQueueEntry[];
 	/** Exact adapter evidence, independently versioned from the queue cursor. */
 	observation?: QueueTurnObservation;
+	/** Live TUI native queue tray, Nexus overflow queue, and send-now state (T-1095/T-1120). */
+	nativeQueue?: NativeQueueState;
 }
 
 /** One monotonic pushed transition from the durable command-event projection. */

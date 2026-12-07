@@ -647,6 +647,11 @@ pub trait HarnessInput: Send + Sync {
         Default::default()
     }
 
+    /// Observe live TUI native queue tray and send-now state for headed harnesses (T-1095/T-1120).
+    fn observe_native_queue(&self, _session_id: &str) -> Option<nexus_contracts::NativeQueueState> {
+        None
+    }
+
     /// Wait only for established native work; unknown observation must not wait forever.
     async fn wait_for_observed_turn_completion(&self) {}
 

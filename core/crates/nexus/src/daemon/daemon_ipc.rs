@@ -1426,7 +1426,8 @@ async fn handle_local_session_queue_read(
             let snapshot = match snapshot {
                 Ok(mut snapshot) => {
                     if let Some(session) = snapshot.session_id.clone() {
-                        let observed = state.agent.observe_turn(&SessionId(session.clone()));
+                        let sid = SessionId(session.clone());
+                        let observed = state.agent.observe_turn(&sid);
                         snapshot.steer_capability = observed.steer_capability;
                         match observed.state {
                             nexus_contracts::TurnState::VerifiedIdle => {
@@ -1440,6 +1441,17 @@ async fn handle_local_session_queue_read(
                                 session, observed,
                             ),
                         );
+                        if let Some(native_queue) = state.agent.observe_native_queue(&sid) {
+                            snapshot.native_queue = Some(
+                                crate::daemon::antigravity_native_forwarder::enrich_native_queue_state(
+                                    &state.store,
+                                    &sid,
+                                    native_queue,
+                                    Some(&snapshot.commands),
+                                )
+                                .await,
+                            );
+                        }
                     }
                     snapshot
                 }

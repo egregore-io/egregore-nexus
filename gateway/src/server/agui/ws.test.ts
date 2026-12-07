@@ -5559,4 +5559,135 @@ describe("AG-UI ACP lane bridge integration", () => {
       vi.useRealTimers();
     }
   });
+
+  it("publishes nativeQueue on queue.snapshot and forwards live queue.state and queue.send_now frames (T-1095/T-1120)", async () => {
+    const { CommandQueueHub, handleWs } = await loadWs();
+    let onDaemonFrame: ((frame: Record<string, unknown>) => void) | undefined;
+    const observationConnector = () => ({
+      ready: Promise.resolve(),
+      subscribe: (_sub: unknown, handlers: { onFrame: (frame: Record<string, unknown>) => void }) => {
+        onDaemonFrame = handlers.onFrame;
+        return () => {
+          onDaemonFrame = undefined;
+        };
+      },
+      close() {},
+    });
+    let nativeQueue: Record<string, unknown> = {
+      sessionId: "s_agy",
+      owner: "owner-1",
+      revision: 1,
+      trayObservable: true,
+      trayCount: 3,
+      trayMessageCount: 3,
+      trayCapacity: 16,
+      autoSendNowThreshold: 10,
+      sendNowAvailable: true,
+      sending: false,
+      tray: [
+        { index: 0, preview: "one", truncated: false, sendNow: false, origin: "operator", messageCount: 1, commandId: "cmd_1" },
+        { index: 1, preview: "two", truncated: false, sendNow: false, origin: "operator", messageCount: 1, commandId: "cmd_2" },
+        { index: 2, preview: "three", truncated: false, sendNow: true, origin: "bus", messageCount: 1, messageIds: ["m_3"] },
+      ],
+      overflowCount: 0,
+      overflow: [],
+    };
+    const fetchHandler = async (request: Request) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/api/conversation/prompt" && url.searchParams.has("eventsAfter")) {
+        return Response.json({ events: [], nextSeq: 1, latestSeq: 1, gap: false });
+      }
+      if (url.pathname === "/api/conversation/prompt") {
+        return Response.json({
+          target: "agy",
+          sessionId: "s_agy",
+          turnActive: true,
+          steerCapability: "none",
+          seq: 1,
+          revision: 1,
+          commands: [],
+          observation: { sessionId: "s_agy", state: "nativeOpen", owner: "owner-1", revision: 1, steerCapability: "none" },
+          nativeQueue,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const hub = new CommandQueueHub({
+      fetchHandler,
+      changeBus: null,
+      commandQueueEventPollMs: 50,
+      commandQueueObservationPollMs: 1000,
+      commandQueueObservationConnector: observationConnector,
+    });
+    const source = controlledTextStream();
+    const socket = new FakeSocket();
+    const control = handleWs(
+      socket,
+      new Request("http://localhost/api/agui/ws?session=agy&agentId=a_agy"),
+      {
+        observe: async () =>
+          boundSessionResponse(source.stream, {
+            name: "agy",
+            agentId: "a_agy",
+            sessionId: "s_agy",
+          }),
+        fetchHandler,
+        commandQueueHub: hub,
+      },
+    );
+    try {
+      await vi.waitFor(() => {
+        const frames = socket.sent.map((raw) => JSON.parse(raw));
+        expect(frames.some((f) => f.t === "queue.snapshot" && f.nativeQueue?.trayCount === 3)).toBe(true);
+      });
+      // Live daemon push of auto-Alt+M (or manual send_now) forwards queue.state + queue.send_now once.
+      nativeQueue = {
+        ...nativeQueue,
+        revision: 2,
+        sendNowAvailable: false,
+        sending: true,
+        lastSendNow: {
+          seq: 1,
+          trigger: "auto_threshold",
+          trayCount: 10,
+          messageCount: 10,
+          triggeredAt: 1700000000000,
+        },
+      };
+      onDaemonFrame?.({ t: "queue.state", sessionId: "s_agy", nativeQueue });
+      // Duplicate revision must be ignored and never emit a second queue.send_now.
+      onDaemonFrame?.({ t: "queue.state", sessionId: "s_agy", nativeQueue });
+
+      await vi.waitFor(() => {
+        const frames = socket.sent.map((raw) => JSON.parse(raw));
+        expect(frames).toContainEqual(
+          expect.objectContaining({
+            t: "queue.state",
+            sessionId: "s_agy",
+            revision: 2,
+            sending: true,
+            sendNowAvailable: false,
+          }),
+        );
+        expect(frames.filter((f) => f.t === "queue.send_now")).toEqual([
+          {
+            t: "queue.send_now",
+            sessionId: "s_agy",
+            owner: "owner-1",
+            event: {
+              seq: 1,
+              trigger: "auto_threshold",
+              trayCount: 10,
+              messageCount: 10,
+              triggeredAt: 1700000000000,
+            },
+          },
+        ]);
+      });
+    } finally {
+      source.close();
+      control.close();
+      await control.closed;
+    }
+  });
 });

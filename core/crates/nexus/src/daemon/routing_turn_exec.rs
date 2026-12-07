@@ -496,6 +496,14 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
         self.observation_backend(recipient).observe_turn(recipient)
     }
 
+    fn observe_native_queue(
+        &self,
+        recipient: &SessionId,
+    ) -> Option<nexus_contracts::NativeQueueState> {
+        self.observation_backend(recipient)
+            .observe_native_queue(recipient)
+    }
+
     async fn interrupt_active_turn(&self, recipient: &SessionId) -> PortResult<()> {
         self.observation_backend(recipient)
             .interrupt_active_turn(recipient)

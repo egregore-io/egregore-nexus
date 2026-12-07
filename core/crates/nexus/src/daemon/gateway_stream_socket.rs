@@ -132,6 +132,12 @@ pub enum GatewayStreamFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_id: Option<String>,
     },
+    /// Live TUI native queue tray, Nexus overflow queue, and send-now snapshot (T-1095/T-1120).
+    #[serde(rename = "queue.state", rename_all = "camelCase")]
+    NativeQueueState {
+        session_id: String,
+        native_queue: nexus_contracts::NativeQueueState,
+    },
     #[serde(rename = "raw", rename_all = "camelCase")]
     Raw {
         session_id: String,
@@ -468,6 +474,18 @@ impl GatewayStreamPublisher {
                 session_id.to_string(),
                 observed,
             ),
+        });
+    }
+
+    /// Best-effort live push of a headed harness's TUI queue tray + Nexus overflow + send-now state.
+    pub fn publish_native_queue_state(
+        &self,
+        session_id: &str,
+        native_queue: nexus_contracts::NativeQueueState,
+    ) {
+        let _ = self.tx.send(GatewayStreamFrame::NativeQueueState {
+            session_id: session_id.to_string(),
+            native_queue,
         });
     }
 
@@ -1412,7 +1430,8 @@ impl SubscriptionSet {
 
     fn matches(&mut self, frame: &GatewayStreamFrame) -> bool {
         match frame {
-            GatewayStreamFrame::TurnObservation { session_id, .. } => self
+            GatewayStreamFrame::TurnObservation { session_id, .. }
+            | GatewayStreamFrame::NativeQueueState { session_id, .. } => self
                 .by_key
                 .contains_key(&(GatewayStreamLane::TurnObservation, session_id.clone())),
             GatewayStreamFrame::AgentUpdate {

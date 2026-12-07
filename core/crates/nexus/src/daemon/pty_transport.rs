@@ -945,6 +945,14 @@ impl AgentTurnExecutionPort for PtyTransport {
         }
     }
 
+    fn observe_native_queue(
+        &self,
+        recipient: &SessionId,
+    ) -> Option<nexus_contracts::NativeQueueState> {
+        let input = self.sessions.lock().unwrap().get(recipient).cloned()?;
+        input.observe_native_queue(&recipient.0)
+    }
+
     fn active_turn_sessions(&self) -> Vec<SessionId> {
         let mut active = self.active_turns.sessions();
         for (session, input) in self.sessions.lock().unwrap().iter() {
