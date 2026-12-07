@@ -398,28 +398,169 @@ struct GrantsIndex {
 }
 
 impl GrantsIndex {
-    fn from_document(doc: GrantsDocument) -> Result<Self, HubError> {
+    /// Validate, canonicalize, and deduplicate a persisted/mutated grants document so
+    /// `doc.grants` and `by_agent` ALWAYS share one canonical `(agent_id, target)` identity.
+    ///
+    /// If a hand-edited file contains aliases (e.g. `demo__danger` vs `demo/danger`, padded
+    /// `agent_id`) or duplicate rules for the same canonical pair, Deny wins over Allow
+    /// (fail-closed) until an explicit operator mutation commits a replacement.
+    fn from_document(mut doc: GrantsDocument) -> Result<Self, HubError> {
         if doc.version != GRANTS_SCHEMA_VERSION {
             return Err(HubError::Internal(format!(
                 "unsupported grants.json schema version {} (expected {})",
                 doc.version, GRANTS_SCHEMA_VERSION
             )));
         }
-        let mut by_agent: BTreeMap<String, BTreeMap<String, GrantEffect>> = BTreeMap::new();
-        for entry in &doc.grants {
+        let mut deduped: BTreeMap<(String, String), GrantEntry> = BTreeMap::new();
+        for mut entry in doc.grants.drain(..) {
             let agent_id = validate_agent_id(&entry.agent_id)?;
-            let parsed = GrantTarget::parse(&entry.target)?;
-            let canonical = parsed.canonical();
-            let agent_map = by_agent.entry(agent_id).or_default();
-            // Fail-closed if a hand-edited file contains conflicting entries for the exact target.
-            match agent_map.get(&canonical) {
-                Some(GrantEffect::Deny) => {}
+            let canonical = GrantTarget::parse(&entry.target)?.canonical();
+            entry.agent_id = agent_id.clone();
+            entry.target = canonical.clone();
+            let key = (agent_id, canonical);
+            match deduped.get(&key) {
+                Some(existing) if existing.effect == GrantEffect::Deny && entry.effect != GrantEffect::Deny => {
+                    // Fail-closed: Deny beats Allow on conflicting duplicate rules.
+                }
                 _ => {
-                    agent_map.insert(canonical, entry.effect);
+                    deduped.insert(key, entry);
                 }
             }
         }
+        let mut by_agent: BTreeMap<String, BTreeMap<String, GrantEffect>> = BTreeMap::new();
+        doc.grants = Vec::with_capacity(deduped.len());
+        for ((agent_id, canonical), entry) in deduped {
+            by_agent
+                .entry(agent_id)
+                .or_default()
+                .insert(canonical, entry.effect);
+            doc.grants.push(entry);
+        }
         Ok(Self { doc, by_agent })
+    }
+
+    fn evaluate_for(
+        &self,
+        agent_id: &str,
+        origin: CallerOrigin,
+        provider_id: &str,
+        tool_id: Option<&str>,
+    ) -> GrantDecision {
+        if let Some(rules) = self.by_agent.get(agent_id) {
+            if let Some(tid) = tool_id {
+                let tool_target = format!("{provider_id}/{tid}");
+                if let Some(&effect) = rules.get(&tool_target) {
+                    return GrantDecision {
+                        allowed: effect == GrantEffect::Allow,
+                        effect,
+                        reason: match effect {
+                            GrantEffect::Allow => "explicit_tool_allow".into(),
+                            GrantEffect::Deny => "explicit_tool_deny".into(),
+                        },
+                        matched_target: Some(tool_target),
+                        is_override: true,
+                    };
+                }
+            }
+            if let Some(&effect) = rules.get(provider_id) {
+                return GrantDecision {
+                    allowed: effect == GrantEffect::Allow,
+                    effect,
+                    reason: match effect {
+                        GrantEffect::Allow => "explicit_provider_allow".into(),
+                        GrantEffect::Deny => "explicit_provider_deny".into(),
+                    },
+                    matched_target: Some(provider_id.to_string()),
+                    is_override: true,
+                };
+            }
+            if let Some(&effect) = rules.get("*") {
+                return GrantDecision {
+                    allowed: effect == GrantEffect::Allow,
+                    effect,
+                    reason: match effect {
+                        GrantEffect::Allow => "explicit_wildcard_allow".into(),
+                        GrantEffect::Deny => "explicit_wildcard_deny".into(),
+                    },
+                    matched_target: Some("*".to_string()),
+                    is_override: true,
+                };
+            }
+        }
+
+        // Fail-closed for remote callers: never inherit AllowLocal.
+        if origin == CallerOrigin::Remote {
+            return GrantDecision {
+                allowed: false,
+                effect: GrantEffect::Deny,
+                reason: "remote_default_deny".into(),
+                matched_target: None,
+                is_override: false,
+            };
+        }
+
+        match self.doc.default_policy {
+            DefaultGrantPolicy::AllowLocal => GrantDecision {
+                allowed: true,
+                effect: GrantEffect::Allow,
+                reason: "default_allow_local".into(),
+                matched_target: None,
+                is_override: false,
+            },
+            DefaultGrantPolicy::DenyAll => GrantDecision {
+                allowed: false,
+                effect: GrantEffect::Deny,
+                reason: "default_deny_all".into(),
+                matched_target: None,
+                is_override: false,
+            },
+        }
+    }
+}
+
+/// Immutable point-in-time snapshot of [`GrantStore`] for consistent multi-provider diagnostics.
+#[derive(Debug, Clone)]
+pub struct GrantPolicySnapshot {
+    inner: GrantsIndex,
+}
+
+impl GrantPolicySnapshot {
+    pub fn revision(&self) -> u64 {
+        self.inner.doc.revision
+    }
+
+    pub fn default_policy(&self) -> DefaultGrantPolicy {
+        self.inner.doc.default_policy
+    }
+
+    pub fn overrides_for(&self, agent_id: &str) -> Vec<GrantEntry> {
+        self.inner
+            .doc
+            .grants
+            .iter()
+            .filter(|g| g.agent_id == agent_id)
+            .cloned()
+            .collect()
+    }
+
+    pub fn evaluate_provider(
+        &self,
+        agent_id: &str,
+        origin: CallerOrigin,
+        provider_id: &str,
+    ) -> GrantDecision {
+        self.inner.evaluate_for(agent_id, origin, provider_id, None)
+    }
+
+    pub fn evaluate_tool(
+        &self,
+        agent_id: &str,
+        origin: CallerOrigin,
+        provider_id: &str,
+        tool_id: &str,
+    ) -> GrantDecision {
+        self.inner
+            .evaluate_for(agent_id, origin, provider_id, Some(tool_id))
     }
 }
 
@@ -456,31 +597,49 @@ impl GrantStore {
         }
     }
 
-    /// Load persisted grants from `path`, failing closed if the file exists but is unreadable,
-    /// malformed, or contains invalid targets/subjects.
+    /// Load persisted grants from `path`, failing closed on any broken/dangling/uninspectable
+    /// path, read failure, malformed JSON, or invalid subjects/targets.
+    ///
+    /// Uses `symlink_metadata` so ONLY positively established `ErrorKind::NotFound` enters the
+    /// intentional first-boot default; a dangling symlink or permission error never falls back
+    /// to `AllowLocal`.
     pub fn from_file(path: PathBuf) -> Result<Self, HubError> {
-        let idx = if path.exists() {
-            let raw = std::fs::read_to_string(&path).map_err(|err| {
-                HubError::Internal(format!(
-                    "failed to read persisted MCP grants '{}': {err}",
+        let idx = match std::fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => GrantsIndex::default(),
+            Err(err) => {
+                return Err(HubError::Internal(format!(
+                    "failed to inspect persisted MCP grants '{}': {err}",
                     path.display()
-                ))
-            })?;
-            let doc: GrantsDocument = serde_json::from_str(&raw).map_err(|err| {
-                HubError::Internal(format!(
-                    "corrupt persisted MCP grants '{}': {err}",
-                    path.display()
-                ))
-            })?;
-            GrantsIndex::from_document(doc)?
-        } else {
-            GrantsIndex::default()
+                )));
+            }
+            Ok(_meta) => {
+                let raw = std::fs::read_to_string(&path).map_err(|err| {
+                    HubError::Internal(format!(
+                        "failed to read persisted MCP grants '{}': {err}",
+                        path.display()
+                    ))
+                })?;
+                let doc: GrantsDocument = serde_json::from_str(&raw).map_err(|err| {
+                    HubError::Internal(format!(
+                        "corrupt persisted MCP grants '{}': {err}",
+                        path.display()
+                    ))
+                })?;
+                GrantsIndex::from_document(doc)?
+            }
         };
         Ok(Self {
             state: RwLock::new(idx),
             persist_path: Some(path),
             persist_lock: Mutex::new(()),
         })
+    }
+
+    /// Capture one immutable policy snapshot for coherent multi-provider explanations.
+    pub fn snapshot(&self) -> GrantPolicySnapshot {
+        GrantPolicySnapshot {
+            inner: self.state.read().expect("grants lock poisoned").clone(),
+        }
     }
 
     pub fn revision(&self) -> u64 {
@@ -730,76 +889,10 @@ impl GrantStore {
         provider_id: &str,
         tool_id: Option<&str>,
     ) -> GrantDecision {
-        let guard = self.state.read().expect("grants lock poisoned");
-        if let Some(rules) = guard.by_agent.get(agent_id) {
-            if let Some(tid) = tool_id {
-                let tool_target = format!("{provider_id}/{tid}");
-                if let Some(&effect) = rules.get(&tool_target) {
-                    return GrantDecision {
-                        allowed: effect == GrantEffect::Allow,
-                        effect,
-                        reason: match effect {
-                            GrantEffect::Allow => "explicit_tool_allow".into(),
-                            GrantEffect::Deny => "explicit_tool_deny".into(),
-                        },
-                        matched_target: Some(tool_target),
-                        is_override: true,
-                    };
-                }
-            }
-            if let Some(&effect) = rules.get(provider_id) {
-                return GrantDecision {
-                    allowed: effect == GrantEffect::Allow,
-                    effect,
-                    reason: match effect {
-                        GrantEffect::Allow => "explicit_provider_allow".into(),
-                        GrantEffect::Deny => "explicit_provider_deny".into(),
-                    },
-                    matched_target: Some(provider_id.to_string()),
-                    is_override: true,
-                };
-            }
-            if let Some(&effect) = rules.get("*") {
-                return GrantDecision {
-                    allowed: effect == GrantEffect::Allow,
-                    effect,
-                    reason: match effect {
-                        GrantEffect::Allow => "explicit_wildcard_allow".into(),
-                        GrantEffect::Deny => "explicit_wildcard_deny".into(),
-                    },
-                    matched_target: Some("*".to_string()),
-                    is_override: true,
-                };
-            }
-        }
-
-        // Fail-closed for remote callers: never inherit AllowLocal.
-        if origin == CallerOrigin::Remote {
-            return GrantDecision {
-                allowed: false,
-                effect: GrantEffect::Deny,
-                reason: "remote_default_deny".into(),
-                matched_target: None,
-                is_override: false,
-            };
-        }
-
-        match guard.doc.default_policy {
-            DefaultGrantPolicy::AllowLocal => GrantDecision {
-                allowed: true,
-                effect: GrantEffect::Allow,
-                reason: "default_allow_local".into(),
-                matched_target: None,
-                is_override: false,
-            },
-            DefaultGrantPolicy::DenyAll => GrantDecision {
-                allowed: false,
-                effect: GrantEffect::Deny,
-                reason: "default_deny_all".into(),
-                matched_target: None,
-                is_override: false,
-            },
-        }
+        self.state
+            .read()
+            .expect("grants lock poisoned")
+            .evaluate_for(agent_id, origin, provider_id, tool_id)
     }
 
     /// Return whether `provider_id` may contribute at least one tool to `tools/list` for `caller`
@@ -1046,5 +1139,218 @@ mod tests {
         // Corrupt grants.json must fail closed on startup instead of silently opening access.
         std::fs::write(&path, "{ not valid json").unwrap();
         assert!(GrantStore::from_file(path).is_err());
+    }
+
+    /// R1 control: ONLY genuinely absent `grants.json` loads default AllowLocal.
+    /// A dangling symlink, directory, or unreadable path MUST fail closed instead of
+    /// silently substituting revision-0 AllowLocal (even when `tokens.json` is intact).
+    #[cfg(unix)]
+    #[test]
+    fn r1_dangling_symlink_and_unreadable_policy_path_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let grants_path = dir.path().join("grants.json");
+
+        // 1. Genuine first-boot absence loads default AllowLocal.
+        let fresh = GrantStore::from_file(grants_path.clone()).unwrap();
+        assert_eq!(fresh.revision(), 0);
+        assert!(fresh
+            .evaluate(&local_caller("a_alice", "alice"), "demo", "echo")
+            .allowed);
+
+        // 2. Dangling symlink at grants.json MUST fail closed (NOT fall back to AllowLocal)
+        //    AND McpHub::from_config_with_broker must refuse startup even with valid tokens.json!
+        let missing_target = dir.path().join("nonexistent-policy-target.json");
+        symlink(&missing_target, &grants_path).unwrap();
+        assert!(
+            GrantStore::from_file(grants_path.clone()).is_err(),
+            "dangling grants.json symlink must fail closed"
+        );
+
+        let tokens = crate::tokens::TokenRegistry::from_file(
+            "local",
+            dir.path().join("tokens.json"),
+        )
+        .unwrap();
+        tokens
+            .issue(crate::tokens::IssueTokenRequest {
+                agent_id: "a_alice".into(),
+                session_id: "s_alice".into(),
+                incarnation_id: "inc_1".into(),
+                name: "alice".into(),
+                project: "proj".into(),
+                role: "agent".into(),
+                harness: None,
+                client_key: None,
+            })
+            .unwrap();
+        let cfg = crate::HubConfig {
+            node_name: "local".into(),
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            state_dir: Some(dir.path().to_path_buf()),
+            admin_token: Some("adm_test".into()),
+            playwright: None,
+        };
+        assert!(
+            crate::McpHub::from_config_with_broker(
+                &cfg,
+                std::sync::Arc::new(crate::broker::StubBrokerClient::new()),
+            )
+            .is_err(),
+            "McpHub startup must fail closed when grants.json is a dangling symlink even with valid tokens.json"
+        );
+
+        // 3. Directory at grants.json (read error) must fail closed.
+        std::fs::remove_file(&grants_path).unwrap();
+        std::fs::create_dir(&grants_path).unwrap();
+        assert!(
+            GrantStore::from_file(grants_path.clone()).is_err(),
+            "directory at grants.json must fail closed"
+        );
+        std::fs::remove_dir(&grants_path).unwrap();
+
+        // 4. Parent path component is a regular file (ENOTDIR lookup failure) must fail closed.
+        let file_as_parent = dir.path().join("not_a_dir");
+        std::fs::write(&file_as_parent, "block").unwrap();
+        assert!(
+            GrantStore::from_file(file_as_parent.join("grants.json")).is_err(),
+            "ENOTDIR lookup error on grants.json must fail closed"
+        );
+    }
+
+    /// R2 control: hand-edited aliases (`demo__danger`), whitespace-padded agent IDs, and
+    /// conflicting duplicates in both `[Allow, Deny]` and `[Deny, Allow]` orders must
+    /// canonicalize cleanly with Deny-wins safety so load, list, evaluate, upsert, reset,
+    /// audit, and persisted JSON always agree on one canonical identity.
+    #[test]
+    fn r2_canonical_aliases_and_conflicting_duplicates_are_coherent_across_load_and_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grants.json");
+
+        // Hand-edited document with:
+        // - `[Allow, Deny]` duplicate pair for `a_alice` on `demo/danger` (using `demo__danger` alias & spaces)
+        // - `[Deny, Allow]` duplicate pair for `a_bob` on `demo/echo`
+        // - Unrelated rule for `a_carol` on `playwright`
+        let hand_edited = serde_json::json!({
+            "version": 1,
+            "revision": 3,
+            "defaultPolicy": "allow_local",
+            "updatedAt": 1000,
+            "grants": [
+                {
+                    "agentId": " a_alice ",
+                    "target": "demo/danger",
+                    "effect": "allow",
+                    "updatedAt": 900,
+                    "updatedBy": "operator:p:earl",
+                    "note": "same note"
+                },
+                {
+                    "agentId": "a_alice",
+                    "target": "demo__danger",
+                    "effect": "deny",
+                    "updatedAt": 950,
+                    "updatedBy": "operator:p:earl",
+                    "note": "same note"
+                },
+                {
+                    "agentId": "a_bob",
+                    "target": "demo__echo",
+                    "effect": "deny",
+                    "updatedAt": 910,
+                    "updatedBy": "operator:p:earl"
+                },
+                {
+                    "agentId": " a_bob ",
+                    "target": "demo/echo",
+                    "effect": "allow",
+                    "updatedAt": 920,
+                    "updatedBy": "operator:p:earl"
+                },
+                {
+                    "agentId": "a_carol",
+                    "target": "playwright",
+                    "effect": "deny",
+                    "updatedAt": 930,
+                    "updatedBy": "operator:p:earl"
+                }
+            ],
+            "audit": []
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&hand_edited).unwrap()).unwrap();
+
+        let store = GrantStore::from_file(path.clone()).unwrap();
+        let alice = local_caller("a_alice", "alice");
+        let bob = local_caller("a_bob", "bob");
+        let carol = local_caller("a_carol", "carol");
+
+        // Deny wins on BOTH `[Allow, Deny]` and `[Deny, Allow]` duplicates!
+        assert!(!store.evaluate(&alice, "demo", "danger").allowed);
+        assert!(!store.evaluate(&bob, "demo", "echo").allowed);
+        assert!(!store.evaluate(&carol, "playwright", "click").allowed);
+
+        // Filtered list sees canonical `a_alice` + `demo/danger` (single deduplicated Deny entry).
+        let listed = store.list(Some("a_alice"), Some("demo"));
+        assert_eq!(listed.grants.len(), 1);
+        assert_eq!(listed.grants[0].agent_id, "a_alice");
+        assert_eq!(listed.grants[0].target, "demo/danger");
+        assert_eq!(listed.grants[0].effect, GrantEffect::Deny);
+
+        // Granting Allow on `demo/danger` with the SAME note MUST see current effective Deny ->
+        // `changed == true`, revision increments 3 -> 4, persisted file has single Allow entry!
+        let granted = store
+            .set_grant(SetGrantRequest {
+                agent_id: "a_alice".into(),
+                target: "demo/danger".into(),
+                effect: GrantEffect::Allow,
+                actor: "operator:p:earl".into(),
+                note: Some("same note".into()),
+                expected_revision: Some(3),
+            })
+            .unwrap();
+        assert!(granted.changed);
+        assert_eq!(granted.revision, 4);
+        assert_eq!(granted.entry.effect, GrantEffect::Allow);
+        assert!(store.evaluate(&alice, "demo", "danger").allowed);
+
+        // Repeat identical Allow on single canonical rule -> no-op (`changed == false`, rev 4).
+        let noop = store
+            .set_grant(SetGrantRequest {
+                agent_id: "a_alice".into(),
+                target: "demo__danger".into(),
+                effect: GrantEffect::Allow,
+                actor: "operator:p:earl".into(),
+                note: Some("same note".into()),
+                expected_revision: Some(4),
+            })
+            .unwrap();
+        assert!(!noop.changed);
+        assert_eq!(noop.revision, 4);
+
+        // Reset `a_bob`'s aliased `demo/echo` removes exactly 1 entry and restores access.
+        let reset = store
+            .reset_grants(ResetGrantsRequest {
+                agent_id: "a_bob".into(),
+                target: Some("demo/echo".into()),
+                actor: "operator:p:earl".into(),
+                expected_revision: Some(4),
+            })
+            .unwrap();
+        assert_eq!(reset.removed_count, 1);
+        assert_eq!(reset.revision, 5);
+        assert!(store.evaluate(&bob, "demo", "echo").allowed);
+
+        // Unrelated `a_carol` deny is completely untouched; reload from disk agrees 100%.
+        drop(store);
+        let reloaded = GrantStore::from_file(path).unwrap();
+        assert_eq!(reloaded.revision(), 5);
+        assert!(reloaded.evaluate(&alice, "demo", "danger").allowed);
+        assert!(reloaded.evaluate(&bob, "demo", "echo").allowed);
+        assert!(!reloaded.evaluate(&carol, "playwright", "click").allowed);
+        let (_, audit) = reloaded.audit(10);
+        assert_eq!(audit.len(), 2); // rev 5 reset + rev 4 grant
+        assert_eq!(audit[0].revision, 5);
+        assert_eq!(audit[1].revision, 4);
     }
 }

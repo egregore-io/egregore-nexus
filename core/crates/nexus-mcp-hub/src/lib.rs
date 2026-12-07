@@ -559,14 +559,14 @@ impl McpHub {
     }
 
     /// Explain effective MCP access for `agent_id` across every currently registered provider
-    /// and its known tools (without triggering lazy provider startup).
+    /// and its known tools (without triggering lazy provider startup), evaluated against one
+    /// consistent immutable policy snapshot.
     pub async fn effective_grants_for(
         &self,
         agent_id: &str,
         origin: CallerOrigin,
     ) -> Result<EffectiveGrantsReport, HubError> {
         let agent_id = crate::grants::validate_agent_id(agent_id)?;
-        let snapshot = self.grants.list(Some(&agent_id), None);
         let providers: Vec<Arc<dyn McpProvider>> = self
             .providers
             .read()
@@ -574,33 +574,47 @@ impl McpHub {
             .values()
             .cloned()
             .collect();
-        let mut out = Vec::with_capacity(providers.len());
+        let mut catalog: Vec<(String, String, bool, Vec<ToolSpec>)> =
+            Vec::with_capacity(providers.len());
         for provider in providers {
-            let pid = provider.id();
-            let p_dec = self.grants.evaluate_provider(&agent_id, origin, pid);
-            let mut tools = Vec::new();
-            if provider.online() && !provider.is_lazy_unstarted() {
-                if let Ok(list) = provider.list_tools().await {
-                    for t in list {
-                        let t_dec =
-                            self.grants
-                                .evaluate_for(&agent_id, origin, &t.provider_id, Some(&t.id));
-                        tools.push(EffectiveToolGrant {
-                            tool_id: t.id,
-                            wire_name: t.wire_name,
-                            allowed: t_dec.allowed,
-                            effect: t_dec.effect,
-                            reason: t_dec.reason,
-                            matched_target: t_dec.matched_target,
-                            is_override: t_dec.is_override,
-                        });
+            let online = provider.online();
+            let tools = if online && !provider.is_lazy_unstarted() {
+                provider.list_tools().await.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            catalog.push((
+                provider.id().to_string(),
+                provider.display_name().to_string(),
+                online,
+                tools,
+            ));
+        }
+        // Snapshot the policy ONCE after async catalog reads so revision, overrides, and every
+        // provider/tool decision are guaranteed to come from the exact same policy revision.
+        let policy = self.grants.snapshot();
+        let mut out = Vec::with_capacity(catalog.len());
+        for (pid, display_name, online, list) in catalog {
+            let p_dec = policy.evaluate_provider(&agent_id, origin, &pid);
+            let tools = list
+                .into_iter()
+                .map(|t| {
+                    let t_dec = policy.evaluate_tool(&agent_id, origin, &t.provider_id, &t.id);
+                    EffectiveToolGrant {
+                        tool_id: t.id,
+                        wire_name: t.wire_name,
+                        allowed: t_dec.allowed,
+                        effect: t_dec.effect,
+                        reason: t_dec.reason,
+                        matched_target: t_dec.matched_target,
+                        is_override: t_dec.is_override,
                     }
-                }
-            }
+                })
+                .collect();
             out.push(EffectiveProviderGrant {
-                provider_id: pid.to_string(),
-                display_name: provider.display_name().to_string(),
-                online: provider.online(),
+                provider_id: pid,
+                display_name,
+                online,
                 allowed: p_dec.allowed,
                 effect: p_dec.effect,
                 reason: p_dec.reason,
@@ -610,11 +624,11 @@ impl McpHub {
             });
         }
         Ok(EffectiveGrantsReport {
-            revision: snapshot.revision,
-            agent_id,
+            revision: policy.revision(),
+            agent_id: agent_id.clone(),
             origin,
-            default_policy: snapshot.default_policy,
-            overrides: snapshot.grants,
+            default_policy: policy.default_policy(),
+            overrides: policy.overrides_for(&agent_id),
             providers: out,
         })
     }
