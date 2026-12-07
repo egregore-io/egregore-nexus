@@ -514,9 +514,10 @@ fn classify_adopted_hook(value: &Value, root: &str) -> Boundary {
         {
             Boundary::Resume
         }
+        Some("SubagentStop") => Boundary::SubagentStop,
         Some(
             "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionRequest"
-            | "Notification" | "SubagentStart" | "SubagentStop",
+            | "Notification" | "SubagentStart",
         ) => Boundary::Activity,
         _ => Boundary::Uncertain,
     }
@@ -2306,6 +2307,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
             return;
         }
         let mut resumed = false;
+        let mut saw_subagent_stop = false;
         let mut saw_stop_interrupt = false;
         let mut subagent_actions: Vec<SubagentHookAction> = Vec::new();
         let mut inputs = self.accepted_inputs.lock().unwrap();
@@ -2538,6 +2540,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     }
                 }
                 Some("SubagentStop") => {
+                    saw_subagent_stop = true;
                     if let Some(agent_id) = record.agent_id.as_deref().filter(|s| !s.is_empty()) {
                         subagent_actions.push(SubagentHookAction::Remove(format!(
                             "claude-subagent-{agent_id}"
@@ -2562,7 +2565,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                 apply_subagent_hook_actions(&tracker, subagent_actions);
             }
         }
-        if resumed && complete {
+        if (resumed || saw_subagent_stop) && complete {
             let source = self.hook_log.lock().unwrap().clone();
             if let (Some(path), Some(len)) = (source, file_len) {
                 self.capture_adopted_idle(&path, Some(len));

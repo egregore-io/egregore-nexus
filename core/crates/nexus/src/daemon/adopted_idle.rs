@@ -99,6 +99,10 @@ pub(super) enum Boundary {
     Start(Option<String>),
     Stop(Option<String>),
     Resume,
+    /// Background subagent completion; does not open a root turn and does not invalidate a
+    /// preceding root `Stop`, but never proves idle on its own without a preceding root `Stop`
+    /// or `Resume`.
+    SubagentStop,
     Activity,
     Uncertain,
 }
@@ -107,9 +111,17 @@ fn completed_tail(events: impl Iterator<Item = Boundary>, clipped: bool) -> bool
     use Boundary::*;
     let mut events = events.peekable();
     let mut saw_resume = false;
-    while matches!(events.peek(), Some(Resume)) {
-        saw_resume = true;
-        events.next();
+    while let Some(ev) = events.peek() {
+        match ev {
+            Resume => {
+                saw_resume = true;
+                events.next();
+            }
+            SubagentStop => {
+                events.next();
+            }
+            _ => break,
+        }
     }
     let Some(next) = events.next() else {
         return !clipped && saw_resume;
@@ -117,7 +129,7 @@ fn completed_tail(events: impl Iterator<Item = Boundary>, clipped: bool) -> bool
     let Stop(stop) = next else {
         return false;
     };
-    let Some(Start(start)) = events.find(|event| !matches!(event, Activity)) else {
+    let Some(Start(start)) = events.find(|event| !matches!(event, Activity | SubagentStop)) else {
         return false;
     };
     if matches!((&start, &stop), (Some(start), Some(stop)) if start != stop) {
@@ -125,9 +137,86 @@ fn completed_tail(events: impl Iterator<Item = Boundary>, clipped: bool) -> bool
     }
     // A second unmatched start makes the terminal boundary ambiguous, even
     // when both turns omitted prompt IDs.
-    match events.find(|event| !matches!(event, Activity)) {
+    match events.find(|event| !matches!(event, Activity | SubagentStop)) {
         Some(Stop(_) | Resume) => true,
         None => !clipped,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tail(seq: Vec<Boundary>, clipped: bool) -> bool {
+        completed_tail(seq.into_iter().rev(), clipped)
+    }
+
+    #[test]
+    fn t1097_trailing_subagent_stop_preserves_completed_root_turn_idle_proof() {
+        use Boundary::*;
+        // Exact T-1097 live schedule: UserPromptSubmit -> Stop -> SubagentStop.
+        assert!(tail(
+            vec![Start(Some("p1".into())), Stop(Some("p1".into())), SubagentStop],
+            false
+        ));
+        // Multiple trailing SubagentStops and Resume after trailing SubagentStop.
+        assert!(tail(
+            vec![
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+                SubagentStop,
+                SubagentStop,
+            ],
+            false
+        ));
+        assert!(tail(
+            vec![
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+                SubagentStop,
+                Resume,
+            ],
+            false
+        ));
+        // SubagentStop occurring mid-turn before root Stop.
+        assert!(tail(
+            vec![
+                Start(Some("p1".into())),
+                Activity,
+                SubagentStop,
+                Stop(Some("p1".into())),
+            ],
+            false
+        ));
+        // Negative controls: SubagentStop must NEVER prove idle without a completed root Stop
+        // or Resume, and real root activity after Stop must still fail closed.
+        assert!(!tail(vec![Start(Some("p1".into())), SubagentStop], false));
+        assert!(!tail(vec![SubagentStop], false));
+        assert!(!tail(
+            vec![
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+                Activity,
+            ],
+            false
+        ));
+        assert!(!tail(
+            vec![
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+                SubagentStop,
+                Activity,
+            ],
+            false
+        ));
+        assert!(!tail(
+            vec![
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+                Uncertain,
+            ],
+            false
+        ));
     }
 }
