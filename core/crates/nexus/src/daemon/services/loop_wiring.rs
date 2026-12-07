@@ -889,12 +889,17 @@ impl LoopWiring {
                     if shutdown.is_cancelled() || presence.is_background_offline_fenced() {
                         break;
                     }
-                    let _ = nexus_store::repos::Inbox::new(&store)
+                    if let Ok(changed) = nexus_store::repos::Inbox::new(&store)
                         .mark_recipient_injecting_outcome_unknown(
                             s,
                             "delivery outcome unknown because the harness became unresponsive or exited",
                         )
-                        .await;
+                        .await
+                    {
+                        if changed > 0 {
+                            presence.project_delivery_settlements(s).await;
+                        }
+                    }
                     if shutdown.is_cancelled() || presence.is_background_offline_fenced() {
                         break;
                     }

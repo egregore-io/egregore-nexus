@@ -1027,6 +1027,16 @@ impl PresenceWriter {
         self.materialize_offline(session).await
     }
 
+    pub(crate) async fn project_delivery_settlements(&self, session: &SessionId) {
+        let inbox = Inbox::new(&self.store);
+        if let Ok(effects) = inbox.gateway_delivery_effects_for_recipient(session).await {
+            for effect in effects {
+                self.events.project(effect.clone()).await;
+                let _ = inbox.discard_projected_delivery_effect(&effect).await;
+            }
+        }
+    }
+
     /// Materialize a definitely dead harness and fail closed any turn it owned at process exit.
     pub(crate) async fn mark_dead_harness_offline(
         &self,
@@ -1036,12 +1046,15 @@ impl PresenceWriter {
         if self.is_background_offline_fenced() {
             return Ok(());
         }
-        Inbox::new(&self.store)
+        let changed = Inbox::new(&self.store)
             .mark_recipient_injecting_outcome_unknown(
                 session,
                 "delivery outcome unknown because the harness exited during injection",
             )
             .await?;
+        if changed > 0 {
+            self.project_delivery_settlements(session).await;
+        }
         if self.is_background_offline_fenced() {
             return Ok(());
         }

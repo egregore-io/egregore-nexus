@@ -212,6 +212,39 @@ impl<'a> DeliveryObligations<'a> {
             .await
     }
 
+    /// Durably settle only the exact pending `(message_id, recipient_agent_id, recipient_runtime_id, attempt)`
+    /// tuples that an atomic `UPDATE in_flight ... RETURNING` just terminalized.
+    ///
+    /// Never removes an `injecting` obligation or a newer retry attempt (`attempt != expected`).
+    pub async fn settle_pending_recipients(
+        &self,
+        recipients: &[(String, Option<String>, Option<String>, i64)],
+    ) -> Result<u64, NexusError> {
+        if recipients.is_empty() {
+            return Ok(0);
+        }
+        let recipients_json = serde_json::to_string(recipients)
+            .map_err(|error| NexusError::Store(error.to_string()))?;
+        self.store
+            .execute_identity_parameterized_write(
+                "delivery_obligation_pending_settlement",
+                "DELETE FROM delivery_obligations
+                 WHERE state = 'pending' AND EXISTS (
+                   SELECT 1 FROM json_each(?1) AS recipient
+                   WHERE message_id = json_extract(recipient.value, '$[0]')
+                     AND attempt = json_extract(recipient.value, '$[3]')
+                     AND (
+                       (json_extract(recipient.value, '$[1]') IS NOT NULL AND
+                        recipient_agent_id = json_extract(recipient.value, '$[1]')) OR
+                       (json_extract(recipient.value, '$[1]') IS NULL AND
+                        recipient_runtime_id = json_extract(recipient.value, '$[2]'))
+                     )
+                 )",
+                params![recipients_json],
+            )
+            .await
+    }
+
     /// Durably settle one TTL batch before its volatile transaction commits.
     ///
     /// Each tuple is (message id, stable recipient agent id, runtime fallback).

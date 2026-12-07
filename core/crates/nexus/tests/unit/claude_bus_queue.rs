@@ -731,3 +731,75 @@ async fn native_queue_holds_leave_mail_unattempted_until_resume_despite_old_bell
         assert_eq!(f.input.submitted.lock().unwrap().len(), 2);
     }
 }
+
+/// T-1098 repro (`m_809d9b82`): modern headed Claude fires `UserPromptSubmit` immediately on
+/// mid-turn native enqueue (setting `receipt_bound = true`, so the composer driver returns
+/// `Admission::Submitted`), while deferring the `.jsonl` `attachment: queued_command` write until
+/// the active turn finishes (often >30s). `settle_claude_bus_admission` must retain that bound
+/// input on the unbounded bus-queue settlement path instead of timing out after 30s with a false
+/// `headed_delivery_uncertain: native input receipt timed out`.
+#[tokio::test]
+async fn t1098_claude_bus_submitted_with_bound_hook_retains_until_late_transcript() {
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    // Active turn is in flight on Claude.
+    completion.observe_hooks(
+        &[native_hook("UserPromptSubmit", "existing busy turn", 1)],
+        Some(1),
+        true,
+    );
+    let bus_prompt = "<nexus-batch>  <nexus id=\"m_809d9b829a904b70a475dd9d25fc639b\" from=\"peeta\" kind=\"agent\" scope=\"dm\" target=\"dm:s_trisha\" receiver=\"s_trisha\">audit posted</nexus>\n</nexus-batch>\n";
+    let accepted = completion.register_bus_accepted_input(
+        bus_prompt.to_string(),
+        Arc::new(NoopBusAcceptance),
+    );
+    // Claude fires UserPromptSubmit immediately on enqueue (binding the hook receipt),
+    // WITHOUT writing a `.jsonl` `user` or `attachment: queued_command` row yet.
+    let submit_hook = parse_hook_record(
+        &serde_json::json!({
+            "event": "UserPromptSubmit",
+            "session_id": "native",
+            "prompt_id": "p_queued_1",
+            "prompt": bus_prompt
+        }),
+        2,
+    );
+    completion.observe_hooks(&[submit_hook.clone()], Some(2), true);
+    assert!(
+        accepted.receipt_probe()(),
+        "UserPromptSubmit hook binds receipt_probe immediately"
+    );
+    assert!(
+        !accepted.was_accepted(),
+        "transcript row has not arrived yet while Claude's active turn is still running"
+    );
+
+    // Must return `Ok(Some(settlement))` promptly (not block 30s and fail uncertainly).
+    let settlement = tokio::time::timeout(
+        Duration::from_secs(2),
+        settle_claude_bus_admission(
+            nexus_contracts::OperatorPromptAdmission::Submitted,
+            accepted,
+        ),
+    )
+    .await
+    .expect("settle_claude_bus_admission must not stall for 30s when hook is bound")
+    .expect("bound hook must retain on native queue settlement instead of failing uncertainly")
+    .expect("unflushed bound hook must return a background settlement future");
+
+    // Simulate Claude finishing its active turn later and appending `attachment: queued_command`.
+    completion
+        .accept_transcript_inputs(&[
+            nexus_harness_claude::native::transcript::TranscriptUserInput {
+                session_id: Some("native".into()),
+                text: bus_prompt.to_string(),
+                at_ms: None,
+                end_offset: 2048,
+            },
+        ])
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(2), settlement)
+        .await
+        .expect("late transcript row must resolve retained settlement")
+        .expect("retained settlement must succeed when transcript row arrives");
+}

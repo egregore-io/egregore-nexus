@@ -1180,11 +1180,16 @@ mod inbox {
             .unwrap();
         assert_eq!(requeued.count, 0);
         assert_eq!(inbox.dead_letter_summary().await.unwrap().count, 0);
-        assert!(inbox
+        let unknown_effect = inbox
             .gateway_delivery_effect(&message, &recipient)
             .await
             .unwrap()
-            .is_none());
+            .expect("delivery_outcome_unknown projects as Gateway state=unknown");
+        assert_eq!(unknown_effect.payload["state"], "unknown");
+        assert_eq!(
+            unknown_effect.payload["errorCode"],
+            nexus_store::repos::inbox::DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE
+        );
     }
 
     #[tokio::test]

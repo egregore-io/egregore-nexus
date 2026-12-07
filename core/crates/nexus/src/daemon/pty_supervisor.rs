@@ -4114,7 +4114,36 @@ async fn settle_claude_bus_admission(
         }
         Admission::Written => unreachable!("bus writes carry a receipt settlement"),
         Admission::Submitted => {
-            // The receipt is bound; let its acceptance callback finish.
+            if accepted.was_accepted() {
+                return Ok(None);
+            }
+            // Modern headed Claude fires `UserPromptSubmit` immediately on mid-turn native enqueue
+            // (`receipt_bound == true`) while deferring the `.jsonl` `attachment: queued_command`
+            // row until the active turn finishes (often >30s). Wait briefly for an immediate idle
+            // transcript flush; if still pending with a bound hook receipt, retain it on the
+            // unbounded bus-queue settlement path instead of timing out at 30s with a false
+            // `delivery_outcome_unknown`.
+            if accepted.has_bound_receipt() {
+                if accepted
+                    .wait_accepted(Duration::from_millis(250))
+                    .await
+                    .is_ok()
+                {
+                    return Ok(None);
+                }
+                let settlement = accepted.queued_settlement();
+                return match accepted.retain_bus_after_queue_admission() {
+                    Ok(Admission::NativeQueued) => Ok(Some(settlement)),
+                    Ok(Admission::Submitted) => Ok(None),
+                    Ok(Admission::Written) => {
+                        unreachable!("retained receipts are queued or submitted")
+                    }
+                    Err(error) => Err(nexus_pty::headed_delivery_uncertain_error(format!(
+                        "{error} after the input receipt bound; delivery outcome unknown"
+                    ))),
+                };
+            }
+            // No hook receipt bound yet; keep the bounded wait and fail closed if it never arrives.
             accepted
                 .wait_accepted(Duration::from_secs(30))
                 .await
