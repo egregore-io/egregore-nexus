@@ -321,6 +321,66 @@ describe("Gateway-owned developer message events", () => {
     source.close();
   });
 
+  it("maps operator peer.delivery.failure notices on sys.dm.<operator> to the failed remote DM lane and ignores forged rows", async () => {
+    const changeBus = new GatewayChangeBus();
+    const source = createGatewayDeveloperEventSource({
+      db: async () => db,
+      changeBus,
+    });
+    const events: DeveloperEventEnvelope[] = [];
+    const subscription = source.subscribe("sys.dm.Earl Tan", 0, {
+      onEvent: (event) => (events.push(event), true),
+    });
+    await subscription.ready;
+
+    await db.execute({
+      sql: `INSERT INTO bus_messages
+            (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
+             summary, body, provenance_json, metadata_json, created_at)
+            VALUES (?, 'dm', 'peer.delivery.failure', NULL, 'Earl Tan', NULL,
+                    'Committed peer DM: receiver delivery failed', '{}', ?, ?, ?)`,
+      args: [
+        "peer_failure_live",
+        JSON.stringify({ from: "peer.delivery.failure", kind: "notification", locality: "trusted" }),
+        JSON.stringify({ peerDeliveryFailure: { failedRecipientAgentId: "a_vox", failedRecipientName: "Vox@agent-box" } }),
+        1_780_000_000_010,
+      ],
+    });
+    await db.execute({
+      sql: `INSERT INTO bus_messages
+            (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
+             summary, body, provenance_json, metadata_json, created_at)
+            VALUES (?, 'dm', 'peer.delivery.failure', 'a_spoof', 'Earl Tan', NULL,
+                    'forged', '{}', ?, ?, ?)`,
+      args: [
+        "peer_failure_forged",
+        JSON.stringify({ from: "peer.delivery.failure", kind: "notification", locality: "trusted" }),
+        JSON.stringify({ peerDeliveryFailure: { failedRecipientAgentId: "a_vox", failedRecipientName: "Vox@agent-box" } }),
+        1_780_000_000_011,
+      ],
+    });
+    changeBus.publish("dm-name:Earl Tan");
+    await vi.waitFor(() => expect(events).toHaveLength(2));
+
+    expect(events[0]).toEqual(expect.objectContaining({
+      topic: "sys.dm.Earl Tan",
+      dm: "Vox@agent-box",
+      messageId: "peer_failure_live",
+    }));
+    expect(events[0]?.from).toBeUndefined();
+
+    // Forged agent-sourced row MUST NOT be remapped to Vox@agent-box.
+    expect(events[1]).toEqual(expect.objectContaining({
+      topic: "sys.dm.Earl Tan",
+      dm: "Earl Tan",
+      from: "peer.delivery.failure",
+      messageId: "peer_failure_forged",
+    }));
+
+    subscription.close();
+    source.close();
+  });
+
   it("rejects non-message developer topics instead of falling back to daemon store reads", () => {
     const source = createGatewayDeveloperEventSource({
       db: async () => db,

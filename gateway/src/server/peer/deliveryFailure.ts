@@ -5,6 +5,7 @@ import type { GatewayChangeBus } from "@server/store/changeBus";
 import { insertCanonicalMessage } from "@server/store/repos/messages";
 import { Kind, Locality, Tier } from "@shared/types";
 import { PeerLinkError, type PeerLinkManager, type PeerLinkRequestContext } from "./manager";
+import { formatQualifiedRemoteName } from "./protocol";
 import { getPeerLink, getPeerLinkByLinkId } from "./store";
 
 export const DM_FAILURE_RPC = "bus.dm.failure";
@@ -134,11 +135,11 @@ export class PeerDeliveryFailureReporter {
       throw new PeerLinkError("forbidden", "delivery failure link changed", 403);
     }
     const rows = await db.execute({
-      sql: `SELECT d.origin_node, d.delivery_id, d.caller_key, d.peer_node, d.target_agent_id,
+      sql: `SELECT d.origin_node, d.delivery_id, d.caller_key, d.peer_node, d.target_name, d.target_agent_id,
                    d.remote_message_id, d.local_message_id,
                    d.peer_link_id, d.peer_node_id, d.peer_link_generation,
                    d.sender_agent_id, d.sender_name, d.sender_kind, d.sender_locality,
-                   m.message_id AS m_message_id, m.kind AS m_kind, m.to_agent_id AS m_to_agent_id,
+                   m.message_id AS m_message_id, m.kind AS m_kind, m.to_name AS m_to_name, m.to_agent_id AS m_to_agent_id,
                    m.from_agent_id AS m_from_agent_id, m.from_name AS m_from_name, m.provenance_json AS m_provenance_json
         FROM peer_dm_deliveries d LEFT JOIN bus_messages m ON m.message_id = d.local_message_id
         WHERE d.delivery_id = ?`,
@@ -243,13 +244,39 @@ export class PeerDeliveryFailureReporter {
     if (!agentId) {
       // The local operator sink is disjoint from agent name resolution, just like inbound
       // operator mail. Never let an agent acquiring that alias receive an old human notice.
+      const failedRecipientName =
+        typeof row.m_to_name === "string" && row.m_to_name.trim().length > 0
+          ? row.m_to_name.trim()
+          : typeof row.target_name === "string" && row.target_name.trim().length > 0
+            ? formatQualifiedRemoteName(row.target_name.trim(), link.node)
+            : undefined;
       const messageId = `peer_failure_${report.reportId}`;
-      await insertCanonicalMessage(db, {
+      const inserted = await insertCanonicalMessage(db, {
         messageId, kind: "dm", fromName: SOURCE, toName: this.deps.localOperatorName(),
         body, summary: "Committed peer DM: receiver delivery failed",
         provenance: { from: SOURCE, kind: Kind.Notification, locality: Locality.Trusted },
+        metadata: {
+          peerDeliveryFailure: {
+            reportId: report.reportId,
+            localMessageId: String(row.local_message_id),
+            remoteMessageId: report.remoteMessageId,
+            failedRecipientAgentId: report.failedRecipientAgentId,
+            ...(failedRecipientName ? { failedRecipientName } : {}),
+            peerLinkId: link.linkId,
+            peerNodeId: link.remoteNodeId,
+            peerLinkGeneration: link.generation,
+            attempt: report.attempt,
+            errorCode: report.errorCode,
+          },
+        },
         createdAt: Date.now(),
       }, this.deps.changeBus);
+      if (inserted === "inserted" && this.deps.changeBus) {
+        this.deps.changeBus.publish(`dm:${report.failedRecipientAgentId}`);
+        if (failedRecipientName) {
+          this.deps.changeBus.publish(`dm-name:${failedRecipientName}`);
+        }
+      }
       return { ok: true, messageId };
     }
     const receipt = await this.deps.commands.submit<{ messageId?: string }>("notification.send", {
