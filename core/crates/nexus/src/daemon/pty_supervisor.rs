@@ -334,6 +334,14 @@ pub trait PtyBackend: Send + Sync {
     fn terminal_backend(&self) -> Arc<dyn TerminalBackend>;
     fn output(&self) -> broadcast::Receiver<Vec<u8>>;
     fn kill(&self) -> bool;
+    /// Async teardown that keeps the backend transport open long enough to flush `Kill` and
+    /// observe exit before dropping the handle.
+    fn kill_and_wait<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        let ok = self.kill();
+        Box::pin(async move { ok })
+    }
     /// Companion viewer liveness, not the upstream native conversation. Unknown is not dead.
     fn is_alive(&self) -> Option<bool> {
         None
@@ -424,6 +432,17 @@ impl PtyBackend for MuxPtyBackend {
 
     fn kill(&self) -> bool {
         self.harness.kill().is_ok()
+    }
+
+    fn kill_and_wait<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            self.harness
+                .kill_and_wait(Duration::from_secs(4))
+                .await
+                .is_ok()
+        })
     }
 
     fn is_alive(&self) -> Option<bool> {
@@ -8352,8 +8371,9 @@ impl PtySupervisor {
         self.terminal_screens.lock().unwrap().remove(id);
         self.setup_screen_kinds.lock().unwrap().remove(id);
         self.ctrl_c_guard.remove(id);
-        if let Some(backend) = self.pty_backends.lock().unwrap().remove(id) {
-            killed |= backend.kill();
+        let backend = self.pty_backends.lock().unwrap().remove(id);
+        if let Some(backend) = backend {
+            killed |= backend.kill_and_wait().await;
         }
         if let Some(bridge) = self.opencode_plugins.lock().unwrap().remove(id) {
             bridge.shutdown();

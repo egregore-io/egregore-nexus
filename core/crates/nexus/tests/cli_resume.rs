@@ -1017,6 +1017,7 @@ async fn t158_stable_agent_id_headless_resume_enforces_exact_key_and_transport()
     );
 
     let state = AppState::wire_pty_with_registry(store.clone(), &Config::default(), registry);
+    state.skip_revive_readiness_for_test();
     state.wait_for_runtime_identity_ready().await.unwrap();
 
     let acp_sid = SessionId("s_aid_acp_158".into());
@@ -1249,6 +1250,7 @@ async fn t158_stable_agent_id_headless_resume_enforces_exact_key_and_transport()
         log.lock().unwrap().resumed_keys,
         vec!["acp-key-158".to_string()]
     );
+    state.shutdown_startup_revive_coordinator().await;
 }
 
 #[tokio::test]
@@ -1276,6 +1278,7 @@ async fn t158_acp_resume_checks_requested_key_under_lifecycle_lease_and_rejects_
     );
 
     let state = AppState::wire_pty_with_registry(store.clone(), &Config::default(), registry);
+    state.skip_revive_readiness_for_test();
     state.wait_for_runtime_identity_ready().await.unwrap();
 
     let session = SessionId("s_rebind_158".into());
@@ -1411,6 +1414,7 @@ async fn t158_acp_resume_checks_requested_key_under_lifecycle_lease_and_rejects_
         recorded.resumed_keys,
         vec!["conv-successor-158".to_string()]
     );
+    state.shutdown_startup_revive_coordinator().await;
 }
 
 #[tokio::test]

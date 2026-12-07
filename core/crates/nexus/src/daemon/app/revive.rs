@@ -280,9 +280,8 @@ impl AppState {
 
         // Tear down the current live runtime cleanly without setting an operator_stopped
         // tombstone and without altering agent identity or bus memberships.
-        if self.teardown_harness_row(&fresh_row).await
-            == super::teardown::HarnessTeardownOutcome::Unconfirmed
-        {
+        let teardown_outcome = self.teardown_harness_row(&fresh_row).await;
+        if teardown_outcome == super::teardown::HarnessTeardownOutcome::Unconfirmed {
             return Err(conflict(
                 "previous runtime teardown was not confirmed; mode switch aborted",
             ));
@@ -292,25 +291,49 @@ impl AppState {
         }
         if req.headless {
             if let Some(sup) = &self.pty {
-                match sup.probe_mux_owner(session).await {
-                    nexus_mux::MuxOwnerProbe::LiveVerified { manifest, .. } => {
-                        return Err(conflict(&format!(
-                            "live mux-host owner (pid={}) still holds session; stop it before switching to headless",
-                            manifest.pid
-                        )));
-                    }
-                    nexus_mux::MuxOwnerProbe::LiveUnverified {
-                        socket_path,
-                        reason,
-                        ..
-                    } => {
-                        return Err(conflict(&format!(
-                            "unverified live mux owner at {socket_path} ({reason}); cannot switch to headless"
-                        )));
-                    }
-                    nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
-                        if stale_manifest {
-                            sup.remove_stale_mux_manifest(session);
+                // When we just stopped our own live headed mux-host, allow a bounded grace
+                // window for mux-host to finish unlinking its socket/manifest after child exit.
+                // Untracked/foreign mux owners fail closed immediately.
+                let wait_deadline =
+                    if teardown_outcome == super::teardown::HarnessTeardownOutcome::Confirmed {
+                        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2))
+                    } else {
+                        None
+                    };
+                loop {
+                    match sup.probe_mux_owner(session).await {
+                        nexus_mux::MuxOwnerProbe::LiveVerified { manifest, .. } => {
+                            if wait_deadline
+                                .is_some_and(|deadline| tokio::time::Instant::now() < deadline)
+                            {
+                                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                                continue;
+                            }
+                            return Err(conflict(&format!(
+                                "live mux-host owner (pid={}) still holds session; stop it before switching to headless",
+                                manifest.pid
+                            )));
+                        }
+                        nexus_mux::MuxOwnerProbe::LiveUnverified {
+                            socket_path,
+                            reason,
+                            ..
+                        } => {
+                            if wait_deadline
+                                .is_some_and(|deadline| tokio::time::Instant::now() < deadline)
+                            {
+                                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                                continue;
+                            }
+                            return Err(conflict(&format!(
+                                "unverified live mux owner at {socket_path} ({reason}); cannot switch to headless"
+                            )));
+                        }
+                        nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
+                            if stale_manifest {
+                                sup.remove_stale_mux_manifest(session);
+                            }
+                            break;
                         }
                     }
                 }

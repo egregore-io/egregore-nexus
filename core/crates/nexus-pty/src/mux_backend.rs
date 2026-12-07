@@ -427,6 +427,37 @@ impl MuxHarness {
         Ok(())
     }
 
+    /// Dispatch a destructive termination (`Kill`) request to `mux-host` and keep the client
+    /// connection alive until `mux-host` observes exit (`!self.is_alive()`) or `timeout` elapses.
+    ///
+    /// Calling [`Self::kill`] and immediately dropping the handle aborts the client writer task
+    /// before `ClientFrame::Kill` is flushed to the Unix socket; awaiting exit here ensures the
+    /// frame reaches `mux-host` and the owned process actually terminates.
+    pub async fn kill_and_wait(&self, timeout: Duration) -> Result<(), String> {
+        let client = self
+            .inner
+            .client
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "mux client disconnected; kill request not dispatched".to_owned())?;
+        client
+            .kill()
+            .await
+            .map_err(|e| format!("failed to dispatch mux kill request: {e}"))?;
+        self.inner.killed.store(true, Ordering::Release);
+        self.inner.coherent.store(false, Ordering::Release);
+        let deadline = tokio::time::Instant::now() + timeout;
+        while self.inner.alive.load(Ordering::Acquire) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("timed out waiting for mux-host exit after kill".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(client);
+        Ok(())
+    }
+
     pub fn check_input_health(&self) -> InputHealth {
         if self.inner.alive.load(Ordering::Acquire)
             && !self.inner.killed.load(Ordering::Acquire)
