@@ -239,7 +239,7 @@ async function readEvents(
     ? "kind = 'thread' AND (thread_id = ? OR to_name = ?)"
     : "kind = 'dm' AND (from_name = ? OR to_name = ?)";
   const result = await db.execute({
-    sql: `SELECT rowid, message_id, from_name, created_at
+    sql: `SELECT rowid, message_id, from_name, from_agent_id, to_agent_id, provenance_json, metadata_json, created_at
           FROM bus_messages
           WHERE rowid > ? AND ${targetClause}
           ORDER BY rowid ASC LIMIT ?`,
@@ -248,12 +248,45 @@ async function readEvents(
   return result.rows.map((row) => eventFromRow(row, descriptor));
 }
 
+function peerDeliveryFailureRecipientName(row: Row): string | undefined {
+  if (row.from_name !== "peer.delivery.failure" || row.from_agent_id !== null || row.to_agent_id !== null) {
+    return undefined;
+  }
+  try {
+    const provenance = typeof row.provenance_json === "string"
+      ? (JSON.parse(row.provenance_json) as Record<string, unknown> | null)
+      : null;
+    if (provenance?.kind !== "notification" || provenance?.locality !== "trusted") return undefined;
+    const metadata = typeof row.metadata_json === "string"
+      ? (JSON.parse(row.metadata_json) as Record<string, unknown> | null)
+      : null;
+    const failure = metadata?.peerDeliveryFailure as Record<string, unknown> | undefined;
+    const name = failure?.failedRecipientName;
+    return typeof name === "string" && name.trim().length > 0 ? name.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function eventFromRow(row: Row, descriptor: TopicDescriptor): DeveloperEventEnvelope {
   const seq = Number(row.rowid);
   const ts = Number(row.created_at);
   const from = row.from_name === null || row.from_name === undefined
     ? undefined
     : String(row.from_name);
+  if (descriptor.kind === "dm") {
+    const failureRecipient = peerDeliveryFailureRecipientName(row);
+    if (failureRecipient) {
+      return {
+        kind: DeveloperEventKind.Message,
+        topic: descriptor.topic,
+        seq,
+        ts,
+        dm: failureRecipient,
+        messageId: String(row.message_id),
+      };
+    }
+  }
   return {
     kind: DeveloperEventKind.Message,
     topic: descriptor.topic,

@@ -266,10 +266,16 @@ export const getDmHistory: Handler = async ({ deps, params, req }) => {
   if (!caller) return fail(401, "not logged in", "unauthorized");
   if (deps.canonicalDb) {
     const db = await deps.canonicalDb();
+    const includeOperatorFailureNotices =
+      caller.kind === Kind.Human
+      && caller.locality === Locality.Local
+      && !caller.agentId
+      && !caller.clientKey;
     const read = () => canonicalDmHistory(db, params.name!, caller.name, {
       limit: intParam(req.query.limit) ?? 50,
       before: req.query.before,
       after: req.query.after,
+      includeOperatorFailureNotices,
     });
     const keys = await canonicalDmChangeKeys(db, params.name!);
     const page = await longPollCanonicalPage({

@@ -871,7 +871,7 @@ export async function canonicalDmHistory(
   db: Client,
   nameOrAgentId: string,
   callerName: string,
-  options: MessagePageOptions,
+  options: MessagePageOptions & { includeOperatorFailureNotices?: boolean },
 ): Promise<CanonicalHistoryPage> {
   const identity = await canonicalIdentity(db, nameOrAgentId);
   if (identity) {
@@ -881,7 +881,18 @@ export async function canonicalDmHistory(
   }
   const remote = await findProjectedRemoteAgent(db, nameOrAgentId);
   const dmName = remote ? remote.qualifiedName : nameOrAgentId;
-  return mapHistory(await pageCanonicalMessages(db, { dmName, callerName }, options));
+  const operatorFailureTarget = options.includeOperatorFailureNotices
+    ? remote
+      ? { agentId: remote.agentId }
+      : { agentId: nameOrAgentId, qualifiedName: dmName }
+    : undefined;
+  return mapHistory(
+    await pageCanonicalMessages(
+      db,
+      { dmName, callerName, ...(operatorFailureTarget ? { operatorFailureTarget } : {}) },
+      options,
+    ),
+  );
 }
 
 export async function canonicalHistory(

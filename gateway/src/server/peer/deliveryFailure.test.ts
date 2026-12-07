@@ -6,11 +6,13 @@ import type { Client } from "@libsql/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CommandIntentSender, GatewayCallerIdentity } from "@server/api/http";
 import { applyCanonicalProjection } from "@server/projection/apply";
+import { canonicalDmHistory } from "@server/read/canonical";
+import { GatewayChangeBus } from "@server/store/changeBus";
 import { createGatewayStore } from "@server/store/client";
 import { insertCanonicalMessage } from "@server/store/repos/messages";
 import { Kind, Locality, Tier } from "@shared/types";
 import { PeerLinkError, PeerLinkManager } from "./manager";
-import { insertPeerLink, bindPeerDmDelivery } from "./store";
+import { insertPeerLink, bindPeerDmDelivery, replacePeerRemoteAgents } from "./store";
 import { DM_FAILURE_RPC, PeerDeliveryFailureReporter, failureReportId } from "./deliveryFailure";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -359,5 +361,156 @@ describe("committed peer DM receiver failure", () => {
     expect(f.effects.size).toBe(1);
     expect(f.submissions).toHaveLength(2);
     expect(JSON.stringify(f.submissions[0]!.request)).toBe(JSON.stringify(f.submissions[1]!.request));
+  });
+
+  it("surfaces operator post-commit peer delivery failures in the exact remote DM history with changeBus wakes while isolating replacements and agents", async () => {
+    const f = await fixture("origin");
+    const changeBus = new GatewayChangeBus();
+    const publishedKeys: string[] = [];
+    const unsub1 = changeBus.subscribe("dm:a-receiver", () => publishedKeys.push("dm:a-receiver"));
+    const unsub2 = changeBus.subscribe("dm-name:receiver@remote", () => publishedKeys.push("dm-name:receiver@remote"));
+    const reporter = new PeerDeliveryFailureReporter({
+      db: () => f.db,
+      manager: f.manager,
+      commands: { async submit() { throw new Error("unexpected agent submit"); } },
+      localOperatorName: () => "operator",
+      changeBus,
+    });
+
+    await replacePeerRemoteAgents(f.db, "remote", [{
+      agentId: "a-receiver",
+      name: "receiver",
+      harness: "claude",
+      mode: "headed",
+      presence: "online",
+      active: true,
+      startedAt: 10,
+      updatedAt: 10,
+    }], { now: 10 });
+    await insertCanonicalMessage(f.db, {
+      messageId: "m-original-op",
+      kind: "dm",
+      fromName: "operator",
+      toName: "receiver@remote",
+      toAgentId: "a-receiver",
+      body: "hello remote",
+      createdAt: 100,
+      provenance: {
+        kind: Kind.Human,
+        locality: Locality.Local,
+        peer: {
+          peerLinkId: f.link.linkId,
+          peerNodeId: f.link.remoteNodeId,
+          peerLinkGeneration: f.link.generation,
+          deliveryId: "dm-original",
+          remoteMessageId: "m-committed-at-receiver",
+        },
+      },
+    });
+    await bindPeerDmDelivery(f.db, {
+      originNode: "origin",
+      deliveryId: "dm-original",
+      callerKey: "local-operator",
+      peerNode: "remote",
+      targetName: "receiver",
+      targetAgentId: "a-receiver",
+      localMessageId: "m-original-op",
+      peerLinkId: f.link.linkId,
+      peerNodeId: f.link.remoteNodeId,
+      peerLinkGeneration: f.link.generation,
+      senderName: "operator",
+      senderKind: Kind.Human,
+      senderLocality: Locality.Local,
+      now: 100,
+    });
+    await f.db.execute({
+      sql: "UPDATE peer_dm_deliveries SET remote_message_id = ? WHERE delivery_id = ?",
+      args: ["m-committed-at-receiver", "dm-original"],
+    });
+
+    const receipt = await reporter.receive(report(), f.ctx);
+    expect(receipt.ok).toBe(true);
+    expect(publishedKeys).toEqual(["dm:a-receiver", "dm-name:receiver@remote"]);
+    unsub1();
+    unsub2();
+
+    // Operator reading DM history with receiver@remote sees BOTH the sent DM and the failure notice.
+    const opHistory = await canonicalDmHistory(f.db, "receiver@remote", "operator", {
+      limit: 20,
+      includeOperatorFailureNotices: true,
+    });
+    expect(opHistory.rows.map((r) => r.messageId)).toEqual(["m-original-op", receipt.messageId]);
+    expect(opHistory.rows[1]).toMatchObject({
+      from: "peer.delivery.failure",
+      fromKind: "notification",
+      summary: "Committed peer DM: receiver delivery failed",
+    });
+
+    // An agent caller (even with alias "operator") MUST NOT see operator failure notices.
+    const agentHistory = await canonicalDmHistory(f.db, "receiver@remote", "operator", {
+      limit: 20,
+      includeOperatorFailureNotices: false,
+    });
+    expect(agentHistory.rows.map((r) => r.messageId)).toEqual(["m-original-op"]);
+
+    // Forged non-trusted / agent-sourced row claiming peer.delivery.failure MUST NOT surface.
+    await insertCanonicalMessage(f.db, {
+      messageId: "m-forged-failure",
+      kind: "dm",
+      fromName: "peer.delivery.failure",
+      fromAgentId: "a-spoof",
+      toName: "operator",
+      body: JSON.stringify({ failedRecipientAgentId: "a-receiver" }),
+      provenance: { from: "peer.delivery.failure", kind: Kind.Notification, locality: Locality.Trusted },
+      metadata: { peerDeliveryFailure: { failedRecipientAgentId: "a-receiver", failedRecipientName: "receiver@remote" } },
+      createdAt: 200,
+    });
+    const afterForge = await canonicalDmHistory(f.db, "receiver@remote", "operator", {
+      limit: 20,
+      includeOperatorFailureNotices: true,
+    });
+    expect(afterForge.rows.map((r) => r.messageId)).toEqual(["m-original-op", receipt.messageId]);
+
+    // Legacy pre-upgrade operator failure notice (empty metadata_json, JSON body) also surfaces for exact agent.
+    await insertCanonicalMessage(f.db, {
+      messageId: "peer_failure_legacy",
+      kind: "dm",
+      fromName: "peer.delivery.failure",
+      toName: "operator",
+      summary: "Committed peer DM: receiver delivery failed",
+      body: JSON.stringify({
+        reportId: "legacy",
+        localMessageId: "m-original-op",
+        remoteMessageId: "m-committed-at-receiver",
+        failedRecipientAgentId: "a-receiver",
+        attempt: 1,
+        errorCode: "receiver_delivery_failed",
+        operatorName: "operator",
+      }),
+      provenance: { from: "peer.delivery.failure", kind: Kind.Notification, locality: Locality.Trusted },
+      createdAt: 250,
+    });
+    const withLegacy = await canonicalDmHistory(f.db, "receiver@remote", "operator", {
+      limit: 20,
+      includeOperatorFailureNotices: true,
+    });
+    expect(withLegacy.rows.map((r) => r.messageId)).toEqual(["m-original-op", "peer_failure_legacy", receipt.messageId]);
+
+    // Same-name replacement on remote host MUST NOT inherit old a-receiver failure notices.
+    await replacePeerRemoteAgents(f.db, "remote", [{
+      agentId: "a-receiver-replacement",
+      name: "receiver",
+      harness: "claude",
+      mode: "headed",
+      presence: "online",
+      active: true,
+      startedAt: 300,
+      updatedAt: 300,
+    }], { now: 300 });
+    const replacementHistory = await canonicalDmHistory(f.db, "receiver@remote", "operator", {
+      limit: 20,
+      includeOperatorFailureNotices: true,
+    });
+    expect(replacementHistory.rows.map((r) => r.messageId)).toEqual(["m-original-op"]);
   });
 });
