@@ -131,8 +131,9 @@ pub(super) fn merge_candidates(
                     || c.reason_code.as_deref() == Some("disabled_by_config");
                 if eligible_skip && enabled {
                     // Respawned certifies the supervisor's native stability interval.
-                    // Adoption alone proves no stability: preserve its prior failures
-                    // across reboot instead of granting a fresh crash-loop budget.
+                    // Adopted runtimes certify stability only via active monotonic watch
+                    // while running (`certify_adopted_stability`); boot wall-clock downtime
+                    // never resets an uncertified failure budget.
                     if c.state == CState::Respawned {
                         c.attempts = 0;
                     }

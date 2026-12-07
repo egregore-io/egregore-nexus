@@ -370,6 +370,10 @@ impl AppState {
         rid: &str,
         aid: &str,
     ) -> bool {
+        // Monotonic in-process observation window for `Adopted` runtimes carrying prior
+        // `attempts > 0`: tracks `(generation, attempts, started_at)`. Immune to daemon
+        // downtime and wall-clock jumps; resets on exit, generation change, or attempt change.
+        let mut adopted_watch: Option<(u64, u32, tokio::time::Instant)> = None;
         loop {
             if self.startup_revive.shutdown.is_cancelled()
                 || self.presence.is_background_offline_fenced()
@@ -404,6 +408,7 @@ impl AppState {
                     return false
                 }
                 State::Pending | State::Failed => {
+                    adopted_watch = None;
                     let delay = c
                         .supervision
                         .as_ref()
@@ -425,6 +430,7 @@ impl AppState {
                     continue;
                 }
                 State::InProgress => {
+                    adopted_watch = None;
                     // A committed claim may outlive its checkpoint write (or a worker).
                     // Reconcile the existing attempt; never charge another launch just
                     // because storage recovered or this worker was rescheduled.
@@ -445,9 +451,34 @@ impl AppState {
                         return false;
                     };
                     if !self.supervised_process_alive(&row) {
+                        adopted_watch = None;
                         if let Err(error) = self.admit_supervision_failure(&row).await {
                             tracing::warn!(target: "nexus::revive", runtime_id=rid, %error, "supervision exit admission failed closed");
                         }
+                    } else if c.state == State::Adopted && c.attempts > 0 {
+                        let gen = c.supervision.as_ref().map(|s| s.generation).unwrap_or(1);
+                        let started = match adopted_watch {
+                            Some((g, a, t)) if g == gen && a == c.attempts => t,
+                            _ => {
+                                let t = tokio::time::Instant::now();
+                                adopted_watch = Some((gen, c.attempts, t));
+                                t
+                            }
+                        };
+                        if started.elapsed()
+                            >= Duration::from_millis(self.startup_revive.crash_loop_window_ms)
+                        {
+                            if let Err(error) = self
+                                .certify_adopted_stability(epoch, rid, aid, gen, c.attempts)
+                                .await
+                            {
+                                tracing::warn!(target: "nexus::revive", runtime_id=rid, %error, "adopted stability certification failed closed");
+                            } else {
+                                adopted_watch = None;
+                            }
+                        }
+                    } else {
+                        adopted_watch = None;
                     }
                 }
             }
@@ -456,6 +487,70 @@ impl AppState {
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
         }
+    }
+
+    /// Certify an `Adopted` runtime's crash-loop budget back to 0 ONLY after this daemon has
+    /// continuously observed the exact same live runtime stay healthy across the monotonic
+    /// `crash_loop_window_ms` watch interval.
+    async fn certify_adopted_stability(
+        &self,
+        epoch: &str,
+        rid: &str,
+        aid: &str,
+        expected_generation: u64,
+        expected_attempts: u32,
+    ) -> Result<(), NexusError> {
+        let Some(_lease) = self.lock_cand(aid, rid).await else {
+            return Ok(());
+        };
+        if self.startup_revive.shutdown.is_cancelled()
+            || self.presence.is_background_offline_fenced()
+            || self.is_stopped_checked(rid, aid).await?
+            || self.is_runtime_replaced(aid, rid).await?
+        {
+            return Ok(());
+        }
+        let Some(row) = Sessions::new(&self.store)
+            .find_by_session_id(&SessionId(rid.into()))
+            .await?
+        else {
+            return Ok(());
+        };
+        if row.agent_id.as_deref().unwrap_or_default() != aid
+            || !self.supervised_process_alive(&row)
+        {
+            return Ok(());
+        }
+        let ts = now();
+        let result = self
+            .ds()
+            .mutate_startup_revive_checked_tx("supervision_adopted_stable", ts, |plan, stopped| {
+                if self.startup_revive.shutdown.is_cancelled() || stopped.contains(rid, aid) {
+                    return Ok(None);
+                }
+                let Some(c) = super::startup_revive::find_cand(plan, epoch, rid).filter(|c| {
+                    c.agent_id == aid
+                        && c.state == State::Adopted
+                        && c.attempts == expected_attempts
+                        && c.supervision.as_ref().map(|s| s.generation) == Some(expected_generation)
+                }) else {
+                    return Ok(None);
+                };
+                c.attempts = 0;
+                c.supervision_transition(
+                    Health::Watching,
+                    None,
+                    self.startup_revive.max_attempts,
+                    ts,
+                    None,
+                )
+                .map(Some)
+            })
+            .await?;
+        if let Some(report) = result {
+            self.project_supervision(rid, aid, report).await;
+        }
+        Ok(())
     }
 
     async fn reconcile_supervision_claim(
