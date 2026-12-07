@@ -481,13 +481,14 @@ impl PresenceWriter {
     }
 
     /// Compensate a partial `Online` write while STILL holding the same presence-transition guard.
+    /// Routes through `ModelReporting::materialize_offline_under_shared_transition` when managed
+    /// model reporting is wired so observer closure, lane-serialized stop, `lane.confirmed` reset,
+    /// and canonical stopped-runtime projection stay coherent without reacquiring the guard.
     /// Never drops `transition` and never swallows errors.
     async fn compensate_partial_online_under_transition(
         &self,
         session: &SessionId,
-        emitted_online: bool,
-        before_was_agent: bool,
-        before_paused: bool,
+        transition: &Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<(), NexusError> {
         #[cfg(test)]
         {
@@ -503,20 +504,18 @@ impl PresenceWriter {
                 ));
             }
         }
-        Sessions::new(&self.store)
-            .set_presence(session, Presence::Offline)
-            .await?;
-        AgentRuntimes::new(&self.store).stop(&session.0).await?;
-        if emitted_online && before_was_agent {
-            self.events
-                .emit(WsEvent::AgentStatus {
-                    session_id: session.clone(),
-                    presence: Presence::Offline,
-                    paused: before_paused,
-                })
+        if let Some(reporting) = &self.model_reporting {
+            return reporting
+                .materialize_offline_under_shared_transition(
+                    self.clone(),
+                    session.clone(),
+                    Arc::clone(transition),
+                )
                 .await;
         }
-        Ok(())
+        let changed = self.prepare_offline(session).await?;
+        AgentRuntimes::new(&self.store).stop(&session.0).await?;
+        self.finish_offline(session, changed).await
     }
 
     /// Witness-checked explicit recovery under an already-held presence transition guard.
@@ -582,12 +581,7 @@ impl PresenceWriter {
         if needs_presence_change {
             if let Err(err) = sessions.set_presence(session, presence).await {
                 if let Err(comp_err) = self
-                    .compensate_partial_online_under_transition(
-                        session,
-                        false,
-                        before_was_agent,
-                        before_paused,
-                    )
+                    .compensate_partial_online_under_transition(session, transition)
                     .await
                 {
                     return Err(CheckedOnlineRecoveryError::Store(NexusError::Store(
@@ -618,12 +612,7 @@ impl PresenceWriter {
         if let Err(lost) = check_witness() {
             if wrote_online {
                 if let Err(comp_err) = self
-                    .compensate_partial_online_under_transition(
-                        session,
-                        false,
-                        before_was_agent,
-                        before_paused,
-                    )
+                    .compensate_partial_online_under_transition(session, transition)
                     .await
                 {
                     return Err(CheckedOnlineRecoveryError::Store(comp_err));
@@ -639,12 +628,7 @@ impl PresenceWriter {
             Err(err) => {
                 if wrote_online {
                     if let Err(comp_err) = self
-                        .compensate_partial_online_under_transition(
-                            session,
-                            false,
-                            before_was_agent,
-                            before_paused,
-                        )
+                        .compensate_partial_online_under_transition(session, transition)
                         .await
                     {
                         return Err(CheckedOnlineRecoveryError::Store(NexusError::Store(
@@ -662,12 +646,7 @@ impl PresenceWriter {
             if let Err(lost) = check_witness() {
                 if wrote_online {
                     if let Err(comp_err) = self
-                        .compensate_partial_online_under_transition(
-                            session,
-                            false,
-                            before_was_agent,
-                            before_paused,
-                        )
+                        .compensate_partial_online_under_transition(session, transition)
                         .await
                     {
                         return Err(CheckedOnlineRecoveryError::Store(comp_err));
@@ -701,12 +680,7 @@ impl PresenceWriter {
             if let Err(err) = activate_res {
                 if wrote_online {
                     if let Err(comp_err) = self
-                        .compensate_partial_online_under_transition(
-                            session,
-                            false,
-                            before_was_agent,
-                            before_paused,
-                        )
+                        .compensate_partial_online_under_transition(session, transition)
                         .await
                     {
                         return Err(CheckedOnlineRecoveryError::Store(NexusError::Store(
@@ -721,12 +695,7 @@ impl PresenceWriter {
 
             if let Err(lost) = check_witness() {
                 if let Err(comp_err) = self
-                    .compensate_partial_online_under_transition(
-                        session,
-                        false,
-                        before_was_agent,
-                        before_paused,
-                    )
+                    .compensate_partial_online_under_transition(session, transition)
                     .await
                 {
                     return Err(CheckedOnlineRecoveryError::Store(comp_err));
@@ -736,12 +705,7 @@ impl PresenceWriter {
 
             if let Err(err) = runtimes.set_presence(&session.0, presence).await {
                 if let Err(comp_err) = self
-                    .compensate_partial_online_under_transition(
-                        session,
-                        false,
-                        before_was_agent,
-                        before_paused,
-                    )
+                    .compensate_partial_online_under_transition(session, transition)
                     .await
                 {
                     return Err(CheckedOnlineRecoveryError::Store(NexusError::Store(
@@ -759,12 +723,7 @@ impl PresenceWriter {
         if let Err(lost) = check_witness() {
             if wrote_online {
                 if let Err(comp_err) = self
-                    .compensate_partial_online_under_transition(
-                        session,
-                        false,
-                        before_was_agent,
-                        before_paused,
-                    )
+                    .compensate_partial_online_under_transition(session, transition)
                     .await
                 {
                     return Err(CheckedOnlineRecoveryError::Store(comp_err));
@@ -773,7 +732,6 @@ impl PresenceWriter {
             return Err(CheckedOnlineRecoveryError::WitnessLost(lost));
         }
 
-        let mut emitted_online = false;
         if needs_presence_change && before_was_agent {
             self.events
                 .emit(WsEvent::AgentStatus {
@@ -782,18 +740,12 @@ impl PresenceWriter {
                     paused: before_paused,
                 })
                 .await;
-            emitted_online = true;
         }
 
         // Post-emit witness check before releasing control to dispatch activation.
         if let Err(lost) = check_witness() {
             if let Err(comp_err) = self
-                .compensate_partial_online_under_transition(
-                    session,
-                    emitted_online,
-                    before_was_agent,
-                    before_paused,
-                )
+                .compensate_partial_online_under_transition(session, transition)
                 .await
             {
                 return Err(CheckedOnlineRecoveryError::Store(comp_err));

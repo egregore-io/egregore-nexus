@@ -1469,11 +1469,43 @@ impl ModelReporting {
         session: SessionId,
         transition: OwnedMutexGuard<()>,
     ) -> Result<(), NexusError> {
-        self.offline(
-            OfflineOperation::Presence { writer, session },
-            Arc::new(transition),
-        )
-        .await
+        self.materialize_offline_under_shared_transition(writer, session, Arc::new(transition))
+            .await
+    }
+
+    /// Admit one exact-runtime offline transition while the caller already holds the shared
+    /// presence-transition guard (for example, checked online-recovery compensation).
+    /// The spawned settlement task retains a clone of `transition` across compatibility writes,
+    /// lane-serialized stop, canonical stopped-runtime projection, and post-commit status emission
+    /// without reacquiring the presence mutex.
+    pub(crate) async fn materialize_offline_under_shared_transition(
+        &self,
+        writer: PresenceWriter,
+        session: SessionId,
+        transition: Arc<OwnedMutexGuard<()>>,
+    ) -> Result<(), NexusError> {
+        self.offline(OfflineOperation::Presence { writer, session }, transition)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn hold_runtime_lane_for_test(
+        &self,
+        runtime: &SessionId,
+    ) -> Option<oneshot::Sender<()>> {
+        let slot = {
+            let registry = self.inner.registry.lock().unwrap();
+            registry.slots.get(runtime).cloned()
+        }?;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _lane = slot.lane.lock().await;
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+        });
+        entered_rx.await.ok()?;
+        Some(release_tx)
     }
 
     // Same-store operation/guard provenance is supplied by internal wiring, not certified here.

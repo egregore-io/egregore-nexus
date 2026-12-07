@@ -2082,6 +2082,7 @@ mod tests {
             &cfg,
             AdapterRegistry::new(),
         );
+        state.wait_for_runtime_identity_ready().await.unwrap();
         let alive = Arc::new(AtomicBool::new(true));
         let health = Arc::new(Mutex::new(InputHealth::Unresponsive(
             "terminal screen model is unavailable for input".into(),
@@ -3187,6 +3188,819 @@ mod tests {
             );
             state.shutdown_startup_revive_coordinator().await;
             state.teardown_owned_transports_for_shutdown().await;
+        }
+    }
+
+    async fn setup_headed_pty_state_with_gateway(
+        sid: &str,
+        crash_loop_window_ms: u64,
+        attempt_timeout_ms: u64,
+    ) -> (
+        tempfile::TempDir,
+        AppState,
+        Arc<nexus_store::Store>,
+        SessionRow,
+        Arc<AtomicBool>,
+        Arc<Mutex<InputHealth>>,
+        tokio::sync::broadcast::Receiver<crate::daemon::gateway_stream_socket::GatewayStreamFrame>,
+    ) {
+        use crate::daemon::gateway_stream_socket::GatewayStreamPublisher;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DaemonStore::open(dir.path().join("revive_gw.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let store = Arc::new(db.compatibility_store());
+
+        // Initialize daemon boot readiness and ModelReporting BEFORE seeding the active runtime
+        // so startup boot adoption does not stop the unattached test runtime beforehand.
+        let cfg = Config {
+            revive_on_startup: false,
+            revive_crash_loop_window_ms: crash_loop_window_ms,
+            revive_attempt_timeout_ms: attempt_timeout_ms,
+            ..Config::default()
+        };
+        let publisher = GatewayStreamPublisher::new(128);
+        let frames = publisher.subscribe();
+        let state = AppState::wire_pty_with_gateway_stream(store.clone(), &cfg, Some(publisher));
+        state.wait_for_runtime_identity_ready().await.unwrap();
+
+        let aid = format!("a_{sid}");
+        Agents::new(&store)
+            .create(NewAgent {
+                agent_id: aid.clone(),
+                project: "proj".into(),
+                name: Some(format!("agent-{sid}")),
+                default_harness: Some("codex".into()),
+                role: None,
+                tier: Some("agent".into()),
+                owner: None,
+            })
+            .await
+            .unwrap();
+        AgentRuntimes::new(&store)
+            .create(NewAgentRuntime {
+                runtime_id: sid.into(),
+                agent_id: aid.clone(),
+                harness: "codex".into(),
+                transport: Some("pty".into()),
+                cwd: Some("/tmp".into()),
+                presence: Some("offline".into()),
+                active: true,
+            })
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .create(NewSession {
+                session_id: SessionId(sid.into()),
+                kind: "agent".into(),
+                name: Some(format!("agent-{sid}")),
+                project: "proj".into(),
+                client_key: Some(format!("ck_{sid}")),
+                agent: Some("codex".into()),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: Some(format!("native_{sid}")),
+                cwd: Some("/tmp".into()),
+                transport: Some("pty".into()),
+            })
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .set_agent_id(&SessionId(sid.into()), &aid)
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .set_presence(&SessionId(sid.into()), Presence::Offline)
+            .await
+            .unwrap();
+        let row = Sessions::new(&store)
+            .find_by_session_id(&SessionId(sid.into()))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let health = Arc::new(Mutex::new(InputHealth::Healthy));
+        let input = Arc::new(ControllablePtyInput {
+            alive: alive.clone(),
+            health: health.clone(),
+        });
+        state
+            .pty
+            .as_ref()
+            .expect("pty supervisor")
+            .transport()
+            .bind(SessionId(sid.into()), input);
+        (dir, state, store, row, alive, health, frames)
+    }
+
+    fn drain_stopped_runtime_projections(
+        frames: &mut tokio::sync::broadcast::Receiver<
+            crate::daemon::gateway_stream_socket::GatewayStreamFrame,
+        >,
+        sid: &SessionId,
+    ) -> usize {
+        use crate::daemon::gateway_stream_socket::GatewayStreamFrame;
+        let mut stopped_count = 0;
+        while let Ok(frame) = frames.try_recv() {
+            if let GatewayStreamFrame::Projection { event } = frame {
+                if event.kind == nexus_contracts::GatewayProjectionKind::RuntimeUpserted
+                    && event.payload.get("runtimeId").and_then(|v| v.as_str())
+                        == Some(sid.0.as_str())
+                    && event.payload.get("active").and_then(|v| v.as_bool()) == Some(false)
+                    && event.payload.get("presence").and_then(|v| v.as_str()) == Some("offline")
+                    && event
+                        .payload
+                        .pointer("/modelReport/observerActive")
+                        .and_then(|v| v.as_bool())
+                        == Some(false)
+                {
+                    stopped_count += 1;
+                }
+            }
+        }
+        stopped_count
+    }
+
+    fn configured_model_update(
+        root: &str,
+        model_id: &str,
+    ) -> nexus_contracts::model_report::NativeModelUpdate {
+        use nexus_contracts::model_report::*;
+        NativeModelUpdate {
+            native_session_id: root.into(),
+            field: ModelEvidenceField::Configured,
+            value: ModelEvidenceValue::Observed(ModelObservation {
+                model_id: model_id.into(),
+                provider_id: None,
+                source: ModelObservationSource::new("codex-appserver-test").unwrap(),
+                observed_at: 1_700_000_000_000,
+                native_session_id: Some(root.into()),
+                native_turn_id: None,
+                native_message_id: None,
+                native_reported_at: None,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_compensation_with_committed_observer_allows_same_runtime_reclaim_and_apply() {
+        use crate::daemon::gateway_stream_socket::GatewayStreamFrame;
+        use crate::daemon::services::presence::CheckedRecoveryTestHook;
+        use nexus_contracts::model_report::{ModelEvidenceSlot, ModelObservationSink};
+
+        let (_dir, state, store, row, _alive, health, mut frames) =
+            setup_headed_pty_state_with_gateway("s_mgd_reclaim", 40, 200).await;
+        let sid = row.session_id.clone();
+        let aid = row.agent_id.clone().unwrap();
+        let profile = AppState::codex_revive_model_profile();
+
+        // 1. Commit real native observer A, bind root, activate, and persist an observation.
+        let handle_a = state
+            .model_reporting
+            .reserve_native(nexus_contracts::AgentId(aid.clone()), sid.clone(), &profile)
+            .expect("reserve observer A");
+        assert!(
+            state
+                .model_reporting
+                .commit_claim(&handle_a)
+                .await
+                .unwrap(),
+            "observer A must commit durable claim"
+        );
+        assert!(handle_a.bind_native_root("root-a"));
+        assert!(state.model_reporting.activate(&handle_a, "root-a"));
+        assert!(handle_a.observe(configured_model_update("root-a", "gpt-5.4-before-comp")));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let rt = AgentRuntimes::new(&store)
+                    .find_by_runtime_id(&sid.0)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let applied = rt.model_report.as_ref().is_some_and(|r| {
+                    r.observer_active
+                        && matches!(
+                            &r.configured,
+                            ModelEvidenceSlot::Observed { observation, .. }
+                            if observation.model_id == "gpt-5.4-before-comp"
+                        )
+                });
+                if rt.model_observer_token.is_some() && applied {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("observer A evidence must persist before compensation");
+        // Drain pre-compensation projection frames so we observe compensation's own stopped projection.
+        while frames.try_recv().is_ok() {}
+
+        let witness_a = state
+            .pty
+            .as_ref()
+            .unwrap()
+            .transport()
+            .current_binding(&sid)
+            .unwrap();
+        let mut ws_rx = state.ws.subscribe();
+
+        // 2. Hold recovery after partial session Online write, lose readiness, trigger managed compensation.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        state
+            .presence
+            .set_checked_recovery_hook_for_test(Some(CheckedRecoveryTestHook {
+                after_session_write: Some((entered.clone(), release.clone())),
+                ..Default::default()
+            }));
+
+        let sd = CancellationToken::new();
+        let cancel_a = CancellationToken::new();
+        let (attempt_a, _ref_a) =
+            state
+                .startup_revive
+                .alloc("boot_mgd", &sid.0, &aid, 1, 1, cancel_a.clone());
+        let f_state = state.clone();
+        let f_row = row.clone();
+        let f_aid = aid.clone();
+        let f_sid = sid.0.clone();
+        let f_sd = sd.clone();
+        let f_cancel = cancel_a.clone();
+        let task_a = tokio::spawn(async move {
+            f_state
+                .finalize_published_revive_attempt(
+                    "boot_mgd",
+                    &f_sid,
+                    &f_aid,
+                    attempt_a,
+                    1,
+                    3,
+                    None,
+                    &f_row,
+                    Some(witness_a),
+                    &f_sd,
+                    f_cancel,
+                )
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("must reach after_session_write hook");
+        *health.lock().unwrap() =
+            InputHealth::Unresponsive("readiness lost with committed observer A".into());
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        release.notify_waiters();
+
+        let step_a = tokio::time::timeout(Duration::from_secs(2), task_a)
+            .await
+            .expect("managed compensation must complete")
+            .unwrap();
+        assert!(matches!(step_a, AttemptStep::Retry(1, "readiness_timeout", _)));
+        assert_eq!(drain_online_status_events(&mut ws_rx, &sid), 0);
+        assert!(!state
+            .loop_wiring
+            .as_ref()
+            .unwrap()
+            .spawned
+            .lock()
+            .unwrap()
+            .contains_key(&sid));
+
+        let rt_after_comp = AgentRuntimes::new(&store)
+            .find_by_runtime_id(&sid.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!rt_after_comp.active);
+        assert_eq!(rt_after_comp.presence.as_deref(), Some("offline"));
+        assert!(
+            rt_after_comp.model_observer_token.is_none(),
+            "managed compensation must invalidate durable observer token to NULL"
+        );
+        assert!(
+            drain_stopped_runtime_projections(&mut frames, &sid) >= 1,
+            "managed compensation must publish canonical stopped runtime projection"
+        );
+        assert!(
+            !handle_a.observe(configured_model_update("root-a", "gpt-5.4-stale-after-comp")),
+            "managed compensation must close old observer A"
+        );
+
+        // 3. Settle/drop old observer A, then retry the SAME runtime with fresh observer B.
+        drop(handle_a);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        state.presence.set_checked_recovery_hook_for_test(None);
+        let handle_b = state
+            .model_reporting
+            .reserve_native(nexus_contracts::AgentId(aid.clone()), sid.clone(), &profile)
+            .expect("reserve replacement observer B on same runtime");
+        assert!(
+            state
+                .model_reporting
+                .commit_claim(&handle_b)
+                .await
+                .unwrap(),
+            "same-runtime observer B claim MUST succeed after managed compensation cleared lane.confirmed"
+        );
+
+        let alive_b = Arc::new(AtomicBool::new(true));
+        let health_b = Arc::new(Mutex::new(InputHealth::Healthy));
+        state
+            .pty
+            .as_ref()
+            .unwrap()
+            .transport()
+            .bind(
+                sid.clone(),
+                Arc::new(ControllablePtyInput {
+                    alive: alive_b,
+                    health: health_b,
+                }),
+            );
+        let witness_b = state
+            .pty
+            .as_ref()
+            .unwrap()
+            .transport()
+            .current_binding(&sid)
+            .unwrap();
+        let cancel_b = CancellationToken::new();
+        let (attempt_b, _ref_b) =
+            state
+                .startup_revive
+                .alloc("boot_mgd", &sid.0, &aid, 2, 2, cancel_b.clone());
+        let step_b = state
+            .finalize_published_revive_attempt(
+                "boot_mgd",
+                &sid.0,
+                &aid,
+                attempt_b,
+                2,
+                3,
+                None,
+                &row,
+                Some(witness_b),
+                &sd,
+                cancel_b,
+            )
+            .await;
+        assert!(matches!(step_b, AttemptStep::Done));
+        assert_eq!(drain_online_status_events(&mut ws_rx, &sid), 1);
+
+        // Activate observer B and prove new evidence applies & projects on the reclaimed runtime.
+        assert!(handle_b.bind_native_root("root-b"));
+        assert!(state.model_reporting.activate(&handle_b, "root-b"));
+        assert!(handle_b.observe(configured_model_update("root-b", "gpt-5.4-reclaimed")));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let GatewayStreamFrame::Projection { event } = frames.recv().await.unwrap() {
+                    if event.kind == nexus_contracts::GatewayProjectionKind::RuntimeUpserted
+                        && event.payload.get("runtimeId").and_then(|v| v.as_str())
+                            == Some(sid.0.as_str())
+                        && event.payload.pointer("/modelReport/observerActive")
+                            == Some(&serde_json::json!(true))
+                        && event
+                            .payload
+                            .pointer("/modelReport/configured/observation/modelId")
+                            == Some(&serde_json::json!("gpt-5.4-reclaimed"))
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("reclaimed observer B must project observerActive=true and new model evidence");
+
+        let rt_reclaimed = AgentRuntimes::new(&store)
+            .find_by_runtime_id(&sid.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rt_reclaimed.active);
+        assert!(rt_reclaimed.model_observer_token.is_some());
+        assert!(matches!(
+            rt_reclaimed.model_report.as_ref().map(|r| &r.configured),
+            Some(ModelEvidenceSlot::Observed { observation, .. })
+            if observation.model_id == "gpt-5.4-reclaimed"
+        ));
+
+        drop(handle_b);
+        state.shutdown_startup_revive_coordinator().await;
+        state.teardown_owned_transports_for_shutdown().await;
+        state
+            .drain_model_reporting_for_shutdown(Duration::from_secs(2))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_compensation_serializes_with_held_old_observer_lane_apply_cleanup() {
+        use crate::daemon::services::presence::CheckedRecoveryTestHook;
+        use nexus_contracts::model_report::{ModelEvidenceSlot, ModelObservationSink};
+
+        let (_dir, state, store, row, _alive, health, mut frames) =
+            setup_headed_pty_state_with_gateway("s_mgd_lane_order", 40, 200).await;
+        let sid = row.session_id.clone();
+        let aid = row.agent_id.clone().unwrap();
+        let profile = AppState::codex_revive_model_profile();
+
+        let handle_a = state
+            .model_reporting
+            .reserve_native(nexus_contracts::AgentId(aid.clone()), sid.clone(), &profile)
+            .expect("reserve observer A");
+        assert!(state
+            .model_reporting
+            .commit_claim(&handle_a)
+            .await
+            .unwrap());
+        assert!(handle_a.bind_native_root("root-order-a"));
+        assert!(state.model_reporting.activate(&handle_a, "root-order-a"));
+
+        // Wait for observer A's activation snapshot to commit and release the lane before holding it.
+        let tok_a = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let rt = AgentRuntimes::new(&store)
+                    .find_by_runtime_id(&sid.0)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if let Some(tok) = rt.model_observer_token {
+                    if rt.model_report.as_ref().is_some_and(|r| r.observer_active) {
+                        break tok;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("observer A activation must persist before holding lane");
+        while frames.try_recv().is_ok() {}
+
+        // Hold the runtime's model-observer lane (simulating in-flight old-observer apply/cleanup).
+        let release_lane = state
+            .model_reporting
+            .hold_runtime_lane_for_test(&sid)
+            .await
+            .expect("runtime slot must exist");
+
+        let witness_a = state
+            .pty
+            .as_ref()
+            .unwrap()
+            .transport()
+            .current_binding(&sid)
+            .unwrap();
+        let mut ws_rx = state.ws.subscribe();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release_hook = Arc::new(tokio::sync::Notify::new());
+        state
+            .presence
+            .set_checked_recovery_hook_for_test(Some(CheckedRecoveryTestHook {
+                after_session_write: Some((entered.clone(), release_hook.clone())),
+                ..Default::default()
+            }));
+
+        let sd = CancellationToken::new();
+        let cancel_a = CancellationToken::new();
+        let (attempt_a, _ref_a) =
+            state
+                .startup_revive
+                .alloc("boot_order", &sid.0, &aid, 1, 1, cancel_a.clone());
+        let f_state = state.clone();
+        let f_row = row.clone();
+        let f_aid = aid.clone();
+        let f_sid = sid.0.clone();
+        let f_sd = sd.clone();
+        let f_cancel = cancel_a.clone();
+        let task_a = tokio::spawn(async move {
+            f_state
+                .finalize_published_revive_attempt(
+                    "boot_order",
+                    &f_sid,
+                    &f_aid,
+                    attempt_a,
+                    1,
+                    3,
+                    None,
+                    &f_row,
+                    Some(witness_a),
+                    &f_sd,
+                    f_cancel,
+                )
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("must reach after_session_write hook");
+        *health.lock().unwrap() =
+            InputHealth::Unresponsive("readiness lost while old observer lane is held".into());
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        release_hook.notify_waiters();
+
+        // Managed compensation closes observer A synchronously on admission, then waits for
+        // the held old-observer lane BEFORE stopping the durable runtime row.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.model_reporting.has_live_observer(&sid) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("managed compensation must close observer A immediately on admission");
+        assert!(
+            !handle_a.observe(configured_model_update("root-order-a", "gpt-5.4-blocked")),
+            "closed observer A must reject new observations while lane is held"
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !task_a.is_finished(),
+            "managed compensation MUST serialize behind the held old-observer lane"
+        );
+        let rt_while_held = AgentRuntimes::new(&store)
+            .find_by_runtime_id(&sid.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rt_while_held.model_observer_token.as_deref(),
+            Some(tok_a.as_str()),
+            "durable runtime stop MUST NOT bypass the held old-observer lane"
+        );
+
+        // Release the held lane; managed compensation completes stop, resets lane.confirmed,
+        // and emits canonical stopped projection.
+        let _ = release_lane.send(());
+        let step_a = tokio::time::timeout(Duration::from_secs(2), task_a)
+            .await
+            .expect("managed compensation must complete once lane releases")
+            .unwrap();
+        assert!(matches!(step_a, AttemptStep::Retry(1, "readiness_timeout", _)));
+        assert_eq!(drain_online_status_events(&mut ws_rx, &sid), 0);
+        assert!(drain_stopped_runtime_projections(&mut frames, &sid) >= 1);
+
+        let rt_after = AgentRuntimes::new(&store)
+            .find_by_runtime_id(&sid.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!rt_after.active);
+        assert!(rt_after.model_observer_token.is_none());
+
+        // Dropping old observer A after lane-serialized stop must settle cleanly and allow B.
+        drop(handle_a);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        state.presence.set_checked_recovery_hook_for_test(None);
+
+        let handle_b = state
+            .model_reporting
+            .reserve_native(nexus_contracts::AgentId(aid.clone()), sid.clone(), &profile)
+            .expect("reserve observer B after serialized stop");
+        assert!(state
+            .model_reporting
+            .commit_claim(&handle_b)
+            .await
+            .unwrap());
+
+        let alive_b = Arc::new(AtomicBool::new(true));
+        let health_b = Arc::new(Mutex::new(InputHealth::Healthy));
+        state
+            .pty
+            .as_ref()
+            .unwrap()
+            .transport()
+            .bind(
+                sid.clone(),
+                Arc::new(ControllablePtyInput {
+                    alive: alive_b,
+                    health: health_b,
+                }),
+            );
+        let witness_b = state
+            .pty
+            .as_ref()
+            .unwrap()
+            .transport()
+            .current_binding(&sid)
+            .unwrap();
+        let cancel_b = CancellationToken::new();
+        let (attempt_b, _ref_b) =
+            state
+                .startup_revive
+                .alloc("boot_order", &sid.0, &aid, 2, 2, cancel_b.clone());
+        let step_b = state
+            .finalize_published_revive_attempt(
+                "boot_order",
+                &sid.0,
+                &aid,
+                attempt_b,
+                2,
+                3,
+                None,
+                &row,
+                Some(witness_b),
+                &sd,
+                cancel_b,
+            )
+            .await;
+        assert!(matches!(step_b, AttemptStep::Done));
+        assert!(handle_b.bind_native_root("root-order-b"));
+        assert!(state.model_reporting.activate(&handle_b, "root-order-b"));
+        assert!(handle_b.observe(configured_model_update("root-order-b", "gpt-5.4-after-lane")));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let rt = AgentRuntimes::new(&store)
+                    .find_by_runtime_id(&sid.0)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if matches!(
+                    rt.model_report.as_ref().map(|r| &r.configured),
+                    Some(ModelEvidenceSlot::Observed { observation, .. })
+                    if observation.model_id == "gpt-5.4-after-lane"
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("observer B must apply evidence after serialized lane compensation");
+
+        drop(handle_b);
+        state.shutdown_startup_revive_coordinator().await;
+        state.teardown_owned_transports_for_shutdown().await;
+        state
+            .drain_model_reporting_for_shutdown(Duration::from_secs(2))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unmanaged_presence_writer_compensation_reverts_offline_without_emitting_online() {
+        use crate::daemon::services::presence::{
+            CheckedOnlineRecoveryError, CheckedRecoveryTestHook, PresenceWriter, TransportRegistry,
+        };
+        use crate::daemon::services::ws_sink::WsSink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DaemonStore::open(dir.path().join("unmanaged.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let store = Arc::new(db.compatibility_store());
+        let sid = SessionId("s_unmanaged_comp".into());
+        let aid = "a_unmanaged_comp".to_string();
+        Agents::new(&store)
+            .create(NewAgent {
+                agent_id: aid.clone(),
+                project: "proj".into(),
+                name: Some("agent-unmanaged".into()),
+                default_harness: Some("antigravity".into()),
+                role: None,
+                tier: Some("agent".into()),
+                owner: None,
+            })
+            .await
+            .unwrap();
+        AgentRuntimes::new(&store)
+            .create(NewAgentRuntime {
+                runtime_id: sid.0.clone(),
+                agent_id: aid.clone(),
+                harness: "antigravity".into(),
+                transport: Some("pty".into()),
+                cwd: Some("/tmp".into()),
+                presence: Some("offline".into()),
+                active: true,
+            })
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .create(NewSession {
+                session_id: sid.clone(),
+                kind: "agent".into(),
+                name: Some("agent-unmanaged".into()),
+                project: "proj".into(),
+                client_key: Some("ck_unmanaged".into()),
+                agent: Some("antigravity".into()),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: Some("native_unmanaged".into()),
+                cwd: Some("/tmp".into()),
+                transport: Some("pty".into()),
+            })
+            .await
+            .unwrap();
+        Sessions::new(&store).set_agent_id(&sid, &aid).await.unwrap();
+        Sessions::new(&store)
+            .set_presence(&sid, Presence::Offline)
+            .await
+            .unwrap();
+
+        let ws = Arc::new(WsSink::new(64, Some(store.clone())));
+        let mut ws_rx = ws.subscribe();
+        let writer = PresenceWriter::new(store.clone(), ws, TransportRegistry::new());
+
+        // Part A: Unmanaged compensation reverts partial Online write to offline with zero Online emitted.
+        {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            writer.set_checked_recovery_hook_for_test(Some(CheckedRecoveryTestHook {
+                after_session_write: Some((entered.clone(), release.clone())),
+                ..Default::default()
+            }));
+            let alive = Arc::new(AtomicBool::new(true));
+            let w_clone = writer.clone();
+            let sid_clone = sid.clone();
+            let alive_clone = alive.clone();
+            let store1 = store.clone();
+            let task = tokio::spawn(async move {
+                let guard = Arc::new(store1.lock_presence_transition().await);
+                w_clone
+                    .recover_online_checked_under_transition(&sid_clone, &guard, &|| {
+                        if alive_clone.load(Ordering::SeqCst) {
+                            Ok(())
+                        } else {
+                            Err("witness_lost")
+                        }
+                    })
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("must reach after_session_write hook");
+            alive.store(false, Ordering::SeqCst);
+            release.notify_waiters();
+            let res = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                res,
+                Err(CheckedOnlineRecoveryError::WitnessLost("witness_lost"))
+            ));
+            assert_eq!(drain_online_status_events(&mut ws_rx, &sid), 0);
+            let sess = Sessions::new(&store)
+                .find_by_session_id(&sid)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(sess.presence.as_deref(), Some("offline"));
+            let rt = AgentRuntimes::new(&store)
+                .find_by_runtime_id(&sid.0)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!rt.active);
+            assert_eq!(rt.presence.as_deref(), Some("offline"));
+        }
+
+        // Part B: Unmanaged failed compensation surfaces Store error explicitly with zero Online emitted.
+        {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            writer.set_checked_recovery_hook_for_test(Some(CheckedRecoveryTestHook {
+                after_session_write: Some((entered.clone(), release.clone())),
+                fail_compensation: true,
+                ..Default::default()
+            }));
+            let alive = Arc::new(AtomicBool::new(true));
+            let w_clone = writer.clone();
+            let sid_clone = sid.clone();
+            let alive_clone = alive.clone();
+            let store2 = store.clone();
+            let task = tokio::spawn(async move {
+                let guard = Arc::new(store2.lock_presence_transition().await);
+                w_clone
+                    .recover_online_checked_under_transition(&sid_clone, &guard, &|| {
+                        if alive_clone.load(Ordering::SeqCst) {
+                            Ok(())
+                        } else {
+                            Err("witness_lost")
+                        }
+                    })
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("must reach after_session_write hook");
+            alive.store(false, Ordering::SeqCst);
+            release.notify_waiters();
+            let res = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(res, Err(CheckedOnlineRecoveryError::Store(_))),
+                "unmanaged failed compensation must surface explicit Store error"
+            );
+            assert_eq!(drain_online_status_events(&mut ws_rx, &sid), 0);
         }
     }
 }
