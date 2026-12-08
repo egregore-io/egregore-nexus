@@ -2,7 +2,7 @@
 import { createClient, type Client } from "@libsql/client";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,9 +16,9 @@ import {
   type DaemonPushConnection,
 } from "../agui/daemonPushRelay.mjs";
 import { handleWs } from "../agui/ws.mjs";
+import { Kind, Tier } from "@shared/types";
 import type { GatewayCallerIdentity } from "../api/http";
-import type { GatewayProjectionConnection } from "../projection/consumer";
-import { GatewayProjectionService } from "../projection/service";
+import { GatewayProjectionService, type GatewayProjectionConnection } from "../projection/service";
 import { canonicalRuntimes } from "../read/canonical";
 import { migrateGatewayStore } from "../store/migrations";
 import {
@@ -128,8 +128,15 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     return db;
   }
 
+  const previousNexusHome = process.env.NEXUS_HOME;
+
   afterEach(async () => {
     resetSharedDaemonPushConnectorForTests();
+    if (previousNexusHome === undefined) {
+      delete process.env.NEXUS_HOME;
+    } else {
+      process.env.NEXUS_HOME = previousNexusHome;
+    }
     for (const service of services.splice(0)) {
       await service.close();
     }
@@ -169,6 +176,16 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
           state: "active",
           status: "online",
         },
+        {
+          agentId: "a_beta",
+          name: "beta",
+          project: "core",
+          harness: "codex",
+          owner: "alice",
+          metadata: { ownerAgentId: "u_alice", ownerName: "alice" },
+          state: "active",
+          status: "online",
+        },
       ],
       runtimes: [
         {
@@ -187,7 +204,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
         },
         {
           runtimeId: "rt_gone",
-          agentId: "a_alpha",
+          agentId: "a_beta",
           sessionId: "ses_gone",
           daemonEpoch: "daemon-boot-1",
           status: "running",
@@ -413,8 +430,9 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       payload: { agentId: "a_1", granteeActorId: "u_carol", action: "granted" },
     });
     await tx.execute({
-      sql: `INSERT INTO projection_after_commit_obligations (obligation_key, event_id, payload_json, created_at)
-            VALUES ('ob:1', 'grant:1', '{}', 1000)`,
+      sql: `INSERT INTO projection_after_commit_obligations
+            (event_id, daemon_epoch, seq, kind, event_json, state, created_at, updated_at)
+            VALUES ('grant:1', 'd-1', 1, 'grant.audit', '{}', 'pending', 1000, 1000)`,
       args: [],
     });
     await tx.commit();
@@ -434,7 +452,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     });
     expect(noopPrune.deleted).toBe(0);
 
-    await db.execute("DELETE FROM projection_after_commit_obligations WHERE obligation_key = 'ob:1'");
+    await db.execute("DELETE FROM projection_after_commit_obligations WHERE event_id = 'grant:1'");
     const tx2 = await db.transaction("write");
     await insertDurableEvent(tx2, {
       eventId: "grant:3",
@@ -582,7 +600,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     const dir = await mkdtemp(join(tmpdir(), "nexus-t1160-relay-"));
     tempDirs.push(dir);
     const sockPath = join(dir, "push.sock");
-    process.env.NEXUS_DAEMON_PUSH_SOCK = sockPath;
+    process.env.NEXUS_HOME = dir;
 
     let capturedHello: Record<string, unknown> | undefined;
     let activeSocket!: Socket;
@@ -620,6 +638,11 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       }
     });
     fixtures.push(fixture);
+    await writeFile(
+      join(dir, "gateway-stream-endpoint.json"),
+      JSON.stringify({ path: sockPath, token: "token" }),
+    );
+    resetSharedDaemonPushConnectorForTests();
 
     const db = await testDb();
     const nowStore = createGatewayNowStore({ gatewayBootId: "gw-relay-1" });
@@ -640,7 +663,6 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     resetSharedDaemonPushConnectorForTests();
     activeSocket?.destroy();
     const legacySock = join(dir, "legacy.sock");
-    process.env.NEXUS_DAEMON_PUSH_SOCK = legacySock;
     const legacyFixture = await startPushFixture(legacySock, (frame, socket) => {
       if (frame.t === "hello") {
         writeFramedJson(socket, { t: "ready", daemonBootId: "daemon-legacy" });
@@ -659,6 +681,11 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       }
     });
     fixtures.push(legacyFixture);
+    await writeFile(
+      join(dir, "gateway-stream-endpoint.json"),
+      JSON.stringify({ path: legacySock, token: "token" }),
+    );
+    resetSharedDaemonPushConnectorForTests();
 
     const legacyNow = createGatewayNowStore({ gatewayBootId: "gw-legacy-1" });
     const legacyConn = sharedDaemonPushConnector()!;
@@ -672,7 +699,6 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     await legacySvc.start();
     await waitFor(() => legacyNow.getMembers().some((m) => m.agentId === "a_legacy"));
     expect(legacyConn.rawEventQueueSupported).toBe(false);
-    delete process.env.NEXUS_DAEMON_PUSH_SOCK;
   });
 
   it("streams now.* and evt.* over WS with cached auth, zero per-delta whoami calls, grant invalidation, and strict now.thread.head ACL", async () => {
@@ -714,8 +740,8 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
         agentId: "u_alice",
         name: "alice",
         project: "default",
-        kind: "human",
-        tier: "standard",
+        kind: Kind.Human,
+        tier: Tier.Agent,
       }),
     );
 
@@ -731,14 +757,13 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       },
     );
 
-    // Subscribe to now.agent.status + now.thread.head on Alice's socket.
+    // Initial subscribe (no streamEpoch) sends full ACL-filtered snapshot + catchup.end.
     aliceSocket.emit(
       "message",
       Buffer.from(
         JSON.stringify({
           t: "subscribe",
           topic: "now.agent.status",
-          streamEpoch: "gw-ws-1",
           afterSeq: 0,
         }),
       ),
@@ -749,7 +774,6 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
         JSON.stringify({
           t: "subscribe",
           topic: "now.thread.head",
-          streamEpoch: "gw-ws-1",
           afterSeq: 0,
         }),
       ),
@@ -784,8 +808,8 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
         agentId: "u_eve",
         name: "eve",
         project: "default",
-        kind: "human",
-        tier: "standard",
+        kind: Kind.Human,
+        tier: Tier.Agent,
       }),
     );
     const handleEve = handleWs(
@@ -804,7 +828,6 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
         JSON.stringify({
           t: "subscribe",
           topic: "now.thread.head",
-          streamEpoch: "gw-ws-1",
           afterSeq: 0,
         }),
       ),
@@ -815,7 +838,6 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
         JSON.stringify({
           t: "subscribe",
           topic: "now.agent.status",
-          streamEpoch: "gw-ws-1",
           afterSeq: 0,
         }),
       ),
