@@ -2058,8 +2058,8 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
     expect(relaunched.startedAt).toBe(3000);
     expect(relaunched.lastHeartbeat).toBe(3000);
 
-    // Legacy pre-migration DB client recovers later retained explicit startedAt from projection_events
-    // even if runtime_descriptors.started_at is NULL and runtime_descriptors.updated_at already ticked.
+    // A legacy descriptor with no persisted start uses updatedAt, even if an
+    // earlier start exists in retained history. Roster export must not scan it.
     const coldDb = await createGatewayStore({ url: ":memory:" });
     try {
       await coldDb.batch(
@@ -2087,9 +2087,16 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
         ],
         "write",
       );
-      const coldSnap = (await collectLocalAgentSnapshots(coldDb)).find((a) => a.agentId === "a_cold")!;
-      expect(coldSnap.startedAt).toBe(950);
-      expect(coldSnap.updatedAt).toBe(2500);
+      const execute = vi.spyOn(coldDb, "execute");
+      try {
+        const coldSnap = (await collectLocalAgentSnapshots(coldDb)).find((a) => a.agentId === "a_cold")!;
+        expect(coldSnap.startedAt).toBe(2500);
+        expect(coldSnap.updatedAt).toBe(2500);
+        expect(execute).toHaveBeenCalledTimes(1);
+        expect(execute).toHaveBeenCalledWith(expect.stringContaining("LEFT JOIN runtime_descriptors"));
+      } finally {
+        execute.mockRestore();
+      }
     } finally {
       coldDb.close();
     }

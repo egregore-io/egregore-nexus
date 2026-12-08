@@ -3966,51 +3966,6 @@ export class PeerLinkManager {
   }
 }
 
-async function loadProjectedRuntimeStartTimes(db: Client): Promise<Map<string, number>> {
-  const startedAtBySession = new Map<string, { value: number; explicit: boolean }>();
-  try {
-    const events = await db.execute(
-      `SELECT occurred_at, payload_json
-       FROM projection_events
-       WHERE kind = 'runtime.upserted'
-       ORDER BY occurred_at ASC, seq ASC`,
-    );
-    for (const row of events.rows) {
-      if (typeof row.payload_json !== "string" || !row.payload_json) continue;
-      let payload: Record<string, unknown>;
-      try {
-        const parsed = JSON.parse(row.payload_json) as unknown;
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-        payload = parsed as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-      const runtimeId = optionalString(payload.runtimeId);
-      const sessionId = optionalString(payload.sessionId) ?? runtimeId;
-      if (!sessionId) continue;
-      const explicitStartedAt =
-        typeof payload.startedAt === "number" && Number.isFinite(payload.startedAt) && payload.startedAt > 0
-          ? payload.startedAt
-          : undefined;
-      const prev = startedAtBySession.get(sessionId);
-      if (explicitStartedAt !== undefined) {
-        if (!prev || !prev.explicit) {
-          startedAtBySession.set(sessionId, { value: explicitStartedAt, explicit: true });
-        }
-      } else if (!prev) {
-        startedAtBySession.set(sessionId, { value: Number(row.occurred_at ?? 0), explicit: false });
-      }
-    }
-  } catch {
-    // Minimal test databases without projection_events fall back to runtime updatedAt.
-  }
-  const resolved = new Map<string, number>();
-  for (const [sessionId, entry] of startedAtBySession) {
-    resolved.set(sessionId, entry.value);
-  }
-  return resolved;
-}
-
 /**
  * Snapshot ONLY local agents owned by this node's Gateway store (`identities` +
  * `runtime_descriptors`). Never exports projected remote agents from `peer_remote_agents`,
@@ -4029,7 +3984,6 @@ export async function collectLocalAgentSnapshots(db: Client): Promise<PeerAgentS
       CASE WHEN lower(COALESCE(r.status, 'stopped')) = 'stopped' THEN 1 ELSE 0 END ASC,
       r.updated_at DESC
   `);
-  let projectedStartTimes: Map<string, number> | undefined;
   const seen = new Set<string>();
   const agents: PeerAgentSnapshot[] = [];
   for (const row of result.rows) {
@@ -4061,15 +4015,12 @@ export async function collectLocalAgentSnapshots(db: Client): Promise<PeerAgentS
       row.runtime_started_at === null || row.runtime_started_at === undefined
         ? undefined
         : Number(row.runtime_started_at);
-    let startedAt =
+    // Legacy descriptors can lack a start time. Never rescan projection history
+    // during roster export: it shares the store worker with messaging and health.
+    const startedAt =
       rawRuntimeStartedAt !== undefined && Number.isFinite(rawRuntimeStartedAt) && rawRuntimeStartedAt > 0
         ? rawRuntimeStartedAt
-        : undefined;
-    if (startedAt === undefined && sessionId !== undefined) {
-      projectedStartTimes ??= await loadProjectedRuntimeStartTimes(db);
-      startedAt = projectedStartTimes.get(sessionId);
-    }
-    startedAt ??= updatedAt;
+        : updatedAt;
 
     let modelReport: unknown = undefined;
     let modelReportRevision: number | undefined = undefined;
