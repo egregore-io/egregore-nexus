@@ -25,6 +25,8 @@ import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
 import { PEER_WS_PATH } from "../peer/protocol";
 import { GatewayChangeBus } from "../store/changeBus";
 import { migrateGatewayStore } from "../store/migrations";
+import { QUEUE_MODEL_SWITCH } from "../acp/session";
+import type { DeviceAuthoritySync } from "./coreSync";
 import { canonicalDeviceAuthPayload, canonicalEnrollmentProofPayload, sha256Buffer } from "./crypto";
 import { DeviceSessionHub } from "./sessionHub";
 import { readRemoteAccessPolicy } from "./store";
@@ -1272,5 +1274,505 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
     ws.emit("message", JSON.stringify({ t: "steer", text: "direct steer", clientMessageId: "m_ws_2" }));
     ws.emit("message", JSON.stringify({ t: "command", name: "clear", agentId: "a_trisha", expectedSessionId: "s_trisha", clientCommandId: "c_ws_3" }));
     await vi.waitFor(() => expect(ws.sent.filter((s) => s.includes("direct_harness_input_forbidden")).length).toBe(3));
+  });
+
+  it("R4-GW: stop-only device allows session/cancel & interrupt/cancel, refuses set_config_option/set_mode/set_model/queued-model-switch/unknown/compact", async () => {
+    const env = await setupNode();
+    await env.dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true, carrierMode: "direct" }),
+      }),
+    );
+    const { deviceId, token } = await env.pairAndVerify("R4 ACP Device");
+    await env.dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scopes: ["read", "operate"],
+          resources: {
+            agentIds: ["a_trisha"],
+            operateActions: ["stop"],
+          },
+          operateTtlMs: 60_000,
+        }),
+      }),
+    );
+
+    const acpCalls: Array<{ method: string }> = [];
+    const r4Dispatch = makeDispatch({
+      db: async () => env.db,
+      canonicalDb: () => env.db,
+      authMode: "local-operator",
+      now: env.getClock,
+      nodeSigningIdentity: () => env.signing,
+      deviceSessionHub: env.hub,
+      remoteAddress: "127.0.0.1",
+      requireLocalSocket: true,
+      sessionAcp: {
+        state: async () => ({
+          version: 1,
+          binding: { agentId: "a_trisha", sessionId: "s_trisha", runtimeId: "r_trisha" },
+          backend: "acp",
+          revision: 1,
+          methods: ["session/cancel", "session/set_config_option", "session/set_mode"],
+          session: { sessionId: "s_trisha", configOptions: [] },
+        }),
+        call: async (_binding, method) => {
+          acpCalls.push({ method });
+          return { ok: true };
+        },
+      },
+    });
+
+    // Positive: session/cancel passes under stop-only grant.
+    const cancelOk = await r4Dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/sessions/s_trisha/acp?agentId=a_trisha", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/cancel",
+          params: { sessionId: "s_trisha" },
+        }),
+      }),
+    );
+    expect(cancelOk.status).toBe(204);
+    expect(acpCalls).toEqual([{ method: "session/cancel" }]);
+
+    // Negative: undeclared ACP actions MUST be refused 403 operate_action_not_granted and never reach sessionAcp.call!
+    for (const [method, params] of [
+      ["session/set_config_option", { sessionId: "s_trisha", configId: "effort", value: "high" }],
+      ["session/set_mode", { sessionId: "s_trisha", modeId: "code" }],
+      ["session/set_model", { sessionId: "s_trisha", modelId: "claude-opus" }],
+      [QUEUE_MODEL_SWITCH, { sessionId: "s_trisha", modelId: "claude-opus" }],
+      ["session/unknown_op", { sessionId: "s_trisha" }],
+    ] as const) {
+      const denied = await r4Dispatch(
+        new Request("https://node.remote.egregorelabs.io/api/v1/sessions/s_trisha/acp?agentId=a_trisha", {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method,
+            params,
+          }),
+        }),
+      );
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).toMatchObject({
+        error: { code: "operate_action_not_granted" },
+      });
+    }
+    expect(acpCalls).toHaveLength(1);
+
+    // WS gateway commands other than interrupt (e.g. compact, send_now) MUST also be refused operate_action_not_granted.
+    const ws = new FakeWsSocket();
+    const wsHandle = handleWs(
+      ws as never,
+      new Request("https://node.remote.egregorelabs.io/api/agui/ws?session=trisha&agentId=a_trisha", {
+        headers: { authorization: `Bearer ${token}` },
+      }),
+      {
+        deviceDb: () => env.db,
+        deviceSessionHub: env.hub,
+        now: env.getClock,
+        resolveHarness: async () => "claude",
+        observe: async () =>
+          new Response("event: ready\ndata: {}\n\n", {
+            status: 200,
+            headers: {
+              "content-type": "text/event-stream",
+              "x-nexus-agent-id": "a_trisha",
+              "x-nexus-agent-name": "trisha",
+              "x-nexus-session-id": "s_trisha",
+              "x-nexus-runtime-id": "r_trisha",
+            },
+          }),
+      },
+    );
+    cleanups.push(() => wsHandle.close(1000, "done"));
+
+    ws.emit(
+      "message",
+      JSON.stringify({
+        t: "command",
+        name: "compact",
+        agentId: "a_trisha",
+        expectedSessionId: "s_trisha",
+        clientCommandId: "c_ws_compact",
+      }),
+    );
+    ws.emit(
+      "message",
+      JSON.stringify({
+        t: "command",
+        name: "send_now",
+        agentId: "a_trisha",
+        expectedSessionId: "s_trisha",
+        clientCommandId: "c_ws_send_now",
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(ws.sent.filter((s) => s.includes("operate_action_not_granted")).length).toBe(2),
+    );
+  });
+
+  it("R3-timing: commits local reductions and closes WS (4403) + aborts SSE BEFORE held/failing Core sync resolves, keeps local admin & peer links open, and reconciles on recovery", async () => {
+    const env = await setupNode();
+
+    // Start a real PeerLinkManager peer link and a local WS so we assert both remain 100% unaffected.
+    const peerFolder = await mkdtemp(join(tmpdir(), "nexus-t957-r3-peer-"));
+    tempDirs.push(peerFolder);
+    const peerDb = createClient({ url: pathToFileURL(join(peerFolder, "peer.db")).href });
+    cleanups.push(() => peerDb.close());
+    await migrateGatewayStore(peerDb);
+
+    const deskManager = new PeerLinkManager({
+      db: () => env.db,
+      localNodeName: "desk",
+      nexusHome: env.folder,
+      machineIdReader: () => `desk-${env.folder}`,
+      changeBus: new GatewayChangeBus(),
+      reconnectInitialMs: 50,
+      reconnectMaxMs: 120,
+      pingIntervalMs: 5_000,
+    });
+    const peerManager = new PeerLinkManager({
+      db: () => peerDb,
+      localNodeName: "box2",
+      nexusHome: peerFolder,
+      machineIdReader: () => `box2-${peerFolder}`,
+      changeBus: new GatewayChangeBus(),
+      reconnectInitialMs: 50,
+      reconnectMaxMs: 120,
+      pingIntervalMs: 5_000,
+    });
+    await deskManager.start();
+    await peerManager.start();
+
+    let heldSync:
+      | {
+          resolve: () => void;
+          reject: (err: Error) => void;
+        }
+      | null = null;
+    let holdNextSync = false;
+    let failSync = false;
+    const syncedPolicies: Array<{ enabled: boolean; policyRevision: number }> = [];
+    const syncedDevices: Array<{ deviceId: string; status: string; grantRevision: number; scopes: string[] }> = [];
+
+    const syncDeviceAuthority: DeviceAuthoritySync = {
+      async syncPolicy(params) {
+        if (holdNextSync) {
+          holdNextSync = false;
+          await new Promise<void>((resolve, reject) => {
+            heldSync = { resolve, reject };
+          });
+        }
+        if (failSync) throw new Error("core daemon offline");
+        syncedPolicies.push({ enabled: params.enabled, policyRevision: params.policyRevision });
+      },
+      async syncDevice(params) {
+        if (holdNextSync) {
+          holdNextSync = false;
+          await new Promise<void>((resolve, reject) => {
+            heldSync = { resolve, reject };
+          });
+        }
+        if (failSync) throw new Error("core daemon offline");
+        syncedDevices.push({
+          deviceId: params.deviceId,
+          status: params.status,
+          grantRevision: params.grantRevision,
+          scopes: [...params.scopes],
+        });
+      },
+    };
+
+    const r3Dispatch = makeDispatch({
+      db: async () => env.db,
+      canonicalDb: () => env.db,
+      authMode: "local-operator",
+      now: env.getClock,
+      nodeSigningIdentity: () => env.signing,
+      deviceSessionHub: env.hub,
+      syncDeviceAuthority,
+      remoteAddress: "127.0.0.1",
+      requireLocalSocket: true,
+      messagePost: {
+        send: async () => ({ messageId: "m_r3_ok", fanout: 1 }),
+      },
+    });
+
+    const deskServer = createServer((_req, res) => {
+      res.statusCode = 404;
+      res.end();
+    });
+    const peerServer = createServer((_req, res) => {
+      res.statusCode = 404;
+      res.end();
+    });
+    const wss = await attachAguiWsUpgrade(deskServer, {
+      fetchHandler: r3Dispatch,
+      peerLinkManager: deskManager,
+      deviceDb: () => env.db,
+      deviceSessionHub: env.hub,
+    });
+    peerServer.on("upgrade", (req, socket, head) => {
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      if (pathname === PEER_WS_PATH) {
+        void peerManager.handleUpgrade(req, socket, head);
+        return;
+      }
+      socket.destroy();
+    });
+    await new Promise<void>((resolve) => deskServer.listen(0, "127.0.0.1", resolve));
+    await new Promise<void>((resolve) => peerServer.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => {
+      peerServer.closeAllConnections?.();
+      return new Promise<void>((resolve) => peerServer.close(() => resolve()));
+    });
+    cleanups.push(() => {
+      deskServer.closeAllConnections?.();
+      return new Promise<void>((resolve) => deskServer.close(() => resolve()));
+    });
+    cleanups.push(() => peerManager.stop());
+    cleanups.push(() => deskManager.stop());
+    cleanups.push(() => wss.shutdown());
+
+    const deskPort = (deskServer.address() as AddressInfo).port;
+    const peerPort = (peerServer.address() as AddressInfo).port;
+    const invite = await peerManager.createInvite({
+      node: "desk",
+      mode: "owner",
+      publicUrl: `http://127.0.0.1:${peerPort}`,
+    });
+    await deskManager.acceptInvite({ inviteCode: invite.inviteCode! });
+    await vi.waitFor(async () => {
+      expect((await deskManager.listLinks())[0]?.status).toBe("connected");
+    });
+
+    const localWs = new WebSocket(`ws://127.0.0.1:${deskPort}/api/agui/ws`);
+    await new Promise<void>((resolve, reject) => {
+      localWs.once("open", () => resolve());
+      localWs.once("error", reject);
+    });
+    cleanups.push(() => {
+      if (localWs.readyState === WebSocket.OPEN) localWs.close();
+    });
+
+    // Enable remote access, pair D1 and D2, grant read+message+operate on a_trisha / t_design.
+    await r3Dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true, carrierMode: "direct" }),
+      }),
+    );
+    const d1 = await env.pairAndVerify("R3 D1");
+    const d2 = await env.pairAndVerify("R3 D2");
+    for (const devId of [d1.deviceId, d2.deviceId]) {
+      await r3Dispatch(
+        new Request(`http://127.0.0.1/api/v1/devices/${devId}/grants`, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            scopes: ["read", "message", "operate"],
+            resources: { agentIds: ["a_trisha"], threadIds: ["t_design"], operateActions: ["stop"] },
+            operateTtlMs: 60_000,
+          }),
+        }),
+      );
+    }
+
+    const openStreams = async (token: string) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${deskPort}/api/agui/ws`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      const wsClosed = new Promise<{ code: number; reason: string }>((resolve) => {
+        ws.once("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once("open", () => resolve());
+        ws.once("error", reject);
+      });
+      const sseRes = await observeScoped(
+        new Request("https://node.remote.egregorelabs.io/api/agui/observe?dm=trisha", {
+          headers: { authorization: `Bearer ${token}` },
+        }),
+        { canonicalDb: () => env.db, getWriteDb: async () => env.db, deviceSessionHub: env.hub, now: env.getClock },
+      );
+      expect(sseRes.status).toBe(200);
+      const sseReader = sseRes.body!.getReader();
+      expect((await sseReader.read()).done).toBe(false);
+      cleanups.push(() => {
+        ws.terminate();
+        void sseReader.cancel();
+      });
+      return { ws, wsClosed, sseReader };
+    };
+
+    // --- Scenario A: Resource/Read grant removal with HELD then FAILING Core sync ---
+    const streamsA = await openStreams(d1.token);
+    holdNextSync = true;
+    const narrowPromise = r3Dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${d1.deviceId}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scopes: [],
+          resources: { agentIds: [], threadIds: [], operateActions: [] },
+        }),
+      }),
+    );
+    await vi.waitFor(() => expect(heldSync).not.toBeNull());
+    // WHILE Core sync is STILL HELD, WS closes 4403 and SSE aborts immediately!
+    expect(await streamsA.wsClosed).toEqual({ code: 4403, reason: "device_grants_changed" });
+    expect((await streamsA.sseReader.read()).done).toBe(true);
+
+    // Reject held Core sync -> HTTP 200 synced:false, grants stay removed, no read/write succeeds!
+    heldSync!.reject(new Error("core offline during narrow"));
+    heldSync = null;
+    const narrowRes = await narrowPromise;
+    expect(narrowRes.status).toBe(200);
+    expect(await narrowRes.json()).toMatchObject({ ok: true, synced: false, scopes: [] });
+    expect((await r3Dispatch(new Request("https://node.remote.egregorelabs.io/api/v1/members", { headers: { authorization: `Bearer ${d1.token}` } }))).status).toBe(403);
+    expect((await r3Dispatch(new Request("https://node.remote.egregorelabs.io/api/v1/messages", {
+      method: "POST",
+      headers: { authorization: `Bearer ${d1.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ to: { verb: "dm", name: "trisha" }, body: "denied" }),
+    }))).status).toBe(403);
+
+    // --- Scenario B: Device revoke with HELD then FAILING Core sync ---
+    // Re-grant d1 after sync recovers (also reconciles pending narrow!).
+    const regrantRes = await r3Dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${d1.deviceId}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scopes: ["read", "message"],
+          resources: { agentIds: ["a_trisha"], threadIds: ["t_design"] },
+        }),
+      }),
+    );
+    expect(regrantRes.status).toBe(200);
+
+    const streamsB = await openStreams(d1.token);
+    holdNextSync = true;
+    const revokePromise = r3Dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${d1.deviceId}/revoke`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ reason: "r3_held_revoke" }),
+      }),
+    );
+    await vi.waitFor(() => expect(heldSync).not.toBeNull());
+    // WHILE Core sync is STILL HELD, WS closes 4403 device_revoked and SSE aborts immediately!
+    expect(await streamsB.wsClosed).toEqual({ code: 4403, reason: "device_revoked" });
+    expect((await streamsB.sseReader.read()).done).toBe(true);
+
+    heldSync!.reject(new Error("core offline during revoke"));
+    heldSync = null;
+    const revokeRes = await revokePromise;
+    expect(revokeRes.status).toBe(200);
+    expect(await revokeRes.json()).toMatchObject({ ok: true, status: "revoked", synced: false });
+    expect((await r3Dispatch(new Request("https://node.remote.egregorelabs.io/api/v1/members", { headers: { authorization: `Bearer ${d1.token}` } }))).status).toBe(401);
+    expect((await r3Dispatch(new Request("https://node.remote.egregorelabs.io/api/v1/messages", {
+      method: "POST",
+      headers: { authorization: `Bearer ${d1.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ to: { verb: "dm", name: "trisha" }, body: "revoked" }),
+    }))).status).toBe(401);
+
+    // --- Scenario C: Remote-access OFF with HELD then FAILING Core sync ---
+    // Note: revoking d1 bumped policy_revision, so d2 obtains a fresh session at the new policy revision.
+    const d2ChRes = await r3Dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/device-auth/challenge", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ deviceId: d2.deviceId }),
+      }),
+    );
+    const d2Ch = (await d2ChRes.json()) as {
+      challengeId: string;
+      challengeB64: string;
+      nodeId: string;
+      keyEpoch: number;
+    };
+    const d2VerifyRes = await r3Dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/device-auth/verify", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          deviceId: d2.deviceId,
+          challengeId: d2Ch.challengeId,
+          keyEpoch: d2Ch.keyEpoch,
+          signatureB64: d2.key.sign(
+            canonicalDeviceAuthPayload({
+              nodeId: d2Ch.nodeId,
+              deviceId: d2.deviceId,
+              keyEpoch: d2Ch.keyEpoch,
+              challengeB64: d2Ch.challengeB64,
+            }),
+          ),
+        }),
+      }),
+    );
+    const { token: d2FreshToken } = (await d2VerifyRes.json()) as { token: string };
+
+    const streamsC = await openStreams(d2FreshToken);
+    holdNextSync = true;
+    const offPromise = r3Dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: false }),
+      }),
+    );
+    await vi.waitFor(() => expect(heldSync).not.toBeNull());
+    // WHILE Core sync is STILL HELD, D2 WS closes 4403 remote_access_disabled and SSE aborts immediately!
+    expect(await streamsC.wsClosed).toEqual({ code: 4403, reason: "remote_access_disabled" });
+    expect((await streamsC.sseReader.read()).done).toBe(true);
+
+    heldSync!.reject(new Error("core offline during remote_access off"));
+    heldSync = null;
+    const offRes = await offPromise;
+    expect(offRes.status).toBe(200);
+    expect(await offRes.json()).toMatchObject({ enabled: false, synced: false });
+    expect((await readRemoteAccessPolicy(env.db)).enabled).toBe(false);
+    // New D2 read/write requests immediately denied 403 remote_access_disabled!
+    expect((await r3Dispatch(new Request("https://node.remote.egregorelabs.io/api/v1/members", { headers: { authorization: `Bearer ${d2FreshToken}` } }))).status).toBe(403);
+    expect((await r3Dispatch(new Request("https://node.remote.egregorelabs.io/api/v1/messages", {
+      method: "POST",
+      headers: { authorization: `Bearer ${d2FreshToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ to: { verb: "dm", name: "trisha" }, body: "ra_off" }),
+    }))).status).toBe(403);
+
+    // Local operator admin, local WS, and PeerLinkManager remain 100% unaffected!
+    expect((await r3Dispatch(new Request("http://127.0.0.1/api/v1/devices"))).status).toBe(200);
+    expect(localWs.readyState).toBe(WebSocket.OPEN);
+    const localPong = new Promise<string>((resolve) => {
+      localWs.once("message", (msg) => resolve(String(msg)));
+    });
+    localWs.send(JSON.stringify({ t: "ping" }));
+    expect(JSON.parse(await localPong)).toEqual({ t: "pong" });
+    expect((await deskManager.listLinks())[0]?.status).toBe("connected");
+    expect((await peerManager.listLinks())[0]?.status).toBe("connected");
+
+    // When Core sync recovers, pending policy & revoked device sync automatically on next mutation/reconcile!
+    failSync = false;
+    const onAgain = await r3Dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true }),
+      }),
+    );
+    expect(onAgain.status).toBe(200);
+    expect(syncedPolicies.some((p) => p.enabled === false)).toBe(true);
+    expect(syncedDevices.some((d) => d.deviceId === d1.deviceId && d.status === "revoked")).toBe(true);
   });
 });

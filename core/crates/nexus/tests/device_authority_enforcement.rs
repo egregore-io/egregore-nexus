@@ -758,5 +758,181 @@ async fn r4_action_resource_and_privilege_escalation_enforced_in_core() {
     assert_eq!(err.code, codes::FORBIDDEN);
     assert!(err.message.contains("operate_expired"), "{err:?}");
 
+    // 6. R4 strict operate action enforcement: stop-only device allows interrupt/cancel/session-cancel,
+    //    refuses set_config_option / set_mode / set_model / queued model switch / unknown action with FORBIDDEN,
+    //    and scoped resume/launch positives pass authority.
+    ipc_query(
+        &state,
+        Some(local_operator()),
+        "local.deviceAuthority.syncDevice",
+        json!({
+            "deviceId": "dev_stop_only",
+            "label": "StopOnlyPhone",
+            "status": "active",
+            "keyEpoch": 1,
+            "grantRevision": 1,
+            "scopes": ["read", "operate"],
+            "resources": {
+                "agentIds": [target_agent_id.clone()],
+                "operateActions": ["stop"],
+            },
+            "operateExpiresAt": now() + 60_000,
+        }),
+    )
+    .await;
+
+    let interrupt_ok = ipc_enqueue(
+        &state,
+        Some(device_caller("dev_stop_only", "dvs_stop_1", 1, 1, 1)),
+        "cmd_stop_interrupt_ok",
+        "harness.interrupt",
+        json!({
+            "agentId": target_agent_id,
+            "name": "nova",
+            "expectedSessionId": target_session_id,
+        }),
+    )
+    .await;
+    assert!(interrupt_ok.error.is_none(), "stop-only interrupt must pass: {interrupt_ok:?}");
+
+    let cancel_queue_ok = ipc_query(
+        &state,
+        Some(device_caller("dev_stop_only", "dvs_stop_1", 1, 1, 1)),
+        "local.sessionQueue.mutate",
+        json!({
+            "project": "default",
+            "now": now(),
+            "request": {
+                "action": "cancel",
+                "agentId": target_agent_id,
+                "expectedSessionId": target_session_id,
+                "commandId": "cmd_nonexistent",
+                "expectedRevision": 1,
+                "clientMutationId": "cm_stop_ok",
+            }
+        }),
+    )
+    .await;
+    if let Some(err) = &cancel_queue_ok.error {
+        assert_ne!(
+            err.code,
+            codes::FORBIDDEN,
+            "stop-only queue cancel must pass authority: {cancel_queue_ok:?}"
+        );
+    }
+
+    let session_cancel_ok = ipc_query(
+        &state,
+        Some(device_caller("dev_stop_only", "dvs_stop_1", 1, 1, 1)),
+        "agent.acp.call",
+        json!({
+            "agentId": target_agent_id,
+            "expectedSessionId": target_session_id,
+            "method": "session/cancel",
+            "params": { "sessionId": target_session_id },
+        }),
+    )
+    .await;
+    if let Some(err) = &session_cancel_ok.error {
+        assert_ne!(
+            err.code,
+            codes::FORBIDDEN,
+            "stop-only session/cancel must pass authority: {session_cancel_ok:?}"
+        );
+    }
+
+    for undeclared_acp in [
+        "session/set_config_option",
+        "session/set_mode",
+        "session/set_model",
+        nexus_contracts::headed_models::QUEUE_MODEL_SWITCH,
+        "session/unknown_action",
+    ] {
+        let denied = ipc_query(
+            &state,
+            Some(device_caller("dev_stop_only", "dvs_stop_1", 1, 1, 1)),
+            "agent.acp.call",
+            json!({
+                "agentId": target_agent_id,
+                "expectedSessionId": target_session_id,
+                "method": undeclared_acp,
+                "params": { "sessionId": target_session_id },
+            }),
+        )
+        .await;
+        let err = denied
+            .error
+            .unwrap_or_else(|| panic!("expected FORBIDDEN for {undeclared_acp}"));
+        assert_eq!(err.code, codes::FORBIDDEN, "{undeclared_acp}: {err:?}");
+        assert!(
+            err.message.contains("operate_action_not_granted"),
+            "{undeclared_acp}: {err:?}"
+        );
+    }
+
+    let launch_denied = ipc_enqueue(
+        &state,
+        Some(device_caller("dev_stop_only", "dvs_stop_1", 1, 1, 1)),
+        "cmd_stop_only_launch_denied",
+        "harness.launch",
+        json!({
+            "agentId": target_agent_id,
+            "name": "nova",
+        }),
+    )
+    .await;
+    let err = launch_denied
+        .error
+        .expect("stop-only device must be refused harness.launch");
+    assert_eq!(err.code, codes::FORBIDDEN);
+    assert!(err.message.contains("operate_action_not_granted"), "{err:?}");
+
+    // Scoped resume and launch positives pass authority when explicitly granted.
+    ipc_query(
+        &state,
+        Some(local_operator()),
+        "local.deviceAuthority.syncDevice",
+        json!({
+            "deviceId": "dev_resume_launch",
+            "label": "ResumeLaunchPhone",
+            "status": "active",
+            "keyEpoch": 1,
+            "grantRevision": 1,
+            "scopes": ["read", "operate"],
+            "resources": {
+                "agentIds": [target_agent_id.clone()],
+                "operateActions": ["resume", "launch"],
+            },
+            "operateExpiresAt": now() + 60_000,
+        }),
+    )
+    .await;
+
+    let resume_ok = ipc_enqueue(
+        &state,
+        Some(device_caller("dev_resume_launch", "dvs_rl_1", 1, 1, 1)),
+        "cmd_resume_ok",
+        "harness.revive",
+        json!({
+            "agentId": target_agent_id,
+            "sessionId": target_session_id,
+        }),
+    )
+    .await;
+    assert!(resume_ok.error.is_none(), "scoped resume must pass: {resume_ok:?}");
+
+    let launch_ok = ipc_enqueue(
+        &state,
+        Some(device_caller("dev_resume_launch", "dvs_rl_1", 1, 1, 1)),
+        "cmd_launch_ok",
+        "harness.launch",
+        json!({
+            "agentId": target_agent_id,
+            "name": "nova",
+        }),
+    )
+    .await;
+    assert!(launch_ok.error.is_none(), "scoped launch must pass: {launch_ok:?}");
+
     assert_eq!(message_count(&state.store).await, 0);
 }

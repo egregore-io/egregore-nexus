@@ -9,7 +9,7 @@ import type {
 } from "../api/http";
 import { resolveLocalOperatorName } from "../auth/webAuthMode";
 import { parseCookies } from "../http/cookies";
-import type { DeviceOperateAction } from "./crypto";
+import { ALLOWED_DEVICE_OPERATE_ACTIONS, type DeviceOperateAction } from "./crypto";
 import { sharedDeviceSessionHub, type DeviceSessionHub } from "./sessionHub";
 import {
   isDeviceSessionStillActive,
@@ -141,11 +141,11 @@ export function isDeviceResourceAllowed(
 }
 
 /**
- * Check bounded `operate` scope + `<=24h` expiry + explicit action allowlist.
+ * Check bounded `operate` scope + `<=24h` expiry + explicit declared action allowlist.
  */
 export function checkDeviceOperateGrant(
   dp: DevicePrincipal,
-  requiredAction: DeviceOperateAction | null,
+  requiredAction: DeviceOperateAction,
   now = Date.now(),
 ): { ok: true } | { ok: false; code: string; message: string } {
   if (!dp.scopes.has("operate")) {
@@ -169,19 +169,14 @@ export function checkDeviceOperateGrant(
       message: "device operate grant has expired",
     };
   }
-  if (requiredAction !== null) {
-    if (!dp.resources.operateActions.includes(requiredAction)) {
-      return {
-        ok: false,
-        code: "operate_action_not_granted",
-        message: `owner device lacks '${requiredAction}' operate action`,
-      };
-    }
-  } else if (dp.resources.operateActions.length === 0) {
+  if (
+    !ALLOWED_DEVICE_OPERATE_ACTIONS.includes(requiredAction) ||
+    !dp.resources.operateActions.includes(requiredAction)
+  ) {
     return {
       ok: false,
       code: "operate_action_not_granted",
-      message: "owner device has no granted operate actions",
+      message: `owner device lacks '${requiredAction}' operate action`,
     };
   }
   return { ok: true };

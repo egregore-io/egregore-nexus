@@ -599,6 +599,8 @@ const DEVICE_ACCESS_SCHEMA: InStatement[] = [
     grant_revision INTEGER NOT NULL DEFAULT 1,
     resources_json TEXT NOT NULL DEFAULT '{}',
     operate_expires_at INTEGER,
+    core_sync_pending INTEGER NOT NULL DEFAULT 0,
+    last_synced_grant_revision INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     approved_at INTEGER NOT NULL,
     last_seen_at INTEGER,
@@ -672,6 +674,8 @@ const DEVICE_ACCESS_SCHEMA: InStatement[] = [
     public_url TEXT,
     relay_url TEXT,
     policy_revision INTEGER NOT NULL DEFAULT 1,
+    core_sync_pending INTEGER NOT NULL DEFAULT 0,
+    last_synced_policy_revision INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
   )`,
 ];
@@ -689,6 +693,8 @@ const DEVICE_ACCESS_COLUMNS: ReadonlyArray<readonly [string, ReadonlyArray<reado
     ["grant_revision", "INTEGER", true, false],
     ["resources_json", "TEXT", true, false],
     ["operate_expires_at", "INTEGER", false, false],
+    ["core_sync_pending", "INTEGER", true, false],
+    ["last_synced_grant_revision", "INTEGER", true, false],
     ["created_at", "INTEGER", true, false],
     ["approved_at", "INTEGER", true, false],
     ["last_seen_at", "INTEGER", false, false],
@@ -755,6 +761,8 @@ const DEVICE_ACCESS_COLUMNS: ReadonlyArray<readonly [string, ReadonlyArray<reado
     ["public_url", "TEXT", false, false],
     ["relay_url", "TEXT", false, false],
     ["policy_revision", "INTEGER", true, false],
+    ["core_sync_pending", "INTEGER", true, false],
+    ["last_synced_policy_revision", "INTEGER", true, false],
     ["updated_at", "INTEGER", true, false],
   ]],
 ];
@@ -1851,6 +1859,26 @@ async function ensureDeviceAccessTables(db: Client): Promise<void> {
   if (!(await columnExists(db, "owner_devices", "operate_expires_at"))) {
     await db.execute(
       "ALTER TABLE owner_devices ADD COLUMN operate_expires_at INTEGER",
+    );
+  }
+  if (!(await columnExists(db, "owner_devices", "core_sync_pending"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN core_sync_pending INTEGER NOT NULL DEFAULT 0",
+    );
+  }
+  if (!(await columnExists(db, "owner_devices", "last_synced_grant_revision"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN last_synced_grant_revision INTEGER NOT NULL DEFAULT 0",
+    );
+  }
+  if (!(await columnExists(db, "remote_access_policy", "core_sync_pending"))) {
+    await db.execute(
+      "ALTER TABLE remote_access_policy ADD COLUMN core_sync_pending INTEGER NOT NULL DEFAULT 0",
+    );
+  }
+  if (!(await columnExists(db, "remote_access_policy", "last_synced_policy_revision"))) {
+    await db.execute(
+      "ALTER TABLE remote_access_policy ADD COLUMN last_synced_policy_revision INTEGER NOT NULL DEFAULT 0",
     );
   }
   if (!(await columnExists(db, "device_sessions", "last_activity_at"))) {

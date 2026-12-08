@@ -161,7 +161,11 @@ import {
   type DeviceAuthoritySync,
 } from "@server/devices/coreSync";
 import { sharedDeviceSessionHub, type DeviceSessionHub } from "@server/devices/sessionHub";
-import type { RemoteAccessPolicyState } from "@server/devices/store";
+import {
+  DeviceStoreError,
+  reconcilePendingCoreDeviceAuthoritySync,
+  type RemoteAccessPolicyState,
+} from "@server/devices/store";
 import type { NodeSigningIdentity } from "@server/peer/nodeIdentity";
 
 /** Methods that may carry a JSON body. */
@@ -585,6 +589,31 @@ export function makeDispatch(deps: DispatchDeps) {
           403,
         );
       }
+      if (
+        apiReq.caller?.devicePrincipal &&
+        apiReq.method.toUpperCase() !== "GET" &&
+        deps.syncDeviceAuthority
+      ) {
+        const deviceDb = deps.canonicalDb
+          ? await Promise.resolve().then(() => deps.canonicalDb!())
+          : await deps.db();
+        try {
+          await reconcilePendingCoreDeviceAuthoritySync(deviceDb, deps.syncDeviceAuthority);
+        } catch (error) {
+          if (error instanceof DeviceStoreError) {
+            return json({ error: { code: error.code, message: error.message } }, error.status);
+          }
+          return json(
+            {
+              error: {
+                code: "device_authority_sync_failed",
+                message: "daemon device authority sync failed",
+              },
+            },
+            503,
+          );
+        }
+      }
     }
 
     const acpRequestsList = /^\/api\/v1\/sessions\/([^/]+)\/acp-requests$/.exec(apiReq.path);
@@ -976,22 +1005,20 @@ export function makeDispatch(deps: DispatchDeps) {
         if (write) {
           const rawMethod = recordBody(apiReq)?.method;
           const rpcMethod = typeof rawMethod === "string" ? rawMethod.trim() : "";
-          const allowedAcpMethods = new Set([
-            "session/cancel",
-            "session/set_config_option",
-            "session/set_mode",
-            "session/set_model",
-            QUEUE_MODEL_SWITCH,
-          ]);
-          if (!allowedAcpMethods.has(rpcMethod)) {
+          if (rpcMethod !== "session/cancel") {
             return json(
-              { error: { code: "device_command_not_allowed", message: `ACP method '${rpcMethod}' is not allowed for owner devices` } },
+              {
+                error: {
+                  code: "operate_action_not_granted",
+                  message: `ACP method '${rpcMethod}' is not a declared owner-device operate action`,
+                },
+              },
               403,
             );
           }
           const opCheck = checkDeviceOperateGrant(
             dp,
-            rpcMethod === "session/cancel" ? "stop" : null,
+            "stop",
             (deps.now ?? Date.now)(),
           );
           if (!opCheck.ok) {

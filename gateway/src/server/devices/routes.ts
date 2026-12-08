@@ -274,10 +274,12 @@ async function dispatchRemoteAccessSettings(
       actorId,
       now,
       sync: deps.syncDeviceAuthority,
+      onLocalCommit: (committed) => {
+        if (!committed.enabled) {
+          hub.closeAllRemoteDevices("remote_access_disabled");
+        }
+      },
     });
-    if (!updated.enabled) {
-      hub.closeAllRemoteDevices("remote_access_disabled");
-    }
     return json({
       ...updated,
       nodeId: signing.nodeId,
@@ -392,17 +394,18 @@ async function dispatchLocalDeviceAdmin(
       actorId,
       now,
       sync: deps.syncDeviceAuthority,
-    });
-    const policy = await readRemoteAccessPolicy(db);
-    hub.notifyGrantsUpdated(deviceId, {
-      deviceId,
-      sessionId: "",
-      keyEpoch: signing.keyEpoch,
-      policyRevision: policy.policyRevision,
-      grantRevision: result.grantRevision,
-      scopes: new Set(result.scopes),
-      resources: result.resources,
-      operateExpiresAt: result.operateExpiresAt,
+      onLocalCommit: (committed) => {
+        hub.notifyGrantsUpdated(deviceId, {
+          deviceId,
+          sessionId: "",
+          keyEpoch: committed.keyEpoch,
+          policyRevision: committed.policyRevision,
+          grantRevision: committed.grantRevision,
+          scopes: new Set(committed.scopes),
+          resources: committed.resources,
+          operateExpiresAt: committed.operateExpiresAt,
+        });
+      },
     });
     return json({ ok: true, ...result });
   }
@@ -417,8 +420,10 @@ async function dispatchLocalDeviceAdmin(
       actorId,
       now,
       sync: deps.syncDeviceAuthority,
+      onLocalCommit: () => {
+        hub.closeDevice(deviceId, "device_revoked");
+      },
     });
-    hub.closeDevice(deviceId, "device_revoked");
     return json({ ok: true, ...result });
   }
 

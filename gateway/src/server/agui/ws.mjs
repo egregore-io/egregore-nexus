@@ -2382,12 +2382,14 @@ class CommandFrames {
           "direct_harness_input_forbidden",
         );
       }
+      if (name !== "interrupt") {
+        return err(
+          `operate_action_not_granted: gateway command '${name}' is not a declared owner-device operate action`,
+          "operate_action_not_granted",
+        );
+      }
       const nowMs = typeof now === "function" ? now() : Date.now();
-      const opCheck = checkDeviceOperateGrant(
-        devicePrincipal,
-        name === "interrupt" ? "stop" : null,
-        nowMs,
-      );
+      const opCheck = checkDeviceOperateGrant(devicePrincipal, "stop", nowMs);
       if (!opCheck.ok) {
         return err(opCheck.message, opCheck.code);
       }

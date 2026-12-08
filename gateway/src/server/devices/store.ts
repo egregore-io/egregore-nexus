@@ -100,6 +100,33 @@ export interface RemoteAccessPolicyState {
   updatedAt: number;
 }
 
+export interface RemoteAccessPolicyMutationResult extends RemoteAccessPolicyState {
+  synced?: boolean;
+  coreSyncWarning?: string;
+}
+
+export interface UpdateDeviceGrantsResult {
+  deviceId: string;
+  scopes: DeviceScope[];
+  grantRevision: number;
+  keyEpoch: number;
+  policyRevision: number;
+  resources: DeviceResourceSelection;
+  operateExpiresAt: number | null;
+  synced?: boolean;
+  coreSyncWarning?: string;
+}
+
+export interface RevokeDeviceResult {
+  deviceId: string;
+  status: "revoked";
+  revokedSessions: number;
+  policyRevision: number;
+  grantRevision: number;
+  synced?: boolean;
+  coreSyncWarning?: string;
+}
+
 export interface ResolvedDeviceSession {
   sessionId: string;
   deviceId: string;
@@ -198,6 +225,101 @@ function validateOptionalEndpointUrl(
   return parsed.toString().replace(/\/+$/, "");
 }
 
+async function hasDeviceSyncColumns(db: Pick<Client, "execute">): Promise<boolean> {
+  try {
+    const res = await db.execute({
+      sql: "SELECT 1 FROM pragma_table_info('remote_access_policy') WHERE name = 'core_sync_pending' LIMIT 1",
+      args: [],
+    });
+    return res.rows.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export async function reconcilePendingCoreDeviceAuthoritySync(
+  db: Client,
+  sync: DeviceAuthoritySync | undefined,
+): Promise<void> {
+  if (!sync) return;
+  if (!(await hasDeviceSyncColumns(db))) return;
+
+  const policyRes = await db.execute({
+    sql: `SELECT enabled, policy_revision, updated_at, core_sync_pending
+          FROM remote_access_policy
+          WHERE id = 1
+          LIMIT 1`,
+    args: [],
+  });
+  const policyRow = policyRes.rows[0];
+  if (policyRow && Number(policyRow.core_sync_pending ?? 0) === 1) {
+    const policyRevision = Number(policyRow.policy_revision ?? 1);
+    const updatedAt = Number(policyRow.updated_at ?? 0);
+    try {
+      await sync.syncPolicy({
+        enabled: Number(policyRow.enabled) === 1,
+        policyRevision,
+        updatedAt,
+      });
+    } catch (error) {
+      throw wrapSyncError(error);
+    }
+    await db.execute({
+      sql: `UPDATE remote_access_policy
+            SET core_sync_pending = CASE WHEN policy_revision = ? THEN 0 ELSE core_sync_pending END,
+                last_synced_policy_revision = MAX(last_synced_policy_revision, ?)
+            WHERE id = 1`,
+      args: [policyRevision, policyRevision],
+    });
+  }
+
+  const devRes = await db.execute({
+    sql: `SELECT device_id, label, status, key_epoch, grant_revision, resources_json,
+                 operate_expires_at, approved_at, revoked_at
+          FROM owner_devices
+          WHERE core_sync_pending = 1`,
+    args: [],
+  });
+  for (const row of devRes.rows) {
+    const deviceId = String(row.device_id);
+    const grantRevision = Number(row.grant_revision ?? 1);
+    const grantRows = await db.execute({
+      sql: "SELECT scope FROM device_grants WHERE device_id = ?",
+      args: [deviceId],
+    });
+    const scopes = validateRequestedDeviceScopes(grantRows.rows.map((r) => String(r.scope)));
+    const resources = parseResourcesJson(row.resources_json);
+    const operateExpiresAt =
+      typeof row.operate_expires_at === "number" ? row.operate_expires_at : null;
+    const updatedAt =
+      typeof row.revoked_at === "number"
+        ? row.revoked_at
+        : Number(row.approved_at ?? 0);
+    try {
+      await sync.syncDevice({
+        deviceId,
+        label: String(row.label),
+        status: String(row.status) === "revoked" ? "revoked" : "active",
+        keyEpoch: Number(row.key_epoch),
+        grantRevision,
+        scopes,
+        resources,
+        operateExpiresAt,
+        updatedAt,
+      });
+    } catch (error) {
+      throw wrapSyncError(error);
+    }
+    await db.execute({
+      sql: `UPDATE owner_devices
+            SET core_sync_pending = CASE WHEN grant_revision = ? THEN 0 ELSE core_sync_pending END,
+                last_synced_grant_revision = MAX(last_synced_grant_revision, ?)
+            WHERE device_id = ?`,
+      args: [grantRevision, grantRevision, deviceId],
+    });
+  }
+}
+
 export async function updateRemoteAccessPolicy(
   db: Client,
   params: {
@@ -208,19 +330,155 @@ export async function updateRemoteAccessPolicy(
     actorId?: string;
     now?: number;
     sync?: DeviceAuthoritySync;
+    onLocalCommit?: (state: RemoteAccessPolicyState) => void;
   },
-): Promise<RemoteAccessPolicyState> {
+): Promise<RemoteAccessPolicyMutationResult> {
   const now = params.now ?? Date.now();
   if (params.carrierMode !== undefined && !REMOTE_ACCESS_CARRIER_MODES.includes(params.carrierMode)) {
     throw new DeviceStoreError(400, "invalid_carrier_mode", "invalid carrierMode");
   }
 
+  // Authority reductions (enabled: false) MUST commit locally and retire live streams BEFORE Core sync,
+  // and MUST NEVER roll back if Core sync fails or hangs.
+  if (!params.enabled) {
+    const syncCols = await hasDeviceSyncColumns(db);
+    const tx = await db.transaction("write");
+    let committed = false;
+    let nextState: RemoteAccessPolicyState | undefined;
+    try {
+      const current = await readRemoteAccessPolicy(tx);
+      const nextCarrier = params.carrierMode ?? current.carrierMode;
+      const nextPublicUrl =
+        params.publicUrl !== undefined
+          ? validateOptionalEndpointUrl(params.publicUrl, ["http:", "https:"], "publicUrl")
+          : current.publicUrl;
+      const nextRelayUrl =
+        params.relayUrl !== undefined
+          ? validateOptionalEndpointUrl(params.relayUrl, ["http:", "https:", "ws:", "wss:"], "relayUrl")
+          : current.relayUrl;
+      const nextRevision = current.policyRevision + 1;
+
+      if (syncCols) {
+        await tx.execute({
+          sql: `INSERT INTO remote_access_policy
+                  (id, enabled, carrier_mode, public_url, relay_url, policy_revision, core_sync_pending, updated_at)
+                VALUES (1, 0, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                  enabled = excluded.enabled,
+                  carrier_mode = excluded.carrier_mode,
+                  public_url = excluded.public_url,
+                  relay_url = excluded.relay_url,
+                  policy_revision = excluded.policy_revision,
+                  core_sync_pending = excluded.core_sync_pending,
+                  updated_at = excluded.updated_at`,
+          args: [
+            nextCarrier,
+            nextPublicUrl,
+            nextRelayUrl,
+            nextRevision,
+            params.sync ? 1 : 0,
+            now,
+          ],
+        });
+      } else {
+        await tx.execute({
+          sql: `INSERT INTO remote_access_policy
+                  (id, enabled, carrier_mode, public_url, relay_url, policy_revision, updated_at)
+                VALUES (1, 0, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                  enabled = excluded.enabled,
+                  carrier_mode = excluded.carrier_mode,
+                  public_url = excluded.public_url,
+                  relay_url = excluded.relay_url,
+                  policy_revision = excluded.policy_revision,
+                  updated_at = excluded.updated_at`,
+          args: [
+            nextCarrier,
+            nextPublicUrl,
+            nextRelayUrl,
+            nextRevision,
+            now,
+          ],
+        });
+      }
+
+      await tx.execute({
+        sql: `UPDATE device_sessions
+              SET revoked_at = COALESCE(revoked_at, ?)
+              WHERE revoked_at IS NULL`,
+        args: [now],
+      });
+
+      await recordAccessAudit(tx, {
+        occurredAt: now,
+        eventType: "remote_access.disabled",
+        actorKind: "local_admin",
+        actorId: params.actorId ?? "local-operator",
+        outcome: "ok",
+        reason: `carrier=${nextCarrier};rev=${nextRevision}`,
+      });
+
+      await tx.commit();
+      committed = true;
+      nextState = {
+        enabled: false,
+        carrierMode: nextCarrier,
+        publicUrl: nextPublicUrl,
+        relayUrl: nextRelayUrl,
+        policyRevision: nextRevision,
+        updatedAt: now,
+      };
+    } finally {
+      if (!committed) await tx.rollback().catch(() => undefined);
+    }
+
+    const committedState = nextState!;
+    params.onLocalCommit?.(committedState);
+
+    if (!params.sync) {
+      return committedState;
+    }
+
+    try {
+      await params.sync.syncPolicy({
+        enabled: false,
+        policyRevision: committedState.policyRevision,
+        updatedAt: now,
+      });
+      if (syncCols) {
+        await db.execute({
+          sql: `UPDATE remote_access_policy
+                SET core_sync_pending = CASE WHEN policy_revision = ? THEN 0 ELSE core_sync_pending END,
+                    last_synced_policy_revision = MAX(last_synced_policy_revision, ?)
+                WHERE id = 1`,
+          args: [committedState.policyRevision, committedState.policyRevision],
+        });
+      }
+      await reconcilePendingCoreDeviceAuthoritySync(db, params.sync);
+      return { ...committedState, synced: true };
+    } catch (error) {
+      const warning = error instanceof Error ? error.message : "daemon device authority sync failed";
+      await recordAccessAudit(db, {
+        occurredAt: now,
+        eventType: "remote_access.core_sync_pending",
+        actorKind: "local_admin",
+        actorId: params.actorId ?? "local-operator",
+        outcome: "warn",
+        reason: `rev=${committedState.policyRevision};err=${warning.slice(0, 160)}`,
+      }).catch(() => undefined);
+      return { ...committedState, synced: false, coreSyncWarning: warning };
+    }
+  }
+
+  // Expansion (enabled: true): reconcile pending reductions and fail closed if Core sync rejects.
+  await reconcilePendingCoreDeviceAuthoritySync(db, params.sync);
+  const syncCols = await hasDeviceSyncColumns(db);
   const tx = await db.transaction("write");
   let committed = false;
   let nextState: RemoteAccessPolicyState | undefined;
   try {
     const current = await readRemoteAccessPolicy(tx);
-    const nextCarrier = params.carrierMode ?? (params.enabled ? (current.carrierMode === "none" ? "direct" : current.carrierMode) : current.carrierMode);
+    const nextCarrier = params.carrierMode ?? (current.carrierMode === "none" ? "direct" : current.carrierMode);
     const nextPublicUrl =
       params.publicUrl !== undefined
         ? validateOptionalEndpointUrl(params.publicUrl, ["http:", "https:"], "publicUrl")
@@ -229,44 +487,60 @@ export async function updateRemoteAccessPolicy(
       params.relayUrl !== undefined
         ? validateOptionalEndpointUrl(params.relayUrl, ["http:", "https:", "ws:", "wss:"], "relayUrl")
         : current.relayUrl;
-    // Turning enabled: false MUST increment policy_revision so all active device sessions are invalidated.
-    const nextRevision = !params.enabled
-      ? current.policyRevision + 1
-      : current.policyRevision;
+    const nextRevision = current.policyRevision;
 
-    await tx.execute({
-      sql: `INSERT INTO remote_access_policy
-              (id, enabled, carrier_mode, public_url, relay_url, policy_revision, updated_at)
-            VALUES (1, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-              enabled = excluded.enabled,
-              carrier_mode = excluded.carrier_mode,
-              public_url = excluded.public_url,
-              relay_url = excluded.relay_url,
-              policy_revision = excluded.policy_revision,
-              updated_at = excluded.updated_at`,
-      args: [
-        params.enabled ? 1 : 0,
-        nextCarrier,
-        nextPublicUrl,
-        nextRelayUrl,
-        nextRevision,
-        now,
-      ],
-    });
-
-    if (!params.enabled) {
+    if (syncCols) {
       await tx.execute({
-        sql: `UPDATE device_sessions
-              SET revoked_at = COALESCE(revoked_at, ?)
-              WHERE revoked_at IS NULL`,
-        args: [now],
+        sql: `INSERT INTO remote_access_policy
+                (id, enabled, carrier_mode, public_url, relay_url, policy_revision, core_sync_pending, last_synced_policy_revision, updated_at)
+              VALUES (1, 1, ?, ?, ?, ?, 0, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET
+                enabled = excluded.enabled,
+                carrier_mode = excluded.carrier_mode,
+                public_url = excluded.public_url,
+                relay_url = excluded.relay_url,
+                policy_revision = excluded.policy_revision,
+                core_sync_pending = 0,
+                last_synced_policy_revision = CASE
+                  WHEN ? = 1 THEN MAX(remote_access_policy.last_synced_policy_revision, excluded.policy_revision)
+                  ELSE remote_access_policy.last_synced_policy_revision
+                END,
+                updated_at = excluded.updated_at`,
+        args: [
+          nextCarrier,
+          nextPublicUrl,
+          nextRelayUrl,
+          nextRevision,
+          params.sync ? nextRevision : 0,
+          now,
+          params.sync ? 1 : 0,
+        ],
+      });
+    } else {
+      await tx.execute({
+        sql: `INSERT INTO remote_access_policy
+                (id, enabled, carrier_mode, public_url, relay_url, policy_revision, updated_at)
+              VALUES (1, 1, ?, ?, ?, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET
+                enabled = excluded.enabled,
+                carrier_mode = excluded.carrier_mode,
+                public_url = excluded.public_url,
+                relay_url = excluded.relay_url,
+                policy_revision = excluded.policy_revision,
+                updated_at = excluded.updated_at`,
+        args: [
+          nextCarrier,
+          nextPublicUrl,
+          nextRelayUrl,
+          nextRevision,
+          now,
+        ],
       });
     }
 
     await recordAccessAudit(tx, {
       occurredAt: now,
-      eventType: params.enabled ? "remote_access.enabled" : "remote_access.disabled",
+      eventType: "remote_access.enabled",
       actorKind: "local_admin",
       actorId: params.actorId ?? "local-operator",
       outcome: "ok",
@@ -276,7 +550,7 @@ export async function updateRemoteAccessPolicy(
     if (params.sync) {
       try {
         await params.sync.syncPolicy({
-          enabled: params.enabled,
+          enabled: true,
           policyRevision: nextRevision,
           updatedAt: now,
         });
@@ -288,7 +562,7 @@ export async function updateRemoteAccessPolicy(
     await tx.commit();
     committed = true;
     nextState = {
-      enabled: params.enabled,
+      enabled: true,
       carrierMode: nextCarrier,
       publicUrl: nextPublicUrl,
       relayUrl: nextRelayUrl,
@@ -298,7 +572,8 @@ export async function updateRemoteAccessPolicy(
   } finally {
     if (!committed) await tx.rollback().catch(() => undefined);
   }
-  return nextState!;
+  params.onLocalCommit?.(nextState!);
+  return params.sync ? { ...nextState!, synced: true } : nextState!;
 }
 
 export async function readRemoteAccessPolicy(db: Pick<Client, "execute">): Promise<RemoteAccessPolicyState> {
@@ -663,6 +938,7 @@ export async function approveDeviceEnrollment(
     sync?: DeviceAuthoritySync;
   },
 ): Promise<{ device: OwnerDeviceRecord; grants: DeviceScope[] }> {
+  await reconcilePendingCoreDeviceAuthoritySync(db, params.sync);
   const now = params.now ?? Date.now();
   const confirmationCode = params.confirmationCode.trim();
   if (!confirmationCode) {
@@ -956,6 +1232,260 @@ export async function getDeviceEnrollmentStatus(
   return { status: "expired", enrollmentId, expiresAt };
 }
 
+interface GrantSnapshot {
+  scopes: DeviceScope[];
+  resources: DeviceResourceSelection;
+  operateExpiresAt: number | null;
+}
+
+function analyzeGrantDiff(prev: GrantSnapshot, next: GrantSnapshot) {
+  const prevScopeSet = new Set(prev.scopes);
+  const nextScopeSet = new Set(next.scopes);
+  const prevAgents = new Set(prev.resources.agentIds);
+  const nextAgents = new Set(next.resources.agentIds);
+  const prevThreads = new Set(prev.resources.threadIds);
+  const nextThreads = new Set(next.resources.threadIds);
+  const prevProjects = new Set(prev.resources.projectIds);
+  const nextProjects = new Set(next.resources.projectIds);
+  const prevActions = new Set(prev.resources.operateActions);
+  const nextActions = new Set(next.resources.operateActions);
+  const prevDenyAgents = new Set(prev.resources.denyAgentIds);
+  const nextDenyAgents = new Set(next.resources.denyAgentIds);
+  const prevDenyThreads = new Set(prev.resources.denyThreadIds);
+  const nextDenyThreads = new Set(next.resources.denyThreadIds);
+
+  const projectIdsReduced =
+    (prev.resources.projectIds.length === 0 && next.resources.projectIds.length > 0) ||
+    prev.resources.projectIds.some((id) => !nextProjects.has(id));
+  const projectIdsExpanded =
+    (prev.resources.projectIds.length > 0 && next.resources.projectIds.length === 0) ||
+    (prev.resources.projectIds.length > 0 &&
+      next.resources.projectIds.some((id) => !prevProjects.has(id)));
+
+  const operateShortened =
+    prevScopeSet.has("operate") &&
+    nextScopeSet.has("operate") &&
+    prev.operateExpiresAt !== null &&
+    (next.operateExpiresAt === null || next.operateExpiresAt < prev.operateExpiresAt);
+  const operateExtended =
+    nextScopeSet.has("operate") &&
+    (!prevScopeSet.has("operate") ||
+      (prev.operateExpiresAt !== null &&
+        next.operateExpiresAt !== null &&
+        next.operateExpiresAt > prev.operateExpiresAt) ||
+      (prev.operateExpiresAt === null && next.operateExpiresAt !== null));
+
+  const hasReduction =
+    prev.scopes.some((s) => !nextScopeSet.has(s)) ||
+    prev.resources.agentIds.some((id) => !nextAgents.has(id)) ||
+    prev.resources.threadIds.some((id) => !nextThreads.has(id)) ||
+    prev.resources.operateActions.some((a) => !nextActions.has(a)) ||
+    next.resources.denyAgentIds.some((id) => !prevDenyAgents.has(id)) ||
+    next.resources.denyThreadIds.some((id) => !prevDenyThreads.has(id)) ||
+    projectIdsReduced ||
+    operateShortened;
+
+  const hasExpansion =
+    next.scopes.some((s) => !prevScopeSet.has(s)) ||
+    next.resources.agentIds.some((id) => !prevAgents.has(id)) ||
+    next.resources.threadIds.some((id) => !prevThreads.has(id)) ||
+    next.resources.operateActions.some((a) => !prevActions.has(a)) ||
+    prev.resources.denyAgentIds.some((id) => !nextDenyAgents.has(id)) ||
+    prev.resources.denyThreadIds.some((id) => !nextDenyThreads.has(id)) ||
+    projectIdsExpanded ||
+    operateExtended;
+
+  const reducedScopes = ALLOWED_DEVICE_SCOPES.filter(
+    (s) => prevScopeSet.has(s) && nextScopeSet.has(s),
+  );
+  const reducedProjectIds =
+    prev.resources.projectIds.length === 0
+      ? [...next.resources.projectIds]
+      : next.resources.projectIds.length === 0
+        ? [...prev.resources.projectIds]
+        : prev.resources.projectIds.filter((id) => nextProjects.has(id));
+  const reducedResources: DeviceResourceSelection = {
+    agentIds: prev.resources.agentIds.filter((id) => nextAgents.has(id)),
+    threadIds: prev.resources.threadIds.filter((id) => nextThreads.has(id)),
+    projectIds: reducedProjectIds,
+    operateActions: prev.resources.operateActions.filter((a) => nextActions.has(a)),
+    denyAgentIds: [...new Set([...prev.resources.denyAgentIds, ...next.resources.denyAgentIds])],
+    denyThreadIds: [...new Set([...prev.resources.denyThreadIds, ...next.resources.denyThreadIds])],
+  };
+  let reducedOperateExpiresAt: number | null = null;
+  if (reducedScopes.includes("operate")) {
+    if (prev.operateExpiresAt !== null && next.operateExpiresAt !== null) {
+      reducedOperateExpiresAt = Math.min(prev.operateExpiresAt, next.operateExpiresAt);
+    } else {
+      reducedOperateExpiresAt = prev.operateExpiresAt;
+    }
+  }
+
+  return {
+    hasReduction,
+    hasExpansion,
+    reducedOnly: {
+      scopes: reducedScopes,
+      resources: reducedResources,
+      operateExpiresAt: reducedOperateExpiresAt,
+    } satisfies GrantSnapshot,
+  };
+}
+
+async function applyDeviceGrantSnapshotTx(
+  db: Client,
+  params: {
+    deviceId: string;
+    snapshot: GrantSnapshot;
+    actorId?: string;
+    now: number;
+    markCoreSyncPending: boolean;
+    syncBeforeCommit?: DeviceAuthoritySync;
+    syncCols: boolean;
+  },
+): Promise<{
+  label: string;
+  keyEpoch: number;
+  grantRevision: number;
+  policyRevision: number;
+  snapshot: GrantSnapshot;
+}> {
+  const tx = await db.transaction("write");
+  let committed = false;
+  let label = "";
+  let keyEpoch = 1;
+  let nextGrantRevision = 1;
+  let policyRevision = 1;
+  try {
+    const existing = await tx.execute({
+      sql: "SELECT label, status, key_epoch, grant_revision FROM owner_devices WHERE device_id = ? LIMIT 1",
+      args: [params.deviceId],
+    });
+    if (existing.rows.length === 0) {
+      throw new DeviceStoreError(404, "device_not_found", "device not found");
+    }
+    const devRow = existing.rows[0]!;
+    if (String(devRow.status) !== "active") {
+      throw new DeviceStoreError(409, "device_revoked", "cannot update grants on a revoked device");
+    }
+    label = String(devRow.label);
+    keyEpoch = Number(devRow.key_epoch);
+    nextGrantRevision = Number(devRow.grant_revision ?? 1) + 1;
+
+    if (params.syncCols) {
+      await tx.execute({
+        sql: `UPDATE owner_devices
+              SET grant_revision = ?,
+                  resources_json = ?,
+                  operate_expires_at = ?,
+                  core_sync_pending = ?,
+                  last_synced_grant_revision = CASE
+                    WHEN ? = 1 THEN MAX(last_synced_grant_revision, ?)
+                    ELSE last_synced_grant_revision
+                  END
+              WHERE device_id = ?`,
+        args: [
+          nextGrantRevision,
+          JSON.stringify(params.snapshot.resources),
+          params.snapshot.operateExpiresAt,
+          params.markCoreSyncPending ? 1 : 0,
+          params.syncBeforeCommit ? 1 : 0,
+          nextGrantRevision,
+          params.deviceId,
+        ],
+      });
+    } else {
+      await tx.execute({
+        sql: `UPDATE owner_devices
+              SET grant_revision = ?,
+                  resources_json = ?,
+                  operate_expires_at = ?
+              WHERE device_id = ?`,
+        args: [
+          nextGrantRevision,
+          JSON.stringify(params.snapshot.resources),
+          params.snapshot.operateExpiresAt,
+          params.deviceId,
+        ],
+      });
+    }
+
+    const currentRows = await tx.execute({
+      sql: "SELECT scope FROM device_grants WHERE device_id = ?",
+      args: [params.deviceId],
+    });
+    const currentSet = new Set(currentRows.rows.map((r) => String(r.scope)));
+    const desiredSet = new Set<string>(params.snapshot.scopes);
+
+    for (const current of currentSet) {
+      if (!desiredSet.has(current)) {
+        await tx.execute({
+          sql: "DELETE FROM device_grants WHERE device_id = ? AND scope = ?",
+          args: [params.deviceId, current],
+        });
+      }
+    }
+    for (const scope of params.snapshot.scopes) {
+      if (currentSet.has(scope)) {
+        await tx.execute({
+          sql: "UPDATE device_grants SET updated_at = ? WHERE device_id = ? AND scope = ?",
+          args: [params.now, params.deviceId, scope],
+        });
+      } else {
+        await tx.execute({
+          sql: "INSERT INTO device_grants (device_id, scope, granted_at, updated_at) VALUES (?, ?, ?, ?)",
+          args: [params.deviceId, scope, params.now, params.now],
+        });
+      }
+    }
+
+    const policy = await readRemoteAccessPolicy(tx);
+    policyRevision = policy.policyRevision;
+
+    await recordAccessAudit(tx, {
+      occurredAt: params.now,
+      eventType: "device.grants_updated",
+      actorKind: "local_admin",
+      actorId: params.actorId ?? "local-operator",
+      deviceId: params.deviceId,
+      targetScope: params.snapshot.scopes.join(",") || "none",
+      outcome: "ok",
+      reason: `grant_rev=${nextGrantRevision}`,
+    });
+
+    if (params.syncBeforeCommit) {
+      try {
+        await params.syncBeforeCommit.syncDevice({
+          deviceId: params.deviceId,
+          label,
+          status: "active",
+          keyEpoch,
+          grantRevision: nextGrantRevision,
+          scopes: params.snapshot.scopes,
+          resources: params.snapshot.resources,
+          operateExpiresAt: params.snapshot.operateExpiresAt,
+          updatedAt: params.now,
+        });
+      } catch (error) {
+        throw wrapSyncError(error);
+      }
+    }
+
+    await tx.commit();
+    committed = true;
+  } finally {
+    if (!committed) await tx.rollback().catch(() => undefined);
+  }
+
+  return {
+    label,
+    keyEpoch,
+    grantRevision: nextGrantRevision,
+    policyRevision,
+    snapshot: params.snapshot,
+  };
+}
+
 export async function updateDeviceGrants(
   db: Client,
   params: {
@@ -966,14 +1496,9 @@ export async function updateDeviceGrants(
     actorId?: string;
     now?: number;
     sync?: DeviceAuthoritySync;
+    onLocalCommit?: (result: UpdateDeviceGrantsResult) => void;
   },
-): Promise<{
-  deviceId: string;
-  scopes: DeviceScope[];
-  grantRevision: number;
-  resources: DeviceResourceSelection;
-  operateExpiresAt: number | null;
-}> {
+): Promise<UpdateDeviceGrantsResult> {
   const scopes = validateRequestedDeviceScopes(params.scopes);
   const now = params.now ?? Date.now();
   let explicitResources: DeviceResourceSelection | undefined;
@@ -1001,112 +1526,154 @@ export async function updateDeviceGrants(
     operateExpiresAt = now + Math.floor(ttl);
   }
 
-  const tx = await db.transaction("write");
-  let committed = false;
-  let nextGrantRevision = 1;
-  let nextResources = emptyDeviceResources();
-  try {
-    const existing = await tx.execute({
-      sql: "SELECT label, status, key_epoch, grant_revision, resources_json FROM owner_devices WHERE device_id = ? LIMIT 1",
-      args: [params.deviceId],
-    });
-    if (existing.rows.length === 0) {
-      throw new DeviceStoreError(404, "device_not_found", "device not found");
-    }
-    const devRow = existing.rows[0]!;
-    if (String(devRow.status) !== "active") {
-      throw new DeviceStoreError(409, "device_revoked", "cannot update grants on a revoked device");
-    }
-    const label = String(devRow.label);
-    const keyEpoch = Number(devRow.key_epoch);
-    nextGrantRevision = Number(devRow.grant_revision ?? 1) + 1;
-    nextResources = explicitResources ?? parseResourcesJson(devRow.resources_json);
+  const existing = await db.execute({
+    sql: "SELECT status, resources_json, operate_expires_at FROM owner_devices WHERE device_id = ? LIMIT 1",
+    args: [params.deviceId],
+  });
+  if (existing.rows.length === 0) {
+    throw new DeviceStoreError(404, "device_not_found", "device not found");
+  }
+  const devRow = existing.rows[0]!;
+  if (String(devRow.status) !== "active") {
+    throw new DeviceStoreError(409, "device_revoked", "cannot update grants on a revoked device");
+  }
+  const prevResources = parseResourcesJson(devRow.resources_json);
+  const nextResources = explicitResources ?? prevResources;
+  const prevOperateExpiresAt =
+    typeof devRow.operate_expires_at === "number" ? devRow.operate_expires_at : null;
+  const currentGrantRows = await db.execute({
+    sql: "SELECT scope FROM device_grants WHERE device_id = ?",
+    args: [params.deviceId],
+  });
+  const prevScopes = validateRequestedDeviceScopes(currentGrantRows.rows.map((r) => String(r.scope)));
 
-    await tx.execute({
-      sql: `UPDATE owner_devices
-            SET grant_revision = ?,
-                resources_json = ?,
-                operate_expires_at = ?
-            WHERE device_id = ?`,
-      args: [
-        nextGrantRevision,
-        JSON.stringify(nextResources),
-        operateExpiresAt,
-        params.deviceId,
-      ],
-    });
+  const prevSnapshot: GrantSnapshot = {
+    scopes: prevScopes,
+    resources: prevResources,
+    operateExpiresAt: prevOperateExpiresAt,
+  };
+  const nextSnapshot: GrantSnapshot = {
+    scopes,
+    resources: nextResources,
+    operateExpiresAt,
+  };
+  const diff = analyzeGrantDiff(prevSnapshot, nextSnapshot);
+  const syncCols = await hasDeviceSyncColumns(db);
 
-    const currentRows = await tx.execute({
-      sql: "SELECT scope FROM device_grants WHERE device_id = ?",
-      args: [params.deviceId],
-    });
-    const currentSet = new Set(currentRows.rows.map((r) => String(r.scope)));
-    const desiredSet = new Set<string>(scopes);
-
-    for (const current of currentSet) {
-      if (!desiredSet.has(current)) {
-        await tx.execute({
-          sql: "DELETE FROM device_grants WHERE device_id = ? AND scope = ?",
-          args: [params.deviceId, current],
-        });
-      }
-    }
-    for (const scope of scopes) {
-      if (currentSet.has(scope)) {
-        await tx.execute({
-          sql: "UPDATE device_grants SET updated_at = ? WHERE device_id = ? AND scope = ?",
-          args: [now, params.deviceId, scope],
-        });
-      } else {
-        await tx.execute({
-          sql: "INSERT INTO device_grants (device_id, scope, granted_at, updated_at) VALUES (?, ?, ?, ?)",
-          args: [params.deviceId, scope, now, now],
-        });
-      }
-    }
-
-    await recordAccessAudit(tx, {
-      occurredAt: now,
-      eventType: "device.grants_updated",
-      actorKind: "local_admin",
-      actorId: params.actorId ?? "local-operator",
+  // Case 1: Reduction (pure or mixed) commits the reduction FIRST and notifies live streams BEFORE awaiting Core sync.
+  if (diff.hasReduction) {
+    const phase1Snapshot = diff.hasExpansion ? diff.reducedOnly : nextSnapshot;
+    const phase1 = await applyDeviceGrantSnapshotTx(db, {
       deviceId: params.deviceId,
-      targetScope: scopes.join(",") || "none",
-      outcome: "ok",
-      reason: `grant_rev=${nextGrantRevision}`,
+      snapshot: phase1Snapshot,
+      actorId: params.actorId,
+      now,
+      markCoreSyncPending: Boolean(params.sync),
+      syncCols,
     });
+    const phase1Result: UpdateDeviceGrantsResult = {
+      deviceId: params.deviceId,
+      scopes: phase1.snapshot.scopes,
+      grantRevision: phase1.grantRevision,
+      keyEpoch: phase1.keyEpoch,
+      policyRevision: phase1.policyRevision,
+      resources: phase1.snapshot.resources,
+      operateExpiresAt: phase1.snapshot.operateExpiresAt,
+    };
+    params.onLocalCommit?.(phase1Result);
 
+    if (!diff.hasExpansion) {
+      if (!params.sync) return phase1Result;
+      try {
+        await params.sync.syncDevice({
+          deviceId: params.deviceId,
+          label: phase1.label,
+          status: "active",
+          keyEpoch: phase1.keyEpoch,
+          grantRevision: phase1.grantRevision,
+          scopes: phase1.snapshot.scopes,
+          resources: phase1.snapshot.resources,
+          operateExpiresAt: phase1.snapshot.operateExpiresAt,
+          updatedAt: now,
+        });
+        if (syncCols) {
+          await db.execute({
+            sql: `UPDATE owner_devices
+                  SET core_sync_pending = CASE WHEN grant_revision = ? THEN 0 ELSE core_sync_pending END,
+                      last_synced_grant_revision = MAX(last_synced_grant_revision, ?)
+                  WHERE device_id = ?`,
+            args: [phase1.grantRevision, phase1.grantRevision, params.deviceId],
+          });
+        }
+        await reconcilePendingCoreDeviceAuthoritySync(db, params.sync);
+        return { ...phase1Result, synced: true };
+      } catch (error) {
+        const warning = error instanceof Error ? error.message : "daemon device authority sync failed";
+        await recordAccessAudit(db, {
+          occurredAt: now,
+          eventType: "device.core_sync_pending",
+          actorKind: "local_admin",
+          actorId: params.actorId ?? "local-operator",
+          deviceId: params.deviceId,
+          outcome: "warn",
+          reason: `grant_rev=${phase1.grantRevision};err=${warning.slice(0, 160)}`,
+        }).catch(() => undefined);
+        return { ...phase1Result, synced: false, coreSyncWarning: warning };
+      }
+    }
+
+    // Mixed reduction + expansion: keep reduction committed/notified, then apply expansion fail-closed.
     if (params.sync) {
       try {
         await params.sync.syncDevice({
           deviceId: params.deviceId,
-          label,
+          label: phase1.label,
           status: "active",
-          keyEpoch,
-          grantRevision: nextGrantRevision,
-          scopes,
-          resources: nextResources,
-          operateExpiresAt,
+          keyEpoch: phase1.keyEpoch,
+          grantRevision: phase1.grantRevision,
+          scopes: phase1.snapshot.scopes,
+          resources: phase1.snapshot.resources,
+          operateExpiresAt: phase1.snapshot.operateExpiresAt,
           updatedAt: now,
         });
+        if (syncCols) {
+          await db.execute({
+            sql: `UPDATE owner_devices
+                  SET core_sync_pending = CASE WHEN grant_revision = ? THEN 0 ELSE core_sync_pending END,
+                      last_synced_grant_revision = MAX(last_synced_grant_revision, ?)
+                  WHERE device_id = ?`,
+            args: [phase1.grantRevision, phase1.grantRevision, params.deviceId],
+          });
+        }
       } catch (error) {
         throw wrapSyncError(error);
       }
     }
-
-    await tx.commit();
-    committed = true;
-  } finally {
-    if (!committed) await tx.rollback().catch(() => undefined);
   }
 
-  return {
+  // Pure expansion (or Phase 2 of mixed): reconcile pending syncs and fail closed if Core rejects.
+  await reconcilePendingCoreDeviceAuthoritySync(db, params.sync);
+  const committed = await applyDeviceGrantSnapshotTx(db, {
     deviceId: params.deviceId,
-    scopes,
-    grantRevision: nextGrantRevision,
-    resources: nextResources,
-    operateExpiresAt,
+    snapshot: nextSnapshot,
+    actorId: params.actorId,
+    now,
+    markCoreSyncPending: false,
+    syncBeforeCommit: params.sync,
+    syncCols,
+  });
+  const result: UpdateDeviceGrantsResult = {
+    deviceId: params.deviceId,
+    scopes: committed.snapshot.scopes,
+    grantRevision: committed.grantRevision,
+    keyEpoch: committed.keyEpoch,
+    policyRevision: committed.policyRevision,
+    resources: committed.snapshot.resources,
+    operateExpiresAt: committed.snapshot.operateExpiresAt,
+    ...(params.sync ? { synced: true } : {}),
   };
+  params.onLocalCommit?.(result);
+  return result;
 }
 
 export async function revokeDevice(
@@ -1117,21 +1684,23 @@ export async function revokeDevice(
     actorId?: string;
     now?: number;
     sync?: DeviceAuthoritySync;
+    onLocalCommit?: (result: RevokeDeviceResult) => void;
   },
-): Promise<{
-  deviceId: string;
-  status: "revoked";
-  revokedSessions: number;
-  policyRevision: number;
-  grantRevision: number;
-}> {
+): Promise<RevokeDeviceResult> {
   const now = params.now ?? Date.now();
   const reason = params.reason?.trim() || "operator_revoked";
+  const syncCols = await hasDeviceSyncColumns(db);
   const tx = await db.transaction("write");
   let committed = false;
   let revokedSessions = 0;
   let policyRevision = 1;
   let nextGrantRevision = 1;
+  let label = "";
+  let keyEpoch = 1;
+  let resources = emptyDeviceResources();
+  let operateExpiresAt: number | null = null;
+  let scopes: DeviceScope[] = [];
+  let policyEnabled = false;
   try {
     const existing = await tx.execute({
       sql: "SELECT label, status, key_epoch, grant_revision, resources_json, operate_expires_at FROM owner_devices WHERE device_id = ? LIMIT 1",
@@ -1141,22 +1710,35 @@ export async function revokeDevice(
       throw new DeviceStoreError(404, "device_not_found", "device not found");
     }
     const devRow = existing.rows[0]!;
-    const label = String(devRow.label);
-    const keyEpoch = Number(devRow.key_epoch);
+    label = String(devRow.label);
+    keyEpoch = Number(devRow.key_epoch);
     nextGrantRevision = Number(devRow.grant_revision ?? 1) + 1;
-    const resources = parseResourcesJson(devRow.resources_json);
-    const operateExpiresAt =
+    resources = parseResourcesJson(devRow.resources_json);
+    operateExpiresAt =
       typeof devRow.operate_expires_at === "number" ? devRow.operate_expires_at : null;
 
-    await tx.execute({
-      sql: `UPDATE owner_devices
-            SET status = 'revoked',
-                grant_revision = ?,
-                revoked_at = COALESCE(revoked_at, ?),
-                revoked_reason = COALESCE(?, revoked_reason)
-            WHERE device_id = ?`,
-      args: [nextGrantRevision, now, reason, params.deviceId],
-    });
+    if (syncCols) {
+      await tx.execute({
+        sql: `UPDATE owner_devices
+              SET status = 'revoked',
+                  grant_revision = ?,
+                  revoked_at = COALESCE(revoked_at, ?),
+                  revoked_reason = COALESCE(?, revoked_reason),
+                  core_sync_pending = ?
+              WHERE device_id = ?`,
+        args: [nextGrantRevision, now, reason, params.sync ? 1 : 0, params.deviceId],
+      });
+    } else {
+      await tx.execute({
+        sql: `UPDATE owner_devices
+              SET status = 'revoked',
+                  grant_revision = ?,
+                  revoked_at = COALESCE(revoked_at, ?),
+                  revoked_reason = COALESCE(?, revoked_reason)
+              WHERE device_id = ?`,
+        args: [nextGrantRevision, now, reason, params.deviceId],
+      });
+    }
 
     const sessionRes = await tx.execute({
       sql: `UPDATE device_sessions
@@ -1166,14 +1748,15 @@ export async function revokeDevice(
     });
     revokedSessions = sessionRes.rowsAffected;
 
-    policyRevision = await bumpPolicyRevisionInTx(tx, now);
+    policyRevision = await bumpPolicyRevisionInTx(tx, now, Boolean(params.sync && syncCols));
     const policy = await readRemoteAccessPolicy(tx);
+    policyEnabled = policy.enabled;
 
     const grantRows = await tx.execute({
       sql: "SELECT scope FROM device_grants WHERE device_id = ?",
       args: [params.deviceId],
     });
-    const scopes = validateRequestedDeviceScopes(grantRows.rows.map((r) => String(r.scope)));
+    scopes = validateRequestedDeviceScopes(grantRows.rows.map((r) => String(r.scope)));
 
     await recordAccessAudit(tx, {
       occurredAt: now,
@@ -1185,61 +1768,119 @@ export async function revokeDevice(
       reason,
     });
 
-    if (params.sync) {
-      try {
-        await params.sync.syncDevice({
-          deviceId: params.deviceId,
-          label,
-          status: "revoked",
-          keyEpoch,
-          grantRevision: nextGrantRevision,
-          scopes,
-          resources,
-          operateExpiresAt,
-          updatedAt: now,
-        });
-        await params.sync.syncPolicy({
-          enabled: policy.enabled,
-          policyRevision,
-          updatedAt: now,
-        });
-      } catch (error) {
-        throw wrapSyncError(error);
-      }
-    }
-
     await tx.commit();
     committed = true;
   } finally {
     if (!committed) await tx.rollback().catch(() => undefined);
   }
 
-  return {
+  const baseResult: RevokeDeviceResult = {
     deviceId: params.deviceId,
     status: "revoked",
     revokedSessions,
     policyRevision,
     grantRevision: nextGrantRevision,
   };
+  params.onLocalCommit?.(baseResult);
+
+  if (!params.sync) {
+    return baseResult;
+  }
+
+  let syncFailure: string | undefined;
+  try {
+    await params.sync.syncDevice({
+      deviceId: params.deviceId,
+      label,
+      status: "revoked",
+      keyEpoch,
+      grantRevision: nextGrantRevision,
+      scopes,
+      resources,
+      operateExpiresAt,
+      updatedAt: now,
+    });
+    if (syncCols) {
+      await db.execute({
+        sql: `UPDATE owner_devices
+              SET core_sync_pending = CASE WHEN grant_revision = ? THEN 0 ELSE core_sync_pending END,
+                  last_synced_grant_revision = MAX(last_synced_grant_revision, ?)
+              WHERE device_id = ?`,
+        args: [nextGrantRevision, nextGrantRevision, params.deviceId],
+      });
+    }
+  } catch (error) {
+    syncFailure = error instanceof Error ? error.message : "daemon device authority sync failed";
+  }
+
+  try {
+    await params.sync.syncPolicy({
+      enabled: policyEnabled,
+      policyRevision,
+      updatedAt: now,
+    });
+    if (syncCols) {
+      await db.execute({
+        sql: `UPDATE remote_access_policy
+              SET core_sync_pending = CASE WHEN policy_revision = ? THEN 0 ELSE core_sync_pending END,
+                  last_synced_policy_revision = MAX(last_synced_policy_revision, ?)
+              WHERE id = 1`,
+        args: [policyRevision, policyRevision],
+      });
+    }
+  } catch (error) {
+    if (!syncFailure) {
+      syncFailure = error instanceof Error ? error.message : "daemon device authority sync failed";
+    }
+  }
+
+  if (syncFailure) {
+    await recordAccessAudit(db, {
+      occurredAt: now,
+      eventType: "device.core_sync_pending",
+      actorKind: "local_admin",
+      actorId: params.actorId ?? "local-operator",
+      deviceId: params.deviceId,
+      outcome: "warn",
+      reason: `grant_rev=${nextGrantRevision};policy_rev=${policyRevision};err=${syncFailure.slice(0, 140)}`,
+    }).catch(() => undefined);
+    return { ...baseResult, synced: false, coreSyncWarning: syncFailure };
+  }
+
+  await reconcilePendingCoreDeviceAuthoritySync(db, params.sync).catch(() => undefined);
+  return { ...baseResult, synced: true };
 }
 
 async function bumpPolicyRevisionInTx(
   tx: { execute(stmt: InStatement): Promise<{ rows: Row[]; rowsAffected: number }> },
   now: number,
+  markCoreSyncPending = false,
 ): Promise<number> {
   const tableCheck = await tx.execute({
     sql: "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'remote_access_policy' LIMIT 1",
     args: [],
   });
   if (tableCheck.rows.length === 0) return 1;
-  await tx.execute({
-    sql: `INSERT INTO remote_access_policy (id, enabled, carrier_mode, policy_revision, updated_at)
-          VALUES (1, 0, 'none', 1, ?)
-          ON CONFLICT(id) DO UPDATE SET
-            policy_revision = remote_access_policy.policy_revision + 1,
-            updated_at = excluded.updated_at`,
-    args: [now],
-  });
+  if (markCoreSyncPending) {
+    await tx.execute({
+      sql: `INSERT INTO remote_access_policy (id, enabled, carrier_mode, policy_revision, core_sync_pending, updated_at)
+            VALUES (1, 0, 'none', 1, 1, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              policy_revision = remote_access_policy.policy_revision + 1,
+              core_sync_pending = 1,
+              updated_at = excluded.updated_at`,
+      args: [now],
+    });
+  } else {
+    await tx.execute({
+      sql: `INSERT INTO remote_access_policy (id, enabled, carrier_mode, policy_revision, updated_at)
+            VALUES (1, 0, 'none', 1, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              policy_revision = remote_access_policy.policy_revision + 1,
+              updated_at = excluded.updated_at`,
+      args: [now],
+    });
+  }
   const revRes = await tx.execute({
     sql: "SELECT policy_revision FROM remote_access_policy WHERE id = 1 LIMIT 1",
     args: [],

@@ -99,6 +99,17 @@ pub(crate) async fn authorized_grant(
     session: &SessionId,
     write: bool,
 ) -> Result<Option<AgentAccessGrantRow>, ContractError> {
+    authorized_grant_for_action(store, caller, agent_id, session, write, None).await
+}
+
+pub(crate) async fn authorized_grant_for_action(
+    store: &Store,
+    caller: &Caller,
+    agent_id: &str,
+    session: &SessionId,
+    write: bool,
+    required_operate_action: Option<&str>,
+) -> Result<Option<AgentAccessGrantRow>, ContractError> {
     let agent = Agents::new(store)
         .find_by_id(agent_id)
         .await
@@ -114,7 +125,7 @@ pub(crate) async fn authorized_grant(
             caller,
             agent_id,
             if write { "operate" } else { "read" },
-            None,
+            required_operate_action,
             nexus_common::now(),
         )
         .await?;

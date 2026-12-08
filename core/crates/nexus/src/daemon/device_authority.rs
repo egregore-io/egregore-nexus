@@ -221,17 +221,17 @@ async fn authorize_operation(
         )),
         "message.post.send" => authorize_message_post_send(store, project, device, params).await,
         "harness.interrupt" | "runtime.stop" | "harness.remove" => {
-            check_operate_grant(device, Some("stop"), now_ms)?;
+            check_operate_grant(device, "stop", now_ms)?;
             let agent_id = resolve_target_agent_id(store, project, params).await?;
             check_agent_allowed(&device.resources, &agent_id)
         }
         "harness.revive" | "runtime.resume" => {
-            check_operate_grant(device, Some("resume"), now_ms)?;
+            check_operate_grant(device, "resume", now_ms)?;
             let agent_id = resolve_target_agent_id(store, project, params).await?;
             check_agent_allowed(&device.resources, &agent_id)
         }
         "harness.launch" | "runtime.launch" => {
-            check_operate_grant(device, Some("launch"), now_ms)?;
+            check_operate_grant(device, "launch", now_ms)?;
             let agent_id = resolve_target_agent_id(store, project, params).await?;
             check_agent_allowed(&device.resources, &agent_id)
         }
@@ -247,7 +247,7 @@ async fn authorize_operation(
                     "operate_action_not_granted: remote device queue mutation only permits 'cancel'",
                 ));
             }
-            check_operate_grant(device, Some("stop"), now_ms)?;
+            check_operate_grant(device, "stop", now_ms)?;
             let agent_id = resolve_target_agent_id(store, project, req_params).await?;
             check_agent_allowed(&device.resources, &agent_id)
         }
@@ -268,21 +268,12 @@ async fn authorize_operation(
                     "remote_permission_approval_disabled: remote permission/elicitation approval is forbidden",
                 ));
             }
-            if acp_method == "session/cancel" {
-                check_operate_grant(device, Some("stop"), now_ms)?;
-            } else if matches!(
-                acp_method,
-                "session/set_config_option"
-                    | "session/set_mode"
-                    | "session/set_model"
-                    | nexus_contracts::headed_models::QUEUE_MODEL_SWITCH
-            ) {
-                check_operate_grant(device, None, now_ms)?;
-            } else {
+            if acp_method != "session/cancel" {
                 return Err(forbidden(format!(
-                    "device_command_not_allowed: ACP method '{acp_method}' is not allowed for remote devices"
+                    "operate_action_not_granted: ACP method '{acp_method}' is not a declared remote-device operate action"
                 )));
             }
+            check_operate_grant(device, "stop", now_ms)?;
             let agent_id = resolve_target_agent_id(store, project, params).await?;
             check_agent_allowed(&device.resources, &agent_id)
         }
@@ -574,7 +565,7 @@ fn check_thread_allowed(
 
 fn check_operate_grant(
     device: &RemoteDeviceRow,
-    required_action: Option<&str>,
+    required_action: &str,
     now_ms: i64,
 ) -> Result<(), ContractError> {
     if !has_scope(device, "operate") {
@@ -592,26 +583,16 @@ fn check_operate_grant(
             "operate_expired: device operate grant has expired",
         ));
     }
-    match required_action {
-        Some(action) => {
-            if !device
-                .resources
-                .operate_actions
-                .iter()
-                .any(|granted| granted == action)
-            {
-                return Err(forbidden(format!(
-                    "operate_action_not_granted: device lacks '{action}' operate action"
-                )));
-            }
-        }
-        None => {
-            if device.resources.operate_actions.is_empty() {
-                return Err(forbidden(
-                    "operate_action_not_granted: device has no granted operate actions",
-                ));
-            }
-        }
+    if !matches!(required_action, "stop" | "resume" | "launch")
+        || !device
+            .resources
+            .operate_actions
+            .iter()
+            .any(|granted| granted == required_action)
+    {
+        return Err(forbidden(format!(
+            "operate_action_not_granted: device lacks '{required_action}' operate action"
+        )));
     }
     Ok(())
 }
@@ -652,7 +633,12 @@ pub(crate) async fn recheck_verified_device_caller(
         return Err(forbidden("device_revoked: remote device is not active"));
     }
     if required_scope == "operate" {
-        check_operate_grant(&device, required_action, now_ms)?;
+        let Some(action) = required_action else {
+            return Err(forbidden(
+                "operate_action_not_granted: operate action is required",
+            ));
+        };
+        check_operate_grant(&device, action, now_ms)?;
     } else if !has_scope(&device, required_scope) {
         return Err(forbidden(format!(
             "scope_not_granted: device lacks '{required_scope}' scope"

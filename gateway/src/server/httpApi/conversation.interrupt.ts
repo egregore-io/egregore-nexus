@@ -16,6 +16,14 @@ import {
   deviceScopeFailureResponse,
   isDeviceResourceAllowed,
 } from "@server/devices/auth";
+import {
+  createDaemonDeviceAuthoritySync,
+  type DeviceAuthoritySync,
+} from "@server/devices/coreSync";
+import {
+  DeviceStoreError,
+  reconcilePendingCoreDeviceAuthoritySync,
+} from "@server/devices/store";
 import { Tier, type InterruptResponse } from "@shared/types";
 import {
   exactSessionError,
@@ -55,6 +63,8 @@ export interface ConversationInterruptDeps {
   peerLinks?: () => PeerLinkManager | undefined;
   /** Verified home-side delegated peer caller context; NEVER local-operator. */
   peerAuth?: PeerHomeAuthorizedContext;
+  /** Optional Core device-authority sync client for pending reduction reconciliation. */
+  syncDeviceAuthority?: DeviceAuthoritySync;
 }
 
 function statusForError(err: unknown): number {
@@ -165,6 +175,28 @@ export async function handleConversationInterruptPost(
           { error: { code: "resource_not_granted", message: "agent resource is not granted to owner device" } },
           403,
         );
+      }
+      if (lookupDb) {
+        const sync =
+          deps.syncDeviceAuthority ??
+          (deps.commandIngress?.daemonCommand || deps.commandIngress?.daemonEnqueue
+            ? undefined
+            : createDaemonDeviceAuthoritySync({
+                ...(deps.commandIngress?.nexusHome
+                  ? { nexusHome: deps.commandIngress.nexusHome }
+                  : {}),
+              }));
+        try {
+          await reconcilePendingCoreDeviceAuthoritySync(lookupDb, sync);
+        } catch (error) {
+          if (error instanceof DeviceStoreError) {
+            return json({ error: { code: error.code, message: error.message } }, error.status);
+          }
+          return json(
+            { error: { code: "device_authority_sync_failed", message: "daemon device authority sync failed" } },
+            503,
+          );
+        }
       }
     }
     const scopeDenied = deviceScopeFailureResponse(identity, "operate");

@@ -23,7 +23,15 @@ import {
   extractDeviceTokenFromRequest,
   isDeviceResourceAllowed,
 } from "@server/devices/auth";
-import { toDeviceDaemonIpcCaller } from "@server/devices/coreSync";
+import {
+  createDaemonDeviceAuthoritySync,
+  toDeviceDaemonIpcCaller,
+  type DeviceAuthoritySync,
+} from "@server/devices/coreSync";
+import {
+  DeviceStoreError,
+  reconcilePendingCoreDeviceAuthoritySync,
+} from "@server/devices/store";
 import {
   localOperatorCaller,
   isLocalOperatorWebAuthMode,
@@ -188,6 +196,8 @@ export interface ConversationQueueDeps {
   observeTurn?: (sessionId: string) => NonNullable<CommandQueueSnapshot["observation"]>;
   nexusHome?: string;
   now?: () => number;
+  /** Optional Core device-authority sync client for pending reduction reconciliation. */
+  syncDeviceAuthority?: DeviceAuthoritySync;
 }
 
 function json(body: unknown, status = 200): Response {
@@ -1099,6 +1109,27 @@ export async function handleConversationQueuePost(
         { error: { code: "resource_not_granted", message: "agent resource is not granted to owner device" } },
         403,
       );
+    }
+    const dbGetter = deps.canonicalDb ?? deps.getIdentityDb ?? deps.getWriteDb;
+    if (dbGetter) {
+      const sync =
+        deps.syncDeviceAuthority ??
+        (deps.daemonQueueMutation || deps.daemonQuery
+          ? undefined
+          : createDaemonDeviceAuthoritySync({
+              ...(deps.nexusHome ? { nexusHome: deps.nexusHome } : {}),
+            }));
+      try {
+        await reconcilePendingCoreDeviceAuthoritySync(await dbGetter(), sync);
+      } catch (error) {
+        if (error instanceof DeviceStoreError) {
+          return json({ error: { code: error.code, message: error.message } }, error.status);
+        }
+        return json(
+          { error: { code: "device_authority_sync_failed", message: "daemon device authority sync failed" } },
+          503,
+        );
+      }
     }
   }
   if (!deps.getWriteDb) {

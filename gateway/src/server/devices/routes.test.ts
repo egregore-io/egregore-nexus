@@ -654,23 +654,44 @@ describe("Device Web-UI auth & enrollment status routes", () => {
       updatedAt: clock,
     });
 
-    // Fail-closed: if daemon sync fails, gateway returns 503 and rolls back local DB!
+    // R3: Authority reductions (remote_access OFF) MUST commit locally and NEVER roll back if Core sync fails!
     failSync = true;
-    const failedDisable = await dispatch(
+    clock += 500;
+    const disabledWhileOffline = await dispatch(
       new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ enabled: false }),
       }),
     );
-    expect(failedDisable.status).toBe(503);
-    expect(await failedDisable.json()).toMatchObject({
-      error: { code: "device_authority_sync_failed" },
+    expect(disabledWhileOffline.status).toBe(200);
+    expect(await disabledWhileOffline.json()).toMatchObject({
+      enabled: false,
+      policyRevision: 2,
+      synced: false,
+      coreSyncWarning: expect.stringContaining("daemon offline"),
     });
-    const policyAfterRollback = await dispatch(
+    const policyAfterFailedSync = await dispatch(
       new Request("http://127.0.0.1/api/v1/admin/settings/remote-access"),
     );
-    expect(await policyAfterRollback.json()).toMatchObject({ enabled: true, policyRevision: 1 });
+    expect(await policyAfterFailedSync.json()).toMatchObject({ enabled: false, policyRevision: 2 });
+
+    // Expansions (remote_access ON) STILL fail closed (503) and roll back if Core sync fails.
+    const failedEnable = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true }),
+      }),
+    );
+    expect(failedEnable.status).toBe(503);
+    expect(await failedEnable.json()).toMatchObject({
+      error: { code: "device_authority_sync_failed" },
+    });
+    const policyStillDisabled = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access"),
+    );
+    expect(await policyStillDisabled.json()).toMatchObject({ enabled: false, policyRevision: 2 });
 
     // Restore sync and revoke -> syncs both revoked device and policy revision bump.
     failSync = false;
@@ -683,6 +704,14 @@ describe("Device Web-UI auth & enrollment status routes", () => {
       }),
     );
     expect(revokeRes.status).toBe(200);
+    expect(await revokeRes.json()).toMatchObject({
+      ok: true,
+      deviceId: device.deviceId,
+      status: "revoked",
+      synced: true,
+      policyRevision: 3,
+      grantRevision: 3,
+    });
     expect(deviceCalls).toHaveLength(3);
     expect(deviceCalls[2]).toMatchObject({
       deviceId: device.deviceId,
@@ -691,8 +720,8 @@ describe("Device Web-UI auth & enrollment status routes", () => {
     });
     expect(policyCalls).toHaveLength(2);
     expect(policyCalls[1]).toEqual({
-      enabled: true,
-      policyRevision: 2,
+      enabled: false,
+      policyRevision: 3,
       updatedAt: clock,
     });
   });
