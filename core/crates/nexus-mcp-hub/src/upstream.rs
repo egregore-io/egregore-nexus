@@ -222,6 +222,114 @@ struct ProcessHandle {
     retired: Arc<AtomicBool>,
 }
 
+/// One generation-pinned transaction. Its process lock prevents idle reap/restart between
+/// related RPCs (for example, selecting a caller's page and acting on that page).
+/// Dropping an in-flight RPC retires this generation: a timed-out action must not later run
+/// against another caller's selection. Cleanup never calls `ensure_running`.
+pub(crate) struct ManagedStdioTransaction<'a> {
+    provider: &'a ManagedStdioProvider,
+    process: tokio::sync::MutexGuard<'a, Option<RunningProcess>>,
+    generation: u64,
+    deadline: TokioInstant,
+    timeout_ms: u64,
+    in_flight: bool,
+}
+
+impl ManagedStdioTransaction<'_> {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn retire(&mut self) {
+        if let Some(proc) = self.process.take() {
+            proc.retired.store(true, Ordering::Release);
+            self.provider.enqueue_process_cleanup(proc);
+        }
+        self.in_flight = false;
+    }
+
+    /// Recheck authority after the last contended stdin wait, immediately before first write.
+    pub(crate) async fn rpc(
+        &mut self,
+        method: &str,
+        params: Value,
+        admit: &(dyn Fn() -> Result<(), HubError> + Send + Sync),
+    ) -> Result<Value, HubError> {
+        let proc = self
+            .process
+            .as_mut()
+            .ok_or_else(|| HubError::ProviderOffline("generation retired".into()))?;
+        if proc.retired.load(Ordering::Acquire) || !matches!(proc.child.try_wait(), Ok(None)) {
+            return Err(HubError::ProviderOffline("generation exited".into()));
+        }
+        let stdin = Arc::clone(&proc.stdin);
+        let pending = Arc::clone(&proc.pending);
+        let last_activity = Arc::clone(&proc.last_activity);
+        let id = self.provider.next_id.fetch_add(1, Ordering::SeqCst);
+        let payload = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
+        let mut line = serde_json::to_vec(&payload)
+            .map_err(|_| HubError::Internal("serialize generation rpc".into()))?;
+        line.push(b'\n');
+        let mut writer = tokio::time::timeout_at(self.deadline, stdin.lock())
+            .await
+            .map_err(|_| HubError::Timeout(self.timeout_ms))?;
+        if TokioInstant::now() >= self.deadline {
+            return Err(HubError::Timeout(self.timeout_ms));
+        }
+        admit()?;
+        let (tx, rx) = oneshot::channel();
+        pending
+            .lock()
+            .expect("pending lock poisoned")
+            .insert(id, tx);
+        let mut pending_guard = PendingGuard::new(pending, id);
+        self.in_flight = true;
+        let result = match tokio::time::timeout_at(self.deadline, async {
+            writer
+                .write_all(&line)
+                .await
+                .map_err(|_| HubError::Upstream("generation write failed".into()))?;
+            writer
+                .flush()
+                .await
+                .map_err(|_| HubError::Upstream("generation flush failed".into()))?;
+            drop(writer);
+            rx.await
+                .map_err(|_| HubError::ProviderOffline("generation closed".into()))?
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                self.retire();
+                return Err(HubError::Timeout(self.timeout_ms));
+            }
+        };
+        match result {
+            Ok(value) => {
+                pending_guard.disarm();
+                self.in_flight = false;
+                if let Ok(mut ts) = last_activity.lock() {
+                    *ts = Instant::now();
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                self.retire();
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for ManagedStdioTransaction<'_> {
+    fn drop(&mut self) {
+        if self.in_flight {
+            self.retire();
+        }
+    }
+}
+
 /// Supervised single-process stdio MCP provider.
 pub struct ManagedStdioProvider {
     config: ManagedStdioConfig,
@@ -281,6 +389,65 @@ impl ManagedStdioProvider {
                 let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
             }));
         }
+    }
+
+    /// Start or attach exactly one process generation and pin it for a bounded transaction.
+    pub(crate) async fn transaction(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<ManagedStdioTransaction<'_>, HubError> {
+        let bounded = timeout_ms.clamp(100, MAX_TOOL_TIMEOUT_MS);
+        let deadline = TokioInstant::now() + Duration::from_millis(bounded);
+        let handle = self.ensure_running(deadline, bounded).await?;
+        let mut process = tokio::time::timeout_at(deadline, self.process.lock())
+            .await
+            .map_err(|_| HubError::Timeout(bounded))?;
+        let same_alive = process.as_mut().is_some_and(|proc| {
+            Arc::ptr_eq(&proc.stdin, &handle.stdin)
+                && !proc.retired.load(Ordering::Acquire)
+                && matches!(proc.child.try_wait(), Ok(None))
+        });
+        if !same_alive {
+            return Err(HubError::ProviderOffline(
+                "generation changed during admission".into(),
+            ));
+        }
+        Ok(ManagedStdioTransaction {
+            provider: self,
+            process,
+            generation: self.spawn_count(),
+            deadline,
+            timeout_ms: bounded,
+            in_flight: false,
+        })
+    }
+
+    /// Cleanup admission is no-spawn and succeeds only for the exact still-live generation.
+    pub(crate) async fn existing_transaction(
+        &self,
+        generation: u64,
+        timeout_ms: u64,
+    ) -> Result<Option<ManagedStdioTransaction<'_>>, HubError> {
+        let bounded = timeout_ms.clamp(100, MAX_TOOL_TIMEOUT_MS);
+        let deadline = TokioInstant::now() + Duration::from_millis(bounded);
+        let mut process = tokio::time::timeout_at(deadline, self.process.lock())
+            .await
+            .map_err(|_| HubError::Timeout(bounded))?;
+        let valid = self.spawn_count() == generation
+            && process.as_mut().is_some_and(|proc| {
+                !proc.retired.load(Ordering::Acquire) && matches!(proc.child.try_wait(), Ok(None))
+            });
+        if !valid {
+            return Ok(None);
+        }
+        Ok(Some(ManagedStdioTransaction {
+            provider: self,
+            process,
+            generation,
+            deadline,
+            timeout_ms: bounded,
+            in_flight: false,
+        }))
     }
 
     /// Number of times this provider has spawned its upstream child process.
@@ -532,8 +699,15 @@ impl ManagedStdioProvider {
             "method": method,
             "params": params,
         });
-        let result =
-            send_rpc_outcome(&handle.stdin, &handle.pending, id, payload, deadline, bounded).await;
+        let result = send_rpc_outcome(
+            &handle.stdin,
+            &handle.pending,
+            id,
+            payload,
+            deadline,
+            bounded,
+        )
+        .await;
         match result {
             Ok(val) => {
                 // Non-blocking activity timestamp update (never waits on self.process.lock()).
@@ -625,7 +799,10 @@ async fn send_rpc_outcome(
         }
         Ok(Err(_)) => {
             guard.disarm();
-            Err((HubError::ProviderOffline("upstream closed channel".into()), false))
+            Err((
+                HubError::ProviderOffline("upstream closed channel".into()),
+                false,
+            ))
         }
         Err(_) => Err((HubError::Timeout(timeout_ms), false)),
     }
