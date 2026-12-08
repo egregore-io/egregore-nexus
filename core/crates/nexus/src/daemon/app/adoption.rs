@@ -577,7 +577,8 @@ impl AppState {
         > = BTreeMap::new();
 
         for c in candidates {
-            if self.startup_revive.shutdown.is_cancelled()
+            if self.is_startup_revive_degraded()
+                || self.startup_revive.shutdown.is_cancelled()
                 || self.presence.is_background_offline_fenced()
             {
                 return;
@@ -622,7 +623,7 @@ impl AppState {
             let shared_dir = nexus_harness_codex::CodexAppServer::shared_dir_for_state_dir(
                 std::path::Path::new(&sdir),
             );
-            let key = nexus_harness_codex::canonicalize_codex_home_path(&shared_dir);
+            let key = nexus_harness_codex::app_server::canonicalize_codex_home_path(&shared_dir);
             let mut defer_spawn = false;
             if matches!(
                 sup.probe_mux_owner(&row.session_id).await,
@@ -721,7 +722,8 @@ impl AppState {
             HarnessDesiredState, Sessions, StartupReviveCandidateState as CState,
         };
 
-        if self.startup_revive.shutdown.is_cancelled()
+        if self.is_startup_revive_degraded()
+            || self.startup_revive.shutdown.is_cancelled()
             || self.presence.is_background_offline_fenced()
         {
             return false;
@@ -740,7 +742,9 @@ impl AppState {
         let Ok(Some(row)) = Sessions::new(&self.store).find_by_session_id(&sid).await else {
             return false;
         };
-        if revive_route(row.transport.as_deref()) != ReviveRoute::CodexAppServer
+        if row.agent_id.as_deref() != Some(aid)
+            || !row.is_agent()
+            || revive_route(row.transport.as_deref()) != ReviveRoute::CodexAppServer
             || self.is_runtime_alive_for_revive(&row)
             || !self.is_surviving_app_server_adoptable(&row).await
         {
@@ -757,6 +761,14 @@ impl AppState {
             .await
         else {
             return false;
+        };
+        let _permit = tokio::select! {
+            biased;
+            _ = self.startup_revive.shutdown.cancelled() => return false,
+            permit = self.startup_revive.concurrency.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => return false,
+            },
         };
         let Some(lease) = self.lock_cand(aid, rid).await else {
             return false;
