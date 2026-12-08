@@ -2289,12 +2289,14 @@ class DeveloperEventSubscriptions {
         },
         onError: (error) => {
           if (!state.active || this.#closed) return;
+          const cursor = state.cursor;
           sendJson(this.#socket, {
             t: "subscribe.err",
             topic,
             error: messageForError(error),
           });
           this.#stopTopic(topic, false);
+          this.#socket.close?.(1013, `developer.error:${cursor}`);
         },
       });
       state.daemonUnsubscribe = () => subscription.close();
