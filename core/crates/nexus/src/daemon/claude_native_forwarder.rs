@@ -257,6 +257,9 @@ pub(super) struct PendingAcceptedInput {
     pub(super) transcript_credited: bool,
     /// The hook of the submit already credited from the transcript was absorbed.
     pub(super) hook_absorbed: bool,
+    /// Caller dropped its registration after transcript acceptance while the matching hook
+    /// has not yet been absorbed; kept until hook absorption or `TRANSCRIPT_ACCEPTED_RETENTION`.
+    pub(super) registration_dropped: bool,
     pub(super) accepted_at: Option<std::time::Instant>,
     /// First time a retained, unaccepted queue receipt was seen with no native queue row and
     /// no open turn.
@@ -1696,6 +1699,7 @@ impl ClaudeTurnCompletion {
             registered_at_ns,
             transcript_credited: false,
             hook_absorbed: false,
+            registration_dropped: false,
             accepted_at: None,
             orphan_since: None,
             awaiting_enter: None,
@@ -1791,10 +1795,21 @@ impl ClaudeTurnCompletion {
 
     fn remove_accepted_input(&self, id: u64) {
         let mut state = self.activity.lock().unwrap();
-        self.accepted_inputs
-            .lock()
-            .unwrap()
-            .retain(|pending| pending.id != id);
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        // T-141: an input already accepted from the transcript before its matching
+        // `UserPromptSubmit` hook was absorbed must stay briefly so `emit_hook_prefix`
+        // absorbs the hook instead of echoing a duplicate `claude_user:*` prompt.
+        inputs.retain_mut(|pending| {
+            if pending.id != id {
+                return true;
+            }
+            if pending.transcript_credited && !pending.hook_absorbed {
+                pending.registration_dropped = true;
+                return true;
+            }
+            false
+        });
+        prune_transcript_accepted(&mut inputs);
         state.interrupted.remove_undelivered_for_pending(id);
     }
 
@@ -1816,7 +1831,9 @@ impl ClaudeTurnCompletion {
             {
                 pending.hook_absorbed = true;
                 any = true;
-                if pending.transcript_credited && pending.retained_after_queue_admission {
+                if pending.transcript_credited
+                    && (pending.retained_after_queue_admission || pending.registration_dropped)
+                {
                     inputs.remove(index);
                     continue;
                 }
@@ -2015,7 +2032,10 @@ fn claude_row_identity(row: &TranscriptUserInputRow, file_id: Option<&str>) -> S
 /// expected.
 pub(super) fn prune_transcript_accepted(inputs: &mut VecDeque<PendingAcceptedInput>) {
     inputs.retain(|pending| {
-        !(pending.retained_after_queue_admission
+        if pending.registration_dropped && pending.hook_absorbed {
+            return false;
+        }
+        !((pending.retained_after_queue_admission || pending.registration_dropped)
             && pending
                 .accepted_at
                 .is_some_and(|at| at.elapsed() >= TRANSCRIPT_ACCEPTED_RETENTION))

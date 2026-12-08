@@ -1275,6 +1275,7 @@ impl ClaudeTurnCompletion {
             registered_at_ns: now_ns,
             transcript_credited: false,
             hook_absorbed: false,
+            registration_dropped: false,
             accepted_at: None,
             orphan_since: None,
             awaiting_enter: None,

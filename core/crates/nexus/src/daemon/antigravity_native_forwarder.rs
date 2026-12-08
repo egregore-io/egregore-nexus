@@ -1446,12 +1446,13 @@ impl AntigravityTurnCompletion {
 
     fn remove_accepted_input(&self, id: u64) {
         let mut inputs = self.accepted_inputs.lock().unwrap();
-        // An input accepted from the transcript before its hook stays briefly, so the hook of
-        // that same submit is absorbed rather than echoed as a second input.
+        // An input accepted from the transcript before its hook was absorbed stays briefly,
+        // so the hook of that same submit is absorbed rather than echoed as a second input
+        // (even when `observe_hooks` already bound `pending.receipt` before `Drop` ran).
         inputs.retain(|pending| {
             pending.id != id
                 || (pending.transcript_credited
-                    && pending.receipt.is_none()
+                    && !pending.hook_absorbed
                     && pending.accepted_at.is_some())
         });
         prune_accepted_retention(&mut inputs);
@@ -1493,7 +1494,7 @@ impl AntigravityTurnCompletion {
                 let pending = &mut inputs[index];
                 pending.accepted_at = Some(std::time::Instant::now());
                 if pending.retained_after_queue_admission
-                    && !(pending.transcript_credited && pending.receipt.is_none())
+                    && !(pending.transcript_credited && !pending.hook_absorbed)
                 {
                     inputs.remove(index);
                 }
@@ -1748,7 +1749,7 @@ impl AntigravityTurnCompletion {
 fn prune_accepted_retention(inputs: &mut VecDeque<PendingAcceptedInput>) {
     inputs.retain(|pending| {
         !(pending.transcript_credited
-            && pending.receipt.is_none()
+            && !pending.hook_absorbed
             && pending
                 .accepted_at
                 .is_some_and(|at| at.elapsed() >= TRANSCRIPT_ACCEPTED_RETENTION))

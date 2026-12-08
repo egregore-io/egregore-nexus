@@ -158,10 +158,26 @@ pub fn unresolved_text_pairing_event(
 
 /// A user prompt submitted into the native Claude session.
 pub fn user_input_event(text: impl Into<String>, prompt_id: Option<&str>) -> ClaudeNativeEvent {
+    user_input_event_with_occurrence(text, prompt_id, None)
+}
+
+/// A user prompt submitted into the native Claude session, disambiguated by hook log byte offset.
+///
+/// Claude Code reuses the active turn's `prompt_id` on mid-turn queued `UserPromptSubmit` hooks
+/// (T-141); including the monotonic `occurrence` offset keeps `clientMessageId` unique per
+/// submission while preserving the raw `promptId` field.
+pub fn user_input_event_with_occurrence(
+    text: impl Into<String>,
+    prompt_id: Option<&str>,
+    occurrence: Option<u64>,
+) -> ClaudeNativeEvent {
     let client_message_id = prompt_id
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .map(|id| format!("claude_user:{id}"))
+        .map(|id| match occurrence {
+            Some(offset) => format!("claude_user:{id}:{offset}"),
+            None => format!("claude_user:{id}"),
+        })
         .unwrap_or_else(|| format!("claude_user_{}", uuid::Uuid::new_v4().simple()));
     ClaudeNativeEvent {
         kind: AgentUpdateKind::UserInput,

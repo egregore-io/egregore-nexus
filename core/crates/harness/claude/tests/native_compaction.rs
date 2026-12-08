@@ -2494,3 +2494,145 @@ async fn t141_queued_prompt_after_session_start_compact_waits_for_boundary_flush
     assert_eq!(pass3[0].data["postTokens"], 26916);
     assert_eq!(pass3[0].data["durationMs"], 105058);
 }
+
+#[tokio::test]
+async fn t141_session_start_compact_grace_falls_back_to_ended_when_boundary_never_arrives() {
+    let (fixture, store) = ForwarderFixture::new().await;
+    let start_at: u64 = 1_796_726_498_104;
+    let session_start_at: u64 = 1_796_726_603_179;
+    let prompt_at: u64 = 1_796_726_603_272;
+
+    append_record(
+        &fixture.paths.hook_log_path,
+        &json!({
+            "event": "PreCompact",
+            "at": start_at,
+            "payload": {
+                "hook_event_name": "PreCompact",
+                "session_id": NATIVE_SESSION,
+                "transcript_path": fixture.transcript,
+                "trigger": "manual",
+            }
+        }),
+    );
+    let pass1 = fixture.pass(&store, start_at + 10).await;
+    let op_id = pass1[0].data["operationId"].as_str().unwrap().to_string();
+
+    append_record(
+        &fixture.paths.hook_log_path,
+        &json!({
+            "event": "SessionStart",
+            "at": session_start_at,
+            "payload": {
+                "hook_event_name": "SessionStart",
+                "session_id": NATIVE_SESSION,
+                "transcript_path": fixture.transcript,
+                "source": "compact",
+            }
+        }),
+    );
+    append_record(
+        &fixture.paths.hook_log_path,
+        &json!({
+            "event": "UserPromptSubmit",
+            "at": prompt_at,
+            "payload": {
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": NATIVE_SESSION,
+                "transcript_path": fixture.transcript,
+                "prompt": "next prompt",
+            }
+        }),
+    );
+    assert!(fixture.pass(&store, prompt_at + 10).await.is_empty());
+
+    // After the 5s flush grace elapses with no transcript boundary, settle cleanly as `ended`
+    // (never `cleared`, because SessionStart(source="compact") already proved compaction applied)
+    // and clean up compaction-active.json.
+    let pass3 = fixture.pass(&store, prompt_at + 5_500).await;
+    assert_eq!(pass3.len(), 1, "expected fallback ended event: {pass3:?}");
+    assert_eq!(pass3[0].data["operationId"], op_id);
+    assert_eq!(pass3[0].data["phase"], "ended");
+    assert_eq!(pass3[0].data["endedAt"], session_start_at);
+    assert!(pass3[0].data.get("preTokens").is_none());
+    assert!(!fixture.compaction_path().exists());
+}
+
+#[tokio::test]
+async fn t141_same_pass_session_start_compact_boundary_and_queued_prompt_settles_ended() {
+    let (fixture, store) = ForwarderFixture::new().await;
+    let start_at: u64 = 1_796_726_498_104;
+    let session_start_at: u64 = 1_796_726_603_179;
+    let boundary_ts = "2026-12-08T10:43:23.201Z";
+    let prompt_at: u64 = 1_796_726_603_272;
+
+    append_record(
+        &fixture.paths.hook_log_path,
+        &json!({
+            "event": "PreCompact",
+            "at": start_at,
+            "payload": {
+                "hook_event_name": "PreCompact",
+                "session_id": NATIVE_SESSION,
+                "transcript_path": fixture.transcript,
+                "trigger": "manual",
+            }
+        }),
+    );
+    let pass1 = fixture.pass(&store, start_at + 10).await;
+    let op_id = pass1[0].data["operationId"].as_str().unwrap().to_string();
+
+    append_record(
+        &fixture.paths.hook_log_path,
+        &json!({
+            "event": "SessionStart",
+            "at": session_start_at,
+            "payload": {
+                "hook_event_name": "SessionStart",
+                "session_id": NATIVE_SESSION,
+                "transcript_path": fixture.transcript,
+                "source": "compact",
+            }
+        }),
+    );
+    append_record(
+        &fixture.paths.hook_log_path,
+        &json!({
+            "event": "UserPromptSubmit",
+            "at": prompt_at,
+            "payload": {
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": NATIVE_SESSION,
+                "transcript_path": fixture.transcript,
+                "prompt": "queued prompt",
+            }
+        }),
+    );
+    append_record(
+        &fixture.transcript,
+        &json!({
+            "parentUuid": null,
+            "logicalParentUuid": "p1",
+            "isSidechain": false,
+            "type": "system",
+            "subtype": "compact_boundary",
+            "content": "Conversation compacted",
+            "uuid": "b25c6472-915f-4962-a87a-9ac6c8c1e87f",
+            "timestamp": boundary_ts,
+            "sessionId": NATIVE_SESSION,
+            "compactMetadata": {
+                "trigger": "manual",
+                "preTokens": 432449,
+                "postTokens": 26916,
+                "durationMs": 105058,
+            }
+        }),
+    );
+    let pass2 = fixture.pass(&store, prompt_at + 50).await;
+    assert_eq!(pass2.len(), 1, "expected single ended event: {pass2:?}");
+    assert_eq!(pass2[0].data["operationId"], op_id);
+    assert_eq!(pass2[0].data["phase"], "ended");
+    assert_eq!(pass2[0].data["preTokens"], 432449);
+    assert_eq!(pass2[0].data["postTokens"], 26916);
+    assert!(!fixture.compaction_path().exists());
+}

@@ -24,7 +24,8 @@ use serde_json::{json, Value};
 use crate::native::bridge::ClaudeNativeBridgePaths;
 use crate::native::codec::{
     text_event_with_item_id, tool_event, tool_observation, turn_boundary_event,
-    unresolved_text_pairing_event, user_input_event, ClaudeNativeEvent,
+    unresolved_text_pairing_event, user_input_event, user_input_event_with_occurrence,
+    ClaudeNativeEvent,
 };
 use crate::native::compaction::{
     now_ms, settle as settle_compaction, CompactionSignals, HookCompactionSignal,
@@ -2374,7 +2375,11 @@ async fn emit_hook_prefix(
             emit_claude_event(
                 session,
                 events,
-                user_input_event(&prompt.text, prompt.prompt_id.as_deref()),
+                user_input_event_with_occurrence(
+                    &prompt.text,
+                    prompt.prompt_id.as_deref(),
+                    Some(provenance.end_offset),
+                ),
             )
             .await;
             stats.user_input_events += 1;
@@ -2417,7 +2422,10 @@ async fn emit_record_lifecycle(
 }
 
 fn record_hook_compaction_signals(values: &[Value], compaction: &mut CompactionSignals) {
-    for record in values.iter().filter_map(parse_transcript_value) {
+    for value in values {
+        let Some(record) = parse_transcript_value(value) else {
+            continue;
+        };
         // T-395: preserve log order for settlement against the transcript at the end of the pass.
         if let Some(marker) = &record.compaction {
             match marker.phase {
@@ -2434,6 +2442,17 @@ fn record_hook_compaction_signals(values: &[Value], compaction: &mut CompactionS
                 CompactionPhase::Transcript | CompactionPhase::CommandOutput => {}
             }
         }
+        // T-141: Claude fires `SessionStart` with `source == "compact"` synchronously when
+        // compaction succeeds, often before `compact_boundary` flushes to the transcript and
+        // before any queued `UserPromptSubmit` hook fires. Recording this signal prevents the
+        // queued prompt from prematurely clearing the open episode before its boundary flushes.
+        if is_compact_session_start(value) {
+            compaction
+                .hook
+                .push(HookCompactionSignal::CompactCompleted {
+                    at: record.hook_at_ms,
+                });
+        }
         // The next prompt, or the turn stopping, ends any episode that never recorded its end.
         if record.user_prompt.is_some() || record.boundary.is_some() {
             compaction.hook.push(HookCompactionSignal::Clear {
@@ -2441,6 +2460,14 @@ fn record_hook_compaction_signals(values: &[Value], compaction: &mut CompactionS
             });
         }
     }
+}
+
+fn is_compact_session_start(value: &Value) -> bool {
+    if hook_event_name(value).as_deref() != Some("SessionStart") {
+        return false;
+    }
+    let payload = value.get("payload").unwrap_or(value);
+    payload.get("source").and_then(Value::as_str) == Some("compact")
 }
 
 fn publish_tool_observations(

@@ -345,6 +345,48 @@ raise SystemExit(hook_runner.main())
         self.assertEqual(len(observed_single), 3)
         self.assertEqual(len(observed_batches), 1)
 
+    def test_lru_eviction_reuses_sealed_segment_index_cache(self):
+        # T-141 Gap 1: reopening a lane after LRU eviction inside a live HookLaneRecorder
+        # must reuse its immutable sealed-segment index cache with zero sealed-segment rescans.
+        from unittest.mock import patch
+        from nexus_pact_recorder import hook_storage
+
+        owner = self.runner.HookLaneRecorder(
+            self.root,
+            BINDING["gateway"],
+            GENERATION,
+            max_open_lanes=1,
+            max_segment_bytes=16384,
+        )
+        self.addCleanup(owner.close)
+
+        import random
+        for i in range(4):
+            blob = random.Random(i).randbytes(16384).hex()
+            ev = event(f"lane-a-{i}", {"kind": "text", "data": {"text": blob}})
+            reply = self.runner._handle_single(request(ev), GENERATION, owner)
+            self.assertEqual(reply["result"], {"action": "continue"})
+        # One small write triggers rotation of lane-a-3 and leaves active session.pact < 16384 bytes.
+        reply_small = self.runner._handle_single(
+            request(event("lane-a-small", {"kind": "text", "data": {"text": "small"}})),
+            GENERATION,
+            owner,
+        )
+        self.assertEqual(reply_small["result"], {"action": "continue"})
+        self.assertGreaterEqual(len(owner._segment_index_cache), 3)
+
+        # Evict lane A by opening lane B (max_open_lanes=1).
+        ev_b = event("lane-b-0", {"kind": "text", "data": {"text": "other lane"}})
+        ev_b["binding"] = {"agentId": "a_other", "runtimeId": "s_other", "sessionId": "s_other"}
+        reply_b = self.runner._handle_single(request(ev_b), GENERATION, owner)
+        self.assertEqual(reply_b["result"], {"action": "continue"})
+
+        # Reopen lane A: all sealed segments are already cached, so _scan_segment_index must not run.
+        with patch.object(hook_storage, "_scan_segment_index", side_effect=AssertionError("unexpected rescan")):
+            ev_a_again = event("lane-a-4", {"kind": "text", "data": {"text": "after lru reopen"}})
+            reply_again = self.runner._handle_single(request(ev_a_again), GENERATION, owner)
+            self.assertEqual(reply_again["result"], {"action": "continue"})
+
 
 if __name__ == "__main__":
     unittest.main()

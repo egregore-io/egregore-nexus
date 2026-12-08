@@ -385,8 +385,9 @@ async fn claude_manual_prompt_does_not_consume_a_different_programmatic_receipt(
         sink.events.lock().unwrap().first(),
         Some(WsEvent::AgentUpdate { kind: AgentUpdateKind::UserInput, data, .. })
             if data.get("text").and_then(serde_json::Value::as_str) == Some("manual input")
+                && data.get("promptId").and_then(serde_json::Value::as_str) == Some("p_manual")
                 && data.get("clientMessageId").and_then(serde_json::Value::as_str)
-                    == Some("claude_user:p_manual")
+                    .is_some_and(|id| id.starts_with("claude_user:p_manual:"))
     ));
 
     use std::io::Write;

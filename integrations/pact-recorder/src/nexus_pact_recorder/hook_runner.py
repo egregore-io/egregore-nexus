@@ -63,6 +63,9 @@ class HookLaneRecorder:
         self.max_segment_bytes = max_segment_bytes
         self.max_segments = max_segments
         self._lanes: OrderedDict[tuple[str, str], HookRecorder] = OrderedDict()
+        self._segment_index_cache: OrderedDict[
+            tuple[str, str, str, int], tuple[dict[str, int], list[str]]
+        ] = OrderedDict()
         self.closed = False
 
     @property
@@ -123,6 +126,7 @@ class HookLaneRecorder:
             create=not target.exists() and not target.is_symlink(),
             max_segment_bytes=self.max_segment_bytes,
             max_segments=self.max_segments,
+            segment_index_cache=self._segment_index_cache,
         )
         self._lanes[key] = writer
         return key, writer
