@@ -1283,7 +1283,7 @@ describe("after_receipt processing", () => {
       expect((await db.execute("SELECT * FROM hook_receipt_completion")).rows).toHaveLength(0);
       expect(processor.status()).toMatchObject({ status: "ok", lastError: null, pendingCount: 0 });
 
-      await expect(
+      expect(() =>
         processor.accept({
           ...accepted,
           eventId: "message:m_unknown_scope",
@@ -1295,7 +1295,7 @@ describe("after_receipt processing", () => {
             body: "invalid",
           },
         }),
-      ).rejects.toThrow("unsupported accepted-message scope bogus");
+      ).toThrow("unsupported accepted-message scope bogus");
       expect(execute).not.toHaveBeenCalled();
       expect(mergeDaemon).not.toHaveBeenCalled();
     } finally {
