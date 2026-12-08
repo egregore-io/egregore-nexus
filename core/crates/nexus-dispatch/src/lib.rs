@@ -28,7 +28,8 @@ pub use delivery_timing::{delivery_action, delivery_action_with_native_queue, De
 pub use drain::{InboxDrainer, TimedNexusBatch};
 pub use error::{DispatchResult, DispatchResult as RealtimeResult};
 pub use event_loop::{
-    EventLoop, LoopDeps, DEFAULT_INJECT_COMPLETION_TIMEOUT, DEFAULT_PROVIDER_LIMIT_COOLDOWN,
+    notify_terminal_delivery_failure_to_senders, EventLoop, LoopDeps,
+    DEFAULT_INJECT_COMPLETION_TIMEOUT, DEFAULT_PROVIDER_LIMIT_COOLDOWN,
 };
 pub use service::{DispatchService, DispatchService as Realtime};
 pub use state::{AgentRegistry, ServiceDeps};

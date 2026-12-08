@@ -82,6 +82,14 @@ pub enum DeadLetterSelector {
     Filter(DeadLetterFilter),
 }
 
+/// One row settled as `target_dead` during boot reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootDeadLetteredRow {
+    pub in_flight_id: String,
+    pub message_id: MessageId,
+    pub recipient_session: Option<SessionId>,
+}
+
 /// Result of a dead-letter mutation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeadLetterMutation {
@@ -1014,6 +1022,20 @@ impl<'a> Inbox<'a> {
         reason: &str,
         details_json: Option<&str>,
     ) -> Result<u64, NexusError> {
+        self.mark_recipient_pending_error_returning_messages(recipient, code, reason, details_json)
+            .await
+            .map(|ids| ids.len() as u64)
+    }
+
+    /// Settle every pending/notified row for `recipient` as terminal error and return the exact
+    /// settled [`MessageId`]s so callers can notify local senders before projection discard.
+    pub async fn mark_recipient_pending_error_returning_messages(
+        &self,
+        recipient: &SessionId,
+        code: &str,
+        reason: &str,
+        details_json: Option<&str>,
+    ) -> Result<Vec<MessageId>, NexusError> {
         let agent_id = self.agent_id_for_runtime(recipient).await?;
         let txn = self
             .store
@@ -1062,7 +1084,10 @@ impl<'a> Inbox<'a> {
                     }
                 }
                 txn.commit().await?;
-                Ok(settled.len() as u64)
+                Ok(settled
+                    .into_iter()
+                    .map(|(message_id, _, _, _)| MessageId(message_id))
+                    .collect())
             }
             Err(error) => {
                 txn.rollback(&error).await?;
@@ -1349,32 +1374,98 @@ impl<'a> Inbox<'a> {
             .await
     }
 
+    /// Apply boot-time dead-letter settlement only to messages older than the captured boot start,
+    /// returning each settled row's `in_flight_id`, `message_id`, and `recipient_session`.
+    pub async fn dead_letter_undeliverable_for_dead_recipients_before_with_rows(
+        &self,
+        created_before: Option<i64>,
+    ) -> Result<Vec<BootDeadLetteredRow>, NexusError> {
+        self.dead_letter_undeliverable_for_dead_recipients_cutoff_with_rows(created_before)
+            .await
+    }
+
     async fn dead_letter_undeliverable_for_dead_recipients_cutoff(
         &self,
         created_before: Option<i64>,
     ) -> Result<u64, NexusError> {
+        self.dead_letter_undeliverable_for_dead_recipients_cutoff_with_rows(created_before)
+            .await
+            .map(|rows| rows.len() as u64)
+    }
+
+    async fn dead_letter_undeliverable_for_dead_recipients_cutoff_with_rows(
+        &self,
+        created_before: Option<i64>,
+    ) -> Result<Vec<BootDeadLetteredRow>, NexusError> {
         let dead = self.undeliverable_candidates(created_before).await?;
         if dead.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let dead_json = serde_json::to_string(&dead).map_err(store_msg)?;
-        self.store
-            .conn
-            .execute(
-                "UPDATE in_flight SET state = 'error', failed_at = ?1, error_code = ?2, \
-                 error_reason = ?3, error_details_json = ?4, delivered_at = NULL, acked_at = NULL \
-                 WHERE state IN ('pending','notified') AND in_flight_id IN ( \
-                   SELECT value FROM json_each(?5))",
-                params![
-                    now(),
-                    TARGET_DEAD_ERROR_CODE,
-                    "target no longer has a delivery runtime",
-                    "{\"source\":\"boot_reconcile\"}",
-                    dead_json
-                ],
-            )
-            .await
-            .map_err(store_err)
+        let txn = self
+            .store
+            .begin_write_txn("dead_letter_undeliverable_boot")
+            .await?;
+        let result = async {
+            let mut rows = txn
+                .query(
+                    "UPDATE in_flight SET state = 'error', failed_at = ?1, error_code = ?2, \
+                     error_reason = ?3, error_details_json = ?4, delivered_at = NULL, acked_at = NULL \
+                     WHERE state IN ('pending','notified') AND in_flight_id IN ( \
+                       SELECT value FROM json_each(?5)) \
+                     RETURNING in_flight_id, message_id, recipient_agent_id, recipient_session, attempt_count",
+                    params![
+                        now(),
+                        TARGET_DEAD_ERROR_CODE,
+                        "target no longer has a delivery runtime",
+                        "{\"source\":\"boot_reconcile\"}",
+                        dead_json
+                    ],
+                )
+                .await?;
+            let mut settled_obligations = Vec::new();
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().await.map_err(store_err)? {
+                let in_flight_id = get_text(&row, 0)?;
+                let message_id = get_text(&row, 1)?;
+                let recipient_agent_id = get_opt_text(&row, 2)?;
+                let recipient_session = get_opt_text(&row, 3)?;
+                let attempt_count = get_opt_int(&row, 4)?.unwrap_or(0);
+                settled_obligations.push((
+                    message_id.clone(),
+                    recipient_agent_id,
+                    recipient_session.clone(),
+                    attempt_count,
+                ));
+                out.push(BootDeadLetteredRow {
+                    in_flight_id,
+                    message_id: MessageId(message_id),
+                    recipient_session: recipient_session.map(SessionId),
+                });
+            }
+            drop(rows);
+            Ok((out, settled_obligations))
+        }
+        .await;
+        match result {
+            Ok((out, settled_obligations)) => {
+                if !settled_obligations.is_empty() && self.store.has_split_authority() {
+                    if let Err(error) = DeliveryObligations::new(self.store)
+                        .settle_pending_recipients(&settled_obligations)
+                        .await
+                    {
+                        txn.rollback(&error).await?;
+                        return Err(error);
+                    }
+                }
+                txn.commit().await?;
+                Ok(out)
+            }
+            Err(error) => {
+                txn.rollback(&error).await?;
+                Err(error)
+            }
+        }
     }
 
     async fn undeliverable_candidates(

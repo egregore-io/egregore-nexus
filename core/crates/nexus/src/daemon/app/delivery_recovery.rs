@@ -4,7 +4,7 @@
 //! that happen while establishing a recipient transport, before user input can cross that boundary.
 
 use super::*;
-use nexus_contracts::{GatewayProjectionEffect, GatewayProjectionKind};
+use nexus_contracts::{GatewayProjectionEffect, GatewayProjectionKind, MessageId};
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -165,6 +165,13 @@ impl AppState {
             .await
         {
             Ok(changed) if changed > 0 => {
+                self.notify_local_senders_for_settled_messages(
+                    &target.session_id,
+                    std::slice::from_ref(message_id),
+                    nexus_store::repos::inbox::TARGET_DEAD_ERROR_CODE,
+                    reason,
+                )
+                .await;
                 self.project_delivery_settlement_for_message(message_id, &target.session_id)
                     .await;
             }
@@ -399,21 +406,26 @@ impl AppState {
                 "reviveFailures": backoff.failures,
             })
             .to_string();
-            let result = match message_id {
-                Some(message_id) => {
-                    Inbox::new(&self.store)
-                        .mark_delivery_error(
-                            message_id,
-                            session,
-                            TARGET_UNREACHABLE_ERROR_CODE,
-                            reason,
-                            Some(&details),
-                        )
-                        .await
-                }
+            let settled_messages = match message_id {
+                Some(message_id) => Inbox::new(&self.store)
+                    .mark_delivery_error(
+                        message_id,
+                        session,
+                        TARGET_UNREACHABLE_ERROR_CODE,
+                        reason,
+                        Some(&details),
+                    )
+                    .await
+                    .map(|changed| {
+                        if changed > 0 {
+                            vec![message_id.clone()]
+                        } else {
+                            Vec::new()
+                        }
+                    }),
                 None => {
                     Inbox::new(&self.store)
-                        .mark_recipient_pending_error(
+                        .mark_recipient_pending_error_returning_messages(
                             session,
                             TARGET_UNREACHABLE_ERROR_CODE,
                             reason,
@@ -422,17 +434,26 @@ impl AppState {
                         .await
                 }
             };
-            match result {
-                Ok(changed) if changed > 0 => match message_id {
-                    Some(message_id) => {
-                        self.project_delivery_settlement_for_message(message_id, session)
-                            .await;
+            match settled_messages {
+                Ok(settled) if !settled.is_empty() => {
+                    self.notify_local_senders_for_settled_messages(
+                        session,
+                        &settled,
+                        TARGET_UNREACHABLE_ERROR_CODE,
+                        reason,
+                    )
+                    .await;
+                    match message_id {
+                        Some(message_id) => {
+                            self.project_delivery_settlement_for_message(message_id, session)
+                                .await;
+                        }
+                        None => {
+                            self.project_delivery_settlements_for_recipient(session)
+                                .await;
+                        }
                     }
-                    None => {
-                        self.project_delivery_settlements_for_recipient(session)
-                            .await;
-                    }
-                },
+                }
                 Ok(_) => {}
                 Err(error) => {
                     tracing::error!(
@@ -456,5 +477,70 @@ impl AppState {
             "pre-injection recipient revive failed"
         );
         backoff
+    }
+
+    /// Notify active local senders for non-notification, non-remote DM/thread messages whose
+    /// deliveries just settled with a terminal pre-injection error. Must run BEFORE
+    /// `project_delivery_settlement*` because settlement projection deletes settled `messages` rows.
+    pub(crate) async fn notify_local_senders_for_settled_messages(
+        &self,
+        recipient_session: &SessionId,
+        message_ids: &[MessageId],
+        code: &str,
+        reason: &str,
+    ) {
+        if message_ids.is_empty() {
+            return;
+        }
+        let sender_rows = match nexus_store::repos::Messages::new(&self.store)
+            .local_failure_notice_senders(message_ids)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(
+                    target: "nexus::delivery",
+                    %error,
+                    recipient = %recipient_session,
+                    "failed to resolve local senders for settled delivery failure"
+                );
+                return;
+            }
+        };
+        if sender_rows.is_empty() {
+            return;
+        }
+
+        let mut by_project: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (project, from_name) in sender_rows {
+            by_project.entry(project).or_default().push(from_name);
+        }
+
+        let events: Arc<dyn nexus_contracts::EventSink> = self
+            .loop_wiring
+            .as_ref()
+            .map(|w| w.events.clone())
+            .unwrap_or_else(|| Arc::new(self.ws.clone()));
+        let wake = self.loop_wiring.as_ref().map(|w| (&w.registry, &w.bell));
+
+        for (project, senders) in by_project {
+            let default_project = if project.is_empty() {
+                self.project.as_str()
+            } else {
+                project.as_str()
+            };
+            nexus_dispatch::notify_terminal_delivery_failure_to_senders(
+                recipient_session,
+                &self.store,
+                &events,
+                wake,
+                default_project,
+                &senders,
+                code,
+                reason,
+            )
+            .await;
+        }
     }
 }

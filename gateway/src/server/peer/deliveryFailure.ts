@@ -24,6 +24,7 @@ interface FailureReport {
 }
 const text = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 256 && !/[\x00-\x1f\x7f]/.test(v);
 const positive = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0 && v <= 1_000_000;
+const nonNegative = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= 1_000_000;
 export function failureReportId(report: Omit<FailureReport, "reportId">): string {
   return createHash("sha256").update(JSON.stringify([
     report.deliveryId, report.remoteMessageId, report.failedRecipientAgentId,
@@ -31,18 +32,50 @@ export function failureReportId(report: Omit<FailureReport, "reportId">): string
   ])).digest("hex");
 }
 
+function parseSettledAttempt(lastEventId: unknown, errorJson: unknown): number | null {
+  if (typeof lastEventId === "string") {
+    const match = /^delivery:(.+):(\d+):([^:]+)$/.exec(lastEventId);
+    if (match) {
+      const attempt = Number(match[2]);
+      if (nonNegative(attempt)) return attempt;
+    }
+  }
+  if (typeof errorJson === "string" && errorJson.trim().length > 0) {
+    try {
+      const code = (JSON.parse(errorJson) as { code?: unknown } | null)?.code;
+      if (code === "target_dead" || code === "target_unreachable") return 0;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 /** Called inside the canonical delivery.settled transaction. Never copies provider error text. */
-export async function enqueuePeerDeliveryFailure(tx: Transaction, payload: Record<string, unknown>, at: number): Promise<void> {
-  if (payload.state !== "error" || !text(payload.messageId) || !text(payload.recipientAgentId) || !positive(payload.attempt)) return;
+function jsonObject(raw: unknown): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(String(raw ?? "{}"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function enqueuePeerDeliveryFailure(tx: Transaction, payload: Record<string, unknown>, at: number): Promise<boolean> {
+  if (payload.state !== "error" || !text(payload.messageId) || !text(payload.recipientAgentId) || !nonNegative(payload.attempt)) return false;
   const rows = await tx.execute({
-    sql: "SELECT kind, to_agent_id, metadata_json FROM bus_messages WHERE message_id = ?",
+    sql: "SELECT kind, to_agent_id, provenance_json, metadata_json FROM bus_messages WHERE message_id = ?",
     args: [payload.messageId],
   });
   const row = rows.rows[0];
-  if (!row || row.kind !== "dm" || row.to_agent_id !== payload.recipientAgentId) return;
-  const peer = JSON.parse(String(row.metadata_json ?? "{}"))?.peer;
+  if (!row || row.kind !== "dm" || row.to_agent_id !== payload.recipientAgentId) return false;
+  const provenance = jsonObject(row.provenance_json);
+  if (provenance?.kind === "notification") return false;
+  const peer = jsonObject(row.metadata_json)?.peer as Record<string, unknown> | undefined;
   if (!peer || !text(peer.originLinkId) || !text(peer.originNodeId) || !text(peer.deliveryId) ||
-      !positive(peer.originLinkGeneration) || !positive(peer.originGeneration)) return;
+      !positive(peer.originLinkGeneration) || !positive(peer.originGeneration)) return false;
   const report: Omit<FailureReport, "reportId"> = {
     deliveryId: peer.deliveryId, remoteMessageId: payload.messageId,
     failedRecipientAgentId: payload.recipientAgentId, originGeneration: peer.originGeneration,
@@ -53,13 +86,49 @@ export async function enqueuePeerDeliveryFailure(tx: Transaction, payload: Recor
   const capacity = await tx.execute("SELECT COUNT(*) AS n FROM peer_delivery_failures WHERE state = 'pending'");
   const existing = await tx.execute({ sql: "SELECT 1 FROM peer_delivery_failures WHERE report_id = ?", args: [reportId] });
   if (Number(capacity.rows[0]?.n) >= 4096 && existing.rows.length === 0) throw new Error("peer delivery failure outbox full");
-  await tx.execute({
+  const inserted = await tx.execute({
     sql: `INSERT OR IGNORE INTO peer_delivery_failures
       (report_id, link_id, node_id, generation, report_json, state, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
     args: [reportId, peer.originLinkId, peer.originNodeId, peer.originLinkGeneration, JSON.stringify({ ...report, reportId }), at],
   });
   await tx.execute(`DELETE FROM peer_delivery_failures WHERE state != 'pending' AND report_id NOT IN
     (SELECT report_id FROM peer_delivery_failures WHERE state != 'pending' ORDER BY created_at DESC LIMIT 4096)`);
+  return (inserted.rowsAffected ?? 0) > 0;
+}
+
+/** Reconcile a newly inserted bus_messages row if delivery.settled(error) already arrived first. */
+export async function reconcilePendingDeliveryFailureForMessage(
+  tx: Transaction,
+  messageId: string,
+  at: number,
+): Promise<boolean> {
+  if (!text(messageId)) return false;
+  const outcomes = await tx.execute({
+    sql: `SELECT recipient_agent_id, state, error_json, settled_at, last_event_id
+          FROM delivery_outcomes
+          WHERE message_id = ? AND state = 'error'`,
+    args: [messageId],
+  });
+  let enqueued = false;
+  for (const row of outcomes.rows) {
+    if (String(row.state) !== "error" || !text(row.recipient_agent_id)) continue;
+    const attempt = parseSettledAttempt(row.last_event_id, row.error_json);
+    if (attempt === null) continue;
+    const settledAt = Number(row.settled_at);
+    if (await enqueuePeerDeliveryFailure(
+      tx,
+      {
+        messageId,
+        recipientAgentId: row.recipient_agent_id,
+        state: "error",
+        attempt,
+      },
+      Number.isFinite(settledAt) ? settledAt : at,
+    )) {
+      enqueued = true;
+    }
+  }
+  return enqueued;
 }
 
 export class PeerDeliveryFailureReporter {
@@ -125,7 +194,7 @@ export class PeerDeliveryFailureReporter {
   async receive(raw: unknown, ctx: PeerLinkRequestContext): Promise<{ ok: true; messageId: string }> {
     const report = raw as Partial<FailureReport> | null;
     if (!report || !text(report.deliveryId) || !text(report.remoteMessageId) || !text(report.failedRecipientAgentId) ||
-        !positive(report.attempt) || !positive(report.originGeneration) || report.errorCode !== "receiver_delivery_failed" ||
+        !nonNegative(report.attempt) || !positive(report.originGeneration) || report.errorCode !== "receiver_delivery_failed" ||
         report.reportId !== failureReportId(report as FailureReport)) {
       throw new PeerLinkError("bad_request", "invalid delivery failure report", 400);
     }

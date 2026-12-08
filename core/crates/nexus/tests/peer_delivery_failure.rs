@@ -857,3 +857,483 @@ fn upgrade_replay_after_legacy_commit_and_origin_history_recovers_same_receipt()
         handle.shutdown().await;
     });
 }
+
+#[test]
+fn t1032_pre_injection_attempt_zero_failure_notification_is_valid() {
+    let caller = caller();
+    let report = "a".repeat(64);
+    let mut params = request();
+    let mut body: Value = serde_json::from_str(params["body"].as_str().unwrap()).unwrap();
+    body["attempt"] = json!(0);
+    params["body"] = json!(body.to_string());
+    assert!(
+        valid_request(
+            command_kinds::notification::SEND,
+            &caller,
+            &params,
+            Some(&format!("peer-delivery:{report}")),
+        ),
+        "pre-injection attempt=0 terminal failures (target_dead/target_unreachable) must be accepted"
+    );
+    assert!(
+        valid_durable_request(
+            command_kinds::notification::SEND,
+            &caller,
+            &params,
+            Some(&format!("peer-delivery:{report}")),
+        ),
+        "durable pre-injection attempt=0 terminal failures must also drain cleanly"
+    );
+}
+
+#[tokio::test]
+async fn t1032_local_pre_injection_target_dead_and_unreachable_notify_sender() {
+    use nexus::daemon::app::AppState;
+    use nexus::daemon::gateway_stream_socket::{GatewayStreamFrame, GatewayStreamPublisher};
+    use nexus_common::{now, Config};
+    use nexus_contracts::{
+        AgentId, GatewayProjectionKind, Message, MessageId, ProjectId, Provenance, Scope,
+        SessionId,
+    };
+    use nexus_store::repos::{
+        AgentRuntimes, Agents, DaemonState, Inbox, Messages, NewAgent, NewAgentRuntime,
+        NewSession, Sessions,
+    };
+    use nexus_store::Store;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    for (aid, name, sid, presence) in [
+        ("a_alice_t1032", "alice", "s_alice_t1032", "online"),
+        ("a_bob_dead_t1032", "bob-dead", "s_bob_dead_t1032", "offline"),
+        (
+            "a_carol_unreach_t1032",
+            "carol-unreach",
+            "s_carol_unreach_t1032",
+            "offline",
+        ),
+    ] {
+        Agents::new(&store)
+            .create(NewAgent {
+                agent_id: aid.into(),
+                project: "default".into(),
+                name: Some(name.into()),
+                default_harness: Some("claude".into()),
+                role: None,
+                tier: Some("agent".into()),
+                owner: None,
+            })
+            .await
+            .unwrap();
+        AgentRuntimes::new(&store)
+            .create(NewAgentRuntime {
+                runtime_id: sid.into(),
+                agent_id: aid.into(),
+                harness: "claude".into(),
+                cwd: Some("/tmp".into()),
+                transport: Some("pty".into()),
+                presence: Some(presence.into()),
+                active: true,
+            })
+            .await
+            .unwrap();
+        let created_sid = Sessions::new(&store)
+            .create(NewSession {
+                session_id: SessionId(sid.into()),
+                name: Some(name.into()),
+                agent: Some("claude".into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: Some("76af2d5f-2357-4ef7-b10e-c18f0a98292c".into()),
+                client_key: Some(format!("ck_{sid}")),
+                cwd: Some("/tmp".into()),
+                project: "default".into(),
+                transport: Some("pty".into()),
+            })
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .set_agent_id(&created_sid, aid)
+            .await
+            .unwrap();
+    }
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET cwd = '/nonexistent-t1032-cwd' WHERE session_id = 's_carol_unreach_t1032'",
+            (),
+        )
+        .await
+        .unwrap();
+    Agents::new(&store)
+        .mark_dead("a_bob_dead_t1032", "operator_marked_dead")
+        .await
+        .unwrap();
+    DaemonState::new(&store)
+        .set_boot_epoch("boot_t1032_local", now())
+        .await
+        .unwrap();
+
+    let mut config = Config::default();
+    config.revive_on_startup = false;
+    let publisher = GatewayStreamPublisher::new(64);
+    let mut rx = publisher.subscribe();
+    let state = AppState::wire_pty_with_gateway_stream(store.clone(), &config, Some(publisher));
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    let insert_dm = |msg_id: &str, to_agent: &str, to_sid: &str, body: &str| {
+        let store = store.clone();
+        let msg_id = msg_id.to_string();
+        let to_agent = to_agent.to_string();
+        let to_sid = to_sid.to_string();
+        let body = body.to_string();
+        async move {
+            let msg = Message {
+                id: MessageId(msg_id),
+                project: ProjectId("default".into()),
+                from: "alice".into(),
+                scope: Scope::Dm,
+                thread: None,
+                topic: None,
+                summary: None,
+                provenance: Provenance {
+                    from: "alice".into(),
+                    kind: Kind::Agent,
+                    locality: Locality::Local,
+                    access: None,
+                    thread: None,
+                    topic: None,
+                    stamp: None,
+                },
+                body,
+                created_at: now(),
+                auto_reply: false,
+            };
+            Messages::new(&store)
+                .insert_with_agents(&msg, Some("a_alice_t1032"), Some(&to_agent))
+                .await
+                .unwrap();
+            Inbox::new(&store)
+                .enqueue(&msg.id, &SessionId(to_sid))
+                .await
+                .unwrap();
+        }
+    };
+
+    insert_dm("m_local_dead", "a_bob_dead_t1032", "s_bob_dead_t1032", "hi dead bob").await;
+    state.wake_dm_agent(
+        Some("bob-dead".into()),
+        Some(AgentId("a_bob_dead_t1032".into())),
+        "default".into(),
+        MessageId("m_local_dead".into()),
+    );
+
+    // Advance carol to 3rd revive failure.
+    state.record_pending_respawn_failure(&SessionId("s_carol_unreach_t1032".into()), now());
+    state.record_pending_respawn_failure(&SessionId("s_carol_unreach_t1032".into()), now());
+    insert_dm(
+        "m_local_unreach",
+        "a_carol_unreach_t1032",
+        "s_carol_unreach_t1032",
+        "hi unreach carol",
+    )
+    .await;
+    state.wake_dm_agent(
+        Some("carol-unreach".into()),
+        Some(AgentId("a_carol_unreach_t1032".into())),
+        "default".into(),
+        MessageId("m_local_unreach".into()),
+    );
+
+    let mut settled = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && settled < 2 {
+        if let Ok(Ok(GatewayStreamFrame::Projection { event })) =
+            tokio::time::timeout(Duration::from_millis(50), rx.recv()).await
+        {
+            if event.kind == GatewayProjectionKind::DeliverySettled
+                && matches!(
+                    event.payload["messageId"].as_str(),
+                    Some("m_local_dead" | "m_local_unreach")
+                )
+            {
+                settled += 1;
+            }
+        }
+    }
+    assert_eq!(settled, 2, "both pre-injection failures must settle");
+
+    let alice_inbox = Inbox::new(&store)
+        .pending_for(&SessionId("s_alice_t1032".into()), "default", 20)
+        .await
+        .unwrap();
+    assert!(
+        alice_inbox
+            .iter()
+            .any(|(_, msg)| msg.provenance.kind == Kind::Notification && msg.body.contains("target_dead")),
+        "local sender alice must receive target_dead failure notice in inbox, got: {alice_inbox:?}"
+    );
+    assert!(
+        alice_inbox
+            .iter()
+            .any(|(_, msg)| msg.provenance.kind == Kind::Notification && msg.body.contains("target_unreachable")),
+        "local sender alice must receive target_unreachable failure notice in inbox, got: {alice_inbox:?}"
+    );
+
+    state.shutdown_startup_revive_coordinator().await;
+}
+
+#[tokio::test]
+async fn t1032_anti_loop_notification_and_boot_dead_letter_projection() {
+    use nexus::daemon::app::AppState;
+    use nexus::daemon::gateway_stream_socket::{GatewayStreamFrame, GatewayStreamPublisher};
+    use nexus_common::{now, Config};
+    use nexus_contracts::{
+        AgentId, GatewayProjectionKind, Message, MessageId, ProjectId, Provenance, Scope,
+        SessionId,
+    };
+    use nexus_store::repos::{
+        AgentRuntimes, Agents, DaemonState, Inbox, Messages, NewAgent, NewAgentRuntime,
+        NewSession, Sessions,
+    };
+    use nexus_store::Store;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    // Online sender alice + live dead-agent session for attempt=0 notification anti-loop check.
+    for (aid, name, sid, presence) in [
+        ("a_alice_boot_t1032", "alice", "s_alice_boot_t1032", "online"),
+        ("a_bob_dead_notif_t1032", "bob-dead-notif", "s_bob_dead_notif_t1032", "offline"),
+    ] {
+        Agents::new(&store)
+            .create(NewAgent {
+                agent_id: aid.into(),
+                project: "default".into(),
+                name: Some(name.into()),
+                default_harness: Some("claude".into()),
+                role: None,
+                tier: Some("agent".into()),
+                owner: None,
+            })
+            .await
+            .unwrap();
+        AgentRuntimes::new(&store)
+            .create(NewAgentRuntime {
+                runtime_id: sid.into(),
+                agent_id: aid.into(),
+                harness: "claude".into(),
+                cwd: Some("/tmp".into()),
+                transport: Some("pty".into()),
+                presence: Some(presence.into()),
+                active: true,
+            })
+            .await
+            .unwrap();
+        let created_sid = Sessions::new(&store)
+            .create(NewSession {
+                session_id: SessionId(sid.into()),
+                name: Some(name.into()),
+                agent: Some("claude".into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: Some("76af2d5f-2357-4ef7-b10e-c18f0a98292c".into()),
+                client_key: Some(format!("ck_{sid}")),
+                cwd: Some("/tmp".into()),
+                project: "default".into(),
+                transport: Some("pty".into()),
+            })
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .set_agent_id(&created_sid, aid)
+            .await
+            .unwrap();
+    }
+    Agents::new(&store)
+        .mark_dead("a_bob_dead_notif_t1032", "operator_marked_dead")
+        .await
+        .unwrap();
+
+    // Dead recipient with no live session or active runtime for boot dead-lettering.
+    Agents::new(&store)
+        .create(NewAgent {
+            agent_id: "a_bob_boot_dead".into(),
+            project: "default".into(),
+            name: Some("bob-boot-dead".into()),
+            default_harness: Some("claude".into()),
+            role: None,
+            tier: Some("agent".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    Agents::new(&store)
+        .mark_dead("a_bob_boot_dead", "operator_marked_dead")
+        .await
+        .unwrap();
+    DaemonState::new(&store)
+        .set_boot_epoch("boot_t1032_antiloop", now())
+        .await
+        .unwrap();
+
+    let mut config = Config::default();
+    config.revive_on_startup = false;
+    let publisher = GatewayStreamPublisher::new(64);
+    let mut rx = publisher.subscribe();
+    let state = AppState::wire_pty_with_gateway_stream(store.clone(), &config, Some(publisher));
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    // 1. Pre-injection anti-loop: Kind::Notification failing at attempt=0 MUST settle without notifying alice.
+    let notif_msg = Message {
+        id: MessageId("m_notif_attempt0".into()),
+        project: ProjectId("default".into()),
+        from: "alice".into(),
+        scope: Scope::Dm,
+        thread: None,
+        topic: None,
+        summary: None,
+        provenance: Provenance {
+            from: "alice".into(),
+            kind: Kind::Notification,
+            locality: Locality::Local,
+            access: None,
+            thread: None,
+            topic: None,
+            stamp: None,
+        },
+        body: "prior failure notice".into(),
+        created_at: now(),
+        auto_reply: false,
+    };
+    Messages::new(&store)
+        .insert_with_agents(&notif_msg, Some("a_alice_boot_t1032"), Some("a_bob_dead_notif_t1032"))
+        .await
+        .unwrap();
+    Inbox::new(&store)
+        .enqueue(&notif_msg.id, &SessionId("s_bob_dead_notif_t1032".into()))
+        .await
+        .unwrap();
+    state.wake_dm_agent(
+        Some("bob-dead-notif".into()),
+        Some(AgentId("a_bob_dead_notif_t1032".into())),
+        "default".into(),
+        MessageId("m_notif_attempt0".into()),
+    );
+
+    let mut notif_settled = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !notif_settled {
+        if let Ok(Ok(GatewayStreamFrame::Projection { event })) =
+            tokio::time::timeout(Duration::from_millis(50), rx.recv()).await
+        {
+            if event.kind == GatewayProjectionKind::DeliverySettled
+                && event.payload["messageId"].as_str() == Some("m_notif_attempt0")
+            {
+                assert_eq!(event.payload["attempt"].as_i64(), Some(0));
+                assert_eq!(event.payload["errorCode"].as_str(), Some("target_dead"));
+                notif_settled = true;
+            }
+        }
+    }
+    assert!(notif_settled, "notification must settle at attempt=0");
+    assert!(
+        Inbox::new(&store)
+            .pending_for(&SessionId("s_alice_boot_t1032".into()), "default", 20)
+            .await
+            .unwrap()
+            .is_empty(),
+        "failed Kind::Notification at attempt=0 MUST NOT emit a recursive failure notice"
+    );
+
+    // 2. Boot dead-lettering: enqueue one agent DM + one Kind::Notification DM to dead runtime-less recipient.
+    for (msg_id, kind) in [
+        ("m_boot_dead_dm", Kind::Agent),
+        ("m_boot_dead_notif", Kind::Notification),
+    ] {
+        let msg = Message {
+            id: MessageId(msg_id.into()),
+            project: ProjectId("default".into()),
+            from: "alice".into(),
+            scope: Scope::Dm,
+            thread: None,
+            topic: None,
+            summary: None,
+            provenance: Provenance {
+                from: "alice".into(),
+                kind,
+                locality: Locality::Local,
+                access: None,
+                thread: None,
+                topic: None,
+                stamp: None,
+            },
+            body: format!("boot test {msg_id}"),
+            created_at: now(),
+            auto_reply: false,
+        };
+        Messages::new(&store)
+            .insert_with_agents(&msg, Some("a_alice_boot_t1032"), Some("a_bob_boot_dead"))
+            .await
+            .unwrap();
+        let in_flight_id = format!("if_{msg_id}");
+        store
+            .conn
+            .execute(
+                "INSERT INTO in_flight (in_flight_id, message_id, recipient_session, recipient_agent_id, state, delivery_timing)
+                 VALUES (?1, ?2, 's_bob_boot_dead', 'a_bob_boot_dead', 'pending', 'after_tool_loop')",
+                libsql::params![in_flight_id, msg_id],
+            )
+            .await
+            .unwrap();
+    }
+
+    state.respawn_pending_agents().await;
+
+    let mut boot_settled = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && boot_settled.len() < 2 {
+        if let Ok(Ok(GatewayStreamFrame::Projection { event })) =
+            tokio::time::timeout(Duration::from_millis(50), rx.recv()).await
+        {
+            if event.kind == GatewayProjectionKind::DeliverySettled {
+                if let Some(mid) = event.payload["messageId"].as_str() {
+                    if matches!(mid, "m_boot_dead_dm" | "m_boot_dead_notif") {
+                        assert_eq!(event.payload["state"].as_str(), Some("error"));
+                        assert_eq!(event.payload["errorCode"].as_str(), Some("target_dead"));
+                        boot_settled.push(mid.to_string());
+                    }
+                }
+            }
+        }
+    }
+    boot_settled.sort();
+    assert_eq!(
+        boot_settled,
+        vec!["m_boot_dead_dm".to_string(), "m_boot_dead_notif".to_string()],
+        "boot dead-lettering must project delivery.settled for both rows"
+    );
+
+    let alice_boot_inbox = Inbox::new(&store)
+        .pending_for(&SessionId("s_alice_boot_t1032".into()), "default", 20)
+        .await
+        .unwrap();
+    let failure_notices: Vec<_> = alice_boot_inbox
+        .iter()
+        .filter(|(_, msg)| msg.provenance.kind == Kind::Notification && msg.body.contains("target_dead"))
+        .collect();
+    assert_eq!(
+        failure_notices.len(),
+        1,
+        "boot dead-lettering must notify alice once for m_boot_dead_dm and skip m_boot_dead_notif, got: {alice_boot_inbox:?}"
+    );
+
+    state.shutdown_startup_revive_coordinator().await;
+}

@@ -824,16 +824,8 @@ impl Bus {
             }
         };
 
-        // The broadcast transaction has committed at this point. In buffered mode enqueue the
-        // canonical facts before returning the local acceptance receipt, so a Gateway disconnect
-        // cannot create a same-boot hole. Idempotent replays return above and do not create a
-        // second effect.
-        for effect in Messages::new(&self.store)
-            .gateway_projection_effects(&message_id)
-            .await?
-        {
-            self.events.project(effect).await;
-        }
+        // The broadcast transaction has committed and projected canonical acceptance
+        // before waking recipients. Only emit the live WsEvent after broadcast returns.
         self.events.emit(event).await;
         Ok(Ack { message_id, fanout })
     }
@@ -881,6 +873,7 @@ impl Bus {
         let result = broadcast_messages(
             &self.store,
             &self.realtime,
+            Some(&self.events),
             caller,
             spec,
             summary,
@@ -902,6 +895,12 @@ impl Bus {
                     .ack_for_idempotency_key(caller, key)
                     .await?
                     .ok_or(err)?;
+                for effect in Messages::new(&self.store)
+                    .gateway_projection_effects(&ack.message_id)
+                    .await?
+                {
+                    self.events.project(effect).await;
+                }
                 Ok((ack.message_id, ack.fanout.unwrap_or(0)))
             }
             (Err(err), _) => Err(err),

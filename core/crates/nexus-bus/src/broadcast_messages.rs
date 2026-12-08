@@ -17,9 +17,11 @@ use nexus_common::{new_message_id, NexusError};
 use nexus_contracts::enums::{Kind, Scope};
 use nexus_contracts::ids::{MessageId, ProjectId, ThreadId, TopicId};
 use nexus_contracts::message::{Message, Provenance};
-use nexus_contracts::ports::{Caller, CommittedExplicitSend, DispatchPort, ExplicitSendObserver};
+use nexus_contracts::ports::{
+    Caller, CommittedExplicitSend, DispatchPort, EventSink, ExplicitSendObserver,
+};
 use nexus_contracts::DeliveryTiming;
-use nexus_store::repos::{DeliveryObligations, NewDeliveryObligation};
+use nexus_store::repos::{DeliveryObligations, Messages, NewDeliveryObligation};
 use nexus_store::Store;
 
 use crate::router::Recipient;
@@ -67,6 +69,7 @@ pub(crate) struct WriteSpec<'a> {
 pub(crate) async fn broadcast_messages(
     store: &Arc<Store>,
     realtime: &Arc<dyn DispatchPort>,
+    events: Option<&Arc<dyn EventSink>>,
     caller: &Caller,
     spec: WriteSpec<'_>,
     summary: Option<String>,
@@ -395,7 +398,18 @@ pub(crate) async fn broadcast_messages(
     };
     write_result?;
 
-    // ---- Post-release: ring each recipient's bell (durable rows already exist). ----
+    // ---- Post-release: project message.accepted BEFORE waking recipients so ----
+    // ---- any immediate delivery.settled error observes bus_messages on Gateway. ----
+    if let Some(events) = events {
+        for effect in Messages::new(store)
+            .gateway_projection_effects(&msg.id)
+            .await?
+        {
+            events.project(effect).await;
+        }
+    }
+
+    // ---- Ring each recipient's bell (durable rows and projections already emitted). ----
     let bell_results = join_all(delivered.iter().map(|recipient| {
         let realtime = realtime.clone();
         let session = recipient.session.clone();

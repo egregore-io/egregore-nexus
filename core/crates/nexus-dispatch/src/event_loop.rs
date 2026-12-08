@@ -42,6 +42,7 @@ use crate::bell::Bell;
 use crate::delivery_timing::{delivery_action_with_native_queue, DeliveryAction};
 use crate::drain::InboxDrainer;
 use crate::wake_policy::{AgentState, WakeDecision, WakePolicy};
+use crate::AgentRegistry;
 
 /// Daemon-to-agent delivery is model context, not a human preview. The CLI `listen` path still
 /// applies `msg_preview_chars`; the per-agent loop must preserve full bodies so agents do not make
@@ -1759,7 +1760,73 @@ async fn notify_operator_action_hold(
          Your message is queued and will be delivered automatically once setup completes.",
         session.0
     );
-    emit_sender_delivery_notices(session, deps, &senders, &body, true).await;
+    emit_sender_delivery_notices_with_ports(
+        session,
+        &deps.store,
+        &deps.events,
+        Some((&deps.registry, &deps.bell)),
+        &deps.project,
+        &senders,
+        &body,
+        true,
+    )
+    .await;
+}
+
+/// Notify local agent senders when a receiver fails delivery terminally (either on harness
+/// injection failure/timeout or on daemon pre-injection dead/unreachable settlement).
+///
+/// Anti-loop: callers filter out `Kind::Notification` messages before building `senders`, and the
+/// emitted notice itself uses `Kind::Notification` with `emit_even_without_session = false`.
+pub async fn notify_terminal_delivery_failure_to_senders(
+    recipient_session: &SessionId,
+    store: &Store,
+    events: &Arc<dyn EventSink>,
+    wake: Option<(&AgentRegistry, &Bell)>,
+    default_project: &str,
+    senders: &[String],
+    code: &str,
+    reason: &str,
+) {
+    let sessions = Sessions::new(store);
+    let recipient_label = sessions
+        .find_by_session_id(recipient_session)
+        .await
+        .ok()
+        .flatten()
+        .map(|row| row.display_name().to_string())
+        .unwrap_or_else(|| recipient_session.0.clone());
+
+    let mut seen = HashSet::new();
+    let mut unique_senders = Vec::new();
+    for raw in senders {
+        let sender = raw.trim();
+        if sender.is_empty() || sender == recipient_label || sender == recipient_session.0 {
+            continue;
+        }
+        if seen.insert(sender.to_string()) {
+            unique_senders.push(sender.to_string());
+        }
+    }
+    if unique_senders.is_empty() {
+        return;
+    }
+
+    let body = format!(
+        "Delivery to {recipient_label} ({}) failed ({code}): {reason}.",
+        recipient_session.0
+    );
+    emit_sender_delivery_notices_with_ports(
+        recipient_session,
+        store,
+        events,
+        wake,
+        default_project,
+        &unique_senders,
+        &body,
+        false,
+    )
+    .await;
 }
 
 async fn notify_terminal_delivery_failure(
@@ -1769,52 +1836,45 @@ async fn notify_terminal_delivery_failure(
     code: &str,
     reason: &str,
 ) {
-    let sessions = Sessions::new(&deps.store);
-    let recipient_label = sessions
-        .find_by_session_id(session)
-        .await
-        .ok()
-        .flatten()
-        .map(|row| row.display_name().to_string())
-        .unwrap_or_else(|| session.0.clone());
-
-    let mut seen = HashSet::new();
-    let mut senders = Vec::new();
-    for msg in batch.dms.iter().chain(batch.threads.iter()) {
-        if msg.kind == Kind::Notification {
-            continue;
-        }
-        let sender = msg.from.trim();
-        if sender.is_empty() || sender == recipient_label || sender == session.0 {
-            continue;
-        }
-        if seen.insert(sender.to_string()) {
-            senders.push(sender.to_string());
-        }
-    }
+    let senders: Vec<String> = batch
+        .dms
+        .iter()
+        .chain(batch.threads.iter())
+        .filter(|msg| msg.kind != Kind::Notification)
+        .map(|msg| msg.from.clone())
+        .collect();
     if senders.is_empty() {
         return;
     }
-
-    let body = format!(
-        "Delivery to {recipient_label} ({}) failed ({code}): {reason}.",
-        session.0
-    );
-    emit_sender_delivery_notices(session, deps, &senders, &body, false).await;
+    notify_terminal_delivery_failure_to_senders(
+        session,
+        &deps.store,
+        &deps.events,
+        Some((&deps.registry, &deps.bell)),
+        &deps.project,
+        &senders,
+        code,
+        reason,
+    )
+    .await;
 }
 
-async fn emit_sender_delivery_notices(
+#[allow(clippy::too_many_arguments)]
+async fn emit_sender_delivery_notices_with_ports(
     recipient_session: &SessionId,
-    deps: &LoopDeps,
+    store: &Store,
+    events: &Arc<dyn EventSink>,
+    wake: Option<(&AgentRegistry, &Bell)>,
+    default_project: &str,
     senders: &[String],
     body: &str,
     emit_even_without_session: bool,
 ) {
-    let sessions = Sessions::new(&deps.store);
-    let messages = Messages::new(&deps.store);
-    let inbox = Inbox::new(&deps.store);
+    let sessions = Sessions::new(store);
+    let messages = Messages::new(store);
+    let inbox = Inbox::new(store);
     for sender in senders {
-        let sender_row = match sessions.find_by_name(&deps.project, sender).await {
+        let sender_row = match sessions.find_by_name(default_project, sender).await {
             Ok(Some(row)) => Some(row),
             Ok(None) => sessions
                 .find_by_name_any_project(sender)
@@ -1833,7 +1893,12 @@ async fn emit_sender_delivery_notices(
 
         let notice = Message {
             id: nexus_common::new_message_id(),
-            project: ProjectId(deps.project.clone()),
+            project: ProjectId(
+                sender_row
+                    .as_ref()
+                    .map(|row| row.project.clone())
+                    .unwrap_or_else(|| default_project.to_string()),
+            ),
             from: "nexus".to_string(),
             scope: Scope::Dm,
             thread: None,
@@ -1873,20 +1938,20 @@ async fn emit_sender_delivery_notices(
                     sender_session = %row.session_id,
                     "failed to enqueue sender delivery notice"
                 );
-            } else if WakePolicy::should_wake(
-                deps.registry.get(&row.session_id),
-                Kind::Notification,
-            ) != WakeDecision::Hold
-            {
-                deps.bell.ring(&row.session_id);
+            } else if let Some((registry, bell)) = wake {
+                if WakePolicy::should_wake(registry.get(&row.session_id), Kind::Notification)
+                    != WakeDecision::Hold
+                {
+                    bell.ring(&row.session_id);
+                }
             }
         }
         if let Ok(effects) = messages.gateway_projection_effects(&notice.id).await {
             for effect in effects {
-                deps.events.project(effect).await;
+                events.project(effect).await;
             }
         }
-        deps.events
+        events
             .emit(WsEvent::NotificationReceived {
                 notif_id: notice.id,
                 routed_to: vec![sender.clone()],
