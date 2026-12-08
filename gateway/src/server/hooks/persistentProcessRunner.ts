@@ -11,7 +11,6 @@ import {
 } from "./processingAdapter";
 
 export const PROCESSING_BATCH_PROTOCOL = "nexus.processing.batch/v1" as const;
-export const PROCESSING_CONTROL_PROTOCOL = "nexus.processing.control/v1" as const;
 
 type FailureCode = ConstructorParameters<typeof ProcessingAdapterError>[0];
 const FAILURE_CODES = new Set<FailureCode>([
@@ -46,7 +45,6 @@ interface Call {
   wireRequest?: ProcessingRequest;
   batchRequests?: ProcessingRequest[];
   batchCheckpoint?: string;
-  control?: { op: "release_agent"; agentId: string };
   wireRequestId?: string;
   frame: Buffer;
   resolve: (value: unknown) => void;
@@ -283,57 +281,6 @@ export class PersistentProcessRunner {
     });
   }
 
-  invokeControl(
-    op: "release_agent",
-    agentId: string,
-    options: { signal?: AbortSignal } = {},
-  ): Promise<unknown> {
-    if (!this.alive) return Promise.reject(new ProcessingAdapterError("unavailable", "writer_unavailable"));
-    if (options.signal?.aborted) return Promise.reject(new ProcessingAdapterError("unavailable", "writer_unavailable"));
-    if (op !== "release_agent" || typeof agentId !== "string" || !agentId.trim()
-      || Buffer.byteLength(agentId, "utf8") > 4096 || /[\x00-\x1f\x7f-\x9f]/.test(agentId)) {
-      return Promise.reject(new ProcessingAdapterError("invalid_request", "invalid_request"));
-    }
-    const frame = Buffer.from(
-      `${JSON.stringify({
-        protocol: PROCESSING_CONTROL_PROTOCOL,
-        requestId: "ctrl",
-        generation: this.generation,
-        op,
-        agentId,
-      })}\n`,
-      "utf8",
-    );
-    if (frame.length > PROCESSING_MAX_FRAME_BYTES) {
-      return Promise.reject(new ProcessingAdapterError("invalid_request", "invalid_request"));
-    }
-    if (this.queue.length + Number(!!this.active) >= MAX_QUEUE) {
-      return Promise.reject(new ProcessingAdapterError("backpressure", "backpressure"));
-    }
-    return new Promise((resolve, reject) => {
-      const call: Call = {
-        control: { op, agentId },
-        frame,
-        resolve,
-        reject,
-        signal: options.signal,
-      };
-      call.abort = () => {
-        if (this.active === call) this.fence("unavailable", "writer_unavailable");
-        else {
-          const index = this.queue.indexOf(call);
-          if (index >= 0) {
-            this.queue.splice(index, 1); this.cleanup(call);
-            call.reject(new ProcessingAdapterError("unavailable", "writer_unavailable"));
-          }
-        }
-      };
-      call.signal?.addEventListener("abort", call.abort, { once: true });
-      this.queue.push(call);
-      this.dispatch();
-    });
-  }
-
   close(mode: WorkerCloseMode = "cancel"): Promise<void> {
     if (this.finalization) return this.finalization;
     if (mode === "cancel") {
@@ -398,18 +345,7 @@ export class PersistentProcessRunner {
     try {
       const wireRequestId = `nexus_${this.attemptNonce}_${++this.attemptCounter}`;
       call.wireRequestId = wireRequestId;
-      if (call.control) {
-        call.frame = Buffer.from(
-          `${JSON.stringify({
-            protocol: PROCESSING_CONTROL_PROTOCOL,
-            requestId: wireRequestId,
-            generation: this.generation,
-            op: call.control.op,
-            agentId: call.control.agentId,
-          })}\n`,
-          "utf8",
-        );
-      } else if (call.batchRequests) {
+      if (call.batchRequests) {
         const wireEvents = call.batchRequests.map((req, index) => {
           const cloned = structuredClone(req);
           cloned.requestId = `${wireRequestId}_${index}`;
@@ -473,51 +409,6 @@ export class PersistentProcessRunner {
 
   private async validate(call: Call, response: unknown): Promise<void> {
     try {
-      if (call.control) {
-        const wireRequestId = call.wireRequestId;
-        if (!wireRequestId || !response || typeof response !== "object" || Array.isArray(response)) {
-          throw new ProcessingAdapterError("invalid_result", "invalid_result");
-        }
-        const value = response as Record<string, unknown>;
-        if (Object.hasOwn(value, "error")) {
-          if (Object.keys(value).sort().join(",") !== "error,generation,protocol,requestId"
-            || value.protocol !== PROCESSING_CONTROL_PROTOCOL) {
-            throw new ProcessingAdapterError("invalid_result", "invalid_result");
-          }
-          if (value.requestId !== wireRequestId || value.generation !== this.generation) {
-            throw new ProcessingAdapterError("identity_mismatch", "identity_mismatch");
-          }
-          const error = value.error;
-          if (!error || typeof error !== "object" || Array.isArray(error)
-            || Object.keys(error).join(",") !== "code"
-            || !FAILURE_CODES.has((error as { code: FailureCode }).code)) {
-            throw new ProcessingAdapterError("invalid_result", "invalid_result");
-          }
-          const code = (error as { code: FailureCode }).code;
-          throw new ProcessingAdapterError(code, code === "unavailable" ? "writer_unavailable" : code);
-        }
-        if (Object.keys(value).sort().join(",") !== "generation,protocol,requestId,result"
-          || value.protocol !== PROCESSING_CONTROL_PROTOCOL) {
-          throw new ProcessingAdapterError("invalid_result", "invalid_result");
-        }
-        if (value.requestId !== wireRequestId || value.generation !== this.generation) {
-          throw new ProcessingAdapterError("identity_mismatch", "identity_mismatch");
-        }
-        const res = value.result;
-        if (!res || typeof res !== "object" || Array.isArray(res)
-          || Object.keys(res).sort().join(",") !== "action,released"
-          || (res as Record<string, unknown>).action !== "continue"
-          || typeof (res as Record<string, unknown>).released !== "boolean") {
-          throw new ProcessingAdapterError("invalid_result", "invalid_result");
-        }
-        await call.written;
-        await new Promise<void>(resolve => setImmediate(resolve));
-        if (this.fenced || this.active !== call) return;
-        this.cleanup(call); this.active = undefined;
-        call.resolve(structuredClone(response));
-        this.dispatch();
-        return;
-      }
       if (call.batchRequests) {
         const wireRequestId = call.wireRequestId;
         if (!wireRequestId || !response || typeof response !== "object" || Array.isArray(response)) {

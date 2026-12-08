@@ -1523,6 +1523,10 @@ class AgentHookRecorder:
         require(type(events) is list and len(events) > 0)
         validate_checkpoint(checkpoint)
         binding = decode_json(encode_response(binding))
+        source = source_identity(binding)
+        session_branches = self.recorder.binding.get("session_branches") or {}
+        if source in session_branches:
+            require(session_branches[source] == "main", "binding_mismatch")
         sub_batches = self._split_batches(binding, events)
         result = None
         for index, (sub_events, sub_records) in enumerate(sub_batches):

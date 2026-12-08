@@ -210,9 +210,14 @@ def _read_single_spec_history(spec: _SegmentSpec, binding: dict, source: str, qu
             local_cursor=cursor, direction=query["direction"], limit=query["limit"],
             local_snapshot=revision,
         )
+        # Native rows, chunks, and cursor anchors have already been strictly verified
+        # against spec.branch_id (e.g. a Part C imported branch). Project the wire branch
+        # token to "main" so unmodified Gateway directReader.ts accepts imported branches
+        # with zero Gateway changes.
+        wire_rows = rows if spec.branch_id == "main" else [{**row, "branch_id": "main"} for row in rows]
         page.update(
-            nativeVersion={"fileIdentity": identity, "branchId": spec.branch_id, "revision": revision},
-            records=rows,
+            nativeVersion={"fileIdentity": identity, "branchId": "main", "revision": revision},
+            records=wire_rows,
             before=cursor_encode(source, identity, _row_cursor(rows[0]) if rows else None, revision),
             after=cursor_encode(source, identity, _row_cursor(rows[-1]) if rows else None, revision),
             has_before=has_before,

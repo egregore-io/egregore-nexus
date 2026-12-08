@@ -29,8 +29,6 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
  if(mode==='flags')result.has_before=1;
  if(mode==='cursor')result.after='';
  if(mode==='native')result.nativeVersion={fileIdentity:'file',branchId:'foreign',revision:1};
- if(mode==='imported_branch')Object.assign(result,{nativeVersion:{fileIdentity:'file',branchId:'imported_main_2',revision:5},records:[{revision:5,ordinal:0,branch_id:'imported_main_2',record:{record_id:'imp',payload:{event:'ok'}}}],before:'b',after:'a'});
- if(mode==='branch_mismatch')Object.assign(result,{nativeVersion:{fileIdentity:'file',branchId:'imported_main_2',revision:5},records:[{revision:5,ordinal:0,branch_id:'main',record:{record_id:'imp',payload:{event:'ok'}}}],before:'b',after:'a'});
  if(mode==='page')Object.assign(result,{nativeVersion:{fileIdentity:'file',branchId:'main',revision:7},records:[{revision:7,ordinal:2,branch_id:'main',record:{record_id:'direct',payload:{full:'🦀',value:null,output:''}}}],before:'opaque-b',after:'opaque-a'});
  process.stdout.write(JSON.stringify({version:1,request_id:r.request_id,ok:true,result})+'\n');
 });
@@ -276,17 +274,5 @@ describe("direct recording read facade", () => {
     const child = await fixture("page"); const source = { ...binding }; const selection = { ...query, cursor: "opaque-cursor" };
     const history = child.reader.history(source, selection); source.agentId = "changed"; selection.cursor = "changed";
     await history; expect(child.requests()[0]).toMatchObject({ binding, query: { ...query, cursor: "opaque-cursor" } });
-  });
-
-  it("hook mode accepts validated Part C imported branchId and rejects record branch mismatches", async () => {
-    const imported = await fixture("imported_branch", { mode: "hook" });
-    const page = await imported.reader.history(binding, query);
-    expect(page).toMatchObject({
-      nativeVersion: { fileIdentity: "file", branchId: "imported_main_2", revision: 5 },
-      records: [{ revision: 5, ordinal: 0, branch_id: "imported_main_2" }],
-    });
-
-    const mismatch = await fixture("branch_mismatch", { mode: "hook" });
-    await expect(mismatch.reader.history(binding, query)).rejects.toMatchObject({ code: "recording_protocol_invalid" });
   });
 });

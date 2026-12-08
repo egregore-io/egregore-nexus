@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
-import { HookMaintenanceScheduler, HookRecordingHealth, agentRecordingIdentity } from "./hookService";
+import { HookRecordingHealth } from "./hookService";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
@@ -125,73 +125,5 @@ it("a real socket burst reports overload without permanently disabling later cal
     await new Promise<void>(resolve => server.close(() => resolve()));
     if (previous === undefined) delete process.env.NEXUS_HOME; else process.env.NEXUS_HOME = previous;
     await rm(root, { recursive: true, force: true });
-  }
-});
-
-it("agentRecordingIdentity matches Python hook_codec.agent_recording_identity byte-for-byte", () => {
-  expect(agentRecordingIdentity("http://127.0.0.1:4321/gateway", "agent-a"))
-    .toBe("nexus_agent_e7c40671d98c4c0921f1ef6a5b570b8ff271d40817bc26499e7152e6565f02eb");
-  expect(agentRecordingIdentity("http://127.0.0.1:4321/gateway", "agent-é"))
-    .toBe("nexus_agent_784e8f4ef6ac54186ac8dd8465188cea2672f25a259417741202d88c5291b768");
-});
-
-it("HookMaintenanceScheduler releases idle agent and runs maintenance off-path without blocking", async () => {
-  let clock = 1_000;
-  const order: string[] = [];
-  const released: string[] = [];
-  const maintained: string[] = [];
-  const scheduler = new HookMaintenanceScheduler({
-    gateway: "http://127.0.0.1:4321/gateway",
-    releaseAgent: async agentId => {
-      order.push(`release:${agentId}`);
-      released.push(agentId);
-      return true;
-    },
-    setMaintainingAgent: agentId => {
-      order.push(`maintaining:${agentId ?? "none"}`);
-    },
-    runMaintenance: async (recordingId, signal) => {
-      expect(signal.aborted).toBe(false);
-      order.push(`run:${recordingId}`);
-      maintained.push(recordingId);
-    },
-    minCommits: 3,
-    idleMs: 500,
-    minIntervalMs: 5_000,
-    checkIntervalMs: 60_000,
-    now: () => clock,
-  });
-  try {
-    scheduler.noteCommit("agent-a");
-    scheduler.noteCommit("agent-a");
-    clock += 1_000;
-    expect(await scheduler.tick()).toBe(false); // below minCommits (2 < 3)
-
-    scheduler.noteCommit("agent-a");
-    expect(await scheduler.tick()).toBe(false); // not idle yet (0 < 500ms)
-
-    clock += 600;
-    expect(await scheduler.tick()).toBe(true);
-    const expectedId = agentRecordingIdentity("http://127.0.0.1:4321/gateway", "agent-a");
-    expect(released).toEqual(["agent-a"]);
-    expect(maintained).toEqual([expectedId]);
-    expect(order).toEqual([
-      "maintaining:agent-a",
-      "release:agent-a",
-      `run:${expectedId}`,
-      "maintaining:none",
-    ]);
-
-    // Cooldown prevents immediate re-run even after new commits.
-    for (let i = 0; i < 4; i++) scheduler.noteCommit("agent-a");
-    clock += 1_000;
-    expect(await scheduler.tick()).toBe(false);
-
-    // After minIntervalMs elapses, eligible again.
-    clock += 5_000;
-    expect(await scheduler.tick()).toBe(true);
-    expect(maintained).toHaveLength(2);
-  } finally {
-    await scheduler.stop();
   }
 });

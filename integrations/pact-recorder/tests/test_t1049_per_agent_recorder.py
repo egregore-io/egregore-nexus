@@ -254,10 +254,17 @@ class T1049PerAgentRecorderTests(unittest.TestCase):
 
         with patch.object(pactree, "open_handle", side_effect=spy_open_handle):
             imp_page = read_history(self.root, b_imported, {"cursor": None, "direction": "before", "limit": 10})
-            self.assertEqual(imp_page["nativeVersion"]["branchId"], "imported_main_2")
+            # Wire response projects branch tokens to "main" so unmodified Gateway directReader.ts
+            # accepts Part C imported branches with zero Gateway changes.
+            self.assertEqual(imp_page["nativeVersion"]["branchId"], "main")
             self.assertEqual(len(imp_page["records"]), 1)
-            self.assertEqual(imp_page["records"][0]["branch_id"], "imported_main_2")
+            self.assertEqual(imp_page["records"][0]["branch_id"], "main")
             self.assertEqual(imp_page["records"][0]["record"]["payload"]["event"], ev_imp)
+
+            # Cursor pagination over an imported branch also works seamlessly.
+            imp_older = read_history(self.root, b_imported, {"cursor": imp_page["before"], "direction": "before", "limit": 10})
+            self.assertEqual(imp_older["records"], [])
+            self.assertFalse(imp_older["has_before"])
 
             imp_status = read_status(self.root, b_imported)
             self.assertEqual(imp_status["nativeVersion"]["branchId"], "imported_main_2")
@@ -267,6 +274,17 @@ class T1049PerAgentRecorderTests(unittest.TestCase):
             live_page = read_history(self.root, b_live, {"cursor": None, "direction": "before", "limit": 10})
             self.assertEqual(live_page["nativeVersion"]["branchId"], "main")
             self.assertEqual(live_page["records"][0]["record"]["payload"]["event"], ev_live)
+
+        # Fail-closed guard (P2 #3): writing new events to a session mapped to a non-'main' imported
+        # branch must fail closed with binding_mismatch rather than silently splitting onto 'main'.
+        rec_guard = AgentHookRecorder.open(self.root, BINDING["gateway"], "agent-gamma", GENERATION, create=False)
+        self.addCleanup(rec_guard.close)
+        with self.assertRaises(RecorderError) as caught:
+            rec_guard.record(b_imported, _event_for(b_imported, "imp-write-attempt"))
+        self.assertEqual(caught.exception.code, "binding_mismatch")
+        # Live sessions on 'main' in the same agent file still write cleanly.
+        rec_guard.record(b_live, _event_for(b_live, "live-2"), checkpoint="cp-live-2")
+        rec_guard.close()
 
     def test_part_b_legacy_v4_readonly_fallback_coexists_with_per_agent_v5(self):
         from nexus_pact_recorder.hook_history import read_history, read_status
@@ -303,7 +321,7 @@ class T1049PerAgentRecorderTests(unittest.TestCase):
         from nexus_pact_recorder.hook_codec import agent_recording_identity
         from nexus_pact_recorder.hook_history import read_history, read_status
         from nexus_pact_recorder.hook_maintenance import maintain_agent_recording
-        from nexus_pact_recorder.hook_runner import HookLaneRecorder, _handle_control
+        from nexus_pact_recorder.hook_runner import HookLaneRecorder
         from egregore_nexus.hooks import HookEvent
 
         b1 = _binding("agent-maint", "session-1")
@@ -317,7 +335,7 @@ class T1049PerAgentRecorderTests(unittest.TestCase):
             native = actual_open(*args, **kwargs)
             return WriterProxy(native, maintain=maintain_spy)
 
-        owner = HookLaneRecorder(self.root, BINDING["gateway"], GENERATION)
+        owner = HookLaneRecorder(self.root, BINDING["gateway"], GENERATION, maintenance_enabled=False)
         self.addCleanup(owner.close)
         with patch.object(pactree, "open_append_writer", side_effect=spy_open):
             # Write > 16 commits across 2 sessions to cross PACT's max_hot_segments=16 threshold.
@@ -334,19 +352,8 @@ class T1049PerAgentRecorderTests(unittest.TestCase):
         locked = maintain_agent_recording(self.root, rec_id)
         self.assertEqual(locked["status"], "locked")
 
-        # Release ONLY agent-maint via control frame (agent-other stays open!).
-        ctrl_reply = _handle_control(
-            {
-                "protocol": "nexus.processing.control/v1",
-                "requestId": "ctrl-1",
-                "generation": GENERATION,
-                "op": "release_agent",
-                "agentId": "agent-maint",
-            },
-            GENERATION,
-            owner,
-        )
-        self.assertEqual(ctrl_reply["result"], {"action": "continue", "released": True})
+        # Release ONLY agent-maint (agent-other stays open!).
+        self.assertTrue(owner.release_agent("agent-maint"))
         self.assertEqual(owner.open_lane_count, 1)  # agent-other still open!
 
         # Pin a live read handle before off-path maintenance to verify atomic swap leaves pinned readers intact.
@@ -444,6 +451,214 @@ class T1049PerAgentRecorderTests(unittest.TestCase):
             self.assertEqual(len(p2["records"]), 3)
             self.assertIsNotNone(read_status(self.root, b1)["receipt"])
             self.assertIsNotNone(read_status(self.root, b2)["receipt"])
+
+    def test_worker_internal_maintenance_scheduler_p2_invariants(self):
+        """Worker-internal OffPathMaintenanceManager: non-blocking, P2 #1 wait on close, P2 #2 status-gated reset."""
+        import io
+        from nexus_pact_recorder.hook_runner import HookLaneRecorder
+        from egregore_nexus.hooks import HookEvent
+
+        now = [100.0]
+        spawned_cmds: list[list[str]] = []
+        fake_procs: list[FakeProc] = []
+
+        class FakeProc:
+            def __init__(self, payload: dict, returncode: int = 0, *, ignore_terminate: bool = False):
+                self._payload = payload
+                self._final_rc = returncode
+                self._rc: int | None = None
+                self._ignore_terminate = ignore_terminate
+                self.terminated = False
+                self.killed = False
+                self.waited_after_exit = False
+                self.stdout = io.BytesIO(json.dumps(payload).encode("utf-8") + b"\n")
+
+            def finish(self):
+                self._rc = self._final_rc
+
+            def poll(self):
+                return self._rc
+
+            def terminate(self):
+                self.terminated = True
+                if not self._ignore_terminate:
+                    self._rc = -15
+
+            def kill(self):
+                self.killed = True
+                self._rc = -9
+
+            def wait(self, timeout=None):
+                if self._rc is None:
+                    raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 0)
+                self.waited_after_exit = True
+                return self._rc
+
+        next_proc_factory: list = []
+
+        def fake_spawn(cmd: list[str]):
+            spawned_cmds.append(cmd)
+            proc = next_proc_factory.pop(0)()
+            fake_procs.append(proc)
+            return proc
+
+        owner = HookLaneRecorder(
+            self.root,
+            BINDING["gateway"],
+            GENERATION,
+            maintenance_enabled=True,
+            maintenance_min_commits=2,
+            maintenance_idle_secs=5.0,
+            maintenance_min_interval_secs=60.0,
+            maintenance_timeout_secs=300.0,
+            maintenance_clock=lambda: now[0],
+            maintenance_spawn=fake_spawn,
+        )
+        self.addCleanup(owner.close)
+
+        b_a = _binding("agent-sched-a", "s1")
+        b_b = _binding("agent-sched-b", "s1")
+        owner.observe(HookEvent.from_request(hook_request(_event_for(b_a, "a-1"))))
+        owner.observe(HookEvent.from_request(hook_request(_event_for(b_a, "a-2"))))
+        owner.observe(HookEvent.from_request(hook_request(_event_for(b_b, "b-1"))))
+
+        # Not idle yet -> nothing scheduled.
+        self.assertIsNone(owner.maybe_schedule_maintenance())
+        self.assertEqual(len(spawned_cmds), 0)
+
+        # Advance past idle_secs; first child returns status="locked" (P2 #2: must NOT reset commits!).
+        now[0] += 6.0
+        next_proc_factory.append(lambda: FakeProc({"version": 1, "status": "locked", "report": None}, 0))
+        scheduled = owner.maybe_schedule_maintenance()
+        self.assertEqual(scheduled, "agent-sched-a")
+        self.assertEqual(owner.open_lane_count, 1)  # agent-sched-a released, agent-sched-b still open!
+
+        # While maintenance is in-flight: writes to agent-sched-a fail fast with recording_locked,
+        # while writes to agent-sched-b succeed uninterrupted!
+        with self.assertRaises(RecorderError) as caught:
+            owner.observe(HookEvent.from_request(hook_request(_event_for(b_a, "a-while-maint"))))
+        self.assertEqual(caught.exception.code, "recording_locked")
+        owner.observe(HookEvent.from_request(hook_request(_event_for(b_b, "b-2"))))
+
+        # Complete child #1 with status="locked": commits counter MUST remain >= 2 (not reset to 0).
+        fake_procs[0].finish()
+        outcome1 = owner.poll_maintenance()
+        self.assertEqual(outcome1, {"agent_id": "agent-sched-a", "status": "locked"})
+        self.assertEqual(owner._maintenance._states["agent-sched-a"].commits, 2)
+
+        # Still inside min_interval_secs -> does not hot-loop immediately.
+        self.assertIsNone(owner.maybe_schedule_maintenance())
+
+        # Advance past min_interval_secs -> retries agent-sched-a because commits was preserved!
+        now[0] += 61.0
+        next_proc_factory.append(lambda: FakeProc({"version": 1, "status": "maintained", "report": {"repacked": True}}, 0))
+        self.assertEqual(owner.maybe_schedule_maintenance(), "agent-sched-a")
+        fake_procs[1].finish()
+        outcome2 = owner.poll_maintenance()
+        self.assertEqual(outcome2, {"agent_id": "agent-sched-a", "status": "maintained"})
+        # Only status=="maintained" resets commits to 0.
+        self.assertEqual(owner._maintenance._states["agent-sched-a"].commits, 0)
+
+        # P2 #1: close() must escalate SIGTERM -> SIGKILL and await wait() before returning.
+        next_proc_factory.append(
+            lambda: FakeProc({"version": 1, "status": "maintained"}, 0, ignore_terminate=True),
+        )
+        # agent-sched-b has 2 commits and has been idle > 60s now.
+        self.assertEqual(owner.maybe_schedule_maintenance(), "agent-sched-b")
+        hung_proc = fake_procs[2]
+        owner.close()
+        self.assertTrue(hung_proc.terminated)
+        self.assertTrue(hung_proc.killed)
+        self.assertTrue(hung_proc.waited_after_exit)
+        self.assertIsNone(owner._maintenance.maintaining_agent_id)
+
+    def test_serve_loop_triggers_real_off_path_maintenance_subprocess_without_gateway_changes(self):
+        """End-to-end hook_runner _serve select loop: multi-frame chunk + real off-path compaction + post-compact write."""
+        import time
+        from nexus_pact_recorder.hook_codec import agent_recording_identity
+        from nexus_pact_recorder.hook_history import read_history
+
+        b_live = _binding("agent-e2e-maint", "session-1")
+        cmd = [
+            sys.executable,
+            "-B",
+            "-m",
+            "nexus_pact_recorder.hook_runner",
+            "--root", str(self.root),
+            "--gateway", BINDING["gateway"],
+            "--generation", GENERATION,
+            "--maintenance-min-commits", "16",
+            "--maintenance-idle-secs", "0.2",
+            "--maintenance-min-interval-secs", "1.0",
+            "--maintenance-poll-interval", "0.05",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.addCleanup(lambda: (proc.kill(), proc.wait()) if proc.poll() is None else None)
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+        # Send 18 events (delivering pairs in one write to verify unbuffered bytearray framing).
+        for pair in range(0, 18, 2):
+            chunk = b""
+            for i in (pair, pair + 1):
+                ev = _event_for(b_live, f"e2e-{i}", {"kind": "text", "data": {"text": f"msg-{i}-" + ("z" * 1024)}})
+                chunk += (json.dumps(hook_request(ev)) + "\n").encode("utf-8")
+            proc.stdin.write(chunk)
+            proc.stdin.flush()
+            for _ in range(2):
+                line = proc.stdout.readline()
+                self.assertTrue(line, "unexpected EOF from hook_runner")
+                reply = json.loads(line.decode("utf-8"))
+                self.assertEqual(reply["result"], {"action": "continue"})
+
+        rec_id = agent_recording_identity(BINDING["gateway"], "agent-e2e-maint")
+        agent_pact = self.root / rec_id / "pact" / "agent.pact"
+        size_before = agent_pact.stat().st_size
+        inode_before = agent_pact.stat().st_ino
+
+        # Wait up to 8s for worker-internal off-path hook_maintenance to atomically repack agent.pact.
+        deadline = time.monotonic() + 8.0
+        compacted = False
+        while time.monotonic() < deadline:
+            st = agent_pact.stat()
+            if st.st_ino != inode_before or st.st_size < size_before:
+                compacted = True
+                break
+            time.sleep(0.05)
+        self.assertTrue(
+            compacted,
+            f"expected worker-internal off-path maintenance to repack agent.pact (size_before={size_before})",
+        )
+        size_after = agent_pact.stat().st_size
+        self.assertLess(size_after, size_before)
+
+        # Resume live writes right after automatic off-path compaction (retry briefly if lock still releasing).
+        post_ev = _event_for(b_live, "e2e-after-maint")
+        post_req = (json.dumps(hook_request(post_ev)) + "\n").encode("utf-8")
+        acked = False
+        for _ in range(20):
+            proc.stdin.write(post_req)
+            proc.stdin.flush()
+            reply = json.loads(proc.stdout.readline().decode("utf-8"))
+            if reply.get("result") == {"action": "continue"}:
+                acked = True
+                break
+            time.sleep(0.05)
+        self.assertTrue(acked, "expected post-maintenance write to succeed")
+
+        proc.stdin.close()
+        rc = proc.wait(timeout=10)
+        stderr_text = proc.stderr.read().decode("utf-8", errors="replace")
+        proc.stdout.close()
+        proc.stderr.close()
+        self.assertEqual(rc, 0, stderr_text)
+
+        page = read_history(self.root, b_live, {"cursor": None, "direction": "after", "limit": 50})
+        self.assertEqual(len(page["records"]), 19)
 
 
 if __name__ == "__main__":
