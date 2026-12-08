@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Fast Linux-only release preflight shared by local pre-dispatch checks and GitHub Actions
+# (T-1115): catches version drift, packager/ABI/CLI/smoke contract breaks, Mac-budget
+# workflow regressions, and Gateway regressions on cheap Ubuntu before any macOS or Windows
+# runner starts.
+set -euo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+WITH_GATEWAY=false
+BINARY=""
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/nexus-release-preflight [--with-gateway] [--binary <path-to-nexus>]
+
+Options:
+  --with-gateway    Also run the release Gateway Vitest and nexus-link checks.
+  --binary <path>   Also run the CLI command-surface smoke against <path>.
+  --help            Show this message.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --with-gateway)
+      WITH_GATEWAY=true
+      shift
+      ;;
+    --binary)
+      [[ $# -ge 2 ]] || { echo "--binary requires a path" >&2; exit 2; }
+      BINARY=$2
+      shift 2
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+TMP_CACHE=$(mktemp -d "${RUNNER_TEMP:-/tmp}/nexus-preflight-cache.XXXXXXXX")
+trap 'rm -rf -- "$TMP_CACHE"' EXIT
+export npm_config_cache="$TMP_CACHE"
+
+cd "$ROOT"
+
+echo "==> [preflight] version synchronization"
+node scripts/nexus-version check
+
+echo "==> [preflight] workflow Mac-budget guards"
+node --test scripts/nexus-workflow-mac-budget.test.mjs
+
+echo "==> [preflight] Linux ABI guard contracts"
+node --test scripts/nexus-linux-abi.test.mjs
+
+echo "==> [preflight] native packager failure contracts"
+scripts/test-nexus-pack-native-npm
+
+echo "==> [preflight] npm CLI launcher and installer guidance contracts"
+node --test packages/nexus-cli/tests/*.test.mjs
+
+echo "==> [preflight] macOS smoke runner contracts"
+node --test scripts/nexus-macos-npm-install-smoke.test.mjs
+
+echo "==> [preflight] version tooling self-tests"
+scripts/test-nexus-version
+
+if [[ -n "$BINARY" ]]; then
+  echo "==> [preflight] CLI command-surface smoke ($BINARY)"
+  node scripts/nexus-cli-command-surface-smoke.mjs "$BINARY"
+fi
+
+if [[ "$WITH_GATEWAY" == true ]]; then
+  echo "==> [preflight] Gateway peer, projection, and nexus-link gates"
+  pnpm --dir gateway install --frozen-lockfile
+  pnpm --dir gateway exec vitest run \
+    src/server/peer/peerLink.test.ts \
+    src/server/peer/sessionProxy.test.ts \
+    src/server/peer/busBridge.test.ts \
+    src/server/peer/talkOnly.test.ts \
+    src/server/peer/ownerLinkRemoteThreads.test.ts \
+    src/server/peer/nodeIdentity.test.ts \
+    src/server/peer/t994LinkPolicy.test.ts \
+    src/server/peer/t994Messaging.test.ts \
+    src/server/api/peerMessagingControls.test.ts \
+    src/server/store/migrations.test.ts \
+    src/server/projection/lateSubscribeBacklog.test.ts \
+    src/server/agui/daemonPushRelay.test.ts
+  node --test gateway/scripts/nexus-link.test.mjs
+fi
+
+echo "nexus release preflight: PASS"
