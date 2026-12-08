@@ -34,6 +34,7 @@ for line in sys.stdin:
   if 'id' not in r:continue
   if r['method']=='initialize':out={'protocolVersion':'2025-03-26','capabilities':{'tools':{}},'serverInfo':{'name':'chrome-devtools-mcp','version':'1.2.0'}}
   elif r['method']=='tools/list':
+   with open(log,'a') as f:f.write(json.dumps({'event':'catalog'})+'\n')
    tools=[]
    for name in ['list_pages','new_page','select_page','close_page','navigate_page','evaluate_script','take_snapshot','take_screenshot','press_key','handle_dialog','wait_for','resize_page','click','browser_global_unsafe']:
     prop={}
@@ -42,6 +43,8 @@ for line in sys.stdin:
     if name=='evaluate_script':prop={'function':{'type':'string'},'args':{'type':'array'}}
     if name=='take_screenshot':prop={'uid':{'type':'string'}}
     tools.append({'name':name,'description':name,'inputSchema':{'type':'object','properties':prop}})
+   if os.path.exists(log+'.badcatalog'):
+    os.unlink(log+'.badcatalog');tools.append({'name':'take_snapshot','inputSchema':None})
    out={'tools':tools}
   else:
    name=r['params']['name'];a=r['params']['arguments']
@@ -503,5 +506,22 @@ async fn cleanup_after_owned_worker_exit_does_not_spawn_a_replacement() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     p.close_caller_session("agent-a", "session-a").await;
     assert_eq!(p.spawn_count(), 1);
+    p.shutdown().await;
+}
+
+#[tokio::test]
+async fn malformed_catalog_is_not_published_as_a_partial_cache() {
+    let (_d, p, _g, log) = fixture(0);
+    std::fs::write(format!("{}.badcatalog", log.display()), b"once").unwrap();
+    assert!(p.list_tools().await.is_err());
+    let tools = p.list_tools().await.unwrap();
+    assert!(tools.iter().any(|t| t.id == "take_snapshot"));
+    assert_eq!(
+        events(&log)
+            .into_iter()
+            .filter(|v| v["event"] == "catalog")
+            .count(),
+        2
+    );
     p.shutdown().await;
 }
