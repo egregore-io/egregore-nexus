@@ -797,6 +797,12 @@ impl AppState {
                     drop(guard);
                     spawn_list(due_app_server, &plan.boot_epoch);
                 } else {
+                    let mut g = self.startup_revive.inner.lock().unwrap();
+                    if self.startup_revive.shutdown.is_cancelled() {
+                        drop(g);
+                        drop(guard);
+                        return;
+                    }
                     let st = self.clone();
                     let h = tokio::spawn(async move {
                         let _guard = guard;
@@ -806,7 +812,6 @@ impl AppState {
                             st.schedule_supervision_workers().await;
                         }
                     });
-                    let mut g = self.startup_revive.inner.lock().unwrap();
                     g.tasks.retain(|t| !t.is_finished());
                     g.tasks.push(h);
                 }

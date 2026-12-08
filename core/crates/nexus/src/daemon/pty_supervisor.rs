@@ -9498,7 +9498,6 @@ impl PtySupervisor {
         harness_token: &str,
         state_dir: &str,
         cwd: Option<&str>,
-        codex_home: Option<PathBuf>,
         adopt_only: bool,
     ) -> Result<Option<nexus_harness_codex::app_server::SharedServerReady>, PtyError> {
         let server_dir =
@@ -9543,7 +9542,7 @@ impl PtySupervisor {
         let opts = SupervisorOpts {
             codex_exe: prog,
             session_dir: server_dir,
-            codex_home,
+            codex_home: None,
             model: None,
             bus_mcp: None,
             mcp_hub: None,

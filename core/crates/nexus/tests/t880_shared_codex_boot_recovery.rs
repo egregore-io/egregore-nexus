@@ -755,3 +755,126 @@ fn t880_revive_disabled_and_operator_stopped_never_prestart_shared_codex_server(
         state2.teardown_owned_transports_for_shutdown().await;
     });
 }
+
+#[test]
+fn t880_reboot_with_legacy_codex_home_prestarts_shared_server_on_machine_home_and_resumes_both() {
+    let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
+        spawn_child_case(
+            "t880_reboot_with_legacy_codex_home_prestarts_shared_server_on_machine_home_and_resumes_both",
+            "reboot_legacy_home",
+            Some("1.8"),
+        );
+        return;
+    };
+
+    install_fake_cgroup_reader(&root);
+    let home = root.join("home");
+    let machine_codex_home = home.join(".codex");
+    let nexus_home = root.join("nh");
+    let work_legacy = root.join("work_legacy");
+    let work_machine = root.join("work_machine");
+    std::fs::create_dir_all(&work_legacy).unwrap();
+    std::fs::create_dir_all(&work_machine).unwrap();
+
+    let sid_legacy = SessionId(format!("s_t880_legacy_{}", std::process::id()));
+    let sid_machine = SessionId(format!("s_t880_machine_{}", std::process::id()));
+    let legacy_codex_home = nexus_home
+        .join("codex-sessions")
+        .join(&sid_legacy.0)
+        .join("codex-home");
+    std::fs::create_dir_all(&legacy_codex_home).unwrap();
+
+    let tid_legacy = "019d0000-0000-7000-8000-00000000880e";
+    let tid_machine = "019d0000-0000-7000-8000-00000000880f";
+    // Legacy candidate's rollout lives ONLY in its legacy Nexus-managed codex-home,
+    // while machine candidate's rollout lives in machine ~/.codex.
+    write_named_resume_rollout(&legacy_codex_home, tid_legacy);
+    write_named_resume_rollout(&machine_codex_home, tid_machine);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let daemon = DaemonStore::open(root.join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let store = Arc::new(daemon.compatibility_store());
+        let shared_sock = CodexAppServer::shared_socket_path_for_state_dir(&nexus_home);
+
+        // Seed legacy candidate FIRST so it is encountered first during boot target collection.
+        seed_named_codex_runtime(
+            &store,
+            "a_t880_legacy",
+            "codex-legacy",
+            &sid_legacy,
+            tid_legacy,
+            &work_legacy,
+            &legacy_codex_home,
+            &shared_sock,
+            None,
+        )
+        .await;
+        seed_named_codex_runtime(
+            &store,
+            "a_t880_machine",
+            "codex-machine",
+            &sid_machine,
+            tid_machine,
+            &work_machine,
+            &machine_codex_home,
+            &shared_sock,
+            None,
+        )
+        .await;
+
+        let mut cfg = fast_config(true);
+        cfg.revive_attempt_timeout_ms = 1_200;
+        cfg.revive_max_attempts = 1;
+        cfg.revive_max_concurrency = 2;
+
+        DaemonState::new(&store)
+            .set_boot_epoch("t880_reboot_legacy_1", now())
+            .await
+            .unwrap();
+        let state = AppState::wire_pty(store.clone(), &cfg);
+        state.wait_for_runtime_identity_ready().await.unwrap();
+
+        wait_for(
+            Duration::from_secs(10),
+            "both legacy-home and machine-home Codex agents settle",
+            || async {
+                state.startup_revive_status().await.is_some_and(|s| {
+                    s.pending == 0 && s.in_progress == 0 && (s.respawned + s.failed) == 2
+                })
+            },
+        )
+        .await;
+
+        let status = state.startup_revive_status().await.unwrap();
+        assert_eq!(
+            (status.respawned, status.failed),
+            (2, 0),
+            "both legacy-home and machine-home Codex agents must resume cleanly onto the shared server on machine CODEX_HOME; status={status:?}"
+        );
+        let sup = state.pty_supervisor().unwrap();
+        assert!(sup.codex_transport().is_bound(&sid_legacy));
+        assert!(sup.codex_transport().is_bound(&sid_machine));
+
+        let repo = CodexRuntimeStateRepo::new(&store);
+        let st_legacy = repo.find_by_runtime_id(&sid_legacy).await.unwrap().unwrap();
+        let st_machine = repo.find_by_runtime_id(&sid_machine).await.unwrap().unwrap();
+        assert_eq!(st_legacy.app_server_pid, st_machine.app_server_pid);
+        assert_eq!(
+            st_legacy.codex_home.as_deref(),
+            Some(machine_codex_home.as_path()),
+            "legacy candidate must migrate and bind onto machine CODEX_HOME"
+        );
+        assert_eq!(
+            st_machine.codex_home.as_deref(),
+            Some(machine_codex_home.as_path()),
+            "machine candidate must stay on machine CODEX_HOME"
+        );
+
+        state.shutdown_startup_revive_coordinator().await;
+        sup.kill_all();
+        state.teardown_owned_transports_for_shutdown().await;
+    });
+}

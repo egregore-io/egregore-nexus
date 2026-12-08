@@ -3666,7 +3666,7 @@ pub fn resolve_resume_codex_home(
     Ok(None)
 }
 
-fn nexus_managed_codex_home(home: &Path) -> bool {
+pub fn nexus_managed_codex_home(home: &Path) -> bool {
     home.file_name().is_some_and(|name| name == "codex-home")
         && home
             .parent()

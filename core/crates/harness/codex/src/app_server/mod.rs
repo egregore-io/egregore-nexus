@@ -28,8 +28,8 @@ pub use approvals::{
 };
 pub use bridge::{
     adaptive_resume_timeout_for_rollout_bytes, adaptive_revive_attempt_timeout_for_rollout_bytes,
-    latest_rollout_thread_id, BridgeLaunchOptions, CodexBridge, SharedServerReady,
-    ThreadDiscovered, UnpublishedCodexBridge, ADAPTIVE_ATTEMPT_MAX_TIMEOUT,
+    latest_rollout_thread_id, nexus_managed_codex_home, BridgeLaunchOptions, CodexBridge,
+    SharedServerReady, ThreadDiscovered, UnpublishedCodexBridge, ADAPTIVE_ATTEMPT_MAX_TIMEOUT,
     ADAPTIVE_RESUME_BASE_TIMEOUT, ADAPTIVE_RESUME_MAX_TIMEOUT,
 };
 pub use bridge::{
@@ -66,10 +66,11 @@ pub use supervisor::{
     canonicalize_codex_home_path, codex_homes_match, codex_mcp_hub_config_overrides,
     codex_mcp_hub_config_overrides_for_config, codex_mcp_hub_config_overrides_for_paths,
     inspect_codex_mcp_servers, is_shared_app_server_dir, is_shared_app_server_socket,
-    select_codex_hub_entry_name, thread_launch_config_from_opts, AppServerDeathWitness,
-    AppServerPidFile, BusMcp, CodexAppServer, CodexConfiguredMcpServers, RecordedProcessStatus,
-    SocketProbeState, SupervisorOpts, CODEX_MCP_HUB_FALLBACK_ENTRY_NAME,
-    SHARED_APP_SERVER_DIR_NAME, SHARED_APP_SERVER_SCOPE_PREFIX,
+    resolve_machine_codex_home_from_env, select_codex_hub_entry_name,
+    thread_launch_config_from_opts, AppServerDeathWitness, AppServerPidFile, BusMcp,
+    CodexAppServer, CodexConfiguredMcpServers, RecordedProcessStatus, SocketProbeState,
+    SupervisorOpts, CODEX_MCP_HUB_FALLBACK_ENTRY_NAME, SHARED_APP_SERVER_DIR_NAME,
+    SHARED_APP_SERVER_SCOPE_PREFIX,
 };
 pub use translate::{tool_call_observations, translate_codex};
 pub use transport::CodexAppServerTransport;

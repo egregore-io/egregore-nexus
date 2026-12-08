@@ -1240,9 +1240,14 @@ fn witness_matches_pid(witness: AdoptedProcessWitness) -> bool {
         .is_some_and(|ident| identity_matches_witness(ident, witness))
 }
 
-fn adopted_witness_is_live(witness: AdoptedProcessWitness) -> bool {
-    process_identity_for_pid(witness.ids.os_pid)
-        .is_some_and(|ident| ident.is_live && identity_matches_witness(ident, witness))
+fn adopted_witness_is_live(witness: AdoptedProcessWitness) -> Option<bool> {
+    match probe_process_identity(witness.ids.os_pid) {
+        ProcessIdentityProbe::Found(ident) => {
+            Some(ident.is_live && identity_matches_witness(ident, witness))
+        }
+        ProcessIdentityProbe::NotFound => Some(false),
+        ProcessIdentityProbe::Unavailable(_) => None,
+    }
 }
 
 #[cfg(unix)]
@@ -1270,7 +1275,7 @@ async fn terminate_adopted_process_group_async(
         if group_mode {
             witness_matches_pid(expected) || process_group_exists(ids.os_pgid)
         } else {
-            adopted_witness_is_live(expected)
+            adopted_witness_is_live(expected) != Some(false)
         }
     };
     match send_signal(SIGTERM) {
@@ -2036,7 +2041,7 @@ impl CodexAppServer {
                     .is_some_and(|ident| ident.is_live);
             }
         }
-        self.adopted_witness.is_some_and(adopted_witness_is_live)
+        self.adopted_witness.and_then(adopted_witness_is_live) == Some(true)
     }
 
     /// Whether this handle is wrapped in its own transient systemd user scope AND currently alive,
@@ -2108,7 +2113,7 @@ impl CodexAppServer {
                 return child.try_wait().ok().map(|status| status.is_none());
             }
         }
-        self.adopted_witness.map(adopted_witness_is_live)
+        self.adopted_witness.and_then(adopted_witness_is_live)
     }
 
     /// Explicitly terminate the sole-owner app-server, whether spawned or adopted, stop any

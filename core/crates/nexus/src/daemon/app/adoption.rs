@@ -6,7 +6,6 @@ pub(super) struct SharedAppServerBootTarget {
     state_dir: String,
     harness_token: String,
     cwd: Option<String>,
-    codex_home: Option<std::path::PathBuf>,
     needs_spawn: bool,
     defer_spawn: bool,
 }
@@ -619,7 +618,7 @@ impl AppState {
             else {
                 continue;
             };
-            let (needs_spawn, defer_spawn) = match sup.probe_mux_owner(&row.session_id).await {
+            let (needs_spawn, mut defer_spawn) = match sup.probe_mux_owner(&row.session_id).await {
                 nexus_mux::MuxOwnerProbe::NoOwner { .. } => (true, false),
                 nexus_mux::MuxOwnerProbe::LiveVerified { .. } => {
                     let Ok((sock, recorded_pid)) =
@@ -638,6 +637,23 @@ impl AppState {
             let shared_dir = nexus_harness_codex::CodexAppServer::shared_dir_for_state_dir(
                 std::path::Path::new(&sdir),
             );
+            // Match `prepare_codex_opts`: the shared app-server always uses the machine
+            // `CODEX_HOME`, while legacy `<state_dir>/codex-sessions/<sid>/codex-home`
+            // rollouts migrate on per-agent resume. If any candidate carries an explicit
+            // non-legacy `codex_home` that disagrees with the machine `CODEX_HOME`, defer
+            // pre-start so boot never locks the shared server onto a conflicting auth boundary.
+            let machine_home =
+                nexus_harness_codex::app_server::resolve_machine_codex_home_from_env(&shared_dir)
+                    .ok();
+            let has_conflicting_explicit_home = homes.iter().any(|home| {
+                !nexus_harness_codex::app_server::nexus_managed_codex_home(home)
+                    && !machine_home.as_deref().is_some_and(|machine| {
+                        nexus_harness_codex::app_server::codex_homes_match(home, machine)
+                    })
+            });
+            if has_conflicting_explicit_home {
+                defer_spawn = true;
+            }
             let key = nexus_harness_codex::app_server::canonicalize_codex_home_path(&shared_dir);
             let entry = targets
                 .entry(key)
@@ -645,7 +661,6 @@ impl AppState {
                     state_dir: sdir,
                     harness_token: row.agent.clone().unwrap_or_else(|| c.harness.clone()),
                     cwd: row.cwd.clone(),
-                    codex_home: homes.into_iter().next(),
                     needs_spawn: false,
                     defer_spawn: false,
                 });
@@ -664,16 +679,22 @@ impl AppState {
         &self,
         targets: Vec<SharedAppServerBootTarget>,
     ) {
-        if targets.is_empty() {
+        if targets.is_empty()
+            || self.startup_revive.shutdown.is_cancelled()
+            || self.presence.is_background_offline_fenced()
+        {
             return;
         }
         let Some(sup) = &self.pty else {
             return;
         };
-        let hub_live = crate::daemon::mcp_hub_client::is_live_hub_reachable_for_cutover(
-            std::path::Path::new(&self.nexus_home),
-        )
-        .await;
+        let hub_live = tokio::select! {
+            biased;
+            _ = self.startup_revive.shutdown.cancelled() => return,
+            live = crate::daemon::mcp_hub_client::is_live_hub_reachable_for_cutover(
+                std::path::Path::new(&self.nexus_home),
+            ) => live,
+        };
         let exe = std::env::current_exe()
             .ok()
             .and_then(|p| p.to_str().map(String::from))
@@ -694,7 +715,6 @@ impl AppState {
                     &target.harness_token,
                     &target.state_dir,
                     target.cwd.as_deref(),
-                    target.codex_home,
                     adopt_only,
                 ) => r,
             };
@@ -912,8 +932,8 @@ impl AppState {
             }
             Ok(revive_headed::EnsureOutcome::Respawned { .. }) => false,
             Err(revive_headed::BindFailure::Loser(loser, loss)) => {
-                loser.dispose_loser().await;
-                if matches!(loss, revive_headed::BindLoss::AlreadyLive) {
+                let adopted = matches!(loss, revive_headed::BindLoss::AlreadyLive);
+                if adopted {
                     self.mark_surviving_adopted_locked(
                         &lease,
                         epoch,
@@ -924,10 +944,10 @@ impl AppState {
                         generation,
                     )
                     .await;
-                    true
-                } else {
-                    false
                 }
+                drop(lease);
+                loser.dispose_loser().await;
+                adopted
             }
             Err(revive_headed::BindFailure::Error(loser, _)) => {
                 drop(lease);
