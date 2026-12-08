@@ -2076,6 +2076,43 @@ async fn stored_launch_config_digest(
     row.and_then(|state| state.launch_config_digest)
 }
 
+/// Clear any cached or persisted launch-config digest for `thread_id` BEFORE performing a
+/// mutating archive/reload or cold `thread/resume` (T-997 R2). If the in-flight reload or cold
+/// resume is cancelled, revoked, or times out after mutating native app-server state, no stale
+/// prior digest can survive to let a subsequent launch warm-resume over the wrong config.
+async fn invalidate_launch_config_digest(
+    digests: &Mutex<HashMap<(u32, String), String>>,
+    runtime_store: Option<&Store>,
+    session: Option<&SessionId>,
+    server_pid: Option<u32>,
+    thread_id: &str,
+) -> Result<(), CodexRpcError> {
+    record_in_memory_digest(digests, server_pid, thread_id, None);
+    let Some(store) = runtime_store else {
+        return Ok(());
+    };
+    let repo = CodexRuntimeStateRepo::new(store);
+    if let Some(sid) = session {
+        repo.set_launch_config_digest(sid, None)
+            .await
+            .map_err(|e| CodexRpcError::Connect(format!("invalidate launch config digest: {e}")))?;
+    }
+    let rows = repo
+        .find_by_thread_id(thread_id)
+        .await
+        .map_err(|e| CodexRpcError::Connect(format!("query launch config digest rows: {e}")))?;
+    for row in rows {
+        if session.is_none_or(|sid| sid != &row.runtime_id) {
+            repo.set_launch_config_digest(&row.runtime_id, None)
+                .await
+                .map_err(|e| {
+                    CodexRpcError::Connect(format!("invalidate thread launch config digest: {e}"))
+                })?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RestorationKey {
     server_pid: Option<u32>,
@@ -2149,15 +2186,73 @@ async fn restore_archived_thread_via_verified_reconnect(
     }
 }
 
+#[cfg(unix)]
+fn verify_client_peer_matches_captured(
+    client: &CodexAppServerClient,
+    expected: &CapturedProcessIncarnation,
+    thread_id: &str,
+) -> Result<(), CodexRpcError> {
+    let Some(actual) = client.captured_peer_process() else {
+        return Err(CodexRpcError::Connect(format!(
+            "refusing direct archive restoration for thread {thread_id}: supplied client lacks captured peer process identity"
+        )));
+    };
+    if actual != expected {
+        return Err(CodexRpcError::Connect(format!(
+            "refusing direct archive restoration on replaced endpoint for thread {thread_id}: expected pid {} (start={:?}), connected peer pid {} (start={:?})",
+            expected.pid, expected.start_time_ticks, actual.pid, actual.start_time_ticks
+        )));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(expected_ticks) = expected.start_time_ticks else {
+            return Err(CodexRpcError::Connect(format!(
+                "refusing direct archive restoration for thread {thread_id}: missing captured Linux process start time"
+            )));
+        };
+        match nexus_common::process_ids::probe_process_identity(expected.pid) {
+            nexus_common::process_ids::ProcessIdentityProbe::Found(ident)
+                if ident.is_live && ident.start_time_ticks == Some(expected_ticks) => {}
+            nexus_common::process_ids::ProcessIdentityProbe::Found(ident) => {
+                return Err(CodexRpcError::Connect(format!(
+                    "refusing direct archive restoration for thread {thread_id}: pid {} incarnation changed (expected start={expected_ticks}, got {:?}, live={})",
+                    expected.pid, ident.start_time_ticks, ident.is_live
+                )));
+            }
+            nexus_common::process_ids::ProcessIdentityProbe::NotFound => {
+                return Err(CodexRpcError::Connect(format!(
+                    "refusing direct archive restoration for thread {thread_id}: captured pid {} no longer exists",
+                    expected.pid
+                )));
+            }
+            nexus_common::process_ids::ProcessIdentityProbe::Unavailable(reason) => {
+                return Err(CodexRpcError::Connect(format!(
+                    "refusing direct archive restoration for thread {thread_id}: cannot verify pid {} incarnation ({reason})",
+                    expected.pid
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn restore_archived_thread(
     client: &Arc<CodexAppServerClient>,
     key: &RestorationKey,
     captured_process: Option<&CapturedProcessIncarnation>,
 ) -> Result<(), CodexRpcError> {
+    let Some(expected) = captured_process else {
+        return Err(CodexRpcError::Connect(format!(
+            "refusing direct archive restoration for thread {}: no captured server process identity",
+            key.thread_id
+        )));
+    };
+    #[cfg(unix)]
+    verify_client_peer_matches_captured(client, expected, &key.thread_id)?;
     match client.thread_unarchive_restoration(&key.thread_id).await {
         Ok(_) => Ok(()),
         Err(CodexRpcError::Closed) => {
-            restore_archived_thread_via_verified_reconnect(key, captured_process).await
+            restore_archived_thread_via_verified_reconnect(key, Some(expected)).await
         }
         Err(err) => Err(err),
     }
@@ -2262,12 +2357,12 @@ impl ArchiveRestorationRegistry {
 
     /// If `key` has an in-flight or unresolved restoration obligation, complete it BEFORE any
     /// further `thread/loaded/list` or `thread/resume` runs. Returns `Ok(None)` when no prior
-    /// obligation exists.
+    /// obligation exists. Never substitutes a newly connected peer capture for missing original
+    /// process authority.
     async fn finish_existing(
         &self,
         key: &RestorationKey,
         client: Arc<CodexAppServerClient>,
-        captured_process: Option<CapturedProcessIncarnation>,
     ) -> Result<Option<RestorationResult>, CodexRpcError> {
         let rx = {
             let mut map = self.entries.lock().unwrap();
@@ -2278,7 +2373,7 @@ impl ArchiveRestorationRegistry {
                     captured_process: prior_captured,
                     ..
                 }) => {
-                    let expected = prior_captured.clone().or(captured_process);
+                    let expected = prior_captured.clone();
                     self.spawn_unarchive_only(&mut map, key, Some(client), expected)
                 }
             }
@@ -2303,7 +2398,7 @@ impl ArchiveRestorationRegistry {
                 ..
             }) = map.get(&key)
             {
-                let expected = prior_captured.clone().or(captured_process);
+                let expected = prior_captured.clone();
                 self.spawn_unarchive_only(&mut map, &key, Some(client), expected)
             } else {
                 let (tx, rx) = watch::channel(None);
@@ -2629,11 +2724,19 @@ async fn resume_with_config_reconciliation(
     let thread_guard = restorations.lock_thread_reconcile(&restoration_key).await;
 
     if let Some(restored) = restorations
-        .finish_existing(&restoration_key, client.clone(), captured_process.clone())
+        .finish_existing(&restoration_key, client.clone())
         .await?
     {
         match restored {
             RestorationResult::RestoredCold => {
+                invalidate_launch_config_digest(
+                    loaded_config_digests,
+                    runtime_store,
+                    session,
+                    server_pid,
+                    thread_id,
+                )
+                .await?;
                 let fresh_resume = client
                     .thread_resume_with_config_timeout(
                         thread_id,
@@ -2669,6 +2772,14 @@ async fn resume_with_config_reconciliation(
     }
 
     if !has_thread_config {
+        invalidate_launch_config_digest(
+            loaded_config_digests,
+            runtime_store,
+            session,
+            server_pid,
+            thread_id,
+        )
+        .await?;
         let resume = client
             .thread_resume_with_config_timeout(
                 thread_id,
@@ -2717,6 +2828,16 @@ async fn resume_with_config_reconciliation(
     };
 
     if !already_loaded || matches_stored {
+        if !matches_stored {
+            invalidate_launch_config_digest(
+                loaded_config_digests,
+                runtime_store,
+                session,
+                server_pid,
+                thread_id,
+            )
+            .await?;
+        }
         let resume = client
             .thread_resume_with_config_timeout(
                 thread_id,
@@ -2766,6 +2887,14 @@ async fn resume_with_config_reconciliation(
         server_pid = server_pid.unwrap_or(0),
         "codex bridge: reloading already-loaded idle thread to apply per-thread launch config"
     );
+    invalidate_launch_config_digest(
+        loaded_config_digests,
+        runtime_store,
+        session,
+        server_pid,
+        thread_id,
+    )
+    .await?;
     match restorations
         .archive_and_unarchive_detached(restoration_key, client.clone(), captured_process)
         .await?
