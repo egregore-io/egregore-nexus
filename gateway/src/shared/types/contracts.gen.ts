@@ -1448,6 +1448,7 @@ export interface GatewayHookCapabilities {
 	protocolVersion: number;
 	generation: string;
 	events: string[];
+	activeEvents?: string[];
 }
 
 /** Event-specific payload carried by one correlated daemon-to-Gateway evaluation. */

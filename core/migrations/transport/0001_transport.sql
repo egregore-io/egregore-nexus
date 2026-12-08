@@ -23,6 +23,21 @@ CREATE TABLE IF NOT EXISTS reply_contexts (
   updated_at         INTEGER NOT NULL
 );
 
+-- Payload-free, boot-scoped hook metadata tombstone for settled split-authority messages.
+-- Rich transport `messages` rows are discarded once delivery settles, while Gateway's async
+-- `after_receipt` processor still completes `hook.metadata.merge` afterward (and may replay
+-- idempotently on transient storage contention). Retained until `hook.metadata.merge` completes
+-- plus a bounded replay/safety retention window in `retention_policy`.
+CREATE TABLE IF NOT EXISTS settled_message_hook_metadata (
+  message_id    TEXT PRIMARY KEY,
+  metadata_json TEXT NOT NULL,
+  settled_at    INTEGER NOT NULL,
+  merged_at     INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_settled_message_hook_metadata_reap
+  ON settled_message_hook_metadata(merged_at, settled_at);
+
 CREATE TRIGGER IF NOT EXISTS in_flight_reply_context_on_injecting
 AFTER UPDATE OF state ON in_flight
 WHEN NEW.state = 'injecting' AND OLD.state != 'injecting'

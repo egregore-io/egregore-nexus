@@ -10,14 +10,17 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use nexus::daemon::gateway_hook_bridge::GatewayHookBridge;
 use nexus::daemon::gateway_stream_socket::GatewayStreamPublisher;
+use nexus::daemon::services::loop_wiring::GatewayMessageHookPort;
 use nexus::daemon::{command_worker, dispatch, AppState};
 use nexus_agent::AdapterRegistry;
-use nexus_common::Config;
+use nexus_common::{Config, HookGatewayMode};
 use nexus_contracts::{
-    Caller, GatewayHookCapabilities, HarnessId, HookAction, HookBeforeSendResult,
-    HookEvaluationRequest, HookEvaluationResponse, InboxSubscribeRequest, Kind, RegisterRequest,
-    Request, SendRequest, SendTarget, SessionId, Tier, JSONRPC_VERSION,
+    codes, Caller, GatewayHookCapabilities, HarnessId, HookAction, HookBeforeSendRequest,
+    HookBeforeSendResult, HookEvaluationRequest, HookEvaluationResponse, HookMessage, HookSender,
+    InboxSubscribeRequest, Kind, MessageHookPort, RegisterRequest, Request, SendRequest,
+    SendTarget, SessionId, Tier, JSONRPC_VERSION,
 };
 use nexus_store::command_kinds;
 use nexus_store::repos::{CommandIntents, Inbox, NewCommandIntent};
@@ -124,6 +127,7 @@ async fn t1153_optional_before_send_stall_must_not_exceed_ipc_budget_or_hol_bloc
         protocol_version: 1,
         generation: "t1153-stall-gen".to_string(),
         events: vec!["before_send".to_string()],
+        active_events: None,
     });
 
     // Simulate a Gateway SQLite-worker stall matching live 0.2.6 before_send latency (5s).
@@ -354,4 +358,201 @@ async fn t1153_split_authority_hook_metadata_merge_succeeds_after_settled_messag
         "split-authority hook.metadata.merge failed after settled message discard: {:?}",
         response.error
     );
+}
+
+#[tokio::test]
+async fn t1153_zero_active_hooks_skips_gateway_round_trip_in_optional_and_required_modes() {
+    let bridge = GatewayHookBridge::new(4);
+    let (_provider, mut incoming) = bridge.connect(GatewayHookCapabilities {
+        protocol_version: 1,
+        generation: "gen-zero-hooks".to_string(),
+        events: vec!["before_send".to_string(), "before_auto_reply".to_string()],
+        active_events: Some(Vec::new()),
+    });
+
+    let req = HookBeforeSendRequest {
+        evaluation_id: "he_zero_hooks".to_string(),
+        message: HookMessage {
+            sender: HookSender {
+                agent_id: None,
+                name: "Sender One".to_string(),
+            },
+            target: SendTarget::dm_name("Recipient Two"),
+            body: "no round-trip when zero hooks installed".to_string(),
+            summary: None,
+            mention: Vec::new(),
+            metadata: Default::default(),
+        },
+    };
+
+    for mode in [HookGatewayMode::Optional, HookGatewayMode::Required] {
+        let port = GatewayMessageHookPort::new(
+            Some(bridge.clone()),
+            mode,
+            GatewayMessageHookPort::default_timeout_for(mode),
+        );
+        let start = Instant::now();
+        let out = port.before_send(req.clone()).await.expect("bypass ok");
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "zero-hook bypass must be immediate in {mode:?} mode"
+        );
+        assert_eq!(out.action, HookAction::Continue);
+        assert_eq!(out.message, req.message);
+        assert!(
+            incoming.try_recv().is_err(),
+            "zero-hook bypass must send ZERO frames across GatewayHookBridge"
+        );
+    }
+
+    // Reconnecting with an active `before_send` hook restores bridge evaluation.
+    let (active_provider, mut active_incoming) = bridge.connect(GatewayHookCapabilities {
+        protocol_version: 1,
+        generation: "gen-one-hook".to_string(),
+        events: vec!["before_send".to_string()],
+        active_events: Some(vec!["before_send".to_string()]),
+    });
+    let responder = tokio::spawn(async move {
+        let eval = active_incoming
+            .recv()
+            .await
+            .expect("active hook must receive bridge frame");
+        let HookEvaluationRequest::BeforeSend(r) = eval.request else {
+            panic!("expected before_send");
+        };
+        let mut rewritten = r.message;
+        rewritten.body = "rewritten-by-active-hook".to_string();
+        active_provider.complete(
+            eval.correlation_id,
+            Ok(HookEvaluationResponse::BeforeSend(HookBeforeSendResult {
+                evaluation_id: r.evaluation_id,
+                action: HookAction::Continue,
+                message: rewritten,
+                timing: None,
+                executed_by: Vec::new(),
+            })),
+        );
+    });
+    let req_port = GatewayMessageHookPort::new(
+        Some(bridge.clone()),
+        HookGatewayMode::Required,
+        GatewayMessageHookPort::default_timeout_for(HookGatewayMode::Required),
+    );
+    let out = req_port.before_send(req).await.expect("active hook ok");
+    assert_eq!(out.message.body, "rewritten-by-active-hook");
+    responder.await.unwrap();
+}
+
+#[test]
+fn t1153_default_hook_timeouts_stay_strictly_below_10s_ipc_deadline() {
+    let ipc_deadline = Duration::from_secs(10);
+    let opt = GatewayMessageHookPort::default_timeout_for(HookGatewayMode::Optional);
+    let req = GatewayMessageHookPort::default_timeout_for(HookGatewayMode::Required);
+    assert!(opt < ipc_deadline, "Optional timeout {opt:?} must be < 10s");
+    assert!(req < ipc_deadline, "Required timeout {req:?} must be < 10s");
+    assert!(opt < req, "Optional timeout {opt:?} should be shorter than Required {req:?}");
+}
+
+#[tokio::test]
+async fn t1153_split_authority_hook_metadata_merge_preserves_patch_is_idempotent_and_rejects_unknown() {
+    let daemon_store = DaemonStore::open(":memory:").await.unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+    let state = AppState::wire(store, &Config::default());
+
+    let sender = state
+        .identity
+        .register(human_register("Sender Merge", "ck_sender_m2"))
+        .await
+        .unwrap();
+    let _recipient = state
+        .identity
+        .register(human_register("Recipient Merge", "ck_recipient_m2"))
+        .await
+        .unwrap();
+    let caller = Caller {
+        agent_id: sender.agent_id.clone(),
+        session: sender.session_id.clone(),
+        name: "Sender Merge".into(),
+        project: "default".into(),
+        tier: Tier::Admin,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+    };
+
+    let ack = state
+        .bus
+        .send(
+            &caller,
+            SendRequest {
+                to: SendTarget::dm_name("Recipient Merge"),
+                summary: None,
+                body: "settled before merge with non-empty patch".into(),
+                mention: vec![],
+                metadata: Some(serde_json::json!({ "origin": "sender" }).as_object().unwrap().clone()),
+                idempotency_key: None,
+                auto_reply: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    state
+        .store
+        .conn
+        .execute(
+            "UPDATE in_flight SET state = 'delivered' WHERE message_id = ?1",
+            libsql::params![ack.message_id.0.clone()],
+        )
+        .await
+        .unwrap();
+    assert!(Inbox::new(&state.store)
+        .discard_settled_message_if_complete(&ack.message_id)
+        .await
+        .unwrap());
+
+    let merge_req = || Request {
+        jsonrpc: JSONRPC_VERSION.into(),
+        id: None,
+        method: "hook.metadata.merge".into(),
+        params: Some(serde_json::json!({
+            "messageId": ack.message_id.0,
+            "invocationId": format!("hr_{}", ack.message_id.0),
+            "metadata": {
+                "indexed": true,
+                "_nexus": { "hooks": { "executedBy": [
+                    { "invocationId": "hi_after_1", "hookId": "audit" }
+                ] } }
+            }
+        })),
+    };
+
+    // Replay twice (simulating Gateway SQLITE_BUSY ack retry): both succeed identically.
+    let first = dispatch(&state, Some(gateway_admin()), merge_req()).await;
+    assert!(first.error.is_none(), "first merge error: {:?}", first.error);
+    let second = dispatch(&state, Some(gateway_admin()), merge_req()).await;
+    assert!(second.error.is_none(), "replay merge error: {:?}", second.error);
+
+    let meta = &second.result.unwrap()["metadata"];
+    assert_eq!(meta["origin"], "sender");
+    assert_eq!(meta["indexed"], true);
+    assert_eq!(meta["_nexus"]["hooks"]["executedBy"].as_array().unwrap().len(), 1);
+
+    // A genuinely unknown message ID must still fail with NOT_FOUND (-32003).
+    let unknown = dispatch(
+        &state,
+        Some(gateway_admin()),
+        Request {
+            jsonrpc: JSONRPC_VERSION.into(),
+            id: None,
+            method: "hook.metadata.merge".into(),
+            params: Some(serde_json::json!({
+                "messageId": "m_definitely_never_existed",
+                "invocationId": "hr_unknown",
+                "metadata": {}
+            })),
+        },
+    )
+    .await;
+    assert_eq!(unknown.error.expect("unknown must fail").code, codes::NOT_FOUND);
 }

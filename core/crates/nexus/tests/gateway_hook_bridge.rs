@@ -20,6 +20,7 @@ fn capabilities(generation: &str) -> GatewayHookCapabilities {
         protocol_version: 1,
         generation: generation.to_string(),
         events: vec!["before_send".to_string()],
+        active_events: None,
     }
 }
 
@@ -107,6 +108,7 @@ async fn unavailable_unsupported_timeout_and_disconnect_are_typed_and_bounded() 
         protocol_version: 1,
         generation: "generation-a".to_string(),
         events: vec!["after_receipt".to_string()],
+        active_events: None,
     });
     assert!(matches!(
         bridge
