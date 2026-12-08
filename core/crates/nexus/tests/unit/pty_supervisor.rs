@@ -1600,6 +1600,90 @@ fn claude_model_completion_source_loss_revoke_is_sticky_and_drop_closes() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn t1161_attach_model_reporting_with_gateway_publisher_must_not_deadlock() {
+    let dir = temp_test_dir("t1161-attach-deadlock");
+    let path = dir.join("transcript.jsonl");
+    std::fs::write(&path, b"").unwrap();
+    let owner = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let published: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_frames = published.clone();
+    owner.set_model_state_publisher(Arc::new(move |state| {
+        sink_frames.lock().unwrap().push(state);
+    }));
+    let (_sink, pair) = claude_model_capture();
+    let source = claude_model_source(&path);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owner_thread = owner.clone();
+    std::thread::spawn(move || {
+        let attached = owner_thread.attach_model_reporting(pair, source);
+        let _ = tx.send(attached);
+    });
+    let attached = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("attach_model_reporting deadlocked on self.activity while notifying gateway model_state_publisher");
+    assert!(attached);
+    assert!(
+        !published.lock().unwrap().is_empty(),
+        "expected live model state push after resolving model source"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn t1161_observe_hooks_resolving_pending_model_source_with_publisher_must_not_deadlock() {
+    let dir = temp_test_dir("t1161-observe-hooks-deadlock");
+    let session = SessionId("s_t1161_observe_hooks_deadlock".into());
+    let paths = ClaudeNativeBridgePaths::new(&dir, &session);
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+    std::fs::write(&paths.hook_log_path, b"").unwrap();
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    std::fs::write(&transcript, b"").unwrap();
+
+    let owner = Arc::new(ClaudeTurnCompletion::new(
+        Some("native-pending".into()),
+        Some(paths.hook_log_path.clone()),
+    ));
+    let published: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_frames = published.clone();
+    owner.set_model_state_publisher(Arc::new(move |state| {
+        sink_frames.lock().unwrap().push(state);
+    }));
+    let (_sink, pair) = claude_model_capture();
+    let pending = owner.capture_model_source(&paths, None).unwrap();
+    assert!(
+        owner.attach_model_reporting(pair, pending),
+        "attaching an unresolved Pending source must return cleanly"
+    );
+
+    let hook_line = serde_json::json!({
+        "event": "SessionStart",
+        "payload": {
+            "hook_event_name": "SessionStart",
+            "session_id": "native-pending",
+            "transcript_path": transcript.to_string_lossy(),
+        }
+    });
+    let raw = format!("{hook_line}\n");
+    std::fs::write(&paths.hook_log_path, raw.as_bytes()).unwrap();
+    let file_len = raw.len() as u64;
+    let record = parse_hook_record(&hook_line, file_len);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owner_thread = owner.clone();
+    std::thread::spawn(move || {
+        owner_thread.observe_hooks(&[record], Some(file_len), true);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("observe_hooks deadlocked on self.activity while resolve_model_source notified gateway model_state_publisher");
+    assert!(
+        !published.lock().unwrap().is_empty(),
+        "expected live model state push after resolving pending model source"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn native_hook(kind: &str, prompt: &str, offset: u64) -> ClaudeHookRecord {
     parse_hook_record(
         &serde_json::json!({"event": kind, "session_id": "native", "prompt_id": "A", "prompt": prompt}),
