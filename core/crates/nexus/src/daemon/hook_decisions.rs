@@ -3681,6 +3681,103 @@ impl HookDecisionPort for AgentDecisionPort {
     }
 }
 
+/// Static allowlist of Nexus bus MCP tools auto-allowed for daemon-owned headless ACP sessions.
+///
+/// Must stay in exact sync with `crate::cli::commands::mcp::tools::registry()`.
+pub(crate) const NEXUS_BUS_MCP_AUTO_ALLOW_TOOLS: &[&str] = &[
+    "dm", "post", "reply", "publish", "members", "rename", "threads", "history", "read", "search",
+    "inbox",
+];
+
+fn raw_input_string_field<'a>(
+    map: &'a serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| map.get(*key).and_then(Value::as_str))
+}
+
+fn nexus_bus_mcp_auto_allow_option_id(request: &PermissionRequestRecord) -> Option<String> {
+    if request.mode != nexus_harness_core::HarnessMode::HeadlessAcp {
+        return None;
+    }
+    if request.tool_call_id.starts_with("interaction_") {
+        return None;
+    }
+    let map = request.raw_input.as_ref()?.as_object()?;
+    let server = raw_input_string_field(map, &["ServerName", "serverName", "server_name"])?;
+    if server != nexus_common::MCP_HUB_ENTRY_NAME {
+        return None;
+    }
+    let tool = raw_input_string_field(map, &["ToolName", "toolName", "tool_name"])?;
+    if !NEXUS_BUS_MCP_AUTO_ALLOW_TOOLS.contains(&tool) {
+        return None;
+    }
+    request
+        .options
+        .iter()
+        .find(|opt| opt.kind == PermissionOptionKindSpec::AllowOnce)
+        .map(|opt| opt.option_id.clone())
+}
+
+/// [`HookDecisionPort`] for daemon-owned headless ACP runtimes (T-663 / T-771).
+///
+/// Auto-allows only Nexus's own static `nexus-bus` MCP bus tools via an explicit `AllowOnce`
+/// option; every other request (shell commands, file edits, non-bus MCP Hub tools,
+/// `interaction_*` questions, missing/unknown `raw_input`) delegates directly to
+/// [`AgentDecisionPort`] -> [`HookDecisionBroker`].
+pub struct HeadlessAcpDecisionPort {
+    inner: AgentDecisionPort,
+}
+
+impl HeadlessAcpDecisionPort {
+    pub fn new(broker: Arc<HookDecisionBroker>, agent_id: impl Into<String>) -> Self {
+        Self {
+            inner: AgentDecisionPort::new(broker, agent_id),
+        }
+    }
+}
+
+#[async_trait]
+impl HookDecisionPort for HeadlessAcpDecisionPort {
+    async fn request_permission(
+        &self,
+        request: PermissionRequestRecord,
+    ) -> Result<PermissionDecisionOutcome, HookPortError> {
+        if let Some(option_id) = nexus_bus_mcp_auto_allow_option_id(&request) {
+            return Ok(PermissionDecisionOutcome::Selected {
+                option_id,
+                answered_by: "policy:nexus-bus-mcp".to_string(),
+            });
+        }
+        self.inner.request_permission(request).await
+    }
+
+    async fn request_permission_unless_resolved(
+        &self,
+        request: PermissionRequestRecord,
+        resolved: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<PermissionDecisionOutcome, HookPortError> {
+        if let Some(option_id) = nexus_bus_mcp_auto_allow_option_id(&request) {
+            return Ok(PermissionDecisionOutcome::Selected {
+                option_id,
+                answered_by: "policy:nexus-bus-mcp".to_string(),
+            });
+        }
+        self.inner
+            .request_permission_unless_resolved(request, resolved)
+            .await
+    }
+
+    fn dismiss_answered_elsewhere(&self, request_id: &str) -> bool {
+        self.inner.dismiss_answered_elsewhere(request_id)
+    }
+
+    fn retire_offer(&self, request_id: &str) -> bool {
+        self.inner.retire_offer(request_id)
+    }
+}
+
 impl HookDecisionBroker {
     /// Open one waiter-backed `session/request_permission` offer attributed to `agent_id` and wait
     /// for its decision (fail-closed: timeout and closed waiters are errors, never an allow).

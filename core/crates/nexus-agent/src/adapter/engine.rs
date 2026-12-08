@@ -893,6 +893,7 @@ pub struct AcpHookContext {
     pub agent_id: nexus_contracts::AgentId,
     pub runtime_id: nexus_contracts::SessionId,
     pub record_port: Arc<dyn nexus_harness_core::HookRecordPort>,
+    pub permission_port: Option<Arc<dyn nexus_harness_core::HookDecisionPort>>,
 }
 
 impl AcpHookContext {
@@ -2471,16 +2472,18 @@ impl AcpEngine {
             .as_ref()
             .map(|h| h.as_str().to_owned())
             .unwrap_or_else(|| "unknown".to_string());
-        let effective_hook_record_port = self
+        let authorized_hook_context = self
             .hook_context
             .as_ref()
-            .filter(|ctx| ctx.has_authority())
+            .filter(|ctx| ctx.has_authority());
+        let has_hook_context_authority = authorized_hook_context.is_some();
+        let effective_hook_record_port = authorized_hook_context
             .map(|ctx| ctx.record_port.clone())
             .or_else(|| self.hook_record_port.clone());
-        let effective_runtime_id = self
-            .hook_context
-            .as_ref()
-            .filter(|ctx| ctx.has_authority())
+        let effective_permission_port = authorized_hook_context
+            .and_then(|ctx| ctx.permission_port.clone())
+            .or_else(|| self.permission_port.clone());
+        let effective_runtime_id = authorized_hook_context
             .map(|ctx| ctx.runtime_id.to_string())
             .unwrap_or_else(|| connection_owner.clone());
         let lifecycle_log_dispatch = tracing::dispatcher::get_default(|d| d.clone());
@@ -2489,7 +2492,7 @@ impl AcpEngine {
                 let (recorder, worker) = AcpLifecycleRecorder::spawn(
                     port,
                     harness_name.clone(),
-                    effective_runtime_id,
+                    effective_runtime_id.clone(),
                     self.lifecycle_record_timeout,
                     lifecycle_log_dispatch,
                 );
@@ -2504,6 +2507,8 @@ impl AcpEngine {
             Arc::clone(&self.updates),
             Arc::clone(&self.evidence),
             connection_owner.clone(),
+            effective_runtime_id,
+            has_hook_context_authority,
             self.model_metadata.clone(),
             self.native_state.clone(),
             is_queue_backed_harness(self.harness.as_ref()),
@@ -2514,7 +2519,7 @@ impl AcpEngine {
             closed_tx,
             kill_signal_rx,
             protocol.clone(),
-            self.permission_port.clone(),
+            effective_permission_port,
             effective_hook_record_port,
             self.permission_deadline,
             lifecycle_recorder.clone(),
@@ -4503,6 +4508,74 @@ fn acp_session_update_hook_metadata(
     }
 }
 
+const MAX_PERMISSION_RAW_INPUT_BYTES: usize = 8 * 1024;
+
+fn bound_permission_raw_input(
+    raw_input: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let value = raw_input?;
+    if serde_json::to_vec(&value)
+        .is_ok_and(|bytes| bytes.len() <= MAX_PERMISSION_RAW_INPUT_BYTES)
+    {
+        return Some(value);
+    }
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut summary = serde_json::Map::new();
+            summary.insert("truncated".to_string(), serde_json::Value::Bool(true));
+            for (k, v) in map {
+                if k == "truncated" || k.len() > 128 {
+                    continue;
+                }
+                if let serde_json::Value::String(s) = v {
+                    if s.len() <= 256 {
+                        summary.insert(k, serde_json::Value::String(s));
+                    }
+                }
+            }
+            let bounded = serde_json::Value::Object(summary);
+            serde_json::to_vec(&bounded)
+                .ok()
+                .filter(|bytes| bytes.len() <= MAX_PERMISSION_RAW_INPUT_BYTES)
+                .map(|_| bounded)
+        }
+        _ => None,
+    }
+}
+
+struct RetireOfferOnDrop {
+    port: Arc<dyn nexus_harness_core::HookDecisionPort>,
+    request_id: String,
+    armed: bool,
+}
+
+impl RetireOfferOnDrop {
+    fn new(port: Arc<dyn nexus_harness_core::HookDecisionPort>, request_id: String) -> Self {
+        Self {
+            port,
+            request_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn retire_now(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let _ = self.port.retire_offer(&self.request_id);
+        }
+    }
+}
+
+impl Drop for RetireOfferOnDrop {
+    fn drop(&mut self) {
+        self.retire_now();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_connection(
     stdin: tokio::process::ChildStdin,
@@ -4511,6 +4584,8 @@ async fn run_connection(
     updates: Arc<TurnActivity>,
     evidence: Arc<Mutex<PromptEvidence>>,
     connection_owner: String,
+    effective_runtime_id: String,
+    has_hook_context_authority: bool,
     model_metadata: Arc<Mutex<ModelMetadataCollector>>,
     native_state: Arc<Mutex<super::session_config::NativeSessionState>>,
     queue_backed: bool,
@@ -4662,23 +4737,40 @@ async fn run_connection(
                 let protocol = protocol.clone();
                 let harness_name = harness_name.clone();
                 let connection_owner = connection_owner.clone();
+                let effective_runtime_id = effective_runtime_id.clone();
                 let log_dispatch = log_dispatch.clone();
                 let permission_port = permission_port.clone();
                 let hook_record_port = hook_record_port.clone();
                 let perm_cancel_rx = perm_cancel_rx.clone();
                 let perm_tasks = perm_tasks.clone();
                 // Forward standard ACP v1 `session/request_permission` through the enrolled
-                // `HookDecisionPort` (T-118 / T-341) when configured; otherwise preserve legacy
-                // unattended auto-approval behavior for unenrolled runtimes.
+                // `HookDecisionPort` (T-118 / T-341 / T-663) when configured; otherwise fail
+                // closed to Cancelled.
                 async move |request: RequestPermissionRequest, responder, _cx| {
                     if let Some(port) = permission_port.clone() {
                         let protocol = protocol.clone();
                         let harness_name = harness_name.clone();
                         let connection_owner = connection_owner.clone();
+                        let effective_runtime_id = effective_runtime_id.clone();
                         let log_dispatch = log_dispatch.clone();
                         let hook_record_port = hook_record_port.clone();
                         let mut perm_cancel_rx = perm_cancel_rx.clone();
-                        let request_id = responder.id().to_string();
+                        let raw_rpc_id = responder.id().to_string();
+                        let (request_id, session_id, runtime_id) = if has_hook_context_authority {
+                            (
+                                format!(
+                                    "acp:{effective_runtime_id}:{connection_owner}:{raw_rpc_id}"
+                                ),
+                                effective_runtime_id.clone(),
+                                effective_runtime_id.clone(),
+                            )
+                        } else {
+                            (
+                                raw_rpc_id,
+                                request.session_id.0.to_string(),
+                                connection_owner.clone(),
+                            )
+                        };
                         let options_spec: Vec<nexus_harness_core::PermissionOptionSpec> = request
                             .options
                             .iter()
@@ -4704,8 +4796,8 @@ async fn run_connection(
                             .collect();
                         let perm_req = nexus_harness_core::PermissionRequestRecord {
                             request_id: request_id.clone(),
-                            session_id: request.session_id.0.to_string(),
-                            runtime_id: connection_owner.clone(),
+                            session_id,
+                            runtime_id,
                             harness: harness_name.clone(),
                             mode: nexus_harness_core::HarnessMode::HeadlessAcp,
                             tool_call_id: request.tool_call.tool_call_id.0.to_string(),
@@ -4713,7 +4805,9 @@ async fn run_connection(
                             options: options_spec,
                             deadline_ms: permission_deadline
                                 .map(|d| d.as_millis().min(u64::MAX as u128) as u64),
-                            raw_input: None,
+                            raw_input: bound_permission_raw_input(
+                                request.tool_call.fields.raw_input.clone(),
+                            ),
                         };
                         let settled_record_timeout = permission_deadline.map_or(
                             PERMISSION_SETTLED_RECORD_MAX_TIMEOUT,
@@ -4819,6 +4913,11 @@ async fn run_connection(
                                     reason: nexus_harness_core::DecisionCancelReason::RecordWriteFailed,
                                     answered_by: "system:record_write_failed".to_string(),
                                 }
+                            } else if perm_req.options.is_empty() {
+                                nexus_harness_core::PermissionDecisionOutcome::Cancelled {
+                                    reason: nexus_harness_core::DecisionCancelReason::InvalidOption,
+                                    answered_by: "system:empty_options".to_string(),
+                                }
                             } else if request_deadline
                                 .is_some_and(|dl| tokio::time::Instant::now() >= dl)
                             {
@@ -4828,9 +4927,14 @@ async fn run_connection(
                                 }
                             } else {
                                 let _ = one_shot.claim();
+                                let mut retire_guard = RetireOfferOnDrop::new(
+                                    port.clone(),
+                                    perm_req.request_id.clone(),
+                                );
                                 tokio::select! {
                                     biased;
                                     _ = wait_for_permission_cancel(&mut perm_cancel_rx) => {
+                                        retire_guard.retire_now();
                                         if one_shot.retire_before_write() {
                                             let retired = nexus_harness_core::PermissionDecisionOutcome::Cancelled {
                                                 reason: nexus_harness_core::DecisionCancelReason::Disconnected,
@@ -4861,17 +4965,22 @@ async fn run_connection(
                                         }
                                     } => {
                                         match res {
-                                            Ok(Ok(outcome)) => outcome,
+                                            Ok(Ok(outcome)) => {
+                                                retire_guard.disarm();
+                                                outcome
+                                            }
                                             Ok(Err(nexus_harness_core::HookPortError::DecisionTimeout {
                                                 ..
                                             }))
                                             | Err(_) => {
+                                                retire_guard.retire_now();
                                                 nexus_harness_core::PermissionDecisionOutcome::Cancelled {
                                                     reason: nexus_harness_core::DecisionCancelReason::Timeout,
                                                     answered_by: "system:timeout".to_string(),
                                                 }
                                             }
                                             Ok(Err(_)) => {
+                                                retire_guard.retire_now();
                                                 nexus_harness_core::PermissionDecisionOutcome::Cancelled {
                                                     reason: nexus_harness_core::DecisionCancelReason::Disconnected,
                                                     answered_by: "system:error".to_string(),

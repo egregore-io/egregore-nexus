@@ -109,3 +109,16 @@ async fn daemon_acp_host_capture_serializes_behind_split_identity_writer_fence()
 
     state.teardown_owned_transports_for_shutdown().await;
 }
+
+#[test]
+fn headless_acp_bus_mcp_allowlist_matches_static_mcp_tool_registry() {
+    let registry_names: Vec<&str> = crate::cli::commands::mcp::tools::registry()
+        .into_iter()
+        .map(|def| def.name)
+        .collect();
+    assert_eq!(
+        crate::daemon::hook_decisions::NEXUS_BUS_MCP_AUTO_ALLOW_TOOLS,
+        registry_names.as_slice(),
+        "HeadlessAcpDecisionPort auto-allowlist must stay in exact sync with mcp::tools::registry()"
+    );
+}
