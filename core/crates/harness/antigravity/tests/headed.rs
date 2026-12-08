@@ -337,8 +337,17 @@ fn write_launch_bridge_creates_plugin_hooks_mcp_and_settings() {
         json!(false),
         "session settings must disable the proactive feedback survey banner"
     );
+    let expected_plugin_name = plugin_name_for_session(Some(&session));
+    assert!(
+        expected_plugin_name.starts_with("nx-")
+            && expected_plugin_name.len() == 11
+            && expected_plugin_name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+        "expected short kebab-case nx-<8hex> plugin name, got {expected_plugin_name}"
+    );
     let expected_server = mcp_server_name_for_session(&session.0);
-    assert_eq!(expected_server, "nexus-bridge-s_agy_bridge_nexus-bus");
+    assert_eq!(expected_server, format!("{expected_plugin_name}_nexus-bus"));
     let allow_entries = settings["permissions"]["allow"]
         .as_array()
         .expect("sessioned bridge settings must include permissions.allow");
@@ -367,12 +376,11 @@ fn write_launch_bridge_creates_plugin_hooks_mcp_and_settings() {
     assert!(paths.hook_script_path.exists());
     assert!(paths.identity_path.exists());
 
-    let expected_plugin_name = plugin_name_for_session(Some(&session));
-    assert_eq!(expected_plugin_name, "nexus-bridge-s_agy_bridge");
     let pdir = plugin_dir_for_session(&cwd, Some(&session));
     let plugin_json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(pdir.join("plugin.json")).unwrap()).unwrap();
     assert_eq!(plugin_json["name"], expected_plugin_name);
+    assert_eq!(plugin_json["version"], "1.0.0");
 
     let hooks_json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(pdir.join("hooks.json")).unwrap()).unwrap();
@@ -730,8 +738,17 @@ fn two_agents_launched_from_same_user_folder_remain_completely_isolated() {
         serde_json::from_slice(&std::fs::read(pdir_alpha.join("plugin.json")).unwrap()).unwrap();
     let plugin_beta: serde_json::Value =
         serde_json::from_slice(&std::fs::read(pdir_beta.join("plugin.json")).unwrap()).unwrap();
-    assert_eq!(plugin_alpha["name"], "nexus-bridge-s_alpha_1");
-    assert_eq!(plugin_beta["name"], "nexus-bridge-s_beta_2");
+    assert_eq!(
+        plugin_alpha["name"],
+        plugin_name_for_session(Some(&session_alpha))
+    );
+    assert_eq!(
+        plugin_beta["name"],
+        plugin_name_for_session(Some(&session_beta))
+    );
+    assert_ne!(plugin_alpha["name"], plugin_beta["name"]);
+    assert_eq!(plugin_alpha["version"], "1.0.0");
+    assert_eq!(plugin_beta["version"], "1.0.0");
 
     let mcp_alpha = std::fs::read_to_string(pdir_alpha.join("mcp_config.json")).unwrap();
     let mcp_beta = std::fs::read_to_string(pdir_beta.join("mcp_config.json")).unwrap();
@@ -5624,7 +5641,13 @@ fn session_settings_with_mcp_permissions_union_merges_user_permissions_and_dedup
     let root = temp_dir("settings-union-merge");
     let user_settings_path = root.join("settings.json");
     let server = mcp_server_name_for_session("s_t361_merge");
-    assert_eq!(server, "nexus-bridge-s_t361_merge_nexus-bus");
+    assert_eq!(
+        server,
+        format!(
+            "{}_nexus-bus",
+            plugin_name_for_session(Some(&SessionId("s_t361_merge".into())))
+        )
+    );
 
     let initial_user_json = serde_json::to_string_pretty(&json!({
         "theme": "dark",
@@ -5746,6 +5769,8 @@ fn session_settings_with_mcp_permissions_respects_operator_deny_and_ask_override
         "mcp(*/*)".to_string(),
         format!("mcp({server})"),
         format!("mcp({server}/*)"),
+        "mcp(nx-*/*)".to_string(),
+        "mcp(nx-*)".to_string(),
         "mcp(nexus-bridge-*/*)".to_string(),
         "mcp(*_nexus-bus/*)".to_string(),
         "mcp(nexus-bridge-*)".to_string(),
@@ -5815,13 +5840,14 @@ fn session_settings_with_mcp_permissions_respects_operator_deny_and_ask_override
     }
 
     // Consistent session_id trimming between plugin_name_for_session and mcp_server_name_for_session.
+    let trimmed_plugin = plugin_name_for_session(Some(&SessionId("s_trim_1".into())));
     assert_eq!(
         plugin_name_for_session(Some(&SessionId("  s_trim_1  ".into()))),
-        "nexus-bridge-s_trim_1"
+        trimmed_plugin
     );
     assert_eq!(
         mcp_server_name_for_session("  s_trim_1  "),
-        "nexus-bridge-s_trim_1_nexus-bus"
+        format!("{trimmed_plugin}_nexus-bus")
     );
 
     let _ = std::fs::remove_dir_all(&root);
@@ -6065,6 +6091,105 @@ fn write_launch_bridge_regenerates_scoped_mcp_permissions_across_revives() {
     assert!(!allow2
         .iter()
         .any(|v| v.as_str() == Some(format!("mcp({srv1}/dm)").as_str())));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn t1135_short_plugin_name_fits_agy_tool_limit_and_cleans_stale_legacy_dir() {
+    let root = temp_dir("t1135-plugin-budget-cleanup");
+    let state_root = root.join("state");
+    let cwd = root.join("session-cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    // Production 34-char session ID that previously overflowed agy's 64-char tool-name limit.
+    let sid = SessionId("s_464800d462144f83a7782d60abbd01e4".into());
+    let plugin_name = plugin_name_for_session(Some(&sid));
+    assert!(
+        plugin_name.starts_with("nx-")
+            && plugin_name.len() == 11
+            && plugin_name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+        "plugin name must be strict 11-char kebab-case nx-<8hex>, got {plugin_name}"
+    );
+    let server = mcp_server_name_for_session(&sid.0);
+    let tool_prefix = format!("mcp_{server}_");
+    assert_eq!(tool_prefix.len(), 26);
+    for tool in NEXUS_BUS_ALLOWED_TOOLS {
+        let full_tool_name = format!("{tool_prefix}{tool}");
+        assert!(
+            full_tool_name.len() <= 64,
+            "tool {full_tool_name} ({} chars) exceeds agy 64-char limit",
+            full_tool_name.len()
+        );
+    }
+
+    // Seed a pre-T-1135 legacy plugin directory for this session plus an unrelated sibling dir.
+    let plugins_dir = cwd.join(".agents").join("plugins");
+    let stale_legacy_dir = plugins_dir.join(format!("nexus-bridge-{}", sid.0));
+    let sibling_dir = plugins_dir.join("nexus-bridge-s_other_session");
+    std::fs::create_dir_all(&stale_legacy_dir).unwrap();
+    std::fs::create_dir_all(&sibling_dir).unwrap();
+    std::fs::write(stale_legacy_dir.join("plugin.json"), b"{\"name\":\"old\"}").unwrap();
+    std::fs::write(sibling_dir.join("plugin.json"), b"{\"name\":\"other\"}").unwrap();
+
+    let paths = AntigravityNativeBridgePaths::new(&state_root, &sid);
+    write_launch_bridge_with_user_settings(
+        &paths,
+        &cwd,
+        &[],
+        None,
+        "alan",
+        Some(&sid),
+        "default",
+        "/usr/local/bin/nexus",
+        "ck_1",
+        "agy",
+    )
+    .unwrap();
+
+    assert!(
+        !stale_legacy_dir.exists(),
+        "stale legacy plugin dir for this session must be removed on bridge write"
+    );
+    assert!(
+        sibling_dir.is_dir(),
+        "unrelated sibling plugin dir must remain untouched"
+    );
+    let new_pdir = plugin_dir_for_session(&cwd, Some(&sid));
+    let plugin_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(new_pdir.join("plugin.json")).unwrap()).unwrap();
+    assert_eq!(plugin_json["name"], plugin_name);
+    assert_eq!(plugin_json["version"], "1.0.0");
+
+    // Symlink at legacy path must NEVER be followed or deleted.
+    #[cfg(unix)]
+    {
+        let victim = root.join("victim-dir");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), b"safe").unwrap();
+        std::os::unix::fs::symlink(&victim, &stale_legacy_dir).unwrap();
+
+        write_launch_bridge_with_user_settings(
+            &paths,
+            &cwd,
+            &[],
+            None,
+            "alan",
+            Some(&sid),
+            "default",
+            "/usr/local/bin/nexus",
+            "ck_1",
+            "agy",
+        )
+        .unwrap();
+
+        assert!(
+            victim.join("keep.txt").is_file(),
+            "legacy cleanup must never follow symlinks"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }

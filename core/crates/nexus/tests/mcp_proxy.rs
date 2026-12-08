@@ -2028,3 +2028,84 @@ async fn proxy_unread_bounded_stdout_direct_overload_and_parse_error_still_obser
     hub.sse_shutdown.cancel();
     let _ = hub_handle.await;
 }
+
+#[tokio::test]
+async fn t1135_notification_never_emits_unsolicited_reply_to_stdout() {
+    let (addr, hub, hub_handle) = spawn_hub().await;
+    let url = format!("http://{addr}/mcp");
+    let (mut client_in, proxy_in_rx) = tokio::io::duplex(64 * 1024);
+    let (proxy_out_tx, client_out_rx) = tokio::io::duplex(64 * 1024);
+    let mut reader = BufReader::new(client_out_rx);
+    let shutdown = CancellationToken::new();
+
+    let proxy_handle = tokio::spawn(run_mcp_proxy_io(
+        url,
+        TEST_TOKEN.to_string(),
+        BufReader::new(proxy_in_rx),
+        proxy_out_tx,
+        shutdown.clone(),
+    ));
+
+    // Handshake: initialize + notifications/initialized.
+    write_newline(
+        &mut client_in,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        }),
+    )
+    .await;
+    let init = read_newline(&mut reader).await;
+    assert_eq!(init["id"], json!(1));
+
+    write_newline(
+        &mut client_in,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {}
+        }),
+    )
+    .await;
+
+    // Send a notification (`notifications/roots/list_changed`, no `id`) that the mock hub
+    // answers with a 200 OK JSON-RPC -32601 error; proxy MUST suppress the unsolicited reply
+    // and immediately answer the following ping cleanly.
+    write_newline(
+        &mut client_in,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/roots/list_changed",
+            "params": {}
+        }),
+    )
+    .await;
+    write_newline(
+        &mut client_in,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "ping",
+            "params": {}
+        }),
+    )
+    .await;
+
+    let ping = read_newline(&mut reader).await;
+    assert_eq!(
+        ping,
+        json!({ "jsonrpc": "2.0", "id": 2, "result": {} }),
+        "expected ping response directly without any unsolicited error frame for notifications/roots/list_changed"
+    );
+
+    drop(client_in);
+    let code = tokio::time::timeout(Duration::from_secs(2), proxy_handle)
+        .await
+        .expect("proxy should exit cleanly on EOF")
+        .unwrap();
+    assert_eq!(code, ExitCode::SUCCESS);
+    hub.sse_shutdown.cancel();
+    let _ = hub_handle.await;
+}

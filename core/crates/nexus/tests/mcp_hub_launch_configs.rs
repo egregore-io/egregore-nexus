@@ -484,16 +484,25 @@ fn antigravity_headed_writes_private_mcp_config_and_launch_local_exclusions() {
     let mcp_raw = std::fs::read_to_string(&mcp_path).unwrap();
     assert!(
         !mcp_raw.contains(&hub.token),
-        "token must NOT be written into antigravity mcp_config.json; must reference ${{NEXUS_MCP_TOKEN}}"
+        "token must NOT be written into antigravity mcp_config.json"
+    );
+    assert!(
+        !mcp_raw.contains("${NEXUS_MCP_TOKEN}"),
+        "agy does not expand ${{NEXUS_MCP_TOKEN}} in mcp_config.json; must use stdio nexus mcp-proxy"
     );
     let mcp_json: serde_json::Value = serde_json::from_str(&mcp_raw).unwrap();
     let servers = mcp_json["mcpServers"].as_object().unwrap();
     assert_eq!(servers.len(), 1);
     assert!(servers.contains_key(MCP_HUB_ENTRY_NAME));
-    assert_eq!(servers[MCP_HUB_ENTRY_NAME]["url"], hub.hub_url);
+    assert_eq!(servers[MCP_HUB_ENTRY_NAME]["command"], "/usr/bin/nexus");
     assert_eq!(
-        servers[MCP_HUB_ENTRY_NAME]["headers"]["Authorization"],
-        "Bearer ${NEXUS_MCP_TOKEN}"
+        servers[MCP_HUB_ENTRY_NAME]["args"],
+        serde_json::json!(["mcp-proxy", "--url", hub.hub_url])
+    );
+    assert!(
+        servers[MCP_HUB_ENTRY_NAME].get("url").is_none()
+            && servers[MCP_HUB_ENTRY_NAME].get("headers").is_none(),
+        "antigravity mcp_config.json must use stdio mcp-proxy rather than unexpanded HTTP headers"
     );
 
     // Check launch-local settings.json omits unknown top-level `"mcp"` key (rejected by `agy`)
@@ -504,7 +513,16 @@ fn antigravity_headed_writes_private_mcp_config_and_launch_local_exclusions() {
     );
     let allow = settings["permissions"]["allow"].as_array().unwrap();
     let plugin_hub_server = mcp_hub_server_name_for_session(&sid.0);
-    assert_eq!(plugin_hub_server, "nexus-bridge-s_agy_hub_nexus-bus");
+    assert!(
+        plugin_name.starts_with("nx-")
+            && plugin_name.len() == 11
+            && plugin_hub_server == format!("{plugin_name}_nexus-bus"),
+        "expected short nx-<8hex>_nexus-bus server name, got {plugin_hub_server}"
+    );
+    assert!(
+        format!("mcp_{plugin_hub_server}_").len() <= 26,
+        "MCP tool prefix must stay compact under agy 64-char tool limit"
+    );
     let expected_perm = format!("mcp({plugin_hub_server}/*)");
     assert!(allow.iter().any(|v| v.as_str() == Some(&expected_perm)));
     assert!(allow.iter().any(|v| v.as_str() == Some("Bash(ls)")));
@@ -2200,5 +2218,25 @@ fn antigravity_headed_generated_settings_accepted_by_installed_agy_binary() {
     assert!(
         !stderr.contains("unknown setting"),
         "real agy reported unknown setting: {stderr}"
+    );
+
+    let plugin_dir = cwd
+        .join(".agents")
+        .join("plugins")
+        .join(plugin_name_for_session(Some(&sid)));
+    let validate = std::process::Command::new(&agy_bin)
+        .arg("plugin")
+        .arg("validate")
+        .arg("--strict")
+        .arg(&plugin_dir)
+        .output()
+        .expect("run installed agy plugin validate --strict against generated plugin dir");
+    let v_stdout = String::from_utf8_lossy(&validate.stdout);
+    let v_stderr = String::from_utf8_lossy(&validate.stderr);
+    assert!(
+        validate.status.success(),
+        "real agy plugin validate --strict rejected generated plugin ({}): status={:?} stdout={v_stdout:?} stderr={v_stderr:?}",
+        plugin_dir.display(),
+        validate.status.code()
     );
 }
