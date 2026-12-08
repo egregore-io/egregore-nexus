@@ -1,9 +1,8 @@
 import { createHash } from "node:crypto";
 import { createDaemonPushDeveloperEventSource, sharedDaemonPushConnector } from "./daemonPushRelay.mjs";
 import { gatewayPushEvents, sessionModelContentFingerprint } from "./pushEventsBus.mjs";
-import { gatewayNowStore, isNowTopic } from "../now/nowStore.mjs";
+import { gatewayNowStore, isNowTopic, subscribeDurableEventsCommitted } from "../now/nowStore.mjs";
 import { isDurableEventTopic, readDurableEventsSince } from "../store/repos/durableEvents";
-import { subscribeDurableEventsCommitted } from "../projection/service";
 import { gatewayChangeBus } from "../store/changeBus";
 import {
   closeSharedHookDecisionsClient,

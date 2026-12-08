@@ -23,6 +23,9 @@ import { listProjectedRemoteAgents } from "../peer/store";
 import {
   gatewayNowStore,
   isClassAProjectionKind,
+  notifyDurableEventCommitted,
+  subscribeDurableEventsCommitted,
+  type DurableEventCommittedListener,
   type GatewayNowStore,
 } from "../now/index";
 import {
@@ -144,38 +147,11 @@ export interface GatewayProjectionConnection {
   close(): void;
 }
 
-export type DurableEventCommittedListener = (committed: {
-  seq: number;
-  durableEpoch: string;
-  eventId: string;
-  daemonEpoch: string;
-  daemonSeq: number;
-  topic: string;
-  kind: string;
-  occurredAt: number;
-  payload: unknown;
-}) => void;
-
-const durableEventListeners = new Set<DurableEventCommittedListener>();
-
-export function subscribeDurableEventsCommitted(
-  listener: DurableEventCommittedListener,
-): () => void {
-  durableEventListeners.add(listener);
-  return () => durableEventListeners.delete(listener);
-}
-
-export function notifyDurableEventCommitted(
-  committed: Parameters<DurableEventCommittedListener>[0],
-): void {
-  for (const listener of [...durableEventListeners]) {
-    try {
-      listener(committed);
-    } catch {
-      // Isolate subscriber errors.
-    }
-  }
-}
+export {
+  notifyDurableEventCommitted,
+  subscribeDurableEventsCommitted,
+  type DurableEventCommittedListener,
+};
 
 export interface GatewayProjectionServiceOptions {
   afterReceipt?: (event: CanonicalProjectionEvent) => Promise<unknown>;

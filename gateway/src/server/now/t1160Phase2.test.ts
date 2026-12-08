@@ -304,13 +304,13 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     // AND switches seamlessly to RAM NowStore when hydrated.
     const db = await testDb();
     await db.execute({
-      sql: `INSERT INTO identities (agent_id, name, project, harness, state, status, updated_at, last_seq)
-            VALUES ('a_alpha', 'alpha', 'core', 'codex', 'active', 'online', 5000, 1)`,
+      sql: `INSERT INTO identities (agent_id, name, owner, metadata_json, updated_at)
+            VALUES ('a_alpha', 'alpha', 'alice', '{"project":"core"}', 5000)`,
       args: [],
     });
     await db.execute({
-      sql: `INSERT INTO runtimes (runtime_id, agent_id, session_id, daemon_epoch, status, started_at, updated_at, last_seq)
-            VALUES ('rt_db_only', 'a_alpha', 'ses_db', 'daemon-boot-1', 'running', NULL, 999999, 1)`,
+      sql: `INSERT INTO runtime_descriptors (runtime_id, agent_id, session_id, harness, mode, status, started_at, updated_at)
+            VALUES ('rt_db_only', 'a_alpha', 'ses_db', 'codex', 'headless', 'running', NULL, 999999)`,
       args: [],
     });
     const unhydratedStore = createGatewayNowStore({ gatewayBootId: "gw-unhydrated" });
@@ -318,7 +318,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     expect(sqliteRuntimes).toHaveLength(1);
     expect(sqliteRuntimes[0]?.startedAt).toBe(0); // never updated_at (999999)!
     await db.execute({
-      sql: "UPDATE runtimes SET started_at = 1700000123000 WHERE runtime_id = 'rt_db_only'",
+      sql: "UPDATE runtime_descriptors SET started_at = 1700000123000 WHERE runtime_id = 'rt_db_only'",
       args: [],
     });
     const sqliteWithStartedAt = await canonicalRuntimes(db, { nowStore: unhydratedStore });
@@ -607,7 +607,11 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
 
     await waitFor(() => durableNotified.some((e) => e.topic === "evt.message.accepted"));
 
-    expect(hotCacheAppendSpy.mock.calls.filter(([entry]) => entry.laneKey === "projection")).toEqual([]);
+    expect(
+      hotCacheAppendSpy.mock.calls
+        .filter(([entry]) => entry.laneKey === "projection")
+        .map(([entry]) => entry.eventKind),
+    ).toEqual(["message.accepted"]);
     expect(afterReceipt).toHaveBeenCalledTimes(1);
     expect((await db.execute("SELECT seq, kind FROM projection_events ORDER BY seq")).rows).toEqual([
       { seq: 4, kind: "message.accepted" },

@@ -132,3 +132,23 @@ export declare function createGatewayNowStore(options?: {
   now?: () => number;
 }): GatewayNowStore;
 export declare const gatewayNowStore: GatewayNowStore;
+
+export type DurableEventCommittedListener = (committed: {
+  seq: number;
+  durableEpoch: string;
+  eventId: string;
+  daemonEpoch: string;
+  daemonSeq: number;
+  topic: string;
+  kind: string;
+  occurredAt: number;
+  payload: unknown;
+}) => void;
+
+export declare function subscribeDurableEventsCommitted(
+  listener: DurableEventCommittedListener,
+): () => void;
+
+export declare function notifyDurableEventCommitted(
+  committed: Parameters<DurableEventCommittedListener>[0],
+): void;

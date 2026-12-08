@@ -1649,3 +1649,20 @@ export function createGatewayNowStore(options = {}) {
 }
 
 export const gatewayNowStore = createGatewayNowStore();
+
+const durableEventListeners = new Set();
+
+export function subscribeDurableEventsCommitted(listener) {
+  durableEventListeners.add(listener);
+  return () => durableEventListeners.delete(listener);
+}
+
+export function notifyDurableEventCommitted(committed) {
+  for (const listener of [...durableEventListeners]) {
+    try {
+      listener(committed);
+    } catch {
+      // Isolate subscriber errors.
+    }
+  }
+}

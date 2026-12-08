@@ -99,7 +99,7 @@ export interface GatewayProjectionConsumerOptions {
   maxAckRetries?: number;
   /** Optional observer invoked when a non-transient afterCommit or ACK failure is recorded. */
   onSkippedFailure?: (failure: ProjectionSkippedFailure) => void;
-  /** Skip writing Class A status churn into `projection_events` (default true). */
+  /** Skip writing Class A status churn into `projection_events` (default false unless enabled by GatewayProjectionService). */
   skipClassAProjectionEventLog?: boolean;
 }
 
@@ -355,7 +355,7 @@ export class GatewayProjectionConsumer {
     try {
       if (
         await commitDescriptorBurst(this.db, events, () => { attemptedCommit = true; }, {
-          skipClassAProjectionEventLog: this.options.skipClassAProjectionEventLog ?? true,
+          skipClassAProjectionEventLog: this.options.skipClassAProjectionEventLog ?? false,
         })
       ) {
         for (const event of events) this.precommitted.add(event);
@@ -423,7 +423,7 @@ export class GatewayProjectionConsumer {
     try {
       result = await applyCanonicalProjection(this.db, event, {
         recordAfterCommitObligation: true,
-        skipClassAProjectionEventLog: this.options.skipClassAProjectionEventLog ?? true,
+        skipClassAProjectionEventLog: this.options.skipClassAProjectionEventLog ?? false,
         skipLegacyProjectionEventLog,
         onBeforeNewCommit: () => {
           attemptedNewCommit = true;
