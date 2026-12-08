@@ -477,35 +477,34 @@ describe("LoginPage component", () => {
       />,
     );
 
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
-      await Promise.resolve();
-    });
+    const flushAsync = async (ms = 10) => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    };
+
+    fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
+    await flushAsync();
     expect(screen.getByTestId("device-confirmation-code")).toHaveTextContent("888-222");
 
     // First 1.5s interval -> approved -> enters signInRegisteredDevice and holds on verifyGate.
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1500);
-    });
+    await flushAsync(1500);
+    await flushAsync();
     expect(statusPolls).toBe(1);
     expect(challengeCalls).toBe(1);
     expect(verifyCalls).toBe(1);
     expect(onSuccess).not.toHaveBeenCalled();
 
     // Advance 6+ seconds (4+ extra 1.5s intervals) while verifyGate is STILL held -> ZERO extra polls/challenges/verifies!
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(6500);
-    });
+    await flushAsync(6500);
     expect(statusPolls).toBe(1);
     expect(challengeCalls).toBe(1);
     expect(verifyCalls).toBe(1);
     expect(onSuccess).not.toHaveBeenCalled();
 
     // Resolve verifyGate -> exact 1 transition!
-    await act(async () => {
-      releaseVerify();
-      await Promise.resolve();
-    });
+    releaseVerify();
+    await flushAsync();
     expect(onSuccess).toHaveBeenCalledTimes(1);
   });
 
@@ -513,8 +512,15 @@ describe("LoginPage component", () => {
     installWebAuthnBrowserMock();
     vi.useFakeTimers();
 
+    const flushAsync = async (ms = 10) => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    };
+
     let mode: "refused" | "expired" | "approved" = "refused";
     let statusPolls = 0;
+    let verifyCalls = 0;
     let releaseVerify!: () => void;
     let verifyGate = new Promise<void>((resolve) => {
       releaseVerify = resolve;
@@ -570,6 +576,7 @@ describe("LoginPage component", () => {
           });
         }
         if (url === "/api/v1/device-auth/verify") {
+          verifyCalls += 1;
           await verifyGate;
           return Response.json({
             sessionId: "dvs_u2b",
@@ -594,18 +601,13 @@ describe("LoginPage component", () => {
         pollIntervalMs={1500}
       />,
     );
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
-      await Promise.resolve();
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1500);
-    });
+    fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
+    await flushAsync();
+    await flushAsync(1500);
+    await flushAsync();
     expect(screen.getByText(/Pairing request was refused on the host/i)).toBeInTheDocument();
     const pollsAfterRefuse = statusPolls;
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(5000);
-    });
+    await flushAsync(5000);
     expect(statusPolls).toBe(pollsAfterRefuse);
     expect(onSuccessRefused).not.toHaveBeenCalled();
     view1.unmount();
@@ -621,23 +623,19 @@ describe("LoginPage component", () => {
         pollIntervalMs={1500}
       />,
     );
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
-      await Promise.resolve();
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1500);
-    });
+    fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
+    await flushAsync();
+    await flushAsync(1500);
+    await flushAsync();
     expect(screen.getByText(/Pairing code expired before approval/i)).toBeInTheDocument();
     const pollsAfterExpire = statusPolls;
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(5000);
-    });
+    await flushAsync(5000);
     expect(statusPolls).toBe(pollsAfterExpire);
     view2.unmount();
 
     // 3. Cancel pairing while signInRegisteredDevice is held -> resolves with ZERO stale navigation!
     mode = "approved";
+    verifyCalls = 0;
     const onSuccessCancel = vi.fn();
     const view3 = render(
       <LoginPage
@@ -647,18 +645,14 @@ describe("LoginPage component", () => {
         pollIntervalMs={1500}
       />,
     );
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
-      await Promise.resolve();
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1500);
-    });
+    fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
+    await flushAsync();
+    await flushAsync(1500);
+    await flushAsync();
+    expect(verifyCalls).toBe(1);
     fireEvent.click(screen.getByRole("button", { name: "Cancel pairing" }));
-    await act(async () => {
-      releaseVerify();
-      await Promise.resolve();
-    });
+    releaseVerify();
+    await flushAsync();
     expect(onSuccessCancel).not.toHaveBeenCalled();
     view3.unmount();
 
@@ -675,18 +669,14 @@ describe("LoginPage component", () => {
         pollIntervalMs={1500}
       />,
     );
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
-      await Promise.resolve();
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1500);
-    });
+    fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
+    await flushAsync();
+    await flushAsync(1500);
+    await flushAsync();
+    expect(verifyCalls).toBe(2);
     view4.unmount();
-    await act(async () => {
-      releaseVerify();
-      await Promise.resolve();
-    });
+    releaseVerify();
+    await flushAsync();
     expect(onSuccessUnmount).not.toHaveBeenCalled();
   });
 });

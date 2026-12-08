@@ -1295,19 +1295,27 @@ function analyzeGrantDiff(prev: GrantSnapshot, next: GrantSnapshot) {
     projectIdsExpanded ||
     operateExtended;
 
-  const reducedScopes = ALLOWED_DEVICE_SCOPES.filter(
-    (s) => prevScopeSet.has(s) && nextScopeSet.has(s),
-  );
-  const reducedProjectIds =
+  const rawReducedProjectIds =
     prev.resources.projectIds.length === 0
       ? [...next.resources.projectIds]
       : next.resources.projectIds.length === 0
         ? [...prev.resources.projectIds]
         : prev.resources.projectIds.filter((id) => nextProjects.has(id));
+  // Empty projectIds means "all projects", so disjoint non-empty project sets must clear scopes
+  // in Phase 1 rather than committing an empty projectIds list that widens access.
+  const disjointProjects =
+    prev.resources.projectIds.length > 0 &&
+    next.resources.projectIds.length > 0 &&
+    rawReducedProjectIds.length === 0;
+  const reducedScopes = disjointProjects
+    ? []
+    : ALLOWED_DEVICE_SCOPES.filter(
+        (s) => prevScopeSet.has(s) && nextScopeSet.has(s),
+      );
   const reducedResources: DeviceResourceSelection = {
     agentIds: prev.resources.agentIds.filter((id) => nextAgents.has(id)),
     threadIds: prev.resources.threadIds.filter((id) => nextThreads.has(id)),
-    projectIds: reducedProjectIds,
+    projectIds: disjointProjects ? [...prev.resources.projectIds] : rawReducedProjectIds,
     operateActions: prev.resources.operateActions.filter((a) => nextActions.has(a)),
     denyAgentIds: [...new Set([...prev.resources.denyAgentIds, ...next.resources.denyAgentIds])],
     denyThreadIds: [...new Set([...prev.resources.denyThreadIds, ...next.resources.denyThreadIds])],
