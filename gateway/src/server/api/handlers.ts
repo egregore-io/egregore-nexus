@@ -16,6 +16,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import type { Client } from "@libsql/client";
 import { boundAcpGrants } from "@server/acp/authority";
 import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
+import { isDeviceResourceAllowed } from "@server/devices/auth";
 import {
   extractPeerStamp,
   type PeerDmRouteWitness,
@@ -218,12 +219,90 @@ function requireHooks(deps: ApiDeps) {
 // that ever constructs it. Never call rpc; never write.
 // ════════════════════════════════════════════════════════════════════════════
 
-export const getThreads: Handler = async ({ deps }) =>
-  ok(deps.canonicalDb
+async function resolveRawSqlClient(deps: ApiDeps): Promise<{ execute: Client["execute"] } | undefined> {
+  if (deps.canonicalDb) {
+    return await deps.canonicalDb();
+  }
+  const readDb = (await deps.db()) as { $client?: { execute?: Client["execute"] } };
+  if (readDb?.$client?.execute) {
+    return readDb.$client as { execute: Client["execute"] };
+  }
+  return undefined;
+}
+
+async function resolveDeviceAgentId(deps: ApiDeps, agentIdOrName: string): Promise<string | undefined> {
+  const client = await resolveRawSqlClient(deps);
+  if (!client) return undefined;
+  const clean = agentIdOrName.trim();
+  if (!clean) return undefined;
+  try {
+    const res = await client.execute({
+      sql: "SELECT agent_id FROM identities WHERE agent_id = ? OR name = ? LIMIT 1",
+      args: [clean, clean],
+    });
+    const found = res.rows[0]?.agent_id;
+    if (typeof found === "string" && found.trim()) return found.trim();
+  } catch {
+    // Fallback below if identities table is absent in legacy test fixtures.
+  }
+  return undefined;
+}
+
+async function resolveDeviceThreadId(deps: ApiDeps, threadIdOrName: string): Promise<string | undefined> {
+  const client = await resolveRawSqlClient(deps);
+  if (!client) return undefined;
+  const clean = threadIdOrName.trim();
+  if (!clean) return undefined;
+  try {
+    const res = await client.execute({
+      sql: "SELECT thread_id FROM threads WHERE (thread_id = ? OR name = ?) AND archived_at IS NULL LIMIT 1",
+      args: [clean, clean],
+    });
+    const found = res.rows[0]?.thread_id;
+    if (typeof found === "string" && found.trim()) return found.trim();
+  } catch {
+    // Fail closed if thread cannot be resolved.
+  }
+  return undefined;
+}
+
+async function resolveDeviceSessionAgentId(deps: ApiDeps, sessionId: string): Promise<string | undefined> {
+  const client = await resolveRawSqlClient(deps);
+  if (!client) return undefined;
+  const clean = sessionId.trim();
+  if (!clean) return undefined;
+  try {
+    const res = await client.execute({
+      sql: "SELECT agent_id FROM runtime_descriptors WHERE session_id = ? OR runtime_id = ? LIMIT 1",
+      args: [clean, clean],
+    });
+    const found = res.rows[0]?.agent_id;
+    if (typeof found === "string" && found.trim()) return found.trim();
+  } catch {
+    // Fail closed if session agent cannot be resolved.
+  }
+  return undefined;
+}
+
+export const getThreads: Handler = async ({ deps, req }) => {
+  const rows = deps.canonicalDb
     ? await canonicalThreads(await deps.canonicalDb())
-    : await listThreads(await deps.db()));
+    : await listThreads(await deps.db());
+  const dp = req.caller?.devicePrincipal;
+  if (!dp) return ok(rows);
+  return ok(
+    rows.filter((row) => Boolean(row.threadId) && isDeviceResourceAllowed(dp, "thread", row.threadId!)),
+  );
+};
 
 export const getThreadHistory: Handler = async ({ deps, params, req }) => {
+  const dp = req.caller?.devicePrincipal;
+  if (dp) {
+    const threadId = await resolveDeviceThreadId(deps, params.name!);
+    if (!threadId || !isDeviceResourceAllowed(dp, "thread", threadId)) {
+      return fail(403, "thread resource is not granted to owner device", "resource_not_granted");
+    }
+  }
   if (deps.canonicalDb) {
     const db = await deps.canonicalDb();
     const read = () => canonicalThreadHistory(db, params.name!, {
@@ -266,6 +345,12 @@ export const getHookAudit: Handler = async ({ deps, req }) =>
 export const getDmHistory: Handler = async ({ deps, params, req }) => {
   const caller = req.caller;
   if (!caller) return fail(401, "not logged in", "unauthorized");
+  if (caller.devicePrincipal) {
+    const agentId = await resolveDeviceAgentId(deps, params.name!);
+    if (!agentId || !isDeviceResourceAllowed(caller.devicePrincipal, "agent", agentId)) {
+      return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+    }
+  }
   if (deps.canonicalDb) {
     const db = await deps.canonicalDb();
     const includeOperatorFailureNotices =
@@ -313,17 +398,23 @@ async function loadSubagentsByRuntimeId(
   }
 }
 
-export const getMembers: Handler = async ({ deps, req }) =>
-  ok(
-    deps.canonicalDb ? await canonicalMembers(await deps.canonicalDb(), {
+export const getMembers: Handler = async ({ deps, req }) => {
+  const rows = deps.canonicalDb
+    ? await canonicalMembers(await deps.canonicalDb(), {
       includeOffline: boolParam(req.query.includeOffline) ?? false,
       project: req.query.project,
       subagentsByRuntimeId: await loadSubagentsByRuntimeId(deps),
-    }) : await listMembers(await deps.db(), {
+    })
+    : await listMembers(await deps.db(), {
       includeOffline: boolParam(req.query.includeOffline) ?? false,
       project: req.query.project,
-    }),
+    });
+  const dp = req.caller?.devicePrincipal;
+  if (!dp) return ok(rows);
+  return ok(
+    rows.filter((row) => Boolean(row.agentId) && isDeviceResourceAllowed(dp, "agent", row.agentId!)),
   );
+};
 
 /**
  * The name a read runs as. `?me=` may only name the authenticated caller, except for a local
@@ -392,8 +483,8 @@ export const getTopics: Handler = async ({ deps }) =>
     ? await canonicalTopics(await deps.canonicalDb())
     : await listTopics(await deps.db()));
 
-export const getNotifications: Handler = async ({ deps, req }) =>
-  ok(deps.canonicalDb
+export const getNotifications: Handler = async ({ deps, req }) => {
+  const rows = deps.canonicalDb
     ? await canonicalNotifications(await deps.canonicalDb(), {
       limit: intParam(req.query.limit) ?? 100,
       before: intParam(req.query.before),
@@ -401,7 +492,28 @@ export const getNotifications: Handler = async ({ deps, req }) =>
     : await listNotifications(await deps.db(), {
       limit: intParam(req.query.limit),
       before: intParam(req.query.before),
-    }));
+    });
+  const dp = req.caller?.devicePrincipal;
+  if (!dp) return ok(rows);
+  const client = await resolveRawSqlClient(deps);
+  if (!client || (dp.resources.agentIds.length === 0 && dp.resources.threadIds.length === 0)) {
+    return ok([]);
+  }
+  const allowedNames = new Set<string>();
+  for (const agentId of dp.resources.agentIds) {
+    if (!isDeviceResourceAllowed(dp, "agent", agentId)) continue;
+    const res = await client.execute({ sql: "SELECT name FROM identities WHERE agent_id = ? LIMIT 1", args: [agentId] }).catch(() => null);
+    const name = res?.rows[0]?.name;
+    if (typeof name === "string" && name.trim()) allowedNames.add(name.trim());
+  }
+  for (const threadId of dp.resources.threadIds) {
+    if (!isDeviceResourceAllowed(dp, "thread", threadId)) continue;
+    const res = await client.execute({ sql: "SELECT name FROM threads WHERE thread_id = ? LIMIT 1", args: [threadId] }).catch(() => null);
+    const name = res?.rows[0]?.name;
+    if (typeof name === "string" && name.trim()) allowedNames.add(name.trim());
+  }
+  return ok(rows.filter((row) => row.routedTo.some((target) => allowedNames.has(target))));
+};
 
 export const getRoutingRules: Handler = async ({ deps }) =>
   ok(deps.canonicalDb
@@ -427,6 +539,20 @@ export const getWhoami: Handler = async ({ req }) => {
     entityKind: dottedEntityKind(locality, kind),
     ...(caller.access ? { access: caller.access } : {}),
     ...(caller.principalId ? { principalId: caller.principalId } : {}),
+    ...(caller.devicePrincipal
+      ? {
+          devicePrincipal: {
+            deviceId: caller.devicePrincipal.deviceId,
+            sessionId: caller.devicePrincipal.sessionId,
+            keyEpoch: caller.devicePrincipal.keyEpoch,
+            policyRevision: caller.devicePrincipal.policyRevision,
+            grantRevision: caller.devicePrincipal.grantRevision,
+            scopes: [...caller.devicePrincipal.scopes],
+            resources: caller.devicePrincipal.resources,
+            operateExpiresAt: caller.devicePrincipal.operateExpiresAt,
+          },
+        }
+      : {}),
     tier: caller.tier ?? Tier.Agent,
     project: caller.project,
     presence: "online",
@@ -856,6 +982,34 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
           },
         } as SendRequest)
       : effectiveRequestBody;
+  if (rest.req.caller.devicePrincipal) {
+    const dp = rest.req.caller.devicePrincipal;
+    if (!isDeviceResourceAllowed(dp, "project", rest.req.caller.project)) {
+      return fail(403, "project resource is not granted to owner device", "resource_not_granted");
+    }
+    if (effectiveRequestBody.to.verb === "dm") {
+      const explicitAgentId =
+        typeof effectiveRequestBody.to.agentId === "string" && effectiveRequestBody.to.agentId.trim()
+          ? effectiveRequestBody.to.agentId.trim()
+          : undefined;
+      const targetName =
+        typeof effectiveRequestBody.to.name === "string" && effectiveRequestBody.to.name.trim()
+          ? effectiveRequestBody.to.name.trim()
+          : undefined;
+      const agentId = explicitAgentId ?? (targetName ? await resolveDeviceAgentId(deps, targetName) : undefined);
+      if (!agentId || !isDeviceResourceAllowed(dp, "agent", agentId)) {
+        return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+      }
+    } else if (effectiveRequestBody.to.verb === "post") {
+      const threadId = pinnedThreadId ?? (await resolveDeviceThreadId(deps, effectiveRequestBody.to.thread));
+      if (!threadId || !isDeviceResourceAllowed(dp, "thread", threadId)) {
+        return fail(403, "thread resource is not granted to owner device", "resource_not_granted");
+      }
+    } else {
+      return fail(403, "owner devices may only send DMs or thread posts", "device_command_not_allowed");
+    }
+  }
+
   // `to` is the SendTarget union; the parsed shape is the contract SendRequest.
   const ack = deps.messagePost
     ? await deps.messagePost.send(
@@ -904,6 +1058,31 @@ function messagePostIdempotencyKey(req: { headers: Record<string, string | undef
 }
 
 export const getMessage: Handler = async ({ deps, params, req }) => {
+  if (req.caller?.devicePrincipal) {
+    const dp = req.caller.devicePrincipal;
+    const client = await resolveRawSqlClient(deps);
+    if (!client) {
+      return fail(403, "message resource is not granted to owner device", "resource_not_granted");
+    }
+    const rowRes = await client.execute({
+      sql: "SELECT kind, thread_id, to_agent_id, from_agent_id FROM bus_messages WHERE message_id = ? LIMIT 1",
+      args: [params.id!],
+    }).catch(() => null);
+    const msgRow = rowRes?.rows[0];
+    if (!msgRow) {
+      return fail(404, `message not found: ${params.id}`);
+    }
+    const threadId = typeof msgRow.thread_id === "string" ? msgRow.thread_id : undefined;
+    const toAgentId = typeof msgRow.to_agent_id === "string" ? msgRow.to_agent_id : undefined;
+    const fromAgentId = typeof msgRow.from_agent_id === "string" ? msgRow.from_agent_id : undefined;
+    const allowed =
+      (threadId && isDeviceResourceAllowed(dp, "thread", threadId)) ||
+      (toAgentId && isDeviceResourceAllowed(dp, "agent", toAgentId)) ||
+      (fromAgentId && isDeviceResourceAllowed(dp, "agent", fromAgentId));
+    if (!allowed) {
+      return fail(403, "message resource is not granted to owner device", "resource_not_granted");
+    }
+  }
   const message = deps.canonicalDb
     ? await canonicalMessageById(
       await deps.canonicalDb(),
@@ -1316,6 +1495,13 @@ export const patchAgentMetadata: Handler = async (ctx) =>
 // --- agents (admin spawn/remove; presentation labels use opaque metadata) ---
 
 export const getAgent: Handler = async ({ deps, params, req }) => {
+  const dp = req.caller?.devicePrincipal;
+  if (dp) {
+    const agentId = await resolveDeviceAgentId(deps, params.id!);
+    if (!agentId || !isDeviceResourceAllowed(dp, "agent", agentId)) {
+      return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+    }
+  }
   const row = deps.canonicalDb ? await canonicalAgentShow(await deps.canonicalDb(), params.id!, {
     includeStopped: boolParam(req.query.includeStopped) ?? true,
     subagentsByRuntimeId: await loadSubagentsByRuntimeId(deps),
@@ -1326,6 +1512,13 @@ export const getAgent: Handler = async ({ deps, params, req }) => {
 };
 
 export const getAgentRuntimes: Handler = async ({ deps, params, req }) => {
+  const dp = req.caller?.devicePrincipal;
+  if (dp) {
+    const agentId = await resolveDeviceAgentId(deps, params.id!);
+    if (!agentId || !isDeviceResourceAllowed(dp, "agent", agentId)) {
+      return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+    }
+  }
   const row = deps.canonicalDb ? await canonicalAgentRuntimesFor(await deps.canonicalDb(), params.id!, {
     includeStopped: boolParam(req.query.includeStopped) ?? false,
     subagentsByRuntimeId: await loadSubagentsByRuntimeId(deps),
@@ -1337,6 +1530,7 @@ export const getAgentRuntimes: Handler = async ({ deps, params, req }) => {
 };
 
 export const getRuntimes: Handler = async ({ deps, req }) => {
+  const dp = req.caller?.devicePrincipal;
   const id = req.query.agentId ?? req.query.agent ?? req.query.name;
   // No target query = the fleet view: every runtime across all agents.
   if (!id) {
@@ -1348,7 +1542,18 @@ export const getRuntimes: Handler = async ({ deps, req }) => {
       project: req.query.project,
       includeStopped: boolParam(req.query.includeStopped) ?? false,
     });
+    if (dp) {
+      return ok({
+        runtimes: runtimes.filter((r) => Boolean(r.agentId) && isDeviceResourceAllowed(dp, "agent", r.agentId)),
+      });
+    }
     return ok({ runtimes });
+  }
+  if (dp) {
+    const agentId = await resolveDeviceAgentId(deps, id);
+    if (!agentId || !isDeviceResourceAllowed(dp, "agent", agentId)) {
+      return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+    }
   }
   const row = deps.canonicalDb ? await canonicalAgentRuntimesFor(await deps.canonicalDb(), id, {
     includeStopped: boolParam(req.query.includeStopped) ?? false,
@@ -1640,14 +1845,28 @@ export const patchThread: Handler = async ({ deps, params, ...rest }) => {
   );
 };
 
-export const getThreadMembers: Handler = async ({ deps, params }) => {
+export const getThreadMembers: Handler = async ({ deps, params, req }) => {
+  const dp = req.caller?.devicePrincipal;
+  if (dp) {
+    const threadId = await resolveDeviceThreadId(deps, params.name!);
+    if (!threadId || !isDeviceResourceAllowed(dp, "thread", threadId)) {
+      return fail(403, "thread resource is not granted to owner device", "resource_not_granted");
+    }
+  }
   const row = deps.canonicalDb
     ? await canonicalThreadMembers(await deps.canonicalDb(), params.name!)
     : await threadMembersFor(await deps.db(), { thread: params.name! });
   return row ? ok(row) : fail(404, `thread not found: ${params.name!}`);
 };
 
-export const getThreadHeader: Handler = async ({ deps, params }) => {
+export const getThreadHeader: Handler = async ({ deps, params, req }) => {
+  const dp = req.caller?.devicePrincipal;
+  if (dp) {
+    const threadId = await resolveDeviceThreadId(deps, params.name!);
+    if (!threadId || !isDeviceResourceAllowed(dp, "thread", threadId)) {
+      return fail(403, "thread resource is not granted to owner device", "resource_not_granted");
+    }
+  }
   const row = deps.canonicalDb
     ? await canonicalThreadHeader(await deps.canonicalDb(), params.name!)
     : await threadHeader(await deps.db(), { thread: params.name! });
@@ -2443,6 +2662,12 @@ export const getSessionPresence: Handler = async ({ deps, params, req }) => {
   const sessionId = params.id?.trim() ?? "";
   const agentId = req.query.agentId?.trim() || undefined;
   if (!sessionId) return fail(400, "sessionId is required", "bad_request");
+  if (req.caller?.devicePrincipal) {
+    const resolvedAgentId = agentId ?? (await resolveDeviceSessionAgentId(deps, sessionId));
+    if (!resolvedAgentId || !isDeviceResourceAllowed(req.caller.devicePrincipal, "agent", resolvedAgentId)) {
+      return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+    }
+  }
   if (!manager) {
     return ok({ sessionId, inUse: [], lastPrompter: null });
   }
@@ -2501,10 +2726,16 @@ export const getSessionHitlStatus: Handler = async ({ deps, params, req }) => {
   if (!target?.sessionId || target.sessionId !== sessionId) {
     return fail(404, "agent session not found", "not_found");
   }
-  const grants = await canonicalAgentAccessGrantsByAgentId(db, target.owner.agentId).catch(() => []);
-  const permitted = boundAcpGrants(grants, req.caller, false);
-  if (!canObserveAgentSession(target.owner, req.caller, permitted)) {
-    return fail(403, "agent session access required", "forbidden");
+  if (req.caller.devicePrincipal) {
+    if (!isDeviceResourceAllowed(req.caller.devicePrincipal, "agent", target.owner.agentId)) {
+      return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+    }
+  } else {
+    const grants = await canonicalAgentAccessGrantsByAgentId(db, target.owner.agentId).catch(() => []);
+    const permitted = boundAcpGrants(grants, req.caller, false);
+    if (!canObserveAgentSession(target.owner, req.caller, permitted)) {
+      return fail(403, "agent session access required", "forbidden");
+    }
   }
   const observedRuntimeId = await canonicalSessionRuntimeId(
     db,

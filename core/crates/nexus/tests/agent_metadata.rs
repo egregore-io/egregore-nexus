@@ -41,6 +41,7 @@ fn ipc_operator() -> DaemonIpcCaller {
         access: None,
         principal_id: None,
         tier: Tier::Admin,
+        device_authority: None,
     }
 }
 

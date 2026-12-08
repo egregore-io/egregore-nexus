@@ -99,6 +99,17 @@ pub(crate) async fn authorized_grant(
     session: &SessionId,
     write: bool,
 ) -> Result<Option<AgentAccessGrantRow>, ContractError> {
+    authorized_grant_for_action(store, caller, agent_id, session, write, None).await
+}
+
+pub(crate) async fn authorized_grant_for_action(
+    store: &Store,
+    caller: &Caller,
+    agent_id: &str,
+    session: &SessionId,
+    write: bool,
+    required_operate_action: Option<&str>,
+) -> Result<Option<AgentAccessGrantRow>, ContractError> {
     let agent = Agents::new(store)
         .find_by_id(agent_id)
         .await
@@ -106,6 +117,18 @@ pub(crate) async fn authorized_grant(
         .ok_or_else(|| error(codes::NOT_FOUND, "unknown agent"))?;
     let caller_agent = caller.agent_id.as_ref().map(|id| id.0.as_str());
     if caller.tier == Tier::Admin || caller.session == *session || caller_agent == Some(agent_id) {
+        return Ok(None);
+    }
+    if crate::daemon::device_authority::is_verified_device_caller(caller) {
+        crate::daemon::device_authority::recheck_verified_device_caller(
+            store,
+            caller,
+            agent_id,
+            if write { "operate" } else { "read" },
+            required_operate_action,
+            nexus_common::now(),
+        )
+        .await?;
         return Ok(None);
     }
     // Never let a mutable owner name override a durable owner binding.
@@ -234,6 +257,9 @@ pub(crate) fn configure_check(
 }
 
 async fn check_requesting_principal(store: &Store, caller: &Caller) -> Result<(), &'static str> {
+    if crate::daemon::device_authority::is_verified_device_caller(caller) {
+        return Ok(());
+    }
     // The boot-authenticated local operator has no registration row.
     if caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
         && caller.agent_id.is_none()

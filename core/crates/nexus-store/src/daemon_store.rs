@@ -26,6 +26,8 @@ pub const PERSISTENT_CONTINUITY_TABLES: &[&str] = &[
     "initial_prompt_deliveries",
     "native_thread_bindings",
     "producer_identities",
+    "remote_device_policy",
+    "remote_devices",
     "retired_model_runtime_ids",
     "routing_thread_members",
     "routing_threads",

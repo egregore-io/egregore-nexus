@@ -9,7 +9,9 @@ import { Link } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 
 import { NexusMark, cn } from "@shared/ui";
+import { formatDeviceScopeBadge } from "@app/deviceAuth";
 import { useUiPrefsStore } from "@app/uiPrefs";
+import type { DevicePrincipalSummary } from "@shared/readView";
 
 import type { ProjectNavItem } from "./nav";
 import { ProjectSwitcher } from "./Sidebar/ProjectSwitcher";
@@ -73,6 +75,12 @@ export interface TopBarProps {
   ctxCollapsed?: boolean;
   /** Called when ctx PanelToggle is clicked. */
   onToggleCtx?: () => void;
+  /** Active remote owner-device principal summary, when signed in as a device. */
+  devicePrincipal?: DevicePrincipalSummary;
+  /** Display label of the active remote owner device. */
+  deviceName?: string;
+  /** Called when the user clicks Sign out on a remote device session. */
+  onSignOutDevice?: () => void;
 }
 
 export function TopBar({
@@ -86,6 +94,9 @@ export function TopBar({
   onToggleRail,
   ctxCollapsed = false,
   onToggleCtx,
+  devicePrincipal,
+  deviceName,
+  onSignOutDevice,
 }: TopBarProps) {
   const searchRef = useRef<HTMLInputElement>(null);
   const searchCollapsed = useUiPrefsStore((s) => s.collapsed.search);
@@ -196,6 +207,29 @@ export function TopBar({
 
       {/* Right side */}
       <div className="ml-auto flex items-center gap-2.5">
+        {devicePrincipal && (
+          <div
+            data-testid="device-session-pill"
+            className="inline-flex items-center gap-2 rounded-pill border border-border-subtle bg-bg-tertiary px-2.5 py-1 text-[11px] text-text-muted"
+          >
+            <span className="max-w-[140px] truncate font-semibold text-text-normal">
+              {deviceName || "Owner device"}
+            </span>
+            <span className="rounded-pill border border-border-subtle bg-[color:var(--lens-fill-active)] px-2 py-px text-[10px] font-semibold text-text-normal">
+              {formatDeviceScopeBadge(devicePrincipal.scopes)}
+            </span>
+            {onSignOutDevice && (
+              <button
+                type="button"
+                onClick={onSignOutDevice}
+                className="text-[11px] font-semibold text-text-muted underline-offset-2 outline-none hover:text-text-normal hover:underline focus-visible:ring-2 focus-visible:ring-white/20"
+              >
+                Sign out
+              </button>
+            )}
+          </div>
+        )}
+
         {onToggleCtx && (
           <PanelToggle
             panel="ctx"

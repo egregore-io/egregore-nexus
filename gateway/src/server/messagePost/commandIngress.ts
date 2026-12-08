@@ -10,7 +10,7 @@ import type {
   MessagePostSendOptions,
 } from "@server/api/http";
 import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
-import type { Ack, SendRequest } from "@shared/types";
+import { Kind, Locality, Tier, type Ack, type SendRequest } from "@shared/types";
 import {
   COMMAND_KINDS,
   submitCommandIntent,
@@ -87,6 +87,19 @@ function requireHumanCaller(
     caller.credentialFacet === "machine" &&
     !caller.agentId &&
     !caller.clientKey
+  ) return;
+  if (
+    caller.devicePrincipal &&
+    caller.sessionId === caller.devicePrincipal.sessionId &&
+    caller.kind === Kind.Human &&
+    caller.locality === Locality.External &&
+    caller.access === "device" &&
+    caller.principalId === `device:${caller.devicePrincipal.deviceId}` &&
+    caller.tier === Tier.Agent &&
+    caller.credentialFacet === "device" &&
+    !caller.agentId &&
+    !caller.clientKey &&
+    (!caller.runtimeId || caller.runtimeId === caller.sessionId)
   ) return;
   if (!caller.sessionId || !caller.clientKey) {
     throw new GatewayError(401, "message post requires a logged-in human identity");

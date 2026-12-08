@@ -562,6 +562,7 @@ fn request() -> DaemonIpcRequest {
             access: None,
             principal_id: None,
             tier: Tier::Agent,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "agent.acp.channel.open".into(),
@@ -2745,6 +2746,7 @@ async fn delegate(state: &AppState, role: &str) -> DaemonIpcCaller {
         access: None,
         principal_id: None,
         tier: Tier::Agent,
+        device_authority: None,
     }
 }
 
@@ -2835,6 +2837,7 @@ async fn exact_trusted_local_operator_proof_reaches_native_but_lookalikes_do_not
         access: None,
         principal_id: None,
         tier: Tier::Admin,
+        device_authority: None,
     };
     req.caller = Some(proof.clone());
     assert!(exchange(state.clone(), req.clone()).await.error.is_some());

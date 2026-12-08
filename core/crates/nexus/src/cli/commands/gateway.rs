@@ -380,6 +380,7 @@ async fn run_delivery_mode(
                 access: None,
                 principal_id: None,
                 tier: Tier::Admin,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Query {
                 method: method.into(),

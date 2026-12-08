@@ -310,6 +310,7 @@ async fn daemon_store_status_ipc_includes_live_memory_self_report() {
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "local.daemon.storeStatus".into(),

@@ -1522,6 +1522,7 @@ async fn collect_store_status() -> (
                 access: None,
                 principal_id: None,
                 tier: Tier::Admin,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Query {
                 method: "local.daemon.storeStatus".into(),

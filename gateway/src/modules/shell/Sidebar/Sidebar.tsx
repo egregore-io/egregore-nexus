@@ -51,6 +51,8 @@ export interface SidebarProps {
   projects?: SidebarProject[];
   /** Move a channel into a project (or pass null to unassign it). */
   onMoveChannel?: (threadName: string, projectId: string | null) => void;
+  /** Hide local-only admin and sources routes when signed in as a remote device. */
+  isDevicePrincipal?: boolean;
 }
 
 const rowBase =
@@ -72,6 +74,7 @@ export function Sidebar({
   onCreateChannel,
   projects = [],
   onMoveChannel,
+  isDevicePrincipal = false,
 }: SidebarProps) {
   const matchRoute = useMatchRoute();
   const pubActive = Boolean(matchRoute({ to: "/pub" }));
@@ -147,22 +150,26 @@ export function Sidebar({
               </span>
             </Link>
           </li>
-          <li>
-            <Link to="/admin" className={cn(rowBase, adminActive && rowActive)}>
-              <span className="w-4 text-center text-text-faint" aria-hidden="true">
-                ⌥
-              </span>
-              <span className="min-w-0 flex-1 truncate">Admin</span>
-            </Link>
-          </li>
-          <li>
-            <Link to="/sources" className={cn(rowBase, sourcesActive && rowActive)}>
-              <span className="w-4 text-center text-text-faint" aria-hidden="true">
-                ⇥
-              </span>
-              <span className="min-w-0 flex-1 truncate">Sources</span>
-            </Link>
-          </li>
+          {!isDevicePrincipal && (
+            <>
+              <li>
+                <Link to="/admin" className={cn(rowBase, adminActive && rowActive)}>
+                  <span className="w-4 text-center text-text-faint" aria-hidden="true">
+                    ⌥
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">Admin</span>
+                </Link>
+              </li>
+              <li>
+                <Link to="/sources" className={cn(rowBase, sourcesActive && rowActive)}>
+                  <span className="w-4 text-center text-text-faint" aria-hidden="true">
+                    ⇥
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">Sources</span>
+                </Link>
+              </li>
+            </>
+          )}
         </ul>
       </section>
 

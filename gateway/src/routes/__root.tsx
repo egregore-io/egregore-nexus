@@ -8,12 +8,14 @@ import {
 } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { useEffect } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 
 // Obsidian Void tokens + Tailwind entry. Importing here loads the stylesheet
 // into every route (the Vite/Tailwind plugin turns this into the app CSS).
 import "@shared/ui/tokens.css";
 
 import { PRE_PAINT_SRC } from "@app/prePaint";
+import { registerAuthRevokedHandler } from "@app/deviceAuth";
 import { gatewayFetch } from "@app/gatewayClient";
 import { AppProviders } from "@app/providers";
 import { AppShell } from "@modules/shell";
@@ -51,27 +53,63 @@ export const Route = createRootRoute({
 
 /**
  * Auth gate: on every root mount, check whether the visitor has a valid
- * nexus_human session (GET /api/login → 200) and redirect to /login if not.
+ * human or device session (GET /api/login → 200) and redirect to /login if not.
  * The check is a client-side effect so it doesn't block SSR; /login itself is
  * always reachable (we bail if already there).
  */
-function AuthGate() {
+export function AuthGate() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
 
   useEffect(() => {
+    const clearPrivilegedCache = () => {
+      void queryClient.cancelQueries();
+      queryClient.clear();
+    };
+
+    const unregister = registerAuthRevokedHandler((reason) => {
+      clearPrivilegedCache();
+      void navigate({ to: "/login", search: { reason } as never });
+    });
+
     // Only run in the browser (useEffect never runs on the server).
-    if (window.location.pathname === "/login") return;
+    if (window.location.pathname === "/login") {
+      return unregister;
+    }
 
     void gatewayFetch("/api/login", { method: "GET", credentials: "include" })
-      .then((res) => {
+      .then(async (res) => {
         if (res.status === 401) {
-          void navigate({ to: "/login" });
+          const body = (await res.json().catch(() => null)) as {
+            code?: string;
+            directLoopback?: boolean;
+          } | null;
+          if (body?.code === "device_revoked") {
+            clearPrivilegedCache();
+            void navigate({ to: "/login", search: { reason: "device_revoked" } as never });
+          } else if (body?.directLoopback === false) {
+            void navigate({ to: "/login", search: { mode: "device" } as never });
+          } else {
+            void navigate({ to: "/login" });
+          }
+          return;
+        }
+        if (res.status === 403) {
+          const body = (await res.json().catch(() => null)) as { code?: string } | null;
+          if (body?.code === "remote_access_disabled") {
+            clearPrivilegedCache();
+            void navigate({ to: "/login", search: { reason: "remote_access_disabled" } as never });
+          } else {
+            void navigate({ to: "/login" });
+          }
         }
       })
       .catch(() => {
         // Network error: don't redirect (offline / dev with no server); fail open.
       });
-  }, [navigate]);
+
+    return unregister;
+  }, [navigate, queryClient]);
 
   return null;
 }

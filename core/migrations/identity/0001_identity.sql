@@ -146,3 +146,25 @@ BEGIN
     COALESCE(NEW.completed_at, NEW.started_at, NEW.claimed_at, NEW.created_at)
   );
 END;
+
+CREATE TABLE IF NOT EXISTS remote_device_policy (
+  id              INTEGER PRIMARY KEY CHECK (id = 1),
+  enabled         INTEGER NOT NULL DEFAULT 0,
+  policy_revision INTEGER NOT NULL DEFAULT 1,
+  updated_at      INTEGER NOT NULL
+);
+
+INSERT OR IGNORE INTO remote_device_policy (id, enabled, policy_revision, updated_at)
+VALUES (1, 0, 1, 0);
+
+CREATE TABLE IF NOT EXISTS remote_devices (
+  device_id          TEXT PRIMARY KEY,
+  label              TEXT NOT NULL,
+  status             TEXT NOT NULL,
+  key_epoch          INTEGER NOT NULL,
+  grant_revision     INTEGER NOT NULL DEFAULT 1,
+  scopes_json        TEXT NOT NULL,
+  resources_json     TEXT NOT NULL,
+  operate_expires_at INTEGER,
+  updated_at         INTEGER NOT NULL
+);

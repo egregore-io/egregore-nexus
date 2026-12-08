@@ -2513,6 +2513,7 @@ async fn daemon_accepted_human_command_survives_only_a_real_boot_change() {
                 access: None,
                 principal_id: None,
                 tier: Tier::Admin,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Enqueue {
                 command_id: "cmd-restart-human".into(),
@@ -2642,6 +2643,7 @@ async fn split_daemon_restart_executes_the_pre_restart_validated_human_command()
                     access: None,
                     principal_id: None,
                     tier: Tier::Admin,
+                    device_authority: None,
                 }),
                 call: DaemonIpcCall::Enqueue {
                     command_id: "cmd-split-restart-human".into(),

@@ -297,6 +297,7 @@ async fn ipc_requires_boot_token_and_registered_caller() {
         access: None,
         principal_id: None,
         tier: Tier::Agent,
+        device_authority: None,
     };
     assert!(handle_request(&state, "boot", query("boot", Some(caller)))
         .await

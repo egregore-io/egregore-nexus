@@ -23,10 +23,30 @@ export type CredentialFacet =
   | "machine"
   | "remote-mcp"
   | "source"
-  | "local";
+  | "local"
+  | "device";
 
 /** Capability scope carried by a Principal; policy may also layer owner predicates over it. */
 export type PrincipalScope = string;
+
+import type { DeviceResourceSelection } from "@server/devices/crypto";
+
+/** Narrow capability scope granted to a paired owner device (never admin:* or approve). */
+export type DevicePrincipalScope = "read" | "message" | "operate";
+
+/** Verified remote owner-device identity attached to GatewayCallerIdentity. */
+export interface DevicePrincipal {
+  deviceId: string;
+  sessionId: string;
+  keyEpoch: number;
+  policyRevision: number;
+  grantRevision: number;
+  scopes: ReadonlySet<DevicePrincipalScope>;
+  resources: DeviceResourceSelection;
+  operateExpiresAt: number | null;
+  expiresAt?: number;
+  idleTimeoutMs?: number;
+}
 
 /** Gateway caller Principal with durable fields needed for command-ingress writes. */
 export interface GatewayCallerIdentity {
@@ -42,6 +62,7 @@ export interface GatewayCallerIdentity {
   credentialFacet?: CredentialFacet;
   /** Whether a human session cookie was created on a direct loopback socket without proxy headers. */
   sessionLocality?: "local" | "remote";
+  devicePrincipal?: DevicePrincipal;
   sessionId?: string;
   agentId?: string;
   runtimeId?: string;

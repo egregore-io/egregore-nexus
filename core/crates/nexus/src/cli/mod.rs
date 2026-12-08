@@ -6,6 +6,7 @@
 pub mod ambient;
 pub mod commands;
 pub(crate) mod gateway_read_client;
+pub mod qr;
 pub mod read_client;
 pub mod render;
 pub mod store_client;
@@ -126,6 +127,12 @@ pub enum Command {
     /// Manage peer links with other Nexus nodes.
     #[command(subcommand)]
     Link(commands::link::LinkCmd),
+    /// Manage paired owner devices for remote Nexus access.
+    #[command(subcommand)]
+    Device(commands::device::DeviceCmd),
+    /// Manage remote device access policy on the local Gateway.
+    #[command(name = "remote-access", subcommand)]
+    RemoteAccess(commands::remote_access::RemoteAccessCmd),
     /// Manage the on-demand Nexus browser console.
     #[command(subcommand)]
     Webconsole(commands::webconsole::WebconsoleCmd),
@@ -312,6 +319,8 @@ pub async fn run(cli: Cli) -> ExitCode {
         }
         Command::Gateway(c) => commands::gateway::run(c, json).await,
         Command::Link(c) => commands::link::run(c, json).await,
+        Command::Device(c) => commands::device::run(c, json).await,
+        Command::RemoteAccess(c) => commands::remote_access::run(c, json).await,
         Command::Webconsole(c) => commands::webconsole::run(c, json).await,
         Command::Update(a) => commands::update::run(a, json).await,
         Command::Listen(a) => run_msg(MsgCmd::Listen(a), json).await,

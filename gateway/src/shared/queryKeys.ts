@@ -12,6 +12,8 @@ export const qk = {
   notifications: () => ["notifications"] as const,
   sources: () => ["sources"] as const,
   sharedThreads: () => ["links", "sharedThreads"] as const,
+  devices: () => ["devices"] as const,
+  remoteAccess: () => ["remoteAccess"] as const,
 };
 
 export type QueryKeyFactory = typeof qk;

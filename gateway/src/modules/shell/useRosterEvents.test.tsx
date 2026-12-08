@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { registerAuthRevokedHandler } from "@app/deviceAuth";
 import { qk } from "@shared/queryKeys";
 import { useDms, useRosterEvents } from "./useShellNav";
 
@@ -164,6 +165,42 @@ describe("useRosterEvents", () => {
     );
 
     const { unmount } = renderHook(() => useRosterEvents(), { wrapper });
+    unmount();
+  });
+
+  it("closes EventSource immediately and notifies auth revocation when /api/login probes 401 or 403", async () => {
+    vi.stubGlobal("EventSource", StubEventSource);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === "/api/login") {
+          return Response.json(
+            { error: "remote access is disabled", code: "remote_access_disabled" },
+            { status: 403 },
+          );
+        }
+        return Response.json([]);
+      }),
+    );
+
+    const revoked = vi.fn();
+    const unregister = registerAuthRevokedHandler(revoked);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const wrapper = ({ children }: PropsWithChildren) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+
+    const { unmount } = renderHook(() => useRosterEvents(), { wrapper });
+    const source = StubEventSource.instances[0]!;
+
+    act(() => {
+      source.emitError();
+    });
+
+    await waitFor(() => expect(source.closed).toBe(true));
+    expect(revoked).toHaveBeenCalledWith("remote_access_disabled");
+
+    unregister();
     unmount();
   });
 });

@@ -14,6 +14,7 @@ import { EventType } from "@ag-ui/client";
 import type { BaseEvent } from "@ag-ui/client";
 
 import type { SendTarget } from "@shared/types";
+import { notifyAuthRevoked } from "@app/deviceAuth";
 import { logEvent } from "@app/log";
 import {
   gatewayFetch,
@@ -723,6 +724,8 @@ export interface UseAguiConversationOptions {
     you?: { who: string; glyph: string },
     cursor?: { after?: number | string; afterRowid?: number; waitMs?: number; signal?: AbortSignal },
   ) => Promise<PaneMessage[]>;
+  /** Called when the stream closes with 4401/4403 auth revocation (skips reconnect). */
+  onAuthRevoked?: (reason: string, code: number) => void;
 }
 
 const BACKLOG_PAGE_SIZE = 100;
@@ -1007,6 +1010,22 @@ function backpressureResumeFromError(error: unknown): SessionBackpressureResume 
   return error instanceof AguiWebSocketCloseError ? error.backpressureResume : null;
 }
 
+const SESSION_REVOCATION_REASONS = new Set([
+  "device_revoked",
+  "remote_access_disabled",
+  "device_logout",
+  "device_session_expired",
+  "device_session_idle_timeout",
+  "device_grants_changed",
+]);
+
+export function isAuthCloseError(error: unknown): error is AguiWebSocketCloseError {
+  return (
+    error instanceof AguiWebSocketCloseError &&
+    (error.code === 4403 || error.code === 4401)
+  );
+}
+
 export class AguiWebSocketSource implements AguiEventSource {
   onmessage: ((ev: { data: string }) => void) | null = null;
   onerror: ((ev: unknown) => void) | null = null;
@@ -1270,7 +1289,13 @@ export function observeCursorsFromEvent(
  */
 export function useAguiConversation(
   options: UseAguiConversationOptions = {},
-): { messages: PaneMessage[]; live: boolean; send: (text: string) => Promise<void>; modelStatus?: string } {
+): {
+  messages: PaneMessage[];
+  live: boolean;
+  send: (text: string) => Promise<void>;
+  modelStatus?: string;
+  revokedReason?: string;
+} {
   const {
     thread,
     agent,
@@ -1290,10 +1315,12 @@ export function useAguiConversation(
     observeEpoch,
     reconnectDelayMs = 750,
     historyPollIntervalMs: _historyPollIntervalMs = HISTORY_REFETCH_MS,
+    onAuthRevoked,
   } = options;
   const [messages, setMessages] = useState<PaneMessage[]>([]);
   const [live, setLive] = useState(false);
   const [modelNotice, setModelNotice] = useState<{ session?: string; text: string }>();
+  const [revokedReason, setRevokedReason] = useState<string | undefined>(undefined);
   const modelSession = sessionStreamId || sessionName;
   // Hold the reducer state across frames without re-subscribing on each event.
   const stateRef = useRef<AguiConversationState>(newConversationState(agent, you));
@@ -1340,6 +1367,7 @@ export function useAguiConversation(
       sessionAfterCursorRef.current = "";
       sessionPendingCursorRef.current = "";
       sessionCursorCheckpointRef.current = null;
+      setRevokedReason(undefined);
       setMessages([]);
     } else if (isSessionObserve && epochChanged) {
       // `streamEventId` belongs to the daemon's tmpfs stream-store file, whose
@@ -1506,6 +1534,26 @@ export function useAguiConversation(
       };
       source.onerror = (error) => {
         if (cancelled) return;
+        if (isAuthCloseError(error)) {
+          flushRender();
+          const reason = error.reason || (error.code === 4401 ? "unauthorized" : "device_revoked");
+          logEvent("observe", "warn", `stream closed by auth (${error.code}): ${reason}`, {
+            conversationId,
+          });
+          source?.close();
+          if (sourceRef.current === source) sourceRef.current = null;
+          source = null;
+          setLive(false);
+          setRevokedReason(reason);
+          if (error.code === 4401 || SESSION_REVOCATION_REASONS.has(reason)) {
+            if (onAuthRevoked) {
+              onAuthRevoked(reason, error.code);
+            } else {
+              notifyAuthRevoked(reason);
+            }
+          }
+          return;
+        }
         const resume = isSessionObserve ? backpressureResumeFromError(error) : null;
         if (resume && sessionCursorCheckpointRef.current) {
           cancelRenderFlush();
@@ -1671,7 +1719,13 @@ export function useAguiConversation(
     ],
   );
 
-  return { messages, live, send, modelStatus: modelNotice && modelNotice.session === modelSession ? modelNotice.text : undefined };
+  return {
+    messages,
+    live,
+    send,
+    modelStatus: modelNotice && modelNotice.session === modelSession ? modelNotice.text : undefined,
+    revokedReason,
+  };
 }
 
 // --- useAgentSession --------------------------------------------------------
@@ -1701,6 +1755,8 @@ export interface UseAgentSessionOptions {
   observeEpoch?: string | number | null;
   /** Delay before explicitly reopening `observe` after a transport error. Tests set this to `0`. */
   reconnectDelayMs?: number;
+  /** Called when the stream closes with 4401/4403 auth revocation (skips reconnect). */
+  onAuthRevoked?: (reason: string, code: number) => void;
 }
 
 /**
@@ -1715,8 +1771,14 @@ export interface UseAgentSessionOptions {
  */
 export function useAgentSession(
   options: UseAgentSessionOptions,
-): { messages: PaneMessage[]; live: boolean; send: (text: string) => Promise<void>; modelStatus?: string } {
-  const { name, sessionId, agentId, node, agent, you, openSource, postPrompt, observeEpoch, reconnectDelayMs } = options;
+): {
+  messages: PaneMessage[];
+  live: boolean;
+  send: (text: string) => Promise<void>;
+  modelStatus?: string;
+  revokedReason?: string;
+} {
+  const { name, sessionId, agentId, node, agent, you, openSource, postPrompt, observeEpoch, reconnectDelayMs, onAuthRevoked } = options;
 
   return useAguiConversation({
     thread: name,
@@ -1732,5 +1794,6 @@ export function useAgentSession(
     postPrompt,
     observeEpoch,
     reconnectDelayMs,
+    onAuthRevoked,
   });
 }

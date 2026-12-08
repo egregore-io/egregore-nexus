@@ -1633,14 +1633,23 @@ impl AppState {
         caller: &Caller,
         req: super::services::acp_session::CallRequest,
     ) -> Result<serde_json::Value, nexus_contracts::RpcError> {
-        use super::services::acp_session::{allow_method, authorized_grant, binding};
+        use super::services::acp_session::{allow_method, authorized_grant_for_action, binding};
         allow_method(&req.method)?;
         let session = SessionId(req.expected_session_id);
         let _lifecycle = self
             .runtime_revive_gate
             .acquire_for_runtime(Some(&req.agent_id), &session)
             .await;
-        let grant = authorized_grant(&self.store, caller, &req.agent_id, &session, true).await?;
+        let required_action = (req.method == "session/cancel").then_some("stop");
+        let grant = authorized_grant_for_action(
+            &self.store,
+            caller,
+            &req.agent_id,
+            &session,
+            true,
+            required_action,
+        )
+        .await?;
         let before = binding(&self.store, &req.agent_id, &session).await?;
         if req.params["sessionId"] != session.0 {
             return Err(ContractError {

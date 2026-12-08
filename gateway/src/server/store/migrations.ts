@@ -586,6 +586,187 @@ const MCP_ACL_COLUMNS: ReadonlyArray<readonly [string, ReadonlyArray<readonly [s
 ];
 
 /** Tables created additively after the versioned ladder (never required by its validators). */
+const DEVICE_ACCESS_SCHEMA: InStatement[] = [
+  `CREATE TABLE IF NOT EXISTS owner_devices (
+    device_id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    device_kind TEXT NOT NULL CHECK (device_kind IN ('phone','browser','desktop')),
+    auth_kind TEXT NOT NULL CHECK (auth_kind IN ('ed25519','webauthn_es256')),
+    public_key_spki_b64 TEXT NOT NULL,
+    credential_id TEXT,
+    key_epoch INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active','revoked')),
+    grant_revision INTEGER NOT NULL DEFAULT 1,
+    resources_json TEXT NOT NULL DEFAULT '{}',
+    operate_expires_at INTEGER,
+    core_sync_pending INTEGER NOT NULL DEFAULT 0,
+    last_synced_grant_revision INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    approved_at INTEGER NOT NULL,
+    last_seen_at INTEGER,
+    revoked_at INTEGER,
+    revoked_reason TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS device_enrollments (
+    enrollment_id TEXT PRIMARY KEY,
+    code_hash TEXT NOT NULL UNIQUE,
+    confirmation_code TEXT NOT NULL,
+    label TEXT,
+    device_kind TEXT CHECK (device_kind IS NULL OR device_kind IN ('phone','browser','desktop')),
+    auth_kind TEXT CHECK (auth_kind IS NULL OR auth_kind IN ('ed25519','webauthn_es256')),
+    public_key_spki_b64 TEXT,
+    credential_id TEXT,
+    status TEXT NOT NULL CHECK (status IN ('issued','claimed','approved','refused','expired')),
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    claimed_at INTEGER,
+    resolved_at INTEGER,
+    approved_device_id TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS device_grants (
+    device_id TEXT NOT NULL,
+    scope TEXT NOT NULL CHECK (scope IN ('read','message','operate')),
+    granted_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (device_id, scope)
+  )`,
+  `CREATE TABLE IF NOT EXISTS device_challenges (
+    challenge_id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    challenge_b64 TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_device_challenges_device
+    ON device_challenges(device_id, expires_at)`,
+  `CREATE TABLE IF NOT EXISTS device_sessions (
+    session_id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    device_id TEXT NOT NULL,
+    key_epoch INTEGER NOT NULL,
+    policy_revision INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked_at INTEGER,
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER,
+    last_activity_at INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_device_sessions_device
+    ON device_sessions(device_id, revoked_at)`,
+  `CREATE TABLE IF NOT EXISTS access_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    occurred_at INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    actor_kind TEXT NOT NULL,
+    actor_id TEXT,
+    device_id TEXT,
+    target_scope TEXT,
+    outcome TEXT NOT NULL,
+    reason TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_access_audit_device
+    ON access_audit(device_id, id)`,
+  `CREATE TABLE IF NOT EXISTS remote_access_policy (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    carrier_mode TEXT NOT NULL DEFAULT 'none' CHECK (carrier_mode IN ('none','direct','proxy','relay')),
+    public_url TEXT,
+    relay_url TEXT,
+    policy_revision INTEGER NOT NULL DEFAULT 1,
+    core_sync_pending INTEGER NOT NULL DEFAULT 0,
+    last_synced_policy_revision INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+  )`,
+];
+
+const DEVICE_ACCESS_COLUMNS: ReadonlyArray<readonly [string, ReadonlyArray<readonly [string, string, boolean, boolean]>]> = [
+  ["owner_devices", [
+    ["device_id", "TEXT", false, true],
+    ["label", "TEXT", true, false],
+    ["device_kind", "TEXT", true, false],
+    ["auth_kind", "TEXT", true, false],
+    ["public_key_spki_b64", "TEXT", true, false],
+    ["credential_id", "TEXT", false, false],
+    ["key_epoch", "INTEGER", true, false],
+    ["status", "TEXT", true, false],
+    ["grant_revision", "INTEGER", true, false],
+    ["resources_json", "TEXT", true, false],
+    ["operate_expires_at", "INTEGER", false, false],
+    ["core_sync_pending", "INTEGER", true, false],
+    ["last_synced_grant_revision", "INTEGER", true, false],
+    ["created_at", "INTEGER", true, false],
+    ["approved_at", "INTEGER", true, false],
+    ["last_seen_at", "INTEGER", false, false],
+    ["revoked_at", "INTEGER", false, false],
+    ["revoked_reason", "TEXT", false, false],
+  ]],
+  ["device_enrollments", [
+    ["enrollment_id", "TEXT", false, true],
+    ["code_hash", "TEXT", true, false],
+    ["confirmation_code", "TEXT", true, false],
+    ["label", "TEXT", false, false],
+    ["device_kind", "TEXT", false, false],
+    ["auth_kind", "TEXT", false, false],
+    ["public_key_spki_b64", "TEXT", false, false],
+    ["credential_id", "TEXT", false, false],
+    ["status", "TEXT", true, false],
+    ["expires_at", "INTEGER", true, false],
+    ["created_at", "INTEGER", true, false],
+    ["claimed_at", "INTEGER", false, false],
+    ["resolved_at", "INTEGER", false, false],
+    ["approved_device_id", "TEXT", false, false],
+  ]],
+  ["device_grants", [
+    ["device_id", "TEXT", true, true],
+    ["scope", "TEXT", true, true],
+    ["granted_at", "INTEGER", true, false],
+    ["updated_at", "INTEGER", true, false],
+  ]],
+  ["device_challenges", [
+    ["challenge_id", "TEXT", false, true],
+    ["device_id", "TEXT", true, false],
+    ["challenge_b64", "TEXT", true, false],
+    ["expires_at", "INTEGER", true, false],
+    ["used_at", "INTEGER", false, false],
+    ["created_at", "INTEGER", true, false],
+  ]],
+  ["device_sessions", [
+    ["session_id", "TEXT", false, true],
+    ["token_hash", "TEXT", true, false],
+    ["device_id", "TEXT", true, false],
+    ["key_epoch", "INTEGER", true, false],
+    ["policy_revision", "INTEGER", true, false],
+    ["expires_at", "INTEGER", true, false],
+    ["revoked_at", "INTEGER", false, false],
+    ["created_at", "INTEGER", true, false],
+    ["last_seen_at", "INTEGER", false, false],
+    ["last_activity_at", "INTEGER", false, false],
+  ]],
+  ["access_audit", [
+    ["id", "INTEGER", false, true],
+    ["occurred_at", "INTEGER", true, false],
+    ["event_type", "TEXT", true, false],
+    ["actor_kind", "TEXT", true, false],
+    ["actor_id", "TEXT", false, false],
+    ["device_id", "TEXT", false, false],
+    ["target_scope", "TEXT", false, false],
+    ["outcome", "TEXT", true, false],
+    ["reason", "TEXT", false, false],
+  ]],
+  ["remote_access_policy", [
+    ["id", "INTEGER", false, true],
+    ["enabled", "INTEGER", true, false],
+    ["carrier_mode", "TEXT", true, false],
+    ["public_url", "TEXT", false, false],
+    ["relay_url", "TEXT", false, false],
+    ["policy_revision", "INTEGER", true, false],
+    ["core_sync_pending", "INTEGER", true, false],
+    ["last_synced_policy_revision", "INTEGER", true, false],
+    ["updated_at", "INTEGER", true, false],
+  ]],
+];
+
 const ADDITIVE_TABLES = new Set([
   "projection_after_commit_obligations",
   "projection_epoch_watermarks",
@@ -594,6 +775,13 @@ const ADDITIVE_TABLES = new Set([
   "mcp_acl",
   "mcp_acl_audit",
   "mcp_access_denials",
+  "owner_devices",
+  "device_enrollments",
+  "device_grants",
+  "device_challenges",
+  "device_sessions",
+  "access_audit",
+  "remote_access_policy",
 ]);
 
 function isAdditiveTable(table: string): boolean {
@@ -831,6 +1019,7 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
   await ensureAgentMetadataTable(db);
   await ensurePeerLinkTables(db);
   await ensureMcpAclTables(db);
+  await ensureDeviceAccessTables(db);
   await validateRequiredObjects(db);
   await ensureDeliveryOutcomesLastEventIdColumn(db);
   await ensureHookReceiptMergeAttemptsColumn(db);
@@ -1651,6 +1840,71 @@ async function ensureMcpAclTables(db: Client): Promise<void> {
   if (indexColumns.join(",") !== "subject,id") {
     throw new Error("invalid MCP ACL schema index idx_mcp_access_denials_subject");
   }
+}
+
+async function ensureDeviceAccessTables(db: Client): Promise<void> {
+  for (const statement of DEVICE_ACCESS_SCHEMA) {
+    await db.execute(statement);
+  }
+  if (!(await columnExists(db, "owner_devices", "grant_revision"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN grant_revision INTEGER NOT NULL DEFAULT 1",
+    );
+  }
+  if (!(await columnExists(db, "owner_devices", "resources_json"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN resources_json TEXT NOT NULL DEFAULT '{}'",
+    );
+  }
+  if (!(await columnExists(db, "owner_devices", "operate_expires_at"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN operate_expires_at INTEGER",
+    );
+  }
+  if (!(await columnExists(db, "owner_devices", "core_sync_pending"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN core_sync_pending INTEGER NOT NULL DEFAULT 0",
+    );
+  }
+  if (!(await columnExists(db, "owner_devices", "last_synced_grant_revision"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN last_synced_grant_revision INTEGER NOT NULL DEFAULT 0",
+    );
+  }
+  if (!(await columnExists(db, "remote_access_policy", "core_sync_pending"))) {
+    await db.execute(
+      "ALTER TABLE remote_access_policy ADD COLUMN core_sync_pending INTEGER NOT NULL DEFAULT 0",
+    );
+  }
+  if (!(await columnExists(db, "remote_access_policy", "last_synced_policy_revision"))) {
+    await db.execute(
+      "ALTER TABLE remote_access_policy ADD COLUMN last_synced_policy_revision INTEGER NOT NULL DEFAULT 0",
+    );
+  }
+  if (!(await columnExists(db, "device_sessions", "last_activity_at"))) {
+    await db.execute(
+      "ALTER TABLE device_sessions ADD COLUMN last_activity_at INTEGER",
+    );
+  }
+  for (const [table, expected] of DEVICE_ACCESS_COLUMNS) {
+    const info = await db.execute(`PRAGMA table_info(${table})`);
+    for (const [name, type, notnull, pk] of expected) {
+      const found = info.rows.some(
+        (row) =>
+          row.name === name
+          && row.type === type
+          && (!notnull || row.notnull === 1)
+          && (!pk || Number(row.pk) > 0),
+      );
+      if (!found) throw new Error(`invalid device access schema column ${table}.${name}`);
+    }
+  }
+  await db.execute({
+    sql: `INSERT OR IGNORE INTO remote_access_policy
+            (id, enabled, carrier_mode, public_url, relay_url, policy_revision, updated_at)
+          VALUES (1, 0, 'none', NULL, NULL, 1, 0)`,
+    args: [],
+  });
 }
 
 async function ensureHookReceiptMergeAttemptsColumn(db: Client): Promise<void> {

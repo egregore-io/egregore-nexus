@@ -151,6 +151,7 @@ async fn resolve_mcp_identity(args: &McpArgs) -> RegisterRequest {
                 access: None,
                 principal_id: None,
                 tier: Tier::Admin,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Query {
                 method: "local.mcp.resolveIdentity".into(),

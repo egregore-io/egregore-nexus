@@ -10,8 +10,20 @@ import {
 } from "@server/command/ingress";
 import { GatewayError } from "@server/api/http";
 import { getConversationStore } from "@server/conversation/store";
-import { currentHuman } from "@server/identity/human";
-import { parseCookies } from "@server/http/cookies";
+import { resolveGatewayCaller } from "@server/auth/requestIdentity";
+import {
+  checkDeviceOperateGrant,
+  deviceScopeFailureResponse,
+  isDeviceResourceAllowed,
+} from "@server/devices/auth";
+import {
+  createDaemonDeviceAuthoritySync,
+  type DeviceAuthoritySync,
+} from "@server/devices/coreSync";
+import {
+  DeviceStoreError,
+  reconcilePendingCoreDeviceAuthoritySync,
+} from "@server/devices/store";
 import { Tier, type InterruptResponse } from "@shared/types";
 import {
   exactSessionError,
@@ -20,7 +32,6 @@ import {
 import {
   isLocalOperatorCaller,
   localOperatorCaller,
-  isLocalOperatorWebAuthMode,
   webAuthModeFromEnv,
 } from "@server/auth/webAuthMode";
 import { canonicalSessionRuntimeId } from "@server/read/canonical";
@@ -45,12 +56,15 @@ function json(body: unknown, status = 200, extraHeaders: Record<string, string> 
 
 export interface ConversationInterruptDeps {
   env?: NodeJS.ProcessEnv;
+  now?: () => number;
   getWriteDb?: () => Promise<Client>;
   commandIngress?: CommandIngressOptions;
   canonicalDb?: () => Client | Promise<Client>;
   peerLinks?: () => PeerLinkManager | undefined;
   /** Verified home-side delegated peer caller context; NEVER local-operator. */
   peerAuth?: PeerHomeAuthorizedContext;
+  /** Optional Core device-authority sync client for pending reduction reconciliation. */
+  syncDeviceAuthority?: DeviceAuthoritySync;
 }
 
 function statusForError(err: unknown): number {
@@ -120,14 +134,73 @@ export async function handleConversationInterruptPost(
     identity = deps.peerAuth.caller;
   } else {
     const mode = webAuthModeFromEnv(deps.env ?? process.env);
-    const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
     const getWriteDb = deps.getWriteDb ?? getConversationStore;
-    const cookieIdentity = token
-      ? await currentHuman(token, { db: await getWriteDb() }).catch(() => null)
-      : null;
-    identity = cookieIdentity
-      ?? (isLocalOperatorWebAuthMode(mode) ? localOperatorCaller() : null);
+    const resolvedIdentity = await resolveGatewayCaller(
+      request,
+      {
+        authMode: mode,
+        now: deps.now,
+        db: getWriteDb,
+        canonicalDb: deps.canonicalDb,
+      },
+      { rejectInvalidExplicit: false, requireIdentity: true },
+    );
+    if ("rejection" in resolvedIdentity) return resolvedIdentity.rejection;
+    identity = resolvedIdentity.caller ?? null;
     if (!identity) return json({ error: "not logged in" }, 401);
+    if (identity.devicePrincipal) {
+      const opCheck = checkDeviceOperateGrant(
+        identity.devicePrincipal,
+        "stop",
+        (deps.now ?? Date.now)(),
+      );
+      if (!opCheck.ok) {
+        return json({ error: { code: opCheck.code, message: opCheck.message } }, 403);
+      }
+      let targetAgentId = body.agentId?.trim();
+      const lookupDb = await Promise.resolve()
+        .then(() => (deps.canonicalDb ?? getGatewayStore)())
+        .catch(() => undefined)
+        ?? (await getWriteDb().catch(() => undefined));
+      if (!targetAgentId && lookupDb) {
+        const res = await lookupDb.execute({
+          sql: "SELECT agent_id FROM identities WHERE agent_id = ? OR name = ? LIMIT 1",
+          args: [targetName, targetName],
+        }).catch(() => null);
+        const found = res?.rows[0]?.agent_id;
+        if (typeof found === "string" && found.trim()) targetAgentId = found.trim();
+      }
+      if (!targetAgentId || !isDeviceResourceAllowed(identity.devicePrincipal, "agent", targetAgentId)) {
+        return json(
+          { error: { code: "resource_not_granted", message: "agent resource is not granted to owner device" } },
+          403,
+        );
+      }
+      if (lookupDb) {
+        const sync =
+          deps.syncDeviceAuthority ??
+          (deps.commandIngress?.daemonCommand || deps.commandIngress?.daemonEnqueue
+            ? undefined
+            : createDaemonDeviceAuthoritySync({
+                ...(deps.commandIngress?.nexusHome
+                  ? { nexusHome: deps.commandIngress.nexusHome }
+                  : {}),
+              }));
+        try {
+          await reconcilePendingCoreDeviceAuthoritySync(lookupDb, sync);
+        } catch (error) {
+          if (error instanceof DeviceStoreError) {
+            return json({ error: { code: error.code, message: error.message } }, error.status);
+          }
+          return json(
+            { error: { code: "device_authority_sync_failed", message: "daemon device authority sync failed" } },
+            503,
+          );
+        }
+      }
+    }
+    const scopeDenied = deviceScopeFailureResponse(identity, "operate");
+    if (scopeDenied) return scopeDenied;
 
     const hasRemoteHint =
       body.node !== undefined ||

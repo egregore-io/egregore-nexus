@@ -1449,6 +1449,7 @@ async fn split_daemon_exposes_no_arbitrary_product_history_query_surface() {
                 access: None,
                 principal_id: None,
                 tier: Tier::Admin,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Query {
                 method: "local.store.read".into(),
@@ -1483,6 +1484,7 @@ async fn split_daemon_exposes_no_arbitrary_product_history_query_surface() {
                 access: None,
                 principal_id: None,
                 tier: Tier::Admin,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Query {
                 method: "history".into(),

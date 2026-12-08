@@ -304,6 +304,20 @@ const EDGE_ROUTES: ProjectedRoute[] = [
   { method: "POST", pattern: "/auth/tokens", projection: { credential: "auth.token.issue", status: 201 } },
   { method: "POST", pattern: "/auth/tokens/refresh", auth: false, projection: { credential: "auth.token.refresh", status: 201 } },
   { method: "DELETE", pattern: "/auth/tokens/:tokenId", projection: { credential: "auth.token.revoke" } },
+  { method: "GET", pattern: "/devices", projection: { read: "devices.list" } },
+  { method: "POST", pattern: "/devices/enrollments", projection: { command: "devices.enrollment.issue", status: 201 } },
+  { method: "POST", pattern: "/devices/enrollments/:id/approve", projection: { command: "devices.enrollment.approve" } },
+  { method: "POST", pattern: "/devices/enrollments/:id/refuse", projection: { command: "devices.enrollment.refuse" } },
+  { method: "PUT", pattern: "/devices/:deviceId/grants", projection: { command: "devices.grants.update" } },
+  { method: "POST", pattern: "/devices/:deviceId/revoke", projection: { command: "devices.revoke" } },
+  { method: "GET", pattern: "/device-auth/info", auth: false, projection: { read: "deviceAuth.info" } },
+  { method: "POST", pattern: "/device-auth/enroll/claim", auth: false, projection: { credential: "deviceAuth.enroll.claim", status: 202 } },
+  { method: "POST", pattern: "/device-auth/enroll/status", auth: false, projection: { read: "deviceAuth.enroll.status" } },
+  { method: "POST", pattern: "/device-auth/challenge", auth: false, projection: { credential: "deviceAuth.challenge" } },
+  { method: "POST", pattern: "/device-auth/verify", auth: false, projection: { credential: "deviceAuth.verify" } },
+  { method: "POST", pattern: "/device-auth/logout", auth: false, projection: { credential: "deviceAuth.logout" } },
+  { method: "GET", pattern: "/admin/settings/remote-access", projection: { read: "local.settings.remoteAccess.get" } },
+  { method: "PUT", pattern: "/admin/settings/remote-access", projection: { command: "local.settings.remoteAccess.set" } },
 ];
 
 /** Project the registered REST routes into the public capabilities/openapi contract. */

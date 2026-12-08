@@ -16,6 +16,7 @@ import {
   type DaemonIpcCaller,
   type DaemonIpcCallOptions,
   type DaemonIpcCommandOptions,
+  type DeviceCallerAuthority,
 } from "@server/daemon/ipc";
 import type {
   CommandIntentSender,
@@ -154,6 +155,7 @@ interface CommandCallerRow {
   access?: string;
   principalId?: string;
   tier: string;
+  deviceAuthority?: DeviceCallerAuthority;
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -325,6 +327,12 @@ async function ensureHumanCallerForDaemonBoot(
   signal?: AbortSignal,
 ): Promise<GatewayCallerIdentity | undefined> {
   signal?.throwIfAborted();
+  if (caller?.devicePrincipal) {
+    if (caller.clientKey || caller.agentId || caller.tier === Tier.Admin) {
+      throw new GatewayError(403, "device principal cannot carry clientKey, agentId, or admin tier");
+    }
+    return caller;
+  }
   if (
     opts.db ||
     commandKind === COMMAND_KINDS.identityRegister ||
@@ -658,6 +666,27 @@ function callerRow(caller: GatewayCallerIdentity | undefined): CommandCallerRow 
   if (!caller) {
     throw new GatewayError(401, "command intent requires an explicit Principal");
   }
+  if (caller.devicePrincipal) {
+    const dp = caller.devicePrincipal;
+    return {
+      project: caller.project,
+      name: caller.name.trim() || dp.deviceId,
+      sessionId: dp.sessionId,
+      runtimeId: dp.sessionId,
+      kind: Kind.Human,
+      locality: Locality.External,
+      access: "device",
+      principalId: `device:${dp.deviceId}`,
+      tier: Tier.Agent,
+      deviceAuthority: {
+        deviceId: dp.deviceId,
+        sessionId: dp.sessionId,
+        keyEpoch: dp.keyEpoch,
+        policyRevision: dp.policyRevision,
+        grantRevision: dp.grantRevision,
+      },
+    };
+  }
   return {
     project: caller.project,
     name: caller.name,
@@ -686,6 +715,7 @@ function daemonCaller(caller: CommandCallerRow): DaemonIpcCaller {
     ...(caller.access ? { access: caller.access } : {}),
     ...(caller.principalId ? { principalId: caller.principalId } : {}),
     tier: caller.tier as DaemonIpcCaller["tier"],
+    ...(caller.deviceAuthority ? { deviceAuthority: caller.deviceAuthority } : {}),
   };
 }
 

@@ -86,6 +86,7 @@ impl LiveBrokerClient {
             access: None,
             principal_id: None,
             tier: Tier::Agent,
+            device_authority: None,
         })
     }
 

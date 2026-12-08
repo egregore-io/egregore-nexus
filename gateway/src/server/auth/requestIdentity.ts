@@ -11,6 +11,10 @@ import { currentHuman } from "../identity/human";
 import { currentBearer } from "../identity/bearer";
 import { parseCookies } from "../http/cookies";
 import {
+  extractDeviceTokenFromRequest,
+  resolveDeviceCallerFromToken,
+} from "../devices/auth";
+import {
   isLocalOperatorWebAuthMode,
   localOperatorCaller,
   resolveLocalOperatorName,
@@ -102,14 +106,34 @@ export function isLoopbackRequestUrl(rawUrl: string): boolean {
 
 export interface GatewayIdentityDeps {
   db(): Promise<Client>;
+  canonicalDb?: () => Promise<Client> | Client;
   authMode?: WebAuthMode;
   now?: () => number;
   verifyLocalIpcToken?: (token: string) => Promise<boolean>;
   resolveLocalClientKey?: (clientKey: string) => Promise<ResolvedLocalCaller | null>;
   remoteAddress?: string | null;
   requireLocalSocket?: boolean;
+  remoteAccessEnabled?: () => Promise<boolean> | boolean;
 }
 export type GatewayIdentityResult = { caller: GatewayCallerIdentity | undefined } | { rejection: Response };
+
+export function isDirectLoopbackRequest(
+  request: Request,
+  deps: Pick<GatewayIdentityDeps, "remoteAddress"> = {},
+): boolean {
+  if (hasForwardedProxyHeaders(request.headers)) return false;
+  if (!isLoopbackRequestUrl(request.url)) return false;
+  const socketCtx =
+    deps.remoteAddress !== undefined
+      ? { remoteAddress: deps.remoteAddress, forwarded: false }
+      : currentSocketLocality();
+  if (socketCtx) {
+    if (socketCtx.forwarded || !isLoopbackSocketAddress(socketCtx.remoteAddress)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** Shared REST/duplex credential resolution. Scope/ACL/CSRF remain caller policy. */
 export async function resolveGatewayCaller(
@@ -118,6 +142,7 @@ export async function resolveGatewayCaller(
 ): Promise<GatewayIdentityResult> {
   const cookie = parseCookies(request.headers.get("cookie")).get("nexus_human");
   const bearer = bearerFromAuthorization(request.headers.get("authorization"));
+  const deviceCred = extractDeviceTokenFromRequest(request);
   const hasLocalIpcToken = request.headers.has(LOCAL_IPC_TOKEN_HEADER);
   const hasClientKey = request.headers.has(LOCAL_CLIENT_KEY_HEADER);
 
@@ -125,20 +150,62 @@ export async function resolveGatewayCaller(
     if (!policy.allowLocalIpc) {
       return unauthorized("local IPC auth is not permitted on this route");
     }
-    if (cookie || bearer) {
-      return unauthorized("cannot combine local IPC headers with cookie or bearer auth");
+    if (cookie || bearer || deviceCred.hasExplicitDeviceCredential) {
+      return unauthorized("cannot combine local IPC headers with cookie, bearer, or device auth");
     }
     return resolveLocalIpcCaller(request, deps);
   }
 
+  if (deviceCred.hasExplicitDeviceCredential) {
+    if (cookie || (bearer && !bearer.startsWith("nx_dev_"))) {
+      return unauthorized("cannot combine device session with human cookie or bearer token");
+    }
+    if (!deviceCred.token) {
+      return unauthorized("invalid device session");
+    }
+    if (deps.remoteAccessEnabled) {
+      const enabled = await Promise.resolve(deps.remoteAccessEnabled());
+      if (!enabled) return remoteAccessDisabledRejection();
+    }
+    let db: Client;
+    try {
+      db = deps.canonicalDb
+        ? await Promise.resolve().then(() => deps.canonicalDb!())
+        : await deps.db();
+    } catch {
+      return unauthorized("device session store unavailable");
+    }
+    const resolved = await resolveDeviceCallerFromToken(db, deviceCred.token, {
+      now: deps.now?.(),
+      enforceRemoteAccessEnabled: deps.remoteAccessEnabled === undefined,
+    }).catch(() => ({ kind: "invalid" as const }));
+    if (resolved.kind === "disabled") {
+      return remoteAccessDisabledRejection();
+    }
+    if (resolved.kind === "invalid") {
+      return unauthorized("invalid or revoked device session");
+    }
+    if (resolved.kind === "caller") {
+      return { caller: resolved.caller };
+    }
+  }
+
+  const directLoopback = isDirectLoopbackRequest(request, deps);
   const human = cookie ? await identityFromToken(cookie, deps) : null;
-  if (human) return { caller: human };
+  if (human) {
+    if (!directLoopback && human.sessionLocality === "local") {
+      return { caller: { ...human, sessionLocality: "remote" } };
+    }
+    return { caller: human };
+  }
   if (bearer) {
     const caller = await identityFromBearer(bearer, deps);
     return caller ? { caller } : unauthorized("invalid bearer token");
   }
   if (policy.rejectInvalidExplicit && hasExplicitCredential(request)) return unauthorized("invalid explicit credential");
-  if (isLocalOperatorWebAuthMode(deps.authMode ?? webAuthModeFromEnv(process.env))) return { caller: localOperatorCaller() };
+  if (directLoopback && isLocalOperatorWebAuthMode(deps.authMode ?? webAuthModeFromEnv(process.env))) {
+    return { caller: localOperatorCaller() };
+  }
   if (policy.requireIdentity) return unauthorized("not logged in");
   return { caller: undefined };
 }
@@ -263,17 +330,38 @@ function unauthorized(message: string): GatewayIdentityResult {
   return { rejection: Response.json({ error: { code: "unauthorized", message } }, { status: 401 }) };
 }
 
+function remoteAccessDisabledRejection(): GatewayIdentityResult {
+  return {
+    rejection: Response.json(
+      { error: { code: "remote_access_disabled", message: "remote access is disabled on this node" } },
+      { status: 403 },
+    ),
+  };
+}
+
 async function identityFromToken(token: string, deps: GatewayIdentityDeps): Promise<GatewayCallerIdentity | null> {
   try { return await currentHuman(token, { db: await deps.db() }); } catch { return null; }
 }
 
 export async function identityFromBearer(token: string, deps: GatewayIdentityDeps): Promise<GatewayCallerIdentity | null> {
+  if (token.startsWith("nx_dev_")) {
+    try {
+      const db = deps.canonicalDb
+        ? await Promise.resolve().then(() => deps.canonicalDb!())
+        : await deps.db();
+      const res = await resolveDeviceCallerFromToken(db, token, { now: deps.now?.() });
+      return res.kind === "caller" ? res.caller : null;
+    } catch {
+      return null;
+    }
+  }
   try { return await currentBearer(token, { db: await deps.db(), now: deps.now ?? Date.now }); } catch { return null; }
 }
 
 export function hasExplicitCredential(request: Request): boolean {
   if (request.headers.has("authorization")) return true;
   if (request.headers.has(LOCAL_IPC_TOKEN_HEADER) || request.headers.has(LOCAL_CLIENT_KEY_HEADER)) return true;
+  if (extractDeviceTokenFromRequest(request).hasExplicitDeviceCredential) return true;
   // Include empty/name-only cookies, which the ordinary cookie parser drops.
   return (request.headers.get("cookie") ?? "").split(";").some(part =>
     (part.split("=", 1)[0] ?? "").trim() === "nexus_human");

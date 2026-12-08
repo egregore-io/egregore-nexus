@@ -15,11 +15,8 @@ import {
   exactSessionError,
   exactSessionResultError,
 } from "@server/command/sessionQueue";
-import {
-  localOperatorCaller,
-  isLocalOperatorWebAuthMode,
-  webAuthModeFromEnv,
-} from "@server/auth/webAuthMode";
+import { resolveGatewayCaller } from "@server/auth/requestIdentity";
+import { webAuthModeFromEnv } from "@server/auth/webAuthMode";
 
 // Native compaction may wait for an active turn to settle and then perform model-backed
 // summarization. Keep the generic IPC deadline short, but give this explicitly long-running
@@ -79,17 +76,21 @@ export async function handleConversationCompactPost(request: Request): Promise<R
       : {}),
   };
 
-  // Same identity resolution as every other gateway surface (`/api/v1/$`,
-  // `agui.observe`): cookie first, then the local-operator caller in local web
-  // auth mode. Without the fallback a zero-login local console gets a 401
-  // ("command intent requires an explicit Principal") on every /agent send.
   const mode = webAuthModeFromEnv(process.env);
-  const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
-  const cookieIdentity = token
-    ? await currentHuman(token, { db: await getWriteDbLazy() }).catch(() => null)
-    : null;
-  const identity =
-    cookieIdentity ?? (isLocalOperatorWebAuthMode(mode) ? localOperatorCaller() : null);
+  const resolved = await resolveGatewayCaller(
+    request,
+    { authMode: mode, db: getWriteDbLazy },
+    { rejectInvalidExplicit: true, requireIdentity: true },
+  );
+  if ("rejection" in resolved) return resolved.rejection;
+  const identity = resolved.caller ?? null;
+  if (!identity) return json({ error: "not logged in" }, 401);
+  if (identity.devicePrincipal) {
+    return json(
+      { error: { code: "device_command_not_allowed", message: "harness.compact is not permitted for owner devices" } },
+      403,
+    );
+  }
 
   try {
     const result = await submitCommandIntent<CompactResponse>(

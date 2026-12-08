@@ -32,6 +32,7 @@ fn peer_ingress_requires_a_bound_non_admin_caller_and_supported_command() {
         locality: Locality::Trusted,
         access: Some("peer".into()),
         tier: Tier::Agent,
+        device_authority: None,
     };
     let uuid_peer = DaemonIpcCaller {
         name: Some("operator@milan".into()),
@@ -45,6 +46,7 @@ fn peer_ingress_requires_a_bound_non_admin_caller_and_supported_command() {
         locality: Locality::Trusted,
         access: Some("peer".into()),
         tier: Tier::Agent,
+        device_authority: None,
     };
     let renamed_legacy_peer = DaemonIpcCaller {
         name: Some("mailbox@other-node-laptop".into()),
@@ -211,6 +213,7 @@ async fn daemon_ipc_initializes_node_id_and_exposes_it_in_endpoint_and_store_sta
                 access: None,
                 principal_id: None,
                 tier: Tier::Admin,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Query {
                 method: "local.daemon.storeStatus".into(),

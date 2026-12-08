@@ -12,12 +12,15 @@
 // The TopBar + Sidebar are fed LIVE read-view data (real threads/members/projects/
 // whoami) via `useShellNav` over the public REST API + TanStack Query — no seed.
 // They stay presentational (props in); this is the live container that wires them.
-import { Outlet } from "@tanstack/react-router";
+import { useQueryClient } from "@tanstack/react-query";
+import { Outlet, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 
 import { useActiveProject, useSetActiveProject } from "@app/activeProject";
 import { useApplyAppearance } from "@app/applyAppearance";
+import { logoutDeviceSession } from "@app/deviceAuth";
+import { useCurrentIdentity } from "@app/identity";
 import { useProjectGroups } from "@app/projects";
 import { useCollapsed, useTogglePanel } from "@app/uiPrefs";
 
@@ -77,9 +80,19 @@ export function AppShell({ children }: AppShellProps) {
   const dms = useDms();
   const groups = useProjectGroups();
   const me = useMe();
+  const identity = useCurrentIdentity();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const agentsLive = useAgentsLive();
   const teams = useTeams();
   const navLoading = channels.isLoading || dms.isLoading;
+  const devicePrincipal = identity.data?.devicePrincipal;
+
+  async function handleSignOutDevice() {
+    await logoutDeviceSession().catch(() => undefined);
+    queryClient.clear();
+    void navigate({ to: "/login", search: { mode: "device" } as never });
+  }
 
   // Switcher rows come from the gateway project groups (console-only).
   const switcherProjects = (groups.data ?? []).map((g) => ({
@@ -133,6 +146,9 @@ export function AppShell({ children }: AppShellProps) {
         onToggleRail={() => togglePanel("rail")}
         ctxCollapsed={ctxCollapsed}
         onToggleCtx={() => togglePanel("ctx")}
+        devicePrincipal={devicePrincipal}
+        deviceName={identity.data?.name}
+        onSignOutDevice={devicePrincipal ? () => { void handleSignOutDevice(); } : undefined}
       />
       <div
         className="grid min-h-0 flex-1"
@@ -148,6 +164,7 @@ export function AppShell({ children }: AppShellProps) {
             onSettings={() => setSettingsOpen(true)}
             onCreateChannel={() => setNewThreadOpen(true)}
             projects={switcherProjects.map((p) => ({ id: p.projectId, name: p.name }))}
+            isDevicePrincipal={Boolean(devicePrincipal)}
           />
         )}
         <ContextSlotProvider node={contextNode}>

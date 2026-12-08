@@ -36,6 +36,8 @@ pub struct CommandIntentRow {
     /// `None` is intentionally fail-closed across restart; direct repository producers cannot
     /// manufacture the authority granted by daemon IPC acceptance.
     pub caller_validated_boot_epoch: Option<String>,
+    /// Typed remote device authority snapshot attached by daemon IPC acceptance.
+    pub caller_device_authority_json: Option<String>,
     pub caller_kind: Option<String>,
     pub caller_tier: Option<String>,
     pub idempotency_key: Option<String>,
@@ -342,7 +344,8 @@ impl<'a> CommandIntents<'a> {
     /// Insert a new pending command intent. The command id is caller-provided so submitters can
     /// poll the same row for completion.
     pub async fn insert_pending(&self, row: NewCommandIntent) -> Result<(), NexusError> {
-        self.insert_pending_with_caller_validation(row, None).await
+        self.insert_pending_with_caller_validation(row, None, None)
+            .await
     }
 
     /// Insert a new pending command whose caller was resolved by the daemon in `boot_epoch`.
@@ -352,7 +355,7 @@ impl<'a> CommandIntents<'a> {
         row: NewCommandIntent,
         boot_epoch: &str,
     ) -> Result<(), NexusError> {
-        self.insert_pending_with_caller_validation(row, Some(boot_epoch))
+        self.insert_pending_with_caller_validation(row, Some(boot_epoch), None)
             .await
     }
 
@@ -360,6 +363,7 @@ impl<'a> CommandIntents<'a> {
         &self,
         mut row: NewCommandIntent,
         caller_validated_boot_epoch: Option<&str>,
+        caller_device_authority_json: Option<&str>,
     ) -> Result<(), NexusError> {
         normalize_caller_kind(&mut row)?;
         self
@@ -368,11 +372,11 @@ impl<'a> CommandIntents<'a> {
             .execute(
                  "INSERT INTO command_intents (command_id, kind, status, project, caller_name, \
                  caller_session_id, caller_agent_id, caller_runtime_id, caller_client_key, \
-                 caller_principal_id, caller_validated_boot_epoch, caller_kind, caller_tier, \
-                 idempotency_key, request_json, result_json, \
+                 caller_principal_id, caller_validated_boot_epoch, caller_device_authority_json, \
+                 caller_kind, caller_tier, idempotency_key, request_json, result_json, \
                  error_json, attempts, created_at, claimed_at, started_at, lease_until, completed_at) VALUES \
-                 (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
-                 NULL, NULL, 0, ?15, NULL, NULL, NULL, NULL)",
+                 (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
+                 NULL, NULL, 0, ?16, NULL, NULL, NULL, NULL)",
                 params![
                     row.command_id,
                     row.kind,
@@ -384,6 +388,7 @@ impl<'a> CommandIntents<'a> {
                     row.caller_client_key,
                     row.caller_principal_id,
                     caller_validated_boot_epoch,
+                    caller_device_authority_json,
                     row.caller_kind,
                     row.caller_tier,
                     row.idempotency_key,
@@ -405,7 +410,7 @@ impl<'a> CommandIntents<'a> {
         &self,
         row: NewCommandIntent,
     ) -> Result<String, NexusError> {
-        self.insert_pending_or_resume_with_caller_validation(row, None)
+        self.insert_pending_or_resume_with_caller_validation(row, None, None)
             .await
     }
 
@@ -415,14 +420,29 @@ impl<'a> CommandIntents<'a> {
         row: NewCommandIntent,
         boot_epoch: &str,
     ) -> Result<String, NexusError> {
-        self.insert_pending_or_resume_with_caller_validation(row, Some(boot_epoch))
+        self.insert_pending_or_resume_with_caller_validation(row, Some(boot_epoch), None)
             .await
+    }
+
+    /// Insert or resume a command accepted with typed remote device authority.
+    pub async fn insert_pending_or_resume_with_device_authority(
+        &self,
+        row: NewCommandIntent,
+        device_authority_json: &str,
+    ) -> Result<String, NexusError> {
+        self.insert_pending_or_resume_with_caller_validation(
+            row,
+            None,
+            Some(device_authority_json),
+        )
+        .await
     }
 
     async fn insert_pending_or_resume_with_caller_validation(
         &self,
         mut row: NewCommandIntent,
         caller_validated_boot_epoch: Option<&str>,
+        caller_device_authority_json: Option<&str>,
     ) -> Result<String, NexusError> {
         normalize_caller_kind(&mut row)?;
         let command_id = row.command_id.clone();
@@ -432,16 +452,25 @@ impl<'a> CommandIntents<'a> {
                 &row,
                 "command id",
                 caller_validated_boot_epoch.is_some(),
+                caller_device_authority_json,
             );
         }
         if row.idempotency_key.is_some() {
             return self
-                .insert_pending_idempotent_with_caller_validation(row, caller_validated_boot_epoch)
+                .insert_pending_idempotent_with_caller_validation(
+                    row,
+                    caller_validated_boot_epoch,
+                    caller_device_authority_json,
+                )
                 .await;
         }
 
         match self
-            .insert_pending_with_caller_validation(row.clone(), caller_validated_boot_epoch)
+            .insert_pending_with_caller_validation(
+                row.clone(),
+                caller_validated_boot_epoch,
+                caller_device_authority_json,
+            )
             .await
         {
             Ok(()) => Ok(command_id),
@@ -451,6 +480,7 @@ impl<'a> CommandIntents<'a> {
                     &row,
                     "command id",
                     caller_validated_boot_epoch.is_some(),
+                    caller_device_authority_json,
                 ),
                 None => Err(err),
             },
@@ -503,7 +533,11 @@ impl<'a> CommandIntents<'a> {
         }
         if row.kind != crate::command_kinds::harness::PROMPT {
             return self
-                .insert_pending_or_resume_with_caller_validation(row, caller_validated_boot_epoch)
+                .insert_pending_or_resume_with_caller_validation(
+                    row,
+                    caller_validated_boot_epoch,
+                    None,
+                )
                 .await;
         }
         if let Some(existing) = self.get(&row.command_id).await? {
@@ -512,6 +546,7 @@ impl<'a> CommandIntents<'a> {
                 &row,
                 "command id",
                 caller_validated_boot_epoch.is_some(),
+                None,
             );
         }
         if let Some(idempotency_key) = row.idempotency_key.as_deref() {
@@ -534,14 +569,19 @@ impl<'a> CommandIntents<'a> {
                     &row,
                     "idempotency key",
                     caller_validated_boot_epoch.is_some(),
+                    None,
                 );
             }
         }
         if self.pending_session_prompt_count(&row).await? >= max_pending {
             return Err(NexusError::CommandQueueFull);
         }
-        self.insert_pending_or_resume_with_caller_validation(row, caller_validated_boot_epoch)
-            .await
+        self.insert_pending_or_resume_with_caller_validation(
+            row,
+            caller_validated_boot_epoch,
+            None,
+        )
+        .await
     }
 
     async fn pending_session_prompt_count(
@@ -583,7 +623,7 @@ impl<'a> CommandIntents<'a> {
         &self,
         row: NewCommandIntent,
     ) -> Result<String, NexusError> {
-        self.insert_pending_idempotent_with_caller_validation(row, None)
+        self.insert_pending_idempotent_with_caller_validation(row, None, None)
             .await
     }
 
@@ -591,6 +631,7 @@ impl<'a> CommandIntents<'a> {
         &self,
         mut row: NewCommandIntent,
         caller_validated_boot_epoch: Option<&str>,
+        caller_device_authority_json: Option<&str>,
     ) -> Result<String, NexusError> {
         normalize_caller_kind(&mut row)?;
         let command_id = row.command_id.clone();
@@ -620,11 +661,16 @@ impl<'a> CommandIntents<'a> {
                     &row,
                     "idempotency key",
                     caller_validated_boot_epoch.is_some(),
+                    caller_device_authority_json,
                 );
             }
         }
         match self
-            .insert_pending_with_caller_validation(row.clone(), caller_validated_boot_epoch)
+            .insert_pending_with_caller_validation(
+                row.clone(),
+                caller_validated_boot_epoch,
+                caller_device_authority_json,
+            )
             .await
         {
             Ok(()) => return Ok(command_id),
@@ -652,6 +698,7 @@ impl<'a> CommandIntents<'a> {
             &row,
             "idempotency key",
             caller_validated_boot_epoch.is_some(),
+            caller_device_authority_json,
         )
     }
 
@@ -1892,18 +1939,18 @@ fn prompt_uncertain_error_json() -> String {
 
 const COLUMNS: &str = "command_id, kind, status, project, caller_name, caller_session_id, \
      caller_agent_id, caller_runtime_id, caller_client_key, caller_principal_id, \
-     caller_validated_boot_epoch, caller_kind, caller_tier, \
+     caller_validated_boot_epoch, caller_device_authority_json, caller_kind, caller_tier, \
      idempotency_key, request_json, result_json, error_json, attempts, revision, created_at, claimed_at, started_at, lease_until, \
      completed_at";
 
 const SELECT: &str = "SELECT command_id, kind, status, project, caller_name, caller_session_id, \
      caller_agent_id, caller_runtime_id, caller_client_key, caller_principal_id, \
-     caller_validated_boot_epoch, caller_kind, caller_tier, \
+     caller_validated_boot_epoch, caller_device_authority_json, caller_kind, caller_tier, \
      idempotency_key, request_json, result_json, error_json, attempts, revision, created_at, claimed_at, started_at, lease_until, \
      completed_at FROM command_intents";
 
 fn row_to_command_intent(row: &libsql::Row) -> Result<CommandIntentRow, NexusError> {
-    let caller_kind = canonical_caller_kind(get_opt_text(row, 11)?)?;
+    let caller_kind = canonical_caller_kind(get_opt_text(row, 12)?)?;
     Ok(CommandIntentRow {
         command_id: get_text(row, 0)?,
         kind: get_text(row, 1)?,
@@ -1916,19 +1963,20 @@ fn row_to_command_intent(row: &libsql::Row) -> Result<CommandIntentRow, NexusErr
         caller_client_key: get_opt_text(row, 8)?,
         caller_principal_id: get_opt_text(row, 9)?,
         caller_validated_boot_epoch: get_opt_text(row, 10)?,
+        caller_device_authority_json: get_opt_text(row, 11)?,
         caller_kind,
-        caller_tier: get_opt_text(row, 12)?,
-        idempotency_key: get_opt_text(row, 13)?,
-        request_json: get_text(row, 14)?,
-        result_json: get_opt_text(row, 15)?,
-        error_json: get_opt_text(row, 16)?,
-        attempts: get_opt_int(row, 17)?.unwrap_or(0),
-        revision: get_opt_int(row, 18)?.unwrap_or(1),
-        created_at: get_opt_int(row, 19)?.unwrap_or(0),
-        claimed_at: get_opt_int(row, 20)?,
-        started_at: get_opt_int(row, 21)?,
-        lease_until: get_opt_int(row, 22)?,
-        completed_at: get_opt_int(row, 23)?,
+        caller_tier: get_opt_text(row, 13)?,
+        idempotency_key: get_opt_text(row, 14)?,
+        request_json: get_text(row, 15)?,
+        result_json: get_opt_text(row, 16)?,
+        error_json: get_opt_text(row, 17)?,
+        attempts: get_opt_int(row, 18)?.unwrap_or(0),
+        revision: get_opt_int(row, 19)?.unwrap_or(1),
+        created_at: get_opt_int(row, 20)?.unwrap_or(0),
+        claimed_at: get_opt_int(row, 21)?,
+        started_at: get_opt_int(row, 22)?,
+        lease_until: get_opt_int(row, 23)?,
+        completed_at: get_opt_int(row, 24)?,
     })
 }
 
@@ -2218,11 +2266,17 @@ fn matching_existing_command_with_validation(
     requested: &NewCommandIntent,
     identity: &str,
     require_validated_caller: bool,
+    caller_device_authority_json: Option<&str>,
 ) -> Result<String, NexusError> {
     let command_id = matching_existing_command(existing, requested, identity)?;
     if require_validated_caller && existing.caller_validated_boot_epoch.is_none() {
         return Err(NexusError::Invalid(format!(
             "{identity} belongs to a command without daemon-validated caller authority"
+        )));
+    }
+    if existing.caller_device_authority_json.as_deref() != caller_device_authority_json {
+        return Err(NexusError::Invalid(format!(
+            "{identity} already belongs to a command with different device authority"
         )));
     }
     Ok(command_id)

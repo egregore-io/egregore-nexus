@@ -15,6 +15,7 @@ import { QUEUE_MODEL_SWITCH } from "@server/acp/session";
 import { gatewayPushEvents } from "@server/agui/pushEventsBus.mjs";
 import { resolveGatewayCaller } from "@server/auth/requestIdentity";
 import { browserMutationCsrfFailure } from "@server/auth/browserMutationAuth.mjs";
+import { deviceScopeFailureResponse } from "@server/devices/auth";
 import {
   canonicalAgentSessionTarget,
   canonicalSessionRuntimeId,
@@ -68,6 +69,7 @@ function getWriteDbLazy(): Promise<Client> {
 
 interface ConversationPromptDeps {
   env?: NodeJS.ProcessEnv;
+  now?: () => number;
   getWriteDb?: () => Promise<Client>;
   commandIngress?: CommandIngressOptions;
   canonicalDb?: () => Client | Promise<Client>;
@@ -91,9 +93,26 @@ async function submitModelSwitch(
   const authMode = webAuthModeFromEnv(deps.env ?? process.env);
   const csrf = browserMutationCsrfFailure(request, { enforce: !isLocalOperatorWebAuthMode(authMode) });
   if (csrf) return csrf;
-  const identity = await resolveGatewayCaller(request, { authMode, db: deps.getWriteDb ?? getWriteDbLazy },
-    { requireIdentity: true, rejectInvalidExplicit: true });
+  const identity = await resolveGatewayCaller(
+    request,
+    {
+      authMode,
+      now: deps.now,
+      db: deps.getWriteDb ?? getWriteDbLazy,
+      canonicalDb: deps.canonicalDb,
+    },
+    { requireIdentity: true, rejectInvalidExplicit: true },
+  );
   if ("rejection" in identity) return identity.rejection;
+    const caller = identity.caller!;
+    if (caller.devicePrincipal) {
+      return json(
+        { error: { code: "direct_harness_input_forbidden", message: "direct harness prompt is forbidden for owner devices" } },
+        403,
+      );
+    }
+    const scopeDenied = deviceScopeFailureResponse(caller, "operate");
+    if (scopeDenied) return scopeDenied;
 
   let { agentId, expectedSessionId: sessionId } = target;
   try {
@@ -231,22 +250,32 @@ export async function handleConversationPromptPost(
     observedRuntimeId = liveRuntimeId;
     identity = deps.peerAuth.caller;
   } else {
-    // Same identity resolution as every other gateway surface (`/api/v1/$`,
-    // `agui.observe`): cookie first, then the local-operator caller in local web
-    // auth mode. Without the fallback a zero-login local console gets a 401
-    // ("command intent requires an explicit Principal") on every /agent send.
     const mode = webAuthModeFromEnv(deps.env ?? process.env);
-    const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
     const getWriteDb = deps.getWriteDb ?? getWriteDbLazy;
-    const cookieIdentity = token
-      ? await currentHuman(token, { db: await getWriteDb() }).catch(() => null)
-      : null;
-    identity =
-      cookieIdentity ?? (isLocalOperatorWebAuthMode(mode) ? localOperatorCaller() : null);
+    const resolvedIdentity = await resolveGatewayCaller(
+      request,
+      {
+        authMode: mode,
+        now: deps.now,
+        db: getWriteDb,
+        canonicalDb: deps.canonicalDb,
+      },
+      { rejectInvalidExplicit: false, requireIdentity: false },
+    );
+    if ("rejection" in resolvedIdentity) return resolvedIdentity.rejection;
+    identity = resolvedIdentity.caller ?? null;
 
     if (!identity) {
       return json({ error: "not logged in" }, 401);
     }
+    if (identity.devicePrincipal) {
+      return json(
+        { error: { code: "direct_harness_input_forbidden", message: "direct harness prompt is forbidden for owner devices" } },
+        403,
+      );
+    }
+    const scopeDenied = deviceScopeFailureResponse(identity, "message");
+    if (scopeDenied) return scopeDenied;
 
     const db = await Promise.resolve()
       .then(() => (deps.canonicalDb ?? getGatewayStore)())

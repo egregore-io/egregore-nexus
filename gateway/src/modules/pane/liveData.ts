@@ -20,8 +20,13 @@ import { gatewayFetch } from "@app/gatewayClient";
 import { qk } from "@shared/queryKeys";
 import { isAgentMember } from "@shared/entityKind";
 import type {
+  DeviceScope,
+  DevicesOverviewDto,
+  IssuedEnrollmentDto,
   MemberRow,
   NotificationRow,
+  RemoteAccessPolicyDto,
+  RemoteDeviceResourcesDto,
   RouteRuleRow,
   ThreadRow,
 } from "@shared/readView";
@@ -29,6 +34,7 @@ import type {
 import type { ConversationView } from "./conversationView";
 import {
   gatewayError,
+  GatewayRequestError,
   isUnreachable,
   normalizePresence,
   parseQualifiedName,
@@ -834,4 +840,188 @@ export function useAgentSessionView(name: string, sessionId?: string): {
     composerPlaceholder: `Message ${name}`,
     composerLabel: `Message ${name}`,
   };
+}
+
+// ── owner devices & remote access (T-956 / T-957) ─────────────────────────────
+
+export function useDevicesOverview(enabled = true) {
+  return useQuery({
+    queryKey: qk.devices(),
+    enabled,
+    queryFn: async (): Promise<DevicesOverviewDto> => {
+      const res = await gatewayFetch("/api/v1/devices", {
+        headers: { accept: "application/json" },
+      });
+      if (!res.ok) throw await gatewayError(res, `devices → HTTP ${res.status}`);
+      return (await res.json()) as DevicesOverviewDto;
+    },
+    refetchInterval: visibleFallbackInterval,
+    refetchOnWindowFocus: true,
+    retry: (count, error) => {
+      if (error instanceof GatewayRequestError && (error.status === 401 || error.status === 403)) {
+        return false;
+      }
+      return count < 1;
+    },
+  });
+}
+
+export function useRemoteAccess(enabled = true) {
+  return useQuery({
+    queryKey: qk.remoteAccess(),
+    enabled,
+    queryFn: async (): Promise<RemoteAccessPolicyDto> => {
+      const res = await gatewayFetch("/api/v1/admin/settings/remote-access", {
+        headers: { accept: "application/json" },
+      });
+      if (!res.ok) throw await gatewayError(res, `remote-access → HTTP ${res.status}`);
+      return (await res.json()) as RemoteAccessPolicyDto;
+    },
+    retry: (count, error) => {
+      if (error instanceof GatewayRequestError && (error.status === 401 || error.status === 403)) {
+        return false;
+      }
+      return count < 1;
+    },
+  });
+}
+
+export function useIssueEnrollment() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (opts: { ttlMs?: number } = {}): Promise<IssuedEnrollmentDto> => {
+      const res = await gatewayFetch("/api/v1/devices/enrollments", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(opts.ttlMs !== undefined ? { ttlMs: opts.ttlMs } : {}),
+      });
+      if (!res.ok) throw await gatewayError(res, `issue-enrollment → HTTP ${res.status}`);
+      return (await res.json()) as IssuedEnrollmentDto;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: qk.devices() });
+    },
+  });
+}
+
+export function useApproveEnrollment() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      enrollmentId,
+      confirmationCode,
+    }: {
+      enrollmentId: string;
+      confirmationCode: string;
+    }) => {
+      const res = await gatewayFetch(
+        `/api/v1/devices/enrollments/${encodeURIComponent(enrollmentId)}/approve`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ confirmationCode }),
+        },
+      );
+      if (!res.ok) throw await gatewayError(res, `approve-enrollment → HTTP ${res.status}`);
+      return res.json();
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: qk.devices() });
+    },
+  });
+}
+
+export function useRefuseEnrollment() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ enrollmentId, reason }: { enrollmentId: string; reason?: string }) => {
+      const res = await gatewayFetch(
+        `/api/v1/devices/enrollments/${encodeURIComponent(enrollmentId)}/refuse`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(reason ? { reason } : {}),
+        },
+      );
+      if (!res.ok) throw await gatewayError(res, `refuse-enrollment → HTTP ${res.status}`);
+      return res.json();
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: qk.devices() });
+    },
+  });
+}
+
+export function useUpdateDeviceGrants() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      deviceId,
+      scopes,
+      resources,
+      operateTtlMs,
+    }: {
+      deviceId: string;
+      scopes: DeviceScope[];
+      resources?: RemoteDeviceResourcesDto;
+      operateTtlMs?: number;
+    }) => {
+      const res = await gatewayFetch(`/api/v1/devices/${encodeURIComponent(deviceId)}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scopes,
+          ...(resources !== undefined ? { resources } : {}),
+          ...(operateTtlMs !== undefined ? { operateTtlMs } : {}),
+        }),
+      });
+      if (!res.ok) throw await gatewayError(res, `update-grants → HTTP ${res.status}`);
+      return res.json();
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: qk.devices() });
+    },
+  });
+}
+
+export function useRevokeDevice() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ deviceId, reason }: { deviceId: string; reason?: string }) => {
+      const res = await gatewayFetch(`/api/v1/devices/${encodeURIComponent(deviceId)}/revoke`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(reason ? { reason } : {}),
+      });
+      if (!res.ok) throw await gatewayError(res, `revoke-device → HTTP ${res.status}`);
+      return res.json();
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: qk.devices() });
+    },
+  });
+}
+
+export function useUpdateRemoteAccess() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: {
+      enabled: boolean;
+      carrierMode?: "none" | "direct" | "proxy" | "relay";
+      publicUrl?: string | null;
+      relayUrl?: string | null;
+    }): Promise<RemoteAccessPolicyDto> => {
+      const res = await gatewayFetch("/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(input),
+      });
+      if (!res.ok) throw await gatewayError(res, `update-remote-access → HTTP ${res.status}`);
+      return (await res.json()) as RemoteAccessPolicyDto;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: qk.devices() });
+      void queryClient.invalidateQueries({ queryKey: qk.remoteAccess() });
+    },
+  });
 }

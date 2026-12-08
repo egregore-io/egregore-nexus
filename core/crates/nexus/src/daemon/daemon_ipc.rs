@@ -663,7 +663,7 @@ async fn handle_enqueue(
     params: Value,
     idempotency_key: Option<String>,
 ) -> DaemonIpcResponse {
-    let (row, caller_validated_boot_epoch) =
+    let (row, caller_validated_boot_epoch, caller_device_authority_json) =
         match command_row_for_acceptance(state, caller, command_id, kind, params, idempotency_key)
             .await
         {
@@ -675,6 +675,7 @@ async fn handle_enqueue(
         state,
         row,
         caller_validated_boot_epoch.as_deref(),
+        caller_device_authority_json.as_deref(),
     )
     .await
     {
@@ -804,6 +805,15 @@ async fn handle_query(
     }
     if matches!(
         method.as_str(),
+        "local.deviceAuthority.syncPolicy"
+            | "local.deviceAuthority.syncDevice"
+            | "local.deviceAuthority.getState"
+    ) {
+        return handle_local_device_authority_query(state, request_id, caller, &method, params)
+            .await;
+    }
+    if matches!(
+        method.as_str(),
         "local.terminal.describe"
             | "local.terminal.revivePlan"
             | "local.terminal.switchSession"
@@ -841,6 +851,29 @@ async fn handle_query(
             }),
             None,
         ),
+        Some(evidence) if evidence.device_authority.is_some() => {
+            if !matches!(method.as_str(), "agent.acp.state" | "agent.acp.call") {
+                return failure(
+                    request_id,
+                    codes::FORBIDDEN,
+                    format!(
+                        "device_command_not_allowed: query method '{method}' is not permitted for remote devices"
+                    ),
+                );
+            }
+            match super::device_authority::verify_remote_device_authority(
+                &state.store,
+                &evidence,
+                &method,
+                &params,
+                now(),
+            )
+            .await
+            {
+                Ok(verified) => (Some(verified.caller), None),
+                Err(error) => return store_failure(request_id, error),
+            }
+        }
         Some(evidence) => {
             match resolve_registered_query_caller_with_session(state, &evidence).await {
                 Ok((caller, row)) => (
@@ -1318,13 +1351,28 @@ async fn handle_local_session_queue_read(
     caller: Option<DaemonIpcCaller>,
     params: Value,
 ) -> DaemonIpcResponse {
-    if !caller.as_ref().is_some_and(is_local_operator) {
+    let is_device_caller = caller
+        .as_ref()
+        .is_some_and(|c| c.device_authority.is_some());
+    if let Some(evidence) = caller.as_ref().filter(|_| is_device_caller) {
+        if let Err(error) = super::device_authority::verify_remote_device_authority(
+            &state.store,
+            evidence,
+            "local.sessionQueue.read",
+            &params,
+            now(),
+        )
+        .await
+        {
+            return store_failure(request_id, error);
+        }
+    } else if !caller.as_ref().is_some_and(is_local_operator) {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
             "session queue reads require local operator authority",
         );
-    };
+    }
     if let Err(error) = nexus_contracts::prompt::validate_expected_session(&params) {
         return store_failure(request_id, error);
     }
@@ -1355,12 +1403,16 @@ async fn handle_local_session_queue_read(
             "eventsAfter is a global read and cannot select an exact lane",
         );
     }
-    let requester = resolve_queue_requester(
-        state,
-        request.project.as_deref(),
-        request.requester.as_ref(),
-    )
-    .await;
+    let requester = if is_device_caller {
+        caller.clone()
+    } else {
+        resolve_queue_requester(
+            state,
+            request.project.as_deref(),
+            request.requester.as_ref(),
+        )
+        .await
+    };
     let result: Result<Value, ContractError> = match request.events_after {
         Some(after_seq) if after_seq >= 0 => queue
             .events_for_requester(after_seq, requester.as_ref())
@@ -1522,7 +1574,19 @@ async fn handle_local_session_queue_mutation(
     caller: Option<DaemonIpcCaller>,
     params: Value,
 ) -> DaemonIpcResponse {
-    if caller.filter(is_local_operator).is_none() {
+    if let Some(evidence) = caller.as_ref().filter(|c| c.device_authority.is_some()) {
+        if let Err(error) = super::device_authority::verify_remote_device_authority(
+            &state.store,
+            evidence,
+            "local.sessionQueue.mutate",
+            &params,
+            now(),
+        )
+        .await
+        {
+            return store_failure(request_id, error);
+        }
+    } else if caller.filter(is_local_operator).is_none() {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
@@ -2411,7 +2475,8 @@ fn json_contract_error(error: serde_json::Error) -> ContractError {
 }
 
 fn is_local_operator(caller: &DaemonIpcCaller) -> bool {
-    caller.session_id.as_deref() == Some(LOCAL_OPERATOR_SESSION_ID)
+    caller.device_authority.is_none()
+        && caller.session_id.as_deref() == Some(LOCAL_OPERATOR_SESSION_ID)
         && matches!(
             caller.runtime_id.as_deref(),
             None | Some(LOCAL_OPERATOR_SESSION_ID)
@@ -2419,6 +2484,152 @@ fn is_local_operator(caller: &DaemonIpcCaller) -> bool {
         && caller.client_key.is_none()
         && caller.kind == Kind::Human
         && caller.tier == Tier::Admin
+}
+
+async fn handle_local_device_authority_query(
+    state: &AppState,
+    request_id: String,
+    caller: Option<DaemonIpcCaller>,
+    method: &str,
+    params: Value,
+) -> DaemonIpcResponse {
+    if !caller.as_ref().is_some_and(is_local_operator) {
+        return failure(
+            request_id,
+            codes::FORBIDDEN,
+            format!("{method} requires local operator authority"),
+        );
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct SyncPolicyRequest {
+        enabled: bool,
+        policy_revision: i64,
+        #[serde(default)]
+        updated_at: Option<i64>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct SyncDeviceRequest {
+        device_id: String,
+        label: String,
+        status: String,
+        key_epoch: i64,
+        grant_revision: i64,
+        #[serde(default)]
+        scopes: Vec<String>,
+        #[serde(default)]
+        resources: nexus_store::RemoteDeviceResources,
+        #[serde(default)]
+        operate_expires_at: Option<i64>,
+        #[serde(default)]
+        updated_at: Option<i64>,
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct GetStateRequest {
+        #[serde(default)]
+        device_id: Option<String>,
+    }
+
+    match method {
+        "local.deviceAuthority.syncPolicy" => {
+            let req: SyncPolicyRequest = match serde_json::from_value(params) {
+                Ok(req) => req,
+                Err(error) => {
+                    return failure(
+                        request_id,
+                        codes::INVALID_PARAMS,
+                        format!("invalid local.deviceAuthority.syncPolicy params: {error}"),
+                    );
+                }
+            };
+            let updated_at = req.updated_at.unwrap_or_else(now);
+            match state
+                .store
+                .sync_remote_device_policy(req.enabled, req.policy_revision, updated_at)
+                .await
+            {
+                Ok(row) => DaemonIpcResponse::success(
+                    request_id,
+                    serde_json::to_value(row).unwrap_or(Value::Null),
+                ),
+                Err(error) => store_failure(request_id, error.to_contract_error()),
+            }
+        }
+        "local.deviceAuthority.syncDevice" => {
+            let req: SyncDeviceRequest = match serde_json::from_value(params) {
+                Ok(req) => req,
+                Err(error) => {
+                    return failure(
+                        request_id,
+                        codes::INVALID_PARAMS,
+                        format!("invalid local.deviceAuthority.syncDevice params: {error}"),
+                    );
+                }
+            };
+            if !matches!(req.status.as_str(), "active" | "revoked") {
+                return failure(
+                    request_id,
+                    codes::INVALID_PARAMS,
+                    "remote device status must be 'active' or 'revoked'",
+                );
+            }
+            let row = nexus_store::RemoteDeviceRow {
+                device_id: req.device_id,
+                label: req.label,
+                status: req.status,
+                key_epoch: req.key_epoch,
+                grant_revision: req.grant_revision,
+                scopes: req.scopes,
+                resources: req.resources,
+                operate_expires_at: req.operate_expires_at,
+                updated_at: req.updated_at.unwrap_or_else(now),
+            };
+            match state.store.sync_remote_device(&row).await {
+                Ok(()) => DaemonIpcResponse::success(
+                    request_id,
+                    serde_json::to_value(row).unwrap_or(Value::Null),
+                ),
+                Err(error) => store_failure(request_id, error.to_contract_error()),
+            }
+        }
+        "local.deviceAuthority.getState" => {
+            let req = if params.is_null() {
+                GetStateRequest::default()
+            } else {
+                match serde_json::from_value::<GetStateRequest>(params) {
+                    Ok(req) => req,
+                    Err(error) => {
+                        return failure(
+                            request_id,
+                            codes::INVALID_PARAMS,
+                            format!("invalid local.deviceAuthority.getState params: {error}"),
+                        );
+                    }
+                }
+            };
+            let policy = match state.store.get_remote_device_policy().await {
+                Ok(policy) => policy,
+                Err(error) => return store_failure(request_id, error.to_contract_error()),
+            };
+            let device = match req.device_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(device_id) => match state.store.get_remote_device(device_id).await {
+                    Ok(device) => device,
+                    Err(error) => return store_failure(request_id, error.to_contract_error()),
+                },
+                None => None,
+            };
+            DaemonIpcResponse::success(
+                request_id,
+                json!({
+                    "policy": policy,
+                    "device": device,
+                }),
+            )
+        }
+        _ => failure(request_id, codes::METHOD_NOT_FOUND, "unknown deviceAuthority method"),
+    }
 }
 
 async fn handle_local_runtime_subagents_query(
@@ -2453,24 +2664,26 @@ async fn handle_command(
     params: Value,
     idempotency_key: Option<String>,
 ) -> DaemonIpcResponse {
-    let (row, caller_validated_boot_epoch) = match command_row_for_acceptance(
-        state,
-        caller,
-        command_id.clone(),
-        kind.clone(),
-        params,
-        idempotency_key,
-    )
-    .await
-    {
-        Ok(row) => row,
-        Err(error) => return store_failure(request_id, error),
-    };
+    let (row, caller_validated_boot_epoch, caller_device_authority_json) =
+        match command_row_for_acceptance(
+            state,
+            caller,
+            command_id.clone(),
+            kind.clone(),
+            params,
+            idempotency_key,
+        )
+        .await
+        {
+            Ok(row) => row,
+            Err(error) => return store_failure(request_id, error),
+        };
     let commands = CommandIntents::new(&state.store);
     let durable_command_id = match insert_before_shutdown_fence(
         state,
         row,
         caller_validated_boot_epoch.as_deref(),
+        caller_device_authority_json.as_deref(),
     )
     .await
     {
@@ -2536,6 +2749,7 @@ async fn insert_before_shutdown_fence(
     state: &AppState,
     row: NewCommandIntent,
     caller_validated_boot_epoch: Option<&str>,
+    caller_device_authority_json: Option<&str>,
 ) -> Result<String, ContractError> {
     let _ingress_guard = state.store.write_lock().lock_owned().await;
     if state.command_worker_is_shutting_down() {
@@ -2545,6 +2759,12 @@ async fn insert_before_shutdown_fence(
         });
     }
     let commands = CommandIntents::new(&state.store);
+    if let Some(device_authority_json) = caller_device_authority_json {
+        return commands
+            .insert_pending_or_resume_with_device_authority(row, device_authority_json)
+            .await
+            .map_err(|error| error.to_contract_error());
+    }
     match (row.kind.as_str(), caller_validated_boot_epoch) {
         (nexus_store::command_kinds::harness::PROMPT, Some(boot_epoch)) => {
             commands
@@ -2577,7 +2797,7 @@ async fn command_row_for_acceptance(
     kind: String,
     params: Value,
     idempotency_key: Option<String>,
-) -> Result<(NewCommandIntent, Option<String>), ContractError> {
+) -> Result<(NewCommandIntent, Option<String>, Option<String>), ContractError> {
     if matches!(
         kind.as_str(),
         nexus_store::command_kinds::harness::PROMPT
@@ -2598,8 +2818,44 @@ async fn command_row_for_acceptance(
         return Ok((
             command_row(None, command_id, kind, params, idempotency_key),
             None,
+            None,
         ));
     };
+    if evidence.device_authority.is_some() {
+        let verified = super::device_authority::verify_remote_device_authority(
+            &state.store,
+            &evidence,
+            &kind,
+            &params,
+            now(),
+        )
+        .await?;
+        let device_authority_json = serde_json::to_string(&verified.authority).map_err(|error| {
+            ContractError {
+                code: codes::INTERNAL_ERROR,
+                message: format!("serialize device authority: {error}"),
+            }
+        })?;
+        let canonical = DaemonIpcCaller {
+            name: Some(verified.caller.name),
+            project: verified.caller.project,
+            session_id: Some(verified.caller.session.0.clone()),
+            agent_id: None,
+            runtime_id: Some(verified.caller.session.0),
+            client_key: None,
+            kind: Kind::Human,
+            locality: Locality::External,
+            access: Some("device".into()),
+            principal_id: verified.caller.principal_id,
+            tier: Tier::Agent,
+            device_authority: Some(verified.authority),
+        };
+        return Ok((
+            command_row(Some(canonical), command_id, kind, params, idempotency_key),
+            None,
+            Some(device_authority_json),
+        ));
+    }
     if !command_requires_registered_caller(&kind)
         || is_local_operator(&evidence)
         || is_source_push_caller(&kind, &evidence)
@@ -2610,6 +2866,7 @@ async fn command_row_for_acceptance(
     {
         return Ok((
             command_row(Some(evidence), command_id, kind, params, idempotency_key),
+            None,
             None,
         ));
     }
@@ -2638,10 +2895,12 @@ async fn command_row_for_acceptance(
         access: caller.access,
         principal_id: caller.principal_id,
         tier: evidence_tier,
+        device_authority: None,
     };
     Ok((
         command_row(Some(canonical), command_id, kind, params, idempotency_key),
         Some(boot_epoch),
+        None,
     ))
 }
 
@@ -2654,14 +2913,16 @@ fn command_requires_registered_caller(kind: &str) -> bool {
 }
 
 fn is_source_push_caller(kind: &str, caller: &DaemonIpcCaller) -> bool {
-    kind == nexus_store::command_kinds::source::PUSH
+    caller.device_authority.is_none()
+        && kind == nexus_store::command_kinds::source::PUSH
         && caller.kind == Kind::Notification
         && caller.tier == Tier::Agent
         && caller.client_key.is_none()
 }
 
 fn is_gateway_transport_external_principal(kind: &str, caller: &DaemonIpcCaller) -> bool {
-    kind == nexus_store::command_kinds::message_post::SEND
+    caller.device_authority.is_none()
+        && kind == nexus_store::command_kinds::message_post::SEND
         && caller
             .session_id
             .as_deref()
@@ -2680,7 +2941,8 @@ fn is_gateway_transport_external_principal(kind: &str, caller: &DaemonIpcCaller)
 }
 
 fn is_gateway_local_bus_bridge_principal(kind: &str, caller: &DaemonIpcCaller) -> bool {
-    kind == nexus_store::command_kinds::message_post::SEND
+    caller.device_authority.is_none()
+        && kind == nexus_store::command_kinds::message_post::SEND
         && caller.session_id.as_deref() == Some("local-bus-cli")
         && caller.runtime_id.as_deref() == Some("local-bus-cli")
         && caller.agent_id.is_none()
@@ -2693,6 +2955,9 @@ fn is_gateway_local_bus_bridge_principal(kind: &str, caller: &DaemonIpcCaller) -
 /// The boot-token-authenticated local Gateway delegates a caller only after checking its peer
 /// link. Such a caller has no local client key and is never admitted as an operator.
 fn is_gateway_delegated_peer_principal(kind: &str, caller: &DaemonIpcCaller) -> bool {
+    if caller.device_authority.is_some() {
+        return false;
+    }
     let Some(_) = caller
         .name
         .as_deref()
@@ -2772,6 +3037,7 @@ fn anonymous_caller() -> DaemonIpcCaller {
         access: None,
         principal_id: None,
         tier: Tier::Agent,
+        device_authority: None,
     }
 }
 

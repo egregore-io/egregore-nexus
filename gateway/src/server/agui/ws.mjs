@@ -14,6 +14,15 @@ import {
   validateCommandArgs,
 } from "./commandRegistry.mjs";
 import { bindWebSocketCsrf } from "../auth/browserMutationAuth.mjs";
+import {
+  checkDeviceOperateGrant,
+  extractDeviceTokenFromRequest,
+  isDeviceResourceAllowed,
+  resolveDeviceCallerFromToken,
+} from "../devices/auth";
+import { emptyDeviceResources } from "../devices/crypto";
+import { isDeviceSessionStillActive } from "../devices/store";
+import { sharedDeviceSessionHub } from "../devices/sessionHub";
 
 const AGUI_WS_PATH = "/api/agui/ws";
 const PEER_WS_PATH = "/api/v1/peer/ws";
@@ -84,10 +93,22 @@ export function handleWs(socket, request, deps = {}) {
   const closed = new Promise((resolve) => {
     resolveClosed = resolve;
   });
+  let devicePrincipal;
+  let unregisterDeviceHub;
+  const initialAgentId = (() => {
+    try {
+      return stringField(new URL(request.url).searchParams.get("agentId"));
+    } catch {
+      return undefined;
+    }
+  })();
+  let boundAgentId = initialAgentId;
 
   const finish = () => {
     if (finished) return;
     finished = true;
+    unregisterDeviceHub?.();
+    unregisterDeviceHub = undefined;
     sessionLane.fail("agent-session socket closed before lane binding completed");
     abort.abort();
     for (const off of sessionPushUnsubscribes.splice(0)) {
@@ -110,30 +131,130 @@ export function handleWs(socket, request, deps = {}) {
     finish();
   };
 
+  const deviceCred = extractDeviceTokenFromRequest(request);
+  const deviceAuthPromise = deviceCred.hasExplicitDeviceCredential
+    ? authenticateDeviceWs(request, deviceCred, deps, abort.signal)
+        .then(async (result) => {
+          if (finished) return null;
+          if (!result.ok) {
+            sessionLane.fail(result.reason);
+            close(result.closeCode, result.reason);
+            return null;
+          }
+          devicePrincipal = result.principal;
+          const hub = deps.deviceSessionHub ?? sharedDeviceSessionHub;
+          unregisterDeviceHub = hub.register(
+            devicePrincipal.deviceId,
+            (code, reason) => close(code, reason),
+            {
+              sessionId: devicePrincipal.sessionId,
+              expiresAt: devicePrincipal.expiresAt,
+              idleTimeoutMs: devicePrincipal.idleTimeoutMs,
+              now: typeof deps.now === "function" ? deps.now : undefined,
+              onGrantsUpdated: (nextPrincipal) => {
+                devicePrincipal = nextPrincipal;
+                if (!nextPrincipal.scopes.has("read")) {
+                  close(4403, "device_grants_changed");
+                  return;
+                }
+                if (boundAgentId && !isDeviceResourceAllowed(nextPrincipal, "agent", boundAgentId)) {
+                  close(4403, "device_grants_changed");
+                  return;
+                }
+                runtimeSubscriptions.enforceDeviceResources(nextPrincipal);
+                subscriptions.enforceDeviceResources(nextPrincipal, boundAgentId);
+              },
+            },
+          );
+          if (typeof deps.deviceDb === "function") {
+            const db = await deps.deviceDb();
+            const stillActive = await isDeviceSessionStillActive(
+              db,
+              devicePrincipal.sessionId,
+              devicePrincipal.deviceId,
+              devicePrincipal.policyRevision,
+              devicePrincipal.grantRevision,
+              {
+                now: typeof deps.now === "function" ? deps.now() : undefined,
+                idleTimeoutMs: devicePrincipal.idleTimeoutMs,
+              },
+            );
+            if (finished) return null;
+            if (!stillActive.active) {
+              unregisterDeviceHub?.();
+              unregisterDeviceHub = undefined;
+              const reason = stillActive.reason ?? "device_revoked";
+              sessionLane.fail(reason);
+              close(4403, reason);
+              return null;
+            }
+            if (stillActive.principal) {
+              devicePrincipal = stillActive.principal;
+            }
+          }
+          if (initialAgentId && !isDeviceResourceAllowed(devicePrincipal, "agent", initialAgentId)) {
+            unregisterDeviceHub?.();
+            unregisterDeviceHub = undefined;
+            sessionLane.fail("resource_not_granted");
+            close(4403, "resource_not_granted");
+            return null;
+          }
+          return devicePrincipal;
+        })
+        .catch(() => {
+          if (!finished) {
+            sessionLane.fail("device authentication failed");
+            close(4401, "unauthorized");
+          }
+          return null;
+        })
+    : undefined;
+
   socket.on?.("close", finish);
   socket.on?.("error", finish);
   socket.on?.("message", (data) => {
     if (finished) return;
-    void handleClientFrame(String(data), {
-      socket,
-      request,
-      sessionInput,
-      busInput,
-      steerInput,
-      interruptInput,
-      subscriptions,
-      runtimeSubscriptions,
-      commands,
-      commandQueue,
-      sessionLane,
-      deps,
-      pushEvents,
-      sendSessionModelDeduped,
-      getBoundSessionInfo: () => boundSessionInfo,
-    });
+    void (async () => {
+      if (deviceAuthPromise) {
+        const dp = await deviceAuthPromise;
+        if (finished || !dp) return;
+      }
+      if (devicePrincipal) {
+        const nowMs = typeof deps.now === "function" ? deps.now() : Date.now();
+        if (devicePrincipal.expiresAt !== undefined && nowMs >= devicePrincipal.expiresAt) {
+          close(4403, "device_session_expired");
+          return;
+        }
+        unregisterDeviceHub?.touchActivity?.();
+      }
+      await handleClientFrame(String(data), {
+        socket,
+        request,
+        sessionInput,
+        busInput,
+        steerInput,
+        interruptInput,
+        subscriptions,
+        runtimeSubscriptions,
+        commands,
+        commandQueue,
+        sessionLane,
+        deps,
+        pushEvents,
+        sendSessionModelDeduped,
+        getBoundSessionInfo: () => boundSessionInfo,
+        getDevicePrincipal: () => devicePrincipal,
+        getBoundAgentId: () => boundAgentId,
+        now: deps.now,
+      });
+    })();
   });
 
   void (async () => {
+    if (deviceAuthPromise) {
+      const dp = await deviceAuthPromise;
+      if (finished || !dp) return;
+    }
     if (sessionLane.nodeError) {
       sessionLane.fail(sessionLane.nodeError);
       close(1011, sessionLane.nodeError);
@@ -156,6 +277,13 @@ export function handleWs(socket, request, deps = {}) {
       }
       const boundTarget = sessionLane.bindResponse(response);
       if (boundTarget) {
+        boundAgentId = boundTarget.agentId;
+        if (devicePrincipal && !isDeviceResourceAllowed(devicePrincipal, "agent", boundTarget.agentId)) {
+          await response.body?.cancel?.().catch(() => {});
+          sessionLane.fail("resource_not_granted");
+          close(4403, "resource_not_granted");
+          return;
+        }
         const remoteNode = boundTarget.node;
         sendJson(socket, {
           t: "session.bound",
@@ -292,12 +420,16 @@ class RuntimeSnapshotSubscriptions {
     this.#socket = socket; this.#request = request; this.#source = source;
     this.#deps = deps; this.#pushEvents = pushEvents;
   }
-  subscribe(frame) {
+  subscribe(frame, devicePrincipal) {
     if (this.#closed) return;
     const {subscriptionId, agentId} = frame;
     if (!validRuntimeSubscriptionId(subscriptionId) || !validRuntimeSubscriptionId(agentId,1024)
       || Object.keys(frame).some(key => !["t","subscriptionId","agentId"].includes(key))) {
       sendJson(this.#socket,{t:"input.err",error:"invalid runtime subscription"});return;
+    }
+    if (devicePrincipal && !isDeviceResourceAllowed(devicePrincipal, "agent", agentId)) {
+      sendJson(this.#socket, { t: "input.err", status: 403, code: "resource_not_granted", error: "agent resource is not granted to owner device" });
+      return;
     }
     if (this.#used.has(subscriptionId)) {
       sendJson(this.#socket,{t:"input.err",error:"runtime subscription ID already used on this socket"});return;
@@ -308,6 +440,7 @@ class RuntimeSnapshotSubscriptions {
     this.#used.add(subscriptionId);
     const modelDedupe = new Map();
     const entry = {
+      agentId,
       close: undefined,
       authorized: false,
       offLifecycle: undefined,
@@ -391,6 +524,26 @@ class RuntimeSnapshotSubscriptions {
     const entry = this.#active.get(frame.subscriptionId);
     this.#active.delete(frame.subscriptionId);
     entry?.close?.();
+  }
+  enforceDeviceResources(nextPrincipal) {
+    if (this.#closed) return;
+    for (const [subscriptionId, entry] of [...this.#active.entries()]) {
+      if (!isDeviceResourceAllowed(nextPrincipal, "agent", entry.agentId)) {
+        this.#active.delete(subscriptionId);
+        entry.close?.();
+        try {
+          this.#socket.send(JSON.stringify({
+            t: "runtime.unavailable",
+            subscriptionId,
+            agentId: entry.agentId,
+            sequence: 1,
+            reason: "device_grants_changed",
+          }));
+        } catch {
+          // Best-effort notification on already-closed socket.
+        }
+      }
+    }
   }
   close() {
     if (this.#closed) return;
@@ -699,8 +852,14 @@ async function handleClientFrame(
     pushEvents,
     sendSessionModelDeduped,
     getBoundSessionInfo,
+    getDevicePrincipal,
+    getBoundAgentId,
+    now,
   },
 ) {
+  const devicePrincipal = getDevicePrincipal?.();
+  const boundAgentId = getBoundAgentId?.();
+  const nowMs = typeof now === "function" ? now() : Date.now();
   let frame;
   try {
     frame = JSON.parse(raw);
@@ -713,13 +872,21 @@ async function handleClientFrame(
     return;
   }
   if (frame?.t === "runtime.subscribe") {
-    runtimeSubscriptions.subscribe(frame);return;
+    if (devicePrincipal && !devicePrincipal.scopes.has("read")) {
+      sendJson(socket, { t: "input.err", status: 403, error: "owner device lacks required scope: read" });
+      return;
+    }
+    runtimeSubscriptions.subscribe(frame, devicePrincipal);return;
   }
   if (frame?.t === "runtime.unsubscribe") {
     runtimeSubscriptions.unsubscribe(frame);return;
   }
   if (frame?.t === "subscribe") {
-    subscriptions.subscribe(frame);
+    if (devicePrincipal && !devicePrincipal.scopes.has("read")) {
+      sendJson(socket, { t: "subscribe.err", topic: frame?.topic, status: 403, error: "owner device lacks required scope: read" });
+      return;
+    }
+    subscriptions.subscribe(frame, devicePrincipal, boundAgentId);
     return;
   }
   if (frame?.t === "unsubscribe") {
@@ -727,19 +894,80 @@ async function handleClientFrame(
     return;
   }
   if (frame?.t === "commands.list") {
+    if (devicePrincipal && !devicePrincipal.scopes.has("read")) {
+      sendJson(socket, { t: "commands.err", status: 403, error: "owner device lacks required scope: read", code: "unauthorized" });
+      return;
+    }
+    if (devicePrincipal && boundAgentId && !isDeviceResourceAllowed(devicePrincipal, "agent", boundAgentId)) {
+      sendJson(socket, { t: "commands.err", status: 403, error: "agent resource is not granted to owner device", code: "resource_not_granted" });
+      return;
+    }
     await commands.list(frame);
     return;
   }
   if (frame?.t === "command") {
-    await commands.invoke(frame);
+    await commands.invoke(frame, getDevicePrincipal, now);
     return;
   }
   if (["queue.redirect", "queue.cancel", "queue.edit", "queue.reorder"].includes(frame?.t)) {
+    if (devicePrincipal) {
+      const actionMap = {
+        "queue.redirect": "redirect_now",
+        "queue.cancel": "cancel",
+        "queue.edit": "edit",
+        "queue.reorder": "reorder",
+      };
+      if (frame.t !== "queue.cancel") {
+        sendJson(socket, {
+          t: "queue.mutation.err",
+          action: actionMap[frame.t],
+          clientMutationId: stringField(frame.clientMutationId),
+          status: 403,
+          code: "operate_action_not_granted",
+          error: "owner device queue mutation only permits cancel",
+        });
+        return;
+      }
+      const opCheck = checkDeviceOperateGrant(devicePrincipal, "stop", nowMs);
+      if (!opCheck.ok) {
+        sendJson(socket, {
+          t: "queue.mutation.err",
+          action: actionMap[frame.t],
+          clientMutationId: stringField(frame.clientMutationId),
+          status: 403,
+          code: opCheck.code,
+          error: opCheck.message,
+        });
+        return;
+      }
+      const targetAgentId = stringField(frame.agentId) ?? boundAgentId;
+      if (!targetAgentId || !isDeviceResourceAllowed(devicePrincipal, "agent", targetAgentId)) {
+        sendJson(socket, {
+          t: "queue.mutation.err",
+          action: actionMap[frame.t],
+          clientMutationId: stringField(frame.clientMutationId),
+          status: 403,
+          code: "resource_not_granted",
+          error: "agent resource is not granted to owner device",
+        });
+        return;
+      }
+    }
     await commandQueue.mutate(frame);
     return;
   }
   if (frame?.t === "steer") {
     const clientMessageId = stringField(frame.clientMessageId);
+    if (devicePrincipal) {
+      sendJson(socket, {
+        t: "steer.err",
+        clientMessageId,
+        status: 403,
+        code: "direct_harness_input_forbidden",
+        error: "direct_harness_input_forbidden: direct harness steer is forbidden for owner devices",
+      });
+      return;
+    }
     try {
       if (!sessionLane.isSessionLane)
         throw new Error("steer requires a bound session lane");
@@ -775,6 +1003,30 @@ async function handleClientFrame(
   }
   if (frame?.t === "interrupt") {
     const clientMessageId = stringField(frame.clientMessageId);
+    if (devicePrincipal) {
+      const opCheck = checkDeviceOperateGrant(devicePrincipal, "stop", nowMs);
+      if (!opCheck.ok) {
+        sendJson(socket, {
+          t: "interrupt.err",
+          clientMessageId,
+          status: 403,
+          code: opCheck.code,
+          error: opCheck.message,
+        });
+        return;
+      }
+      const targetAgentId = stringField(frame.agentId) ?? boundAgentId;
+      if (!targetAgentId || !isDeviceResourceAllowed(devicePrincipal, "agent", targetAgentId)) {
+        sendJson(socket, {
+          t: "interrupt.err",
+          clientMessageId,
+          status: 403,
+          code: "resource_not_granted",
+          error: "agent resource is not granted to owner device",
+        });
+        return;
+      }
+    }
     try {
       if (!sessionLane.isSessionLane)
         throw new Error("interrupt requires a bound session lane");
@@ -821,6 +1073,53 @@ async function handleClientFrame(
   }
 
   const clientMessageId = stringField(frame.clientMessageId);
+  if (devicePrincipal) {
+    if (sessionLane.isSessionLane || frame?.mode !== "bus") {
+      sendJson(socket, {
+        t: "input.err",
+        clientMessageId,
+        status: 403,
+        code: "direct_harness_input_forbidden",
+        error: "direct_harness_input_forbidden: direct harness input is forbidden for owner devices",
+      });
+      return;
+    }
+    if (!devicePrincipal.scopes.has("message")) {
+      sendJson(socket, {
+        t: "input.err",
+        clientMessageId,
+        status: 403,
+        error: "owner device lacks required scope: message",
+      });
+      return;
+    }
+    if (frame.target && typeof frame.target === "object") {
+      const target = frame.target;
+      if (target.verb === "dm" && typeof target.agentId === "string" && target.agentId.trim()) {
+        if (!isDeviceResourceAllowed(devicePrincipal, "agent", target.agentId.trim())) {
+          sendJson(socket, {
+            t: "input.err",
+            clientMessageId,
+            status: 403,
+            code: "resource_not_granted",
+            error: "agent resource is not granted to owner device",
+          });
+          return;
+        }
+      } else if (target.verb === "post" && typeof target.threadId === "string" && target.threadId.trim()) {
+        if (!isDeviceResourceAllowed(devicePrincipal, "thread", target.threadId.trim())) {
+          sendJson(socket, {
+            t: "input.err",
+            clientMessageId,
+            status: 403,
+            code: "resource_not_granted",
+            error: "thread resource is not granted to owner device",
+          });
+          return;
+        }
+      }
+    }
+  }
   try {
     if (sessionLane.isSessionLane && frame.mode === "bus") {
       throw new Error("bus input cannot be sent on an agent-session lane");
@@ -2192,7 +2491,7 @@ class CommandFrames {
     });
   }
 
-  async invoke(frame) {
+  async invoke(frame, getDevicePrincipal, now) {
     const clientCommandId = stringField(frame.clientCommandId);
     if (!clientCommandId) {
       sendJson(this.#socket, {
@@ -2236,6 +2535,30 @@ class CommandFrames {
     const harness = await this.#harnessFor(target);
     const descriptor = findCommand(harness, name);
     if (!descriptor) return err(`unknown command: ${name}`, "unknown_command");
+    const devicePrincipal =
+      typeof getDevicePrincipal === "function" ? getDevicePrincipal() : getDevicePrincipal;
+    if (devicePrincipal) {
+      if (descriptor.class !== "gateway") {
+        return err(
+          "direct_harness_input_forbidden: harness slash commands are forbidden for owner devices",
+          "direct_harness_input_forbidden",
+        );
+      }
+      if (name !== "interrupt") {
+        return err(
+          `operate_action_not_granted: gateway command '${name}' is not a declared owner-device operate action`,
+          "operate_action_not_granted",
+        );
+      }
+      const nowMs = typeof now === "function" ? now() : Date.now();
+      const opCheck = checkDeviceOperateGrant(devicePrincipal, "stop", nowMs);
+      if (!opCheck.ok) {
+        return err(opCheck.message, opCheck.code);
+      }
+      if (!target.agentId || !isDeviceResourceAllowed(devicePrincipal, "agent", target.agentId)) {
+        return err("agent resource is not granted to owner device", "resource_not_granted");
+      }
+    }
     if (descriptor.class === "gateway" && target.node) {
       return err("gateway commands are not supported on remote peer sessions", "invalid_args");
     }
@@ -2404,7 +2727,7 @@ class DeveloperEventSubscriptions {
     }
   }
 
-  subscribe(frame) {
+  subscribe(frame, devicePrincipal, boundAgentId) {
     if (this.#closed) return;
     const topic = normalizeDeveloperTopic(frame.topic);
     if (!topic) {
@@ -2419,6 +2742,16 @@ class DeveloperEventSubscriptions {
 
     const toolCallAgent = toolCallTopicAgent(topic);
     if (toolCallAgent) {
+      if (devicePrincipal && (!boundAgentId || !isDeviceResourceAllowed(devicePrincipal, "agent", boundAgentId))) {
+        sendJson(this.#socket, {
+          t: "subscribe.err",
+          topic,
+          status: 403,
+          code: "resource_not_granted",
+          error: "agent resource is not granted to owner device",
+        });
+        return;
+      }
       if (!this.#sessionName || toolCallAgent !== this.#sessionName) {
         sendJson(this.#socket, {
           t: "subscribe.err",
@@ -2494,6 +2827,23 @@ class DeveloperEventSubscriptions {
     const topic = normalizeDeveloperTopic(frame.topic);
     if (!topic) return;
     this.#stopTopic(topic, true);
+  }
+
+  enforceDeviceResources(nextPrincipal, boundAgentId) {
+    if (this.#closed) return;
+    if (!nextPrincipal.scopes.has("read")) {
+      for (const topic of [...this.#topics.keys()]) {
+        this.#stopTopic(topic, false);
+      }
+      return;
+    }
+    if (boundAgentId && !isDeviceResourceAllowed(nextPrincipal, "agent", boundAgentId)) {
+      for (const topic of [...this.#topics.keys()]) {
+        if (toolCallTopicAgent(topic)) {
+          this.#stopTopic(topic, false);
+        }
+      }
+    }
   }
 
   #stopTopic(topic, acknowledge) {
@@ -3673,4 +4023,68 @@ function logStopTiming(fields) {
 
 function stringField(value) {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+async function authenticateDeviceWs(request, deviceCred, deps, signal) {
+  if (!deviceCred.token) {
+    return { ok: false, closeCode: 4401, reason: "invalid device session" };
+  }
+  if (typeof deps.resolveDevicePrincipal === "function") {
+    const res = await deps.resolveDevicePrincipal(request);
+    if (res?.kind === "disabled") {
+      return { ok: false, closeCode: 4403, reason: "remote_access_disabled" };
+    }
+    if (res?.kind === "caller" && res.caller?.devicePrincipal) {
+      return { ok: true, principal: res.caller.devicePrincipal };
+    }
+    return { ok: false, closeCode: 4401, reason: "unauthorized" };
+  }
+  if (typeof deps.deviceDb === "function") {
+    const db = await deps.deviceDb();
+    const res = await resolveDeviceCallerFromToken(db, deviceCred.token, {
+      now: typeof deps.now === "function" ? deps.now() : undefined,
+    });
+    if (res.kind === "disabled") {
+      return { ok: false, closeCode: 4403, reason: "remote_access_disabled" };
+    }
+    if (res.kind === "caller" && res.caller.devicePrincipal) {
+      return { ok: true, principal: res.caller.devicePrincipal };
+    }
+    return { ok: false, closeCode: 4401, reason: "unauthorized" };
+  }
+  if (typeof deps.fetchHandler === "function") {
+    const whoamiUrl = new URL("/api/v1/whoami", request.url);
+    const res = await deps.fetchHandler(
+      new Request(whoamiUrl, { headers: request.headers, signal }),
+    );
+    if (res.status === 403) {
+      const body = await res.json().catch(() => null);
+      const code = body?.error?.code === "remote_access_disabled"
+        ? "remote_access_disabled"
+        : "forbidden";
+      return { ok: false, closeCode: 4403, reason: code };
+    }
+    if (!res.ok) {
+      return { ok: false, closeCode: closeCodeForStatus(res.status), reason: "unauthorized" };
+    }
+    const whoami = await res.json().catch(() => null);
+    const dp = whoami?.devicePrincipal;
+    if (!dp || typeof dp.deviceId !== "string" || !dp.deviceId) {
+      return { ok: false, closeCode: 4401, reason: "invalid device principal" };
+    }
+    return {
+      ok: true,
+      principal: {
+        deviceId: dp.deviceId,
+        sessionId: typeof dp.sessionId === "string" ? dp.sessionId : "",
+        keyEpoch: Number(dp.keyEpoch ?? 1),
+        policyRevision: Number(dp.policyRevision ?? 1),
+        grantRevision: Number(dp.grantRevision ?? 1),
+        scopes: new Set(Array.isArray(dp.scopes) ? dp.scopes : []),
+        resources: dp.resources ?? emptyDeviceResources(),
+        operateExpiresAt: typeof dp.operateExpiresAt === "number" ? dp.operateExpiresAt : null,
+      },
+    };
+  }
+  return { ok: false, closeCode: 4401, reason: "device authentication unavailable" };
 }

@@ -144,7 +144,7 @@ pub use child_streams::{
     ChildStreamPage, ChildStreamRow, ChildStreamsRequest, ChildStreamsResponse,
 };
 pub use daemon_ipc::{
-    DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DaemonIpcResponse,
+    DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DaemonIpcResponse, DeviceCallerAuthority,
     DAEMON_IPC_PROTOCOL_VERSION,
 };
 pub use enums::{
