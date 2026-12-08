@@ -5,7 +5,7 @@ import argparse
 from pathlib import Path
 import sys
 
-from .hook_history import read_history, read_status
+from .hook_history import read_gaps, read_history, read_status
 from .protocol import MAX_FRAME_BYTES, RecorderError, decode_json, encode_response, fields, identifier, require, response
 
 
@@ -17,10 +17,12 @@ class HookService:
         require(type(request) is dict and type(request.get("version")) is int and request["version"] == 1)
         identifier(request.get("request_id"))
         op = request.get("op")
-        require(type(op) is str and op in ("history", "status"), "read_only")
+        require(type(op) is str and op in ("history", "status", "gaps"), "read_only")
         fields(request, {"version", "request_id", "op", "binding"} | ({"query"} if op == "history" else set()))
         if op == "history":
             return read_history(self.root, request["binding"], request["query"])
+        if op == "gaps":
+            return read_gaps(self.root, request["binding"])
         return read_status(self.root, request["binding"])
 
 
