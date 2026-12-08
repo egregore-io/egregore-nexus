@@ -85,7 +85,8 @@ fn queue_operator() -> DaemonIpcCaller {
         access: None,
         principal_id: None,
         tier: Tier::Admin,
-    }
+    },
+    device_authority: None,
 }
 
 #[tokio::test]
@@ -460,6 +461,7 @@ async fn malformed_exact_queue_selector_is_rejected_before_mutation_journal() {
                     access: None,
                     principal_id: None,
                     tier: Tier::Admin,
+                    device_authority: None,
                 }),
                 call: DaemonIpcCall::Query {
                     method: "local.sessionQueue.mutate".into(),
@@ -634,6 +636,7 @@ async fn gateway_transport_enqueue_returns_a_principal_bound_durable_receipt() {
             access: Some("guest".into()),
             principal_id: Some("x_external_abc".into()),
             tier: Tier::Agent,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Enqueue {
             command_id: "cmd-external-enqueue".into(),
@@ -689,6 +692,7 @@ async fn gateway_transport_principal_bypass_rejects_every_near_miss() {
         access: Some("guest".into()),
         principal_id: Some("x_external_abc".into()),
         tier: Tier::Agent,
+        device_authority: None,
     };
     let mut cases = Vec::new();
     let mut changed = caller.clone();
@@ -957,6 +961,7 @@ async fn query_call_routes_inside_daemon_without_creating_command_row() {
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "whoami".into(),
@@ -1001,6 +1006,7 @@ async fn local_daemon_status_query_reads_store_inside_owner_process() {
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "local.daemon.storeStatus".into(),
@@ -1041,6 +1047,7 @@ async fn local_operator_can_show_and_hot_apply_gateway_delivery_mode() {
         access: None,
         principal_id: None,
         tier: Tier::Admin,
+        device_authority: None,
     };
     let query = |request_id: &str, method: &str, params: serde_json::Value| DaemonIpcRequest {
         version: DAEMON_IPC_PROTOCOL_VERSION,
@@ -1115,6 +1122,7 @@ async fn local_gateway_read_executes_select_inside_the_daemon_and_rejects_writes
         access: None,
         principal_id: None,
         tier: Tier::Admin,
+        device_authority: None,
     };
     let query = DaemonIpcRequest {
         version: DAEMON_IPC_PROTOCOL_VERSION,
@@ -1190,6 +1198,7 @@ async fn legacy_gateway_export_is_bounded_typed_and_cursor_paginated() {
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "local.store.export".into(),
@@ -1290,6 +1299,7 @@ async fn local_store_export_identities_reads_identity_authority_across_projects(
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "local.store.export".into(),
@@ -1358,6 +1368,7 @@ async fn local_store_export_empty_identities_still_declares_identity_authority()
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "local.store.export".into(),
@@ -1447,6 +1458,7 @@ async fn local_queue_mutation_executes_atomically_inside_the_daemon_owner() {
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "local.sessionQueue.mutate".into(),
@@ -1556,6 +1568,7 @@ async fn authenticated_daemon_query_treats_the_registered_session_agent_id_as_ex
                 access: None,
                 principal_id: None,
                 tier: Tier::Agent,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Query {
                 method: "whoami".into(),
@@ -1629,6 +1642,7 @@ async fn local_queue_read_returns_typed_snapshot_and_transitions_without_raw_sto
         access: None,
         principal_id: None,
         tier: Tier::Admin,
+        device_authority: None,
     };
     let read = |request_id: &str, params: serde_json::Value| DaemonIpcRequest {
         version: DAEMON_IPC_PROTOCOL_VERSION,
@@ -1826,6 +1840,7 @@ async fn local_human_read_settlement_updates_only_the_authenticated_session_rows
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "local.humanRead.markDelivered".into(),
@@ -1879,6 +1894,7 @@ async fn legacy_mcp_identity_resolution_runs_inside_daemon_store_owner() {
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "local.mcp.resolveIdentity".into(),
@@ -1922,6 +1938,7 @@ async fn registered_query_caller_is_canonicalized_by_client_key_after_rename() {
             access: None,
             principal_id: None,
             tier: Tier::Agent,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "whoami".into(),
@@ -1994,6 +2011,7 @@ async fn registered_human_command_caller_does_not_resolve_through_same_name_agen
                 access: Some("admin".into()),
                 principal_id: Some("h_gateway_human".into()),
                 tier: Tier::Admin,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Enqueue {
                 command_id: "cmd-same-name-human".into(),
@@ -2099,6 +2117,7 @@ async fn registered_query_caller_prefers_the_authenticated_session_agent_id_over
                 access: None,
                 principal_id: None,
                 tier: Tier::Agent,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Query {
                 method: "whoami".into(),
@@ -2194,6 +2213,7 @@ async fn wsl_ambient_whoami_resolves_renamed_agent_by_stable_identity() {
                 access: None,
                 principal_id: None,
                 tier: Tier::Agent,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Query {
                 method: "whoami".into(),
@@ -2272,6 +2292,7 @@ async fn unnamed_registered_query_caller_resolves_whoami_by_stable_agent_id() {
                 access: None,
                 principal_id: None,
                 tier: Tier::Agent,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Query {
                 method: "whoami".into(),
@@ -2314,6 +2335,7 @@ async fn bounded_binary_frame_roundtrips_over_one_local_connection() {
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "whoami".into(),
@@ -2547,6 +2569,7 @@ async fn unix_listener_publishes_boot_manifest_and_serves_real_client() {
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "whoami".into(),
@@ -2577,6 +2600,7 @@ async fn unix_listener_publishes_boot_manifest_and_serves_real_client() {
                 access: None,
                 principal_id: None,
                 tier: Tier::Admin,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Query {
                 method: "whoami".into(),

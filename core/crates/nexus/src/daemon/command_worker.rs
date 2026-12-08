@@ -1272,6 +1272,16 @@ async fn execute_rpc(
     // Public notification trust terminates at the durable command worker. The ordinary `notify`
     // dispatch method deliberately remains unverified; only this command kind accepts the signed
     // raw-body envelope, independently re-verifies it, then enters verified ingest.
+    if row.caller_device_authority_json.is_some() && !command_requires_caller(row.kind.as_str()) {
+        return Err(ContractError {
+            code: codes::FORBIDDEN,
+            message: format!(
+                "device_command_not_allowed: '{}' is not permitted for remote devices",
+                row.kind
+            ),
+        }
+        .into());
+    }
     if row.kind == command_kinds::notification::NOTIFY {
         return execute_verified_notification(state, &row)
             .await
@@ -2026,6 +2036,9 @@ async fn resolve_command_caller_with_kind(
     state: &AppState,
     row: &CommandIntentRow,
 ) -> Result<(Caller, Option<Kind>), ContractError> {
+    if let Some(raw_auth) = row.caller_device_authority_json.as_deref() {
+        return resolve_device_authority_command_caller(state, row, raw_auth).await;
+    }
     if is_gateway_peer_delivery_notification(row) {
         return Ok((
             Caller {
@@ -2301,8 +2314,63 @@ async fn resolve_restart_validated_human_caller(
     }))
 }
 
+async fn resolve_device_authority_command_caller(
+    state: &AppState,
+    row: &CommandIntentRow,
+    raw_auth: &str,
+) -> Result<(Caller, Option<Kind>), ContractError> {
+    let auth: nexus_contracts::DeviceCallerAuthority =
+        serde_json::from_str(raw_auth).map_err(|_| ContractError {
+            code: codes::FORBIDDEN,
+            message: "invalid_device_caller: corrupt device authority payload".into(),
+        })?;
+    let expected_principal = format!("device:{}", auth.device_id);
+    if row.caller_kind.as_deref()
+        != Some(entity_kind::dotted(Locality::External, Kind::Human).as_str())
+        || row.caller_tier.as_deref() != Some("agent")
+        || row.caller_client_key.is_some()
+        || row.caller_agent_id.is_some()
+        || row.caller_session_id.as_deref() != Some(auth.session_id.as_str())
+        || row.caller_runtime_id.as_deref() != Some(auth.session_id.as_str())
+        || row.caller_principal_id.as_deref() != Some(expected_principal.as_str())
+    {
+        return Err(ContractError {
+            code: codes::FORBIDDEN,
+            message: "invalid_device_caller: queued row does not match device authority".into(),
+        });
+    }
+    let params = serde_json::from_str::<Value>(&row.request_json).map_err(|e| ContractError {
+        code: codes::INVALID_PARAMS,
+        message: format!("invalid {} request_json: {e}", row.kind),
+    })?;
+    let evidence = nexus_contracts::DaemonIpcCaller {
+        name: Some(row.caller_name.clone()),
+        project: row.project.clone(),
+        session_id: row.caller_session_id.clone(),
+        agent_id: row.caller_agent_id.clone(),
+        runtime_id: row.caller_runtime_id.clone(),
+        client_key: row.caller_client_key.clone(),
+        kind: Kind::Human,
+        locality: Locality::External,
+        access: Some("device".into()),
+        principal_id: row.caller_principal_id.clone(),
+        tier: Tier::Agent,
+        device_authority: Some(auth),
+    };
+    let verified = super::device_authority::verify_remote_device_authority(
+        &state.store,
+        &evidence,
+        &row.kind,
+        &params,
+        nexus_common::now(),
+    )
+    .await?;
+    Ok((verified.caller, Some(Kind::Human)))
+}
+
 fn is_local_operator(row: &CommandIntentRow) -> bool {
-    row.caller_session_id.as_deref() == Some(LOCAL_OPERATOR_SESSION_ID)
+    row.caller_device_authority_json.is_none()
+        && row.caller_session_id.as_deref() == Some(LOCAL_OPERATOR_SESSION_ID)
         && matches!(
             row.caller_runtime_id.as_deref(),
             None | Some(LOCAL_OPERATOR_SESSION_ID)
@@ -2340,6 +2408,7 @@ fn is_gateway_peer_delivery_notification(row: &CommandIntentRow) -> bool {
         locality: Locality::Trusted,
         access: Some("peer-delivery".into()),
         tier: Tier::Agent,
+        device_authority: None,
     };
     serde_json::from_str(&row.request_json).is_ok_and(|params| {
         super::peer_delivery_failure::valid_durable_request(

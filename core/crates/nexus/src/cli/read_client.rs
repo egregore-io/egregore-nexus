@@ -1417,6 +1417,7 @@ impl ReadCaller {
             access: self.access.clone(),
             principal_id: self.principal_id.clone(),
             tier: self.tier,
+            device_authority: None,
         }
     }
 }

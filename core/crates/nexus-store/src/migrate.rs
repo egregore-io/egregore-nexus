@@ -378,6 +378,9 @@ impl Store {
         if self.object_exists("table", "command_intents").await? {
             self.ensure_command_intents_indexes().await?;
         }
+        if self.schema_marker().await?.as_deref() != Some(TRANSPORT_SCHEMA_NAME) {
+            self.ensure_remote_device_authority_schema().await?;
+        }
         self.normalize_legacy_harness_token().await?;
         self.ensure_ephemeral_stream_schema().await
     }
@@ -451,6 +454,54 @@ impl Store {
                 .map_err(store_err)?;
         }
         Ok(())
+    }
+
+    async fn ensure_remote_device_authority_schema(&self) -> Result<(), NexusError> {
+        let has_command_intents = self.object_exists("table", "command_intents").await?;
+        let needs_device_auth_col = has_command_intents
+            && !self
+                .column_exists("command_intents", "caller_device_authority_json")
+                .await?;
+        let tx = self
+            .begin_write_txn("remote_device_authority_schema")
+            .await?;
+        let result: Result<(), NexusError> = async {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS remote_device_policy (
+                   id              INTEGER PRIMARY KEY CHECK (id = 1),
+                   enabled         INTEGER NOT NULL DEFAULT 0,
+                   policy_revision INTEGER NOT NULL DEFAULT 1,
+                   updated_at      INTEGER NOT NULL
+                 );
+                 INSERT OR IGNORE INTO remote_device_policy (id, enabled, policy_revision, updated_at)
+                   VALUES (1, 0, 1, 0);
+                 CREATE TABLE IF NOT EXISTS remote_devices (
+                   device_id          TEXT PRIMARY KEY,
+                   label              TEXT NOT NULL,
+                   status             TEXT NOT NULL,
+                   key_epoch          INTEGER NOT NULL,
+                   grant_revision     INTEGER NOT NULL DEFAULT 1,
+                   scopes_json        TEXT NOT NULL,
+                   resources_json     TEXT NOT NULL,
+                   operate_expires_at INTEGER,
+                   updated_at         INTEGER NOT NULL
+                 );",
+            )
+            .await?;
+            if needs_device_auth_col {
+                tx.execute(
+                    "ALTER TABLE command_intents ADD COLUMN caller_device_authority_json TEXT",
+                    (),
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => tx.commit().await,
+            Err(error) => rollback_error(tx, error).await,
+        }
     }
 
     async fn ensure_command_intents_indexes(&self) -> Result<(), NexusError> {

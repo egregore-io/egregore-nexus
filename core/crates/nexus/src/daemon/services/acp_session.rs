@@ -108,6 +108,18 @@ pub(crate) async fn authorized_grant(
     if caller.tier == Tier::Admin || caller.session == *session || caller_agent == Some(agent_id) {
         return Ok(None);
     }
+    if crate::daemon::device_authority::is_verified_device_caller(caller) {
+        crate::daemon::device_authority::recheck_verified_device_caller(
+            store,
+            caller,
+            agent_id,
+            if write { "operate" } else { "read" },
+            None,
+            nexus_common::now(),
+        )
+        .await?;
+        return Ok(None);
+    }
     // Never let a mutable owner name override a durable owner binding.
     let owner = if let Some(id) = agent.owner_agent_id.as_deref() {
         caller_agent == Some(id)
@@ -234,6 +246,9 @@ pub(crate) fn configure_check(
 }
 
 async fn check_requesting_principal(store: &Store, caller: &Caller) -> Result<(), &'static str> {
+    if crate::daemon::device_authority::is_verified_device_caller(caller) {
+        return Ok(());
+    }
     // The boot-authenticated local operator has no registration row.
     if caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
         && caller.agent_id.is_none()

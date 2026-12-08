@@ -189,7 +189,8 @@ fn local_operator_caller() -> DaemonIpcCaller {
         access: None,
         principal_id: None,
         tier: Tier::Admin,
-    }
+    },
+    device_authority: None,
 }
 
 #[test]
@@ -304,6 +305,7 @@ async fn daemon_local_caller_resolve_returns_canonical_agent_and_rejects_spoofin
                 access: None,
                 principal_id: None,
                 tier: Tier::Agent,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Query {
                 method: "local.caller.resolve".into(),
@@ -1235,6 +1237,7 @@ fn store_client_implicit_reply_obeys_reply_contexts_over_newer_queue_messages() 
                     access: None,
                     principal_id: None,
                     tier: Tier::Agent,
+                    device_authority: None,
                 }),
                 call: DaemonIpcCall::Query {
                     method: "local.reply.target".into(),
@@ -1290,6 +1293,7 @@ fn store_client_implicit_reply_obeys_reply_contexts_over_newer_queue_messages() 
                     access: None,
                     principal_id: None,
                     tier: Tier::Agent,
+                    device_authority: None,
                 }),
                 call: DaemonIpcCall::Query {
                     method: "local.reply.target".into(),

@@ -13,6 +13,23 @@ use crate::{Kind, Locality, RpcError, Tier};
 /// Initial daemon IPC protocol version.
 pub const DAEMON_IPC_PROTOCOL_VERSION: u32 = 1;
 
+/// Typed remote owner-device authority evidence carried on daemon IPC requests.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceCallerAuthority {
+    pub device_id: String,
+    pub session_id: String,
+    #[typeshare(serialized_as = "number")]
+    pub key_epoch: i64,
+    #[typeshare(serialized_as = "number")]
+    pub policy_revision: i64,
+    #[typeshare(serialized_as = "number")]
+    pub grant_revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+}
+
 /// Caller evidence forwarded by a trusted local producer surface.
 ///
 /// The daemon canonicalizes registered callers from `client_key`; it never treats the optional
@@ -43,6 +60,8 @@ pub struct DaemonIpcCaller {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal_id: Option<String>,
     pub tier: Tier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_authority: Option<DeviceCallerAuthority>,
 }
 
 /// One operation carried over daemon IPC.

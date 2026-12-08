@@ -18,7 +18,10 @@ use crate::cli::qr::QrCode;
 
 const MIN_PAIR_TTL_SECS: u64 = 30;
 const MAX_PAIR_TTL_SECS: u64 = 1_800;
+const MIN_OPERATE_TTL_HOURS: u64 = 1;
+const MAX_OPERATE_TTL_HOURS: u64 = 24;
 const ALLOWED_DEVICE_SCOPES: [&str; 3] = ["read", "message", "operate"];
+const ALLOWED_OPERATE_ACTIONS: [&str; 3] = ["stop", "resume", "launch"];
 
 /// Manage paired owner devices for remote Nexus access.
 #[derive(Subcommand, Debug)]
@@ -41,12 +44,30 @@ pub enum DeviceCmd {
         #[arg(long)]
         reason: Option<String>,
     },
-    /// Update capability scopes for an active paired device (subset of read,message,operate).
+    /// Update capability scopes and optional resource grants for an active paired device.
     Grants {
         device_id: String,
         /// Comma-separated scopes (allowed: read,message,operate).
         #[arg(long)]
         scopes: String,
+        /// Comma-separated allowed agent IDs.
+        #[arg(long)]
+        agents: Option<String>,
+        /// Comma-separated allowed thread IDs.
+        #[arg(long)]
+        threads: Option<String>,
+        /// Comma-separated allowed operate actions (allowed: stop,resume,launch).
+        #[arg(long = "operate-actions")]
+        operate_actions: Option<String>,
+        /// Comma-separated explicitly denied agent IDs (deny always wins over allow).
+        #[arg(long = "deny-agents")]
+        deny_agents: Option<String>,
+        /// Comma-separated explicitly denied thread IDs (deny always wins over allow).
+        #[arg(long = "deny-threads")]
+        deny_threads: Option<String>,
+        /// Bounded TTL in hours (1..24) when granting `operate` scope.
+        #[arg(long = "operate-ttl-hours")]
+        operate_ttl_hours: Option<u64>,
     },
     /// Immediately revoke a paired device and close its active sessions.
     Revoke {
@@ -200,13 +221,62 @@ pub(crate) async fn run_with(
             let id = str_or(Some(&data), "enrollmentId", &enrollment_id);
             Ok((data, format!("Refused device enrollment {id} (status: {status}).")))
         }
-        DeviceCmd::Grants { device_id, scopes } => {
+        DeviceCmd::Grants {
+            device_id,
+            scopes,
+            agents,
+            threads,
+            operate_actions,
+            deny_agents,
+            deny_threads,
+            operate_ttl_hours,
+        } => {
             let device_id = require_non_empty(&device_id, "grants requires <DEVICE_ID>")?;
             let parsed_scopes = parse_device_scopes(&scopes)?;
+            let mut body = serde_json::Map::new();
+            body.insert("scopes".into(), json!(parsed_scopes));
+
+            let mut resources = serde_json::Map::new();
+            if let Some(raw) = agents.as_deref() {
+                resources.insert("agentIds".into(), json!(parse_csv_ids(raw, "--agents")?));
+            }
+            if let Some(raw) = threads.as_deref() {
+                resources.insert("threadIds".into(), json!(parse_csv_ids(raw, "--threads")?));
+            }
+            if let Some(raw) = operate_actions.as_deref() {
+                resources.insert(
+                    "operateActions".into(),
+                    json!(parse_operate_actions(raw)?),
+                );
+            }
+            if let Some(raw) = deny_agents.as_deref() {
+                resources.insert(
+                    "denyAgentIds".into(),
+                    json!(parse_csv_ids(raw, "--deny-agents")?),
+                );
+            }
+            if let Some(raw) = deny_threads.as_deref() {
+                resources.insert(
+                    "denyThreadIds".into(),
+                    json!(parse_csv_ids(raw, "--deny-threads")?),
+                );
+            }
+            if !resources.is_empty() {
+                body.insert("resources".into(), Value::Object(resources));
+            }
+            if let Some(hours) = operate_ttl_hours {
+                if !(MIN_OPERATE_TTL_HOURS..=MAX_OPERATE_TTL_HOURS).contains(&hours) {
+                    return Err(LocalAdminCliError::Usage(format!(
+                        "--operate-ttl-hours must be between {MIN_OPERATE_TTL_HOURS} and {MAX_OPERATE_TTL_HOURS}"
+                    )));
+                }
+                body.insert("operateTtlHours".into(), json!(hours));
+            }
+
             let client = discover_local_admin_gateway(home)?;
             let path = format!("/api/v1/devices/{}/grants", encode_component(&device_id));
             let data = client
-                .put_local_admin_json(&path, &json!({ "scopes": parsed_scopes }))
+                .put_local_admin_json(&path, &Value::Object(body))
                 .await
                 .map_err(LocalAdminCliError::Http)?;
             let human = format_grants_result(&device_id, &data);
@@ -513,6 +583,58 @@ pub(crate) fn parse_device_scopes(raw: &str) -> Result<Vec<String>, LocalAdminCl
         .iter()
         .filter(|scope| selected.contains(**scope))
         .map(|scope| (*scope).to_string())
+        .collect())
+}
+
+pub(crate) fn parse_csv_ids(raw: &str, flag: &str) -> Result<Vec<String>, LocalAdminCliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(LocalAdminCliError::Usage(format!(
+            "{flag} requires at least one non-empty identifier"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err(LocalAdminCliError::Usage(format!(
+                "invalid empty entry in {flag}"
+            )));
+        }
+        if seen.insert(token.to_string()) {
+            out.push(token.to_string());
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_operate_actions(raw: &str) -> Result<Vec<String>, LocalAdminCliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(LocalAdminCliError::Usage(
+            "--operate-actions requires at least one action (allowed: stop,resume,launch)".into(),
+        ));
+    }
+    let mut selected = BTreeSet::new();
+    for part in trimmed.split(',') {
+        let token = part.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            return Err(LocalAdminCliError::Usage(
+                "invalid empty entry in --operate-actions (allowed: stop,resume,launch)".into(),
+            ));
+        }
+        if !ALLOWED_OPERATE_ACTIONS.contains(&token.as_str()) {
+            return Err(LocalAdminCliError::Usage(format!(
+                "unsupported operate action '{token}'; allowed: stop,resume,launch"
+            )));
+        }
+        selected.insert(token);
+    }
+    Ok(ALLOWED_OPERATE_ACTIONS
+        .iter()
+        .filter(|action| selected.contains(**action))
+        .map(|action| (*action).to_string())
         .collect())
 }
 
@@ -848,8 +970,35 @@ mod tests {
             Command::Device(DeviceCmd::Refuse { .. })
         ));
         assert!(matches!(
-            parse(&["device", "grants", "dev_1", "--scopes", "read,message"]).command,
-            Command::Device(DeviceCmd::Grants { .. })
+            parse(&[
+                "device",
+                "grants",
+                "dev_1",
+                "--scopes",
+                "read,message,operate",
+                "--agents",
+                "a1,a2",
+                "--threads",
+                "t1",
+                "--operate-actions",
+                "stop,resume",
+                "--deny-agents",
+                "a_bad",
+                "--deny-threads",
+                "t_bad",
+                "--operate-ttl-hours",
+                "4",
+            ])
+            .command,
+            Command::Device(DeviceCmd::Grants {
+                agents: Some(_),
+                threads: Some(_),
+                operate_actions: Some(_),
+                deny_agents: Some(_),
+                deny_threads: Some(_),
+                operate_ttl_hours: Some(4),
+                ..
+            })
         ));
         assert!(matches!(
             parse(&["device", "revoke", "dev_1", "--reason", "lost"]).command,
@@ -868,6 +1017,21 @@ mod tests {
         assert!(parse_device_scopes("admin:*").is_err());
         assert!(parse_device_scopes("admin:devices").is_err());
         assert!(parse_device_scopes("read,").is_err());
+
+        assert_eq!(
+            parse_operate_actions("resume, stop").unwrap(),
+            vec!["stop", "resume"]
+        );
+        assert!(parse_operate_actions("").is_err());
+        assert!(parse_operate_actions("shell").is_err());
+        assert!(parse_operate_actions("stop,").is_err());
+
+        assert_eq!(
+            parse_csv_ids("a1, a2, a1", "--agents").unwrap(),
+            vec!["a1", "a2"]
+        );
+        assert!(parse_csv_ids("", "--agents").is_err());
+        assert!(parse_csv_ids("a1,", "--agents").is_err());
     }
 
     #[tokio::test]
@@ -959,13 +1123,19 @@ mod tests {
         .unwrap();
         assert!(refuse_human.contains("Refused device enrollment denr_1"));
 
-        // 6. Grants (valid) + forbidden scope rejected client-side without hitting server
+        // 6. Grants (valid) + forbidden scope/action/TTL rejected client-side without hitting server
         let req_count_before = state.lock().unwrap().requests.len();
         let forbidden_err = run_with(
             dir.path(),
             DeviceCmd::Grants {
                 device_id: "dev_1".into(),
                 scopes: "read,approve".into(),
+                agents: None,
+                threads: None,
+                operate_actions: None,
+                deny_agents: None,
+                deny_threads: None,
+                operate_ttl_hours: None,
             },
             false,
         )
@@ -974,17 +1144,60 @@ mod tests {
         assert!(forbidden_err.format_message().contains("approve"));
         assert_eq!(state.lock().unwrap().requests.len(), req_count_before);
 
+        let bad_ttl_err = run_with(
+            dir.path(),
+            DeviceCmd::Grants {
+                device_id: "dev_1".into(),
+                scopes: "operate".into(),
+                agents: Some("a1".into()),
+                threads: None,
+                operate_actions: Some("stop".into()),
+                deny_agents: None,
+                deny_threads: None,
+                operate_ttl_hours: Some(25),
+            },
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(bad_ttl_err.format_message().contains("1 and 24"));
+        assert_eq!(state.lock().unwrap().requests.len(), req_count_before);
+
         let (_, grants_human) = run_with(
             dir.path(),
             DeviceCmd::Grants {
                 device_id: "dev_1".into(),
                 scopes: "operate,read".into(),
+                agents: None,
+                threads: None,
+                operate_actions: None,
+                deny_agents: None,
+                deny_threads: None,
+                operate_ttl_hours: None,
             },
             false,
         )
         .await
         .unwrap();
         assert!(grants_human.contains("read,operate"));
+
+        let (_, scoped_grants_human) = run_with(
+            dir.path(),
+            DeviceCmd::Grants {
+                device_id: "dev_1".into(),
+                scopes: "read,message,operate".into(),
+                agents: Some("a1,a2".into()),
+                threads: Some("t1".into()),
+                operate_actions: Some("resume,stop".into()),
+                deny_agents: Some("a_deny".into()),
+                deny_threads: Some("t_deny".into()),
+                operate_ttl_hours: Some(4),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(scoped_grants_human.contains("read,message,operate"));
 
         // 7. Revoke
         let (_, revoke_human) = run_with(
@@ -1018,9 +1231,25 @@ mod tests {
         assert_eq!(reqs[6].0, "PUT");
         assert_eq!(reqs[6].1, "/api/v1/devices/dev_1/grants");
         assert_eq!(reqs[6].2, Some(json!({ "scopes": ["read", "operate"] })));
-        assert_eq!(reqs[7].0, "POST");
-        assert_eq!(reqs[7].1, "/api/v1/devices/dev_1/revoke");
-        assert_eq!(reqs[7].2, Some(json!({ "reason": "replaced" })));
+        assert_eq!(reqs[7].0, "PUT");
+        assert_eq!(reqs[7].1, "/api/v1/devices/dev_1/grants");
+        assert_eq!(
+            reqs[7].2,
+            Some(json!({
+                "scopes": ["read", "message", "operate"],
+                "resources": {
+                    "agentIds": ["a1", "a2"],
+                    "threadIds": ["t1"],
+                    "operateActions": ["stop", "resume"],
+                    "denyAgentIds": ["a_deny"],
+                    "denyThreadIds": ["t_deny"],
+                },
+                "operateTtlHours": 4,
+            }))
+        );
+        assert_eq!(reqs[8].0, "POST");
+        assert_eq!(reqs[8].1, "/api/v1/devices/dev_1/revoke");
+        assert_eq!(reqs[8].2, Some(json!({ "reason": "replaced" })));
     }
 
     #[tokio::test]

@@ -70,6 +70,7 @@ async fn principal_id_admin_claim_and_remote_operator_shape_are_not_authenticati
         access: None,
         principal_id: Some("claimed-admin-principal".into()),
         tier: Tier::Admin,
+        device_authority: None,
     };
     for evidence in [
         None,

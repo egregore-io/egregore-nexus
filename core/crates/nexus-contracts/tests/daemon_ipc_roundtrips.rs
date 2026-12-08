@@ -1,6 +1,6 @@
 use nexus_contracts::{
-    DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DaemonIpcResponse, Kind, Locality, RpcError,
-    Tier, DAEMON_IPC_PROTOCOL_VERSION,
+    DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DaemonIpcResponse, DeviceCallerAuthority,
+    Kind, Locality, RpcError, Tier, DAEMON_IPC_PROTOCOL_VERSION,
 };
 use serde_json::json;
 
@@ -22,6 +22,7 @@ fn daemon_ipc_command_roundtrip_keeps_caller_and_ledger_identity() {
             access: Some("guest".into()),
             principal_id: Some("x_casey".into()),
             tier: Tier::Agent,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Command {
             command_id: "cmd-17".into(),

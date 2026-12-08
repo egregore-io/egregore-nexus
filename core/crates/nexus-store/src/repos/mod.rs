@@ -28,6 +28,7 @@ pub mod metadata;
 pub mod native_thread_bindings;
 pub mod notifications;
 pub mod producer_identities;
+pub mod remote_devices;
 pub mod routing_threads;
 pub mod sessions;
 pub mod sources;
@@ -92,6 +93,7 @@ pub use notifications::Notifications;
 pub use producer_identities::{
     ProducerIdentities, ProducerIdentityRow, DEFAULT_PENDING_PRODUCER_IDENTITIES_PER_RUNTIME,
 };
+pub use remote_devices::{RemoteDevicePolicyRow, RemoteDeviceResources, RemoteDeviceRow};
 pub use routing_threads::{RoutingThreadMemberRow, RoutingThreadRow, RoutingThreads};
 pub use sessions::{NewSession, Sessions};
 pub use sources::{SourceRow, Sources};

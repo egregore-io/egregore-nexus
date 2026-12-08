@@ -22,7 +22,8 @@ fn caller() -> DaemonIpcCaller {
         locality: Locality::Trusted,
         tier: Tier::Agent,
         access: Some("peer-delivery".into()),
-    }
+    },
+    device_authority: None,
 }
 fn request() -> Value {
     let report = "a".repeat(64);

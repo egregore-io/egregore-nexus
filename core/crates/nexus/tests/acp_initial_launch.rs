@@ -28,7 +28,8 @@ fn operator() -> DaemonIpcCaller {
         access: None,
         principal_id: None,
         tier: Tier::Admin,
-    }
+    },
+    device_authority: None,
 }
 
 struct Fixture {
@@ -474,6 +475,7 @@ async fn bootstrap_is_not_missing_conversation_or_copied_admin_and_refusals_have
         access: None,
         principal_id: Some("forged-admin".into()),
         tier: Tier::Agent,
+        device_authority: None,
     };
     assert!(
         acp_channel::open(&f.state, Some(caller.clone()), valid.clone())

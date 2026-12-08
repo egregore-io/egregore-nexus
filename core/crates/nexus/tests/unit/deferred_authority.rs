@@ -187,6 +187,7 @@ async fn query(
             tier: caller.tier,
             access: None,
             principal_id: None,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: method.into(),

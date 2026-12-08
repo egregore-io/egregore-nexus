@@ -43,6 +43,15 @@ impl<'a> MessagePolicy<'a> {
                 {
                     return Ok(());
                 }
+                if caller.locality == Locality::External
+                    && caller.access.as_deref() == Some("device")
+                    && caller
+                        .principal_id
+                        .as_deref()
+                        .is_some_and(|p| p.starts_with("device:") && p.len() > 7)
+                {
+                    return Ok(());
+                }
                 if Threads::new(self.store)
                     .is_member(thread_id, &caller.name)
                     .await?

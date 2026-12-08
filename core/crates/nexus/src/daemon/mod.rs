@@ -16,6 +16,7 @@ pub mod claude_native_forwarder;
 pub mod claude_resume_harvest;
 pub mod command_worker;
 pub mod daemon_ipc;
+pub(crate) mod device_authority;
 mod elicitation_content;
 pub mod gateway_agent_hook;
 pub mod gateway_hook_bridge;

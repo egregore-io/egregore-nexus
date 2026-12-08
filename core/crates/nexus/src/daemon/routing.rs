@@ -749,23 +749,51 @@ async fn route_revive(
     caller: &Option<Caller>,
     req: &Request,
 ) -> Result<Value, RpcError> {
-    let caller = require_admin(caller)?;
-    if caller.agent_id.is_some()
-        || (caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
-            && !is_local_operator_caller(caller))
+    let request: nexus_contracts::ReviveRequest = if caller
+        .as_ref()
+        .is_some_and(super::device_authority::is_verified_device_caller)
     {
-        return Err(unauthorized("resume requires a verified human operator"));
-    }
-    let kind = authenticated_caller_kind(state, caller).await?;
-    if !matches!(
-        nexus_contracts::entity_kind::parse(&kind),
-        Some((_, nexus_contracts::Kind::Human))
-    ) {
-        return Err(unauthorized(
-            "resume is an operator control; a human admin is required",
-        ));
-    }
-    let request: nexus_contracts::ReviveRequest = parse(&req.params)?;
+        let device_caller = caller.as_ref().expect("checked above");
+        let request: nexus_contracts::ReviveRequest = parse(&req.params)?;
+        let session = Sessions::new(&state.store)
+            .find_by_session_id(&request.session_id)
+            .await
+            .map_err(|e| contract_to_rpc(&e.to_contract_error()))?
+            .ok_or_else(|| unauthorized("revive target session not found"))?;
+        let agent_id = session
+            .agent_id
+            .as_deref()
+            .ok_or_else(|| unauthorized("revive target session has no durable agent identity"))?;
+        super::device_authority::recheck_verified_device_caller(
+            &state.store,
+            device_caller,
+            agent_id,
+            "operate",
+            Some("resume"),
+            nexus_common::now(),
+        )
+        .await
+        .map_err(|e| contract_to_rpc(&e))?;
+        request
+    } else {
+        let caller = require_admin(caller)?;
+        if caller.agent_id.is_some()
+            || (caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
+                && !is_local_operator_caller(caller))
+        {
+            return Err(unauthorized("resume requires a verified human operator"));
+        }
+        let kind = authenticated_caller_kind(state, caller).await?;
+        if !matches!(
+            nexus_contracts::entity_kind::parse(&kind),
+            Some((_, nexus_contracts::Kind::Human))
+        ) {
+            return Err(unauthorized(
+                "resume is an operator control; a human admin is required",
+            ));
+        }
+        parse(&req.params)?
+    };
     let response = state
         .resume_registered_session(&request.session_id)
         .await
