@@ -1,7 +1,9 @@
 use nexus_harness_codex::app_server::protocol::{
-    initialize_params, method, thread_compact_params, thread_id_of, thread_read_saved_params,
+    initialize_params, method, thread_archive_params, thread_compact_params, thread_id_of,
+    thread_launch_config_digest, thread_loaded_list_params, thread_read_saved_params,
     thread_resume_params, thread_resume_params_for, thread_start_params, thread_start_params_for,
-    turn_interrupt_params, turn_start_params, turn_steer_params,
+    thread_unarchive_params, turn_interrupt_params, turn_start_params, turn_steer_params,
+    ThreadLaunchConfig,
 };
 use nexus_harness_codex::CodexPolicy;
 
@@ -168,6 +170,9 @@ fn method_constants_match_schema() {
     assert_eq!(method::INITIALIZE, "initialize");
     assert_eq!(method::THREAD_START, "thread/start");
     assert_eq!(method::THREAD_RESUME, "thread/resume");
+    assert_eq!(method::THREAD_LOADED_LIST, "thread/loaded/list");
+    assert_eq!(method::THREAD_ARCHIVE, "thread/archive");
+    assert_eq!(method::THREAD_UNARCHIVE, "thread/unarchive");
     assert_eq!(method::THREAD_COMPACT_START, "thread/compact/start");
     assert_eq!(method::TURN_START, "turn/start");
     assert_eq!(method::TURN_STEER, "turn/steer");
@@ -258,4 +263,57 @@ fn thread_start_and_resume_params_with_config_carry_per_thread_overrides() {
         resume["config"]["shell_environment_policy"]["set"]["NEXUS_NAME"],
         "alpha"
     );
+}
+
+#[test]
+fn thread_loaded_list_archive_and_unarchive_params_match_schema() {
+    assert_eq!(thread_loaded_list_params(None), serde_json::json!({}));
+    assert_eq!(
+        thread_loaded_list_params(Some("cur-1")),
+        serde_json::json!({ "cursor": "cur-1" })
+    );
+    assert_eq!(
+        thread_archive_params("tid-1"),
+        serde_json::json!({ "threadId": "tid-1" })
+    );
+    assert_eq!(
+        thread_unarchive_params("tid-1"),
+        serde_json::json!({ "threadId": "tid-1" })
+    );
+}
+
+#[test]
+fn thread_launch_config_digest_is_deterministic_and_sensitive_to_pid_and_config() {
+    let make_launch = |key: &str| {
+        let mut cfg = serde_json::Map::new();
+        cfg.insert(
+            "shell_environment_policy".into(),
+            serde_json::json!({
+                "inherit": "all",
+                "set": {
+                    "NEXUS_NAME": "alpha",
+                    "NEXUS_CLIENT_KEY": key,
+                }
+            }),
+        );
+        ThreadLaunchConfig {
+            model: Some("gpt-5-codex".into()),
+            developer_instructions: None,
+            config: Some(cfg),
+        }
+    };
+
+    let d1 = thread_launch_config_digest(1001, "tid-1", CodexPolicy::Autonomous, &make_launch("ck_a"));
+    let d1_repeat =
+        thread_launch_config_digest(1001, "tid-1", CodexPolicy::Autonomous, &make_launch("ck_a"));
+    let d_other_pid =
+        thread_launch_config_digest(1002, "tid-1", CodexPolicy::Autonomous, &make_launch("ck_a"));
+    let d_other_key =
+        thread_launch_config_digest(1001, "tid-1", CodexPolicy::Autonomous, &make_launch("ck_b"));
+
+    assert_eq!(d1, d1_repeat);
+    assert_eq!(d1.len(), 64, "expected sha256 hex digest");
+    assert!(!d1.contains("ck_a"), "digest must never leak raw key");
+    assert_ne!(d1, d_other_pid, "digest must bind to app-server pid");
+    assert_ne!(d1, d_other_key, "digest must change when launch config rotates");
 }

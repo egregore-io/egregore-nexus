@@ -20,34 +20,40 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
+use async_trait::async_trait;
 use nexus_common::RuntimeProcessIds;
 use nexus_contracts::ids::SessionId;
-use nexus_contracts::ports::EventSink;
+use nexus_contracts::ports::{ContractError, EventSink, PortResult};
 use nexus_harness_core::{HookDecisionPort, HookRecordPort};
 use nexus_store::Store;
 use serde_json::Value;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{watch, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
 use super::approvals::{ApprovalHandler, BrokeredApprovals};
-use super::client::CodexAppServerClient;
+use super::client::{
+    CapturedProcessIncarnation, CodexAppServerClient, LoadedThreadInventory,
+};
 use super::forwarder::{
     spawn_codex_forwarder_with_hooks, CodexChildObserver, CodexThreadScope,
     CodexToolObservationSink,
 };
 use super::jsonrpc::CodexRpcError;
 use super::policy::CodexPolicy;
-use super::protocol::ThreadLaunchConfig;
+use super::protocol::{thread_launch_config_digest, ThreadLaunchConfig};
 use super::questions::QuestionPort;
 use super::supervisor::{
     canonicalize_codex_home_path, codex_homes_match, is_shared_app_server_dir,
     resolve_machine_codex_home_from_env, thread_launch_config_from_opts, CodexAppServer,
     SupervisorOpts,
 };
-use super::transport::CodexAppServerTransport;
+use super::transport::{
+    config_reconcile_pending_error, CodexAppServerTransport, ConfigReconcileGate,
+};
 use super::turn_completion::CodexTurnTracker;
 use crate::storage::{CodexRuntimeLaunch, CodexRuntimeStateRepo};
 
@@ -286,6 +292,8 @@ pub struct UnpublishedCodexBridge {
     child_observer: Option<Arc<dyn CodexChildObserver>>,
     on_thread_discovered: Option<ThreadDiscovered>,
     runtime_store: Option<Arc<Store>>,
+    launch_config_digest: Option<String>,
+    pending_reconcile: Option<Arc<DeferredConfigReconcile>>,
 }
 
 impl UnpublishedCodexBridge {
@@ -658,6 +666,13 @@ pub struct CodexBridge {
     lifecycles: Arc<Mutex<HashMap<SessionId, Weak<Lifecycle>>>>,
     /// Policy resolved for each session's latest launch against the Codex home it uses (T-473).
     policies: Arc<Mutex<HashMap<SessionId, CodexPolicy>>>,
+    /// Verified per-thread launch config digests keyed by `(app_server_pid, thread_id)` so
+    /// already-loaded threads on a surviving `codex app-server` are reloaded when config is
+    /// missing or changed, without unnecessary reloads when healthy (T-997).
+    loaded_config_digests: Arc<Mutex<HashMap<(u32, String), String>>>,
+    /// Bridge-owned restoration registry for detached `thread/archive -> thread/unarchive`
+    /// transitions (T-997 R3).
+    restorations: ArchiveRestorationRegistry,
     /// Optional observer notified of child-thread subagent lifecycle transitions.
     child_observer: Arc<Mutex<Option<Arc<dyn CodexChildObserver>>>>,
 }
@@ -692,6 +707,8 @@ impl CodexBridge {
             transport,
             lifecycles: Arc::new(Mutex::new(HashMap::new())),
             policies: Arc::new(Mutex::new(HashMap::new())),
+            loaded_config_digests: Arc::new(Mutex::new(HashMap::new())),
+            restorations: ArchiveRestorationRegistry::default(),
             child_observer: Arc::new(Mutex::new(None)),
         }
     }
@@ -1292,28 +1309,72 @@ impl CodexBridge {
             rollout_path.as_deref(),
         );
         let socket = server.socket();
+        let server_pid = server.process_ledger().map(|ids| ids.os_pid);
         let owner = self
             .transport
             .create_unpublished_owner(Some(tid.clone()), options.model_reporting);
+        let restorations = self.restorations.clone();
+        let loaded_config_digests = self.loaded_config_digests.clone();
+        let runtime_store_for_gate = options.runtime_store.clone();
+        let transport_for_gate = self.transport.clone();
         let resume_fut = async {
             let c = Arc::new(
                 CodexAppServerClient::connect_with_tracker(&socket, "nexus-bridge", owner.clone())
                     .await?,
             );
             let before = owner.native_revision();
-            let resume = c
-                .thread_resume_with_config_timeout(
-                    &tid,
-                    resume_cwd.as_deref(),
-                    policy,
-                    &thread_config,
-                    resume_timeout,
-                )
-                .await?;
+            let outcome = resume_with_config_reconciliation(
+                &transport_for_gate,
+                &c,
+                &owner,
+                &restorations,
+                &loaded_config_digests,
+                runtime_store_for_gate.as_deref(),
+                None,
+                &socket,
+                &tid,
+                resume_cwd.as_deref(),
+                policy,
+                &thread_config,
+                resume_timeout,
+                server_pid,
+            )
+            .await?;
+            let (resume, verified_digest, pending_reconcile, _thread_guard) = match outcome {
+                ReconcileOutcome::Ready {
+                    resume,
+                    verified_digest,
+                    thread_guard,
+                } => (resume, verified_digest, None, Some(thread_guard)),
+                ReconcileOutcome::DeferredActiveTurn { resume } => {
+                    let gate = Arc::new(DeferredConfigReconcile::new(
+                        None,
+                        transport_for_gate.clone(),
+                        c.clone(),
+                        socket.clone(),
+                        tid.clone(),
+                        resume_cwd.clone(),
+                        policy,
+                        thread_config.clone(),
+                        resume_timeout,
+                        server_pid,
+                        loaded_config_digests.clone(),
+                        runtime_store_for_gate.clone(),
+                        restorations.clone(),
+                    ));
+                    (resume, None, Some(gate), None)
+                }
+            };
             seed_resumed_owner(&owner, &tid, &resume, before)?;
-            Ok::<_, CodexRpcError>(c)
+            record_in_memory_digest(
+                &loaded_config_digests,
+                server_pid,
+                &tid,
+                verified_digest.as_deref(),
+            );
+            Ok::<_, CodexRpcError>((c, verified_digest, pending_reconcile))
         };
-        let client = match tokio::select! {
+        let (client, launch_config_digest, pending_reconcile) = match tokio::select! {
             biased;
             _ = wait_for_server_exit(&mut server) => {
                 Err(CodexRpcError::Connect(
@@ -1322,7 +1383,7 @@ impl CodexBridge {
             }
             result = resume_fut => result,
         } {
-            Ok(c) => c,
+            Ok(res) => res,
             Err(err) => {
                 owner.revoke_owner();
                 if let ServerRef::Exclusive(server) = server {
@@ -1347,6 +1408,8 @@ impl CodexBridge {
             child_observer: self.child_observer.lock().unwrap().clone(),
             on_thread_discovered: options.on_thread_discovered,
             runtime_store: options.runtime_store,
+            launch_config_digest,
+            pending_reconcile,
         }))
     }
 
@@ -1358,10 +1421,22 @@ impl CodexBridge {
     ) -> Result<(), CodexRpcError> {
         let new_ledger = u.server.process_ledger();
         let pid = new_ledger.map(|ids| ids.os_pid);
+        if let Some(gate) = &u.pending_reconcile {
+            gate.set_session(session.clone());
+        }
+        let reconcile_gate: Option<Arc<dyn ConfigReconcileGate>> = u
+            .pending_reconcile
+            .map(|gate| gate as Arc<dyn ConfigReconcileGate>);
         u.owner.set_rollout_source(
             &u.thread_id,
             Some(u.rollout_root.clone()),
             u.rollout_path.clone(),
+        );
+        record_in_memory_digest(
+            &self.loaded_config_digests,
+            pid,
+            &u.thread_id,
+            u.launch_config_digest.as_deref(),
         );
         if let Some(store) = &u.runtime_store {
             let repo = CodexRuntimeStateRepo::new(store);
@@ -1370,6 +1445,9 @@ impl CodexBridge {
                     .await;
             let _ = repo
                 .set_thread(&session, &u.thread_id, u.rollout_path)
+                .await;
+            let _ = repo
+                .set_launch_config_digest(&session, u.launch_config_digest.as_deref())
                 .await;
         }
         let forwarder = spawn_codex_forwarder_with_hooks(
@@ -1393,11 +1471,12 @@ impl CodexBridge {
                 Some(p) => self.transport.mark_live_with_pid(session.clone(), p),
                 None => self.transport.mark_live(session.clone()),
             }
-            if !self.transport.publish_unpublished_binding(
+            if !self.transport.publish_unpublished_binding_with_reconcile(
                 &session,
                 &owner,
                 u.client,
                 u.thread_id.clone(),
+                reconcile_gate,
             ) {
                 forwarder.abort();
                 drop(handles);
@@ -1555,10 +1634,34 @@ impl CodexBridge {
             }
             let desired_thread_id = known_thread_id.clone().or(thread_id);
             let bound_thread_id = self.transport.bound_thread_id(&session);
-            let needs_bind = match desired_thread_id.as_deref() {
-                Some(thread_id) => bound_thread_id.as_deref() != Some(thread_id),
-                None => bound_thread_id.is_none(),
+            let has_thread_config = thread_config.config.as_ref().is_some_and(|c| !c.is_empty());
+            let config_needs_reconcile = match (desired_thread_id.as_deref(), bound_thread_id.as_deref()) {
+                (Some(tid), Some(bound)) if tid == bound => {
+                    let stored = stored_launch_config_digest(
+                        &self.loaded_config_digests,
+                        runtime_store.as_deref(),
+                        Some(&session),
+                        known_pid,
+                        tid,
+                    )
+                    .await;
+                    if has_thread_config {
+                        let expected = known_pid
+                            .map(|pid| thread_launch_config_digest(pid, tid, policy, &thread_config));
+                        self.transport.config_reconcile_pending(&session)
+                            || expected.is_none()
+                            || stored != expected
+                    } else {
+                        self.transport.config_reconcile_pending(&session) || stored.is_some()
+                    }
+                }
+                _ => false,
             };
+            let needs_bind = config_needs_reconcile
+                || match desired_thread_id.as_deref() {
+                    Some(thread_id) => bound_thread_id.as_deref() != Some(thread_id),
+                    None => bound_thread_id.is_none(),
+                };
             if needs_bind {
                 let attempt = {
                     let handles = self.handles.lock().unwrap();
@@ -1568,23 +1671,30 @@ impl CodexBridge {
                     {
                         return Err(stale_binding());
                     }
-                    BindingAttempt::new(
+                    let attempt = BindingAttempt::new(
                         self.transport(),
                         session.clone(),
                         identity.clone(),
                         desired_thread_id.clone(),
                         self.lifecycle(&session),
                         model_reporting.clone(),
-                    )
+                    );
+                    if config_needs_reconcile {
+                        self.transport
+                            .fence_binding_while_candidate(&session, &attempt.0.owner);
+                    }
+                    attempt
                 };
                 let lifecycle_guard = attempt.enter().await?;
                 if create_thread_if_missing && desired_thread_id.is_none() {
                     create_and_bind_thread(
                         self.handles.clone(),
                         self.transport(),
+                        self.loaded_config_digests.clone(),
                         attempt.clone(),
                         session.clone(),
                         sock_path.clone(),
+                        known_pid,
                         rollout_root.clone(),
                         resume_cwd,
                         on_thread_discovered,
@@ -1600,13 +1710,16 @@ impl CodexBridge {
                     )
                     .await?;
                 } else {
-                    if await_binding {
+                    if await_binding || config_needs_reconcile {
                         bind_thread(
                             self.handles.clone(),
                             self.transport(),
+                            self.loaded_config_digests.clone(),
+                            self.restorations.clone(),
                             attempt.clone(),
                             session.clone(),
                             sock_path.clone(),
+                            known_pid,
                             rollout_root,
                             desired_thread_id,
                             resume_cwd,
@@ -1627,9 +1740,12 @@ impl CodexBridge {
                             lifecycle_guard,
                             self.handles.clone(),
                             self.transport(),
+                            self.loaded_config_digests.clone(),
+                            self.restorations.clone(),
                             attempt.clone(),
                             session.clone(),
                             sock_path.clone(),
+                            known_pid,
                             rollout_root,
                             desired_thread_id,
                             resume_cwd,
@@ -1781,9 +1897,11 @@ impl CodexBridge {
             if let Err(error) = create_and_bind_thread(
                 self.handles.clone(),
                 self.transport(),
+                self.loaded_config_digests.clone(),
                 attempt.clone(),
                 session.clone(),
                 sock_path.clone(),
+                app_server_pid,
                 rollout_root.clone(),
                 resume_cwd,
                 on_thread_discovered,
@@ -1806,9 +1924,12 @@ impl CodexBridge {
             if let Err(error) = bind_thread(
                 self.handles.clone(),
                 self.transport(),
+                self.loaded_config_digests.clone(),
+                self.restorations.clone(),
                 attempt.clone(),
                 session.clone(),
                 sock_path.clone(),
+                app_server_pid,
                 rollout_root,
                 known_thread_id,
                 resume_cwd,
@@ -1833,9 +1954,12 @@ impl CodexBridge {
                 lifecycle_guard,
                 self.handles.clone(),
                 self.transport(),
+                self.loaded_config_digests.clone(),
+                self.restorations.clone(),
                 attempt.clone(),
                 session.clone(),
                 sock_path.clone(),
+                app_server_pid,
                 rollout_root,
                 known_thread_id,
                 resume_cwd,
@@ -1855,6 +1979,47 @@ impl CodexBridge {
         Ok(sock_path)
     }
 
+    /// Return whether `thread_id` currently has an in-flight or unresolved archive restoration
+    /// obligation on this bridge (T-997 R3).
+    pub fn has_pending_archive_restoration(
+        &self,
+        server_pid: Option<u32>,
+        socket: &Path,
+        thread_id: &str,
+    ) -> bool {
+        self.restorations.has_pending(&RestorationKey {
+            server_pid,
+            socket: socket.to_path_buf(),
+            thread_id: thread_id.to_string(),
+        })
+    }
+
+    /// Attempt to settle an unresolved archive restoration obligation for `(server_pid, socket,
+    /// thread_id)` over the verified-peer reconnect path (`SO_PEERCRED` + Linux process start-time
+    /// ticks) without issuing a duplicate `thread/archive` (T-997 R3).
+    #[doc(hidden)]
+    pub async fn retry_pending_archive_restoration_via_reconnect(
+        &self,
+        server_pid: Option<u32>,
+        socket: &Path,
+        thread_id: &str,
+    ) -> Result<(), CodexRpcError> {
+        let key = RestorationKey {
+            server_pid,
+            socket: socket.to_path_buf(),
+            thread_id: thread_id.to_string(),
+        };
+        match self.restorations.retry_unresolved_via_reconnect(&key).await? {
+            Some(RestorationResult::RestoredCold) | None => Ok(()),
+            Some(RestorationResult::ArchiveRefused { code, message }) => Err(CodexRpcError::Rpc {
+                code,
+                message,
+                data: None,
+            }),
+            Some(RestorationResult::Unresolved(err)) => Err(CodexRpcError::Connect(err)),
+        }
+    }
+
     fn kill_attempt(&self, session: &SessionId, attempt: &BindingAttempt) {
         let mut handles = self.handles.lock().unwrap();
         if !handles
@@ -1872,13 +2037,961 @@ impl CodexBridge {
     }
 }
 
+fn record_in_memory_digest(
+    digests: &Mutex<HashMap<(u32, String), String>>,
+    server_pid: Option<u32>,
+    thread_id: &str,
+    digest: Option<&str>,
+) {
+    let Some(pid) = server_pid else {
+        return;
+    };
+    let mut map = digests.lock().unwrap();
+    match digest {
+        Some(digest) => {
+            map.insert((pid, thread_id.to_string()), digest.to_string());
+        }
+        None => {
+            map.remove(&(pid, thread_id.to_string()));
+        }
+    }
+}
+
+async fn stored_launch_config_digest(
+    digests: &Mutex<HashMap<(u32, String), String>>,
+    runtime_store: Option<&Store>,
+    session: Option<&SessionId>,
+    server_pid: Option<u32>,
+    thread_id: &str,
+) -> Option<String> {
+    let pid = server_pid?;
+    if let Some(digest) = digests
+        .lock()
+        .unwrap()
+        .get(&(pid, thread_id.to_string()))
+        .cloned()
+    {
+        return Some(digest);
+    }
+    let store = runtime_store?;
+    let repo = CodexRuntimeStateRepo::new(store);
+    let row = match session {
+        Some(sid) => repo.find_by_runtime_id(sid).await.ok().flatten(),
+        None => repo
+            .find_by_thread_id(thread_id)
+            .await
+            .ok()
+            .and_then(|rows| rows.into_iter().max_by_key(|state| state.updated_at)),
+    };
+    row.and_then(|state| state.launch_config_digest)
+}
+
+/// Revoke any prior published live binding for `session`/`thread_id` (other than `owner`) and
+/// clear any previously verified launch-config digest from BOTH in-memory and durable state BEFORE
+/// any mutating archive/reload or cold `thread/resume` (T-997 R2). If the in-flight reload or cold
+/// resume is cancelled, revoked, dropped, or times out after mutating native app-server state, no
+/// stale prior binding remains callable and no stale prior digest can survive to let a subsequent
+/// launch warm-resume over the wrong config.
+#[allow(clippy::too_many_arguments)]
+async fn invalidate_launch_config_digest(
+    transport: &CodexAppServerTransport,
+    owner: &CodexTurnTracker,
+    digests: &Mutex<HashMap<(u32, String), String>>,
+    runtime_store: Option<&Store>,
+    session: Option<&SessionId>,
+    server_pid: Option<u32>,
+    thread_id: &str,
+) -> Result<(), CodexRpcError> {
+    transport.revoke_bindings_for_thread_except(session, thread_id, owner);
+    record_in_memory_digest(digests, server_pid, thread_id, None);
+    let Some(store) = runtime_store else {
+        return Ok(());
+    };
+    let repo = CodexRuntimeStateRepo::new(store);
+    if let Some(sid) = session {
+        repo.set_launch_config_digest(sid, None)
+            .await
+            .map_err(|e| CodexRpcError::Connect(format!("invalidate launch config digest: {e}")))?;
+    }
+    let rows = repo
+        .find_by_thread_id(thread_id)
+        .await
+        .map_err(|e| CodexRpcError::Connect(format!("query launch config digest rows: {e}")))?;
+    for row in rows {
+        if session.is_none_or(|sid| sid != &row.runtime_id) {
+            repo.set_launch_config_digest(&row.runtime_id, None)
+                .await
+                .map_err(|e| {
+                    CodexRpcError::Connect(format!("invalidate thread launch config digest: {e}"))
+                })?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RestorationKey {
+    server_pid: Option<u32>,
+    socket: PathBuf,
+    thread_id: String,
+}
+
+#[derive(Debug, Clone)]
+enum RestorationResult {
+    /// Both `thread/archive` and `thread/unarchive` completed affirmatively (or a previously
+    /// archived thread was affirmatively unarchived); thread is cold and unarchived.
+    RestoredCold,
+    /// `thread/archive` was definitely refused by the native server with a JSON-RPC error BEFORE
+    /// mutating native state (for example active-turn exclusion at the idle-to-archive boundary).
+    ArchiveRefused { code: i64, message: String },
+    /// `thread/archive` succeeded or ended ambiguously (timeout/drop), and `thread/unarchive` has
+    /// not yet affirmatively succeeded. The obligation stays retained in `ArchiveRestorationRegistry`.
+    Unresolved(String),
+}
+
+enum RestorationEntry {
+    InFlight(watch::Receiver<Option<RestorationResult>>),
+    Unresolved {
+        _last_error: String,
+        captured_process: Option<CapturedProcessIncarnation>,
+    },
+}
+
+/// Bridge-owned single-flight coordinator for `thread/archive -> thread/unarchive` and exact-thread
+/// launch-config reconciliation exclusion (T-997 R2/R3).
+///
+/// The mutating archive/unarchive sequence runs on a detached task owned by this registry, never
+/// inside a caller-cancellable `BindingAttempt::setup` or `tokio::select!` branch. Dropping or
+/// revoking a caller while `thread/archive` is in flight therefore cannot strand an archived
+/// thread; once the native archive response arrives, the detached task completes `thread/unarchive`
+/// on the exact verified server process (`SO_PEERCRED` PID + Linux process incarnation). Any
+/// unarchive error/timeout, peer verification refusal, or ambiguous archive timeout retains an
+/// explicit `Unresolved` obligation that fences replacement/dispatch until `thread/unarchive`
+/// affirmatively succeeds (without issuing a second `thread/archive`).
+#[derive(Clone, Default)]
+struct ArchiveRestorationRegistry {
+    entries: Arc<Mutex<HashMap<RestorationKey, RestorationEntry>>>,
+    thread_locks: Arc<Mutex<HashMap<RestorationKey, Arc<AsyncMutex<()>>>>>,
+}
+
+async fn restore_archived_thread_via_verified_reconnect(
+    key: &RestorationKey,
+    captured_process: Option<&CapturedProcessIncarnation>,
+) -> Result<(), CodexRpcError> {
+    let Some(expected) = captured_process else {
+        return Err(CodexRpcError::Connect(format!(
+            "refusing restoration reconnect for thread {}: no captured server process identity",
+            key.thread_id
+        )));
+    };
+    #[cfg(unix)]
+    {
+        let fresh =
+            CodexAppServerClient::connect_verified_unix_peer(&key.socket, "nexus-restore", expected)
+                .await?;
+        fresh.thread_unarchive(&key.thread_id).await?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected;
+        Err(CodexRpcError::Connect(format!(
+            "refusing restoration reconnect for thread {}: peer process verification unsupported on this platform",
+            key.thread_id
+        )))
+    }
+}
+
+#[cfg(unix)]
+fn verify_client_peer_matches_captured(
+    client: &CodexAppServerClient,
+    expected: &CapturedProcessIncarnation,
+    thread_id: &str,
+) -> Result<(), CodexRpcError> {
+    let Some(actual) = client.captured_peer_process() else {
+        return Err(CodexRpcError::Connect(format!(
+            "refusing direct archive restoration for thread {thread_id}: supplied client lacks captured peer process identity"
+        )));
+    };
+    if actual != expected {
+        return Err(CodexRpcError::Connect(format!(
+            "refusing direct archive restoration on replaced endpoint for thread {thread_id}: expected pid {} (start={:?}), connected peer pid {} (start={:?})",
+            expected.pid, expected.start_time_ticks, actual.pid, actual.start_time_ticks
+        )));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(expected_ticks) = expected.start_time_ticks else {
+            return Err(CodexRpcError::Connect(format!(
+                "refusing direct archive restoration for thread {thread_id}: missing captured Linux process start time"
+            )));
+        };
+        match nexus_common::process_ids::probe_process_identity(expected.pid) {
+            nexus_common::process_ids::ProcessIdentityProbe::Found(ident)
+                if ident.is_live && ident.start_time_ticks == Some(expected_ticks) => {}
+            nexus_common::process_ids::ProcessIdentityProbe::Found(ident) => {
+                return Err(CodexRpcError::Connect(format!(
+                    "refusing direct archive restoration for thread {thread_id}: pid {} incarnation changed (expected start={expected_ticks}, got {:?}, live={})",
+                    expected.pid, ident.start_time_ticks, ident.is_live
+                )));
+            }
+            nexus_common::process_ids::ProcessIdentityProbe::NotFound => {
+                return Err(CodexRpcError::Connect(format!(
+                    "refusing direct archive restoration for thread {thread_id}: captured pid {} no longer exists",
+                    expected.pid
+                )));
+            }
+            nexus_common::process_ids::ProcessIdentityProbe::Unavailable(reason) => {
+                return Err(CodexRpcError::Connect(format!(
+                    "refusing direct archive restoration for thread {thread_id}: cannot verify pid {} incarnation ({reason})",
+                    expected.pid
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn restore_archived_thread(
+    client: &Arc<CodexAppServerClient>,
+    key: &RestorationKey,
+    captured_process: Option<&CapturedProcessIncarnation>,
+) -> Result<(), CodexRpcError> {
+    let Some(expected) = captured_process else {
+        return Err(CodexRpcError::Connect(format!(
+            "refusing direct archive restoration for thread {}: no captured server process identity",
+            key.thread_id
+        )));
+    };
+    #[cfg(unix)]
+    verify_client_peer_matches_captured(client, expected, &key.thread_id)?;
+    match client.thread_unarchive_restoration(&key.thread_id).await {
+        Ok(_) => Ok(()),
+        Err(CodexRpcError::Closed) => {
+            restore_archived_thread_via_verified_reconnect(key, Some(expected)).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+impl ArchiveRestorationRegistry {
+    fn has_pending(&self, key: &RestorationKey) -> bool {
+        self.entries.lock().unwrap().contains_key(key)
+    }
+
+    async fn lock_thread_reconcile(&self, key: &RestorationKey) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.thread_locks.lock().unwrap();
+            locks
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+                .clone()
+        };
+        lock.lock_owned().await
+    }
+
+    async fn await_watch(
+        mut rx: watch::Receiver<Option<RestorationResult>>,
+    ) -> Result<RestorationResult, CodexRpcError> {
+        loop {
+            if let Some(res) = rx.borrow().clone() {
+                return Ok(res);
+            }
+            if rx.changed().await.is_err() {
+                return Err(CodexRpcError::Connect(
+                    "codex archive restoration task terminated without result".into(),
+                ));
+            }
+        }
+    }
+
+    fn spawn_unarchive_only(
+        &self,
+        map: &mut HashMap<RestorationKey, RestorationEntry>,
+        key: &RestorationKey,
+        client: Option<Arc<CodexAppServerClient>>,
+        captured_process: Option<CapturedProcessIncarnation>,
+    ) -> watch::Receiver<Option<RestorationResult>> {
+        let (tx, rx) = watch::channel(None);
+        map.insert(key.clone(), RestorationEntry::InFlight(rx.clone()));
+        let registry = self.clone();
+        let task_key = key.clone();
+        tokio::spawn(async move {
+            let res = match &client {
+                Some(client) => {
+                    restore_archived_thread(client, &task_key, captured_process.as_ref()).await
+                }
+                None => {
+                    restore_archived_thread_via_verified_reconnect(
+                        &task_key,
+                        captured_process.as_ref(),
+                    )
+                    .await
+                }
+            };
+            let outcome = match res {
+                Ok(()) => {
+                    registry.entries.lock().unwrap().remove(&task_key);
+                    RestorationResult::RestoredCold
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    registry.entries.lock().unwrap().insert(
+                        task_key.clone(),
+                        RestorationEntry::Unresolved {
+                            _last_error: msg.clone(),
+                            captured_process,
+                        },
+                    );
+                    RestorationResult::Unresolved(msg)
+                }
+            };
+            let _ = tx.send(Some(outcome));
+        });
+        rx
+    }
+
+    async fn retry_unresolved_via_reconnect(
+        &self,
+        key: &RestorationKey,
+    ) -> Result<Option<RestorationResult>, CodexRpcError> {
+        let rx = {
+            let mut map = self.entries.lock().unwrap();
+            match map.get(key) {
+                None => return Ok(None),
+                Some(RestorationEntry::InFlight(rx)) => rx.clone(),
+                Some(RestorationEntry::Unresolved {
+                    captured_process, ..
+                }) => {
+                    let captured = captured_process.clone();
+                    self.spawn_unarchive_only(&mut map, key, None, captured)
+                }
+            }
+        };
+        Self::await_watch(rx).await.map(Some)
+    }
+
+    /// If `key` has an in-flight or unresolved restoration obligation, complete it BEFORE any
+    /// further `thread/loaded/list` or `thread/resume` runs. Returns `Ok(None)` when no prior
+    /// obligation exists. Never substitutes a newly connected peer capture for missing original
+    /// process authority.
+    async fn finish_existing(
+        &self,
+        key: &RestorationKey,
+        client: Arc<CodexAppServerClient>,
+    ) -> Result<Option<RestorationResult>, CodexRpcError> {
+        let rx = {
+            let mut map = self.entries.lock().unwrap();
+            match map.get(key) {
+                None => return Ok(None),
+                Some(RestorationEntry::InFlight(rx)) => rx.clone(),
+                Some(RestorationEntry::Unresolved {
+                    captured_process: prior_captured,
+                    ..
+                }) => {
+                    let expected = prior_captured.clone();
+                    self.spawn_unarchive_only(&mut map, key, Some(client), expected)
+                }
+            }
+        };
+        Self::await_watch(rx).await.map(Some)
+    }
+
+    /// Execute `thread/archive -> thread/unarchive` on a detached bridge-owned task (or join an
+    /// already-active/unresolved restoration for `key` without issuing a second `thread/archive`).
+    async fn archive_and_unarchive_detached(
+        &self,
+        key: RestorationKey,
+        client: Arc<CodexAppServerClient>,
+        captured_process: Option<CapturedProcessIncarnation>,
+    ) -> Result<RestorationResult, CodexRpcError> {
+        let rx = {
+            let mut map = self.entries.lock().unwrap();
+            if let Some(RestorationEntry::InFlight(rx)) = map.get(&key) {
+                rx.clone()
+            } else if let Some(RestorationEntry::Unresolved {
+                captured_process: prior_captured,
+                ..
+            }) = map.get(&key)
+            {
+                let expected = prior_captured.clone();
+                self.spawn_unarchive_only(&mut map, &key, Some(client), expected)
+            } else {
+                let (tx, rx) = watch::channel(None);
+                map.insert(key.clone(), RestorationEntry::InFlight(rx.clone()));
+                let registry = self.clone();
+                let task_key = key.clone();
+                tokio::spawn(async move {
+                    let outcome = match client.thread_archive(&task_key.thread_id).await {
+                        Ok(_) => match restore_archived_thread(
+                            &client,
+                            &task_key,
+                            captured_process.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                registry.entries.lock().unwrap().remove(&task_key);
+                                RestorationResult::RestoredCold
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                tracing::warn!(
+                                    target: "nexus::codex_bridge",
+                                    thread_id = %task_key.thread_id,
+                                    error = %msg,
+                                    "codex bridge: thread/unarchive failed after confirmed archive; retaining unresolved restoration obligation"
+                                );
+                                registry.entries.lock().unwrap().insert(
+                                    task_key.clone(),
+                                    RestorationEntry::Unresolved {
+                                        _last_error: msg.clone(),
+                                        captured_process,
+                                    },
+                                );
+                                RestorationResult::Unresolved(msg)
+                            }
+                        },
+                        Err(CodexRpcError::Rpc { code, message, .. }) => {
+                            // Definite JSON-RPC refusal before archiving (e.g. active-turn
+                            // exclusion at the idle-to-archive boundary).
+                            registry.entries.lock().unwrap().remove(&task_key);
+                            RestorationResult::ArchiveRefused { code, message }
+                        }
+                        Err(CodexRpcError::NotAdmitted(reason)) => {
+                            // Declined locally before any JSON-RPC frame was written.
+                            registry.entries.lock().unwrap().remove(&task_key);
+                            RestorationResult::ArchiveRefused {
+                                code: -32004,
+                                message: reason.to_string(),
+                            }
+                        }
+                        Err(err) => {
+                            // Timeout or transport drop is NOT proof that archive did not mutate
+                            // native state; retain an explicit unresolved restoration obligation.
+                            let msg = format!("ambiguous thread/archive outcome: {err}");
+                            tracing::warn!(
+                                target: "nexus::codex_bridge",
+                                thread_id = %task_key.thread_id,
+                                error = %msg,
+                                "codex bridge: thread/archive ended ambiguously; retaining unresolved restoration obligation"
+                            );
+                            registry.entries.lock().unwrap().insert(
+                                task_key.clone(),
+                                RestorationEntry::Unresolved {
+                                    _last_error: msg.clone(),
+                                    captured_process,
+                                },
+                            );
+                            RestorationResult::Unresolved(msg)
+                        }
+                    };
+                    let _ = tx.send(Some(outcome));
+                });
+                rx
+            }
+        };
+        Self::await_watch(rx).await
+    }
+}
+
+enum ReconcileOutcome {
+    Ready {
+        resume: Value,
+        verified_digest: Option<String>,
+        thread_guard: OwnedMutexGuard<()>,
+    },
+    DeferredActiveTurn {
+        resume: Value,
+    },
+}
+
+/// Fenced deferred launch-config reconciliation attached to a binding whose reload was deferred
+/// because a native turn was already running at bind/revive time (T-997 R2).
+struct DeferredConfigReconcile {
+    session: Mutex<Option<SessionId>>,
+    transport: CodexAppServerTransport,
+    client: Arc<CodexAppServerClient>,
+    socket: PathBuf,
+    thread_id: String,
+    resume_cwd: Option<String>,
+    policy: CodexPolicy,
+    thread_config: ThreadLaunchConfig,
+    resume_timeout: Duration,
+    server_pid: Option<u32>,
+    loaded_config_digests: Arc<Mutex<HashMap<(u32, String), String>>>,
+    runtime_store: Option<Arc<Store>>,
+    restorations: ArchiveRestorationRegistry,
+    ready: AtomicBool,
+    reconcile_lock: AsyncMutex<()>,
+}
+
+impl DeferredConfigReconcile {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        session: Option<SessionId>,
+        transport: CodexAppServerTransport,
+        client: Arc<CodexAppServerClient>,
+        socket: PathBuf,
+        thread_id: String,
+        resume_cwd: Option<String>,
+        policy: CodexPolicy,
+        thread_config: ThreadLaunchConfig,
+        resume_timeout: Duration,
+        server_pid: Option<u32>,
+        loaded_config_digests: Arc<Mutex<HashMap<(u32, String), String>>>,
+        runtime_store: Option<Arc<Store>>,
+        restorations: ArchiveRestorationRegistry,
+    ) -> Self {
+        Self {
+            session: Mutex::new(session),
+            transport,
+            client,
+            socket,
+            thread_id,
+            resume_cwd,
+            policy,
+            thread_config,
+            resume_timeout,
+            server_pid,
+            loaded_config_digests,
+            runtime_store,
+            restorations,
+            ready: AtomicBool::new(false),
+            reconcile_lock: AsyncMutex::new(()),
+        }
+    }
+
+    fn set_session(&self, session: SessionId) {
+        *self.session.lock().unwrap() = Some(session);
+    }
+
+    fn is_superseded(&self, session: Option<&SessionId>, tracker: &CodexTurnTracker) -> bool {
+        tracker.is_revoked() || session.is_some_and(|sid| !self.transport.owns_binding(sid, tracker))
+    }
+}
+
+async fn wait_until_superseded(
+    transport: &CodexAppServerTransport,
+    session: Option<&SessionId>,
+    tracker: &CodexTurnTracker,
+) {
+    let Some(sid) = session else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let notify = transport.candidate_notify(sid);
+    loop {
+        let notified = notify.notified();
+        if tracker.is_revoked() || !transport.owns_binding(sid, tracker) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+#[async_trait]
+impl ConfigReconcileGate for DeferredConfigReconcile {
+    fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    async fn ensure_ready(&self, tracker: &CodexTurnTracker) -> PortResult<()> {
+        if self.is_ready() {
+            return Ok(());
+        }
+        let _guard = self.reconcile_lock.lock().await;
+        if self.is_ready() {
+            return Ok(());
+        }
+        let session = self.session.lock().unwrap().clone();
+        if self.is_superseded(session.as_ref(), tracker) {
+            return Err(ContractError {
+                code: -32004,
+                message: "codex session binding was revoked or superseded before config reconciliation completed"
+                    .into(),
+            });
+        }
+        if tracker.active_turn_id(&self.thread_id).is_some() {
+            return Err(config_reconcile_pending_error());
+        }
+        let before = tracker.native_revision();
+        let reconcile_fut = resume_with_config_reconciliation(
+            &self.transport,
+            &self.client,
+            tracker,
+            &self.restorations,
+            &self.loaded_config_digests,
+            self.runtime_store.as_deref(),
+            session.as_ref(),
+            &self.socket,
+            &self.thread_id,
+            self.resume_cwd.as_deref(),
+            self.policy,
+            &self.thread_config,
+            self.resume_timeout,
+            self.server_pid,
+        );
+        let outcome = tokio::select! {
+            biased;
+            _ = tracker.revoked() => {
+                return Err(ContractError {
+                    code: -32004,
+                    message: "codex session binding was revoked during deferred config reconciliation"
+                        .into(),
+                });
+            }
+            _ = wait_until_superseded(&self.transport, session.as_ref(), tracker) => {
+                return Err(ContractError {
+                    code: -32004,
+                    message: "codex session binding was superseded by a replacement binding during deferred config reconciliation"
+                        .into(),
+                });
+            }
+            res = reconcile_fut => res.map_err(|err| ContractError {
+                code: -32004,
+                message: format!("codex deferred launch-config reconciliation failed: {err}"),
+            })?,
+        };
+        match outcome {
+            ReconcileOutcome::Ready {
+                resume,
+                verified_digest,
+                thread_guard,
+            } => {
+                // Record the effective digest actually loaded in the app-server while still
+                // holding `thread_guard`, even if this binding was superseded right after cold
+                // resume, so any competing replacement sees the exact loaded digest and never
+                // mistakes a warm resume for a cold load.
+                record_in_memory_digest(
+                    &self.loaded_config_digests,
+                    self.server_pid,
+                    &self.thread_id,
+                    verified_digest.as_deref(),
+                );
+                if self.is_superseded(session.as_ref(), tracker) {
+                    drop(thread_guard);
+                    return Err(ContractError {
+                        code: -32004,
+                        message: "codex session binding was revoked or superseded before config reconciliation settled"
+                            .into(),
+                    });
+                }
+                seed_resumed_owner(tracker, &self.thread_id, &resume, before).map_err(|err| {
+                    ContractError {
+                        code: -32004,
+                        message: format!(
+                            "codex deferred launch-config reconciliation returned invalid resume state: {err}"
+                        ),
+                    }
+                })?;
+                if let (Some(store), Some(sid)) = (&self.runtime_store, &session) {
+                    let _ = CodexRuntimeStateRepo::new(store)
+                        .set_launch_config_digest(sid, verified_digest.as_deref())
+                        .await;
+                }
+                self.ready.store(true, Ordering::Release);
+                drop(thread_guard);
+                Ok(())
+            }
+            ReconcileOutcome::DeferredActiveTurn { resume } => {
+                let _ = seed_resumed_owner(tracker, &self.thread_id, &resume, before);
+                Err(config_reconcile_pending_error())
+            }
+        }
+    }
+}
+
+/// Resume `thread_id` while reconciling per-thread `config` overrides (`mcp_servers` +
+/// `shell_environment_policy`) on a surviving `codex app-server`.
+///
+/// Serializes all reconciliation for the exact `(server_pid, socket, thread_id)` under
+/// `restorations.lock_thread_reconcile`, returning the held `OwnedMutexGuard` in
+/// [`ReconcileOutcome::Ready`] so digest recording and binding publication remain atomic with the
+/// verified cold `thread/resume` (T-997 R2).
+#[allow(clippy::too_many_arguments)]
+async fn resume_with_config_reconciliation(
+    transport: &CodexAppServerTransport,
+    client: &Arc<CodexAppServerClient>,
+    owner: &CodexTurnTracker,
+    restorations: &ArchiveRestorationRegistry,
+    loaded_config_digests: &Arc<Mutex<HashMap<(u32, String), String>>>,
+    runtime_store: Option<&Store>,
+    session: Option<&SessionId>,
+    socket: &Path,
+    thread_id: &str,
+    resume_cwd: Option<&str>,
+    policy: CodexPolicy,
+    thread_config: &ThreadLaunchConfig,
+    resume_timeout: Duration,
+    server_pid: Option<u32>,
+) -> Result<ReconcileOutcome, CodexRpcError> {
+    let has_thread_config = thread_config.config.as_ref().is_some_and(|c| !c.is_empty());
+    let expected_digest = server_pid
+        .filter(|_| has_thread_config)
+        .map(|pid| thread_launch_config_digest(pid, thread_id, policy, thread_config));
+    let restoration_key = RestorationKey {
+        server_pid,
+        socket: socket.to_path_buf(),
+        thread_id: thread_id.to_string(),
+    };
+    let captured_process = client
+        .captured_peer_process()
+        .cloned()
+        .or_else(|| server_pid.and_then(CapturedProcessIncarnation::capture));
+    let thread_guard = restorations.lock_thread_reconcile(&restoration_key).await;
+
+    if let Some(restored) = restorations
+        .finish_existing(&restoration_key, client.clone())
+        .await?
+    {
+        match restored {
+            RestorationResult::RestoredCold => {
+                invalidate_launch_config_digest(
+                    transport,
+                    owner,
+                    loaded_config_digests,
+                    runtime_store,
+                    session,
+                    server_pid,
+                    thread_id,
+                )
+                .await?;
+                let fresh_resume = client
+                    .thread_resume_with_config_timeout(
+                        thread_id,
+                        resume_cwd,
+                        policy,
+                        thread_config,
+                        resume_timeout,
+                    )
+                    .await?;
+                return Ok(ReconcileOutcome::Ready {
+                    resume: fresh_resume,
+                    verified_digest: if has_thread_config {
+                        expected_digest
+                    } else {
+                        None
+                    },
+                    thread_guard,
+                });
+            }
+            RestorationResult::ArchiveRefused { code, message } => {
+                return Err(CodexRpcError::Rpc {
+                    code,
+                    message,
+                    data: None,
+                });
+            }
+            RestorationResult::Unresolved(err) => {
+                return Err(CodexRpcError::Connect(format!(
+                    "codex thread {thread_id} has unresolved archive restoration obligation: {err}"
+                )));
+            }
+        }
+    }
+
+    if !has_thread_config {
+        invalidate_launch_config_digest(
+            transport,
+            owner,
+            loaded_config_digests,
+            runtime_store,
+            session,
+            server_pid,
+            thread_id,
+        )
+        .await?;
+        let resume = client
+            .thread_resume_with_config_timeout(
+                thread_id,
+                resume_cwd,
+                policy,
+                thread_config,
+                resume_timeout,
+            )
+            .await?;
+        return Ok(ReconcileOutcome::Ready {
+            resume,
+            verified_digest: None,
+            thread_guard,
+        });
+    }
+
+    let stored_digest = stored_launch_config_digest(
+        loaded_config_digests,
+        runtime_store,
+        session,
+        server_pid,
+        thread_id,
+    )
+    .await;
+    let matches_stored = expected_digest.is_some() && stored_digest == expected_digest;
+    let inventory = client.thread_loaded_list().await?;
+    let already_loaded = match inventory {
+        LoadedThreadInventory::Complete(ids) => ids.iter().any(|id| id == thread_id),
+        LoadedThreadInventory::Incomplete { observed, reason } => {
+            if observed.iter().any(|id| id == thread_id) {
+                true
+            } else if matches_stored {
+                false
+            } else {
+                tracing::warn!(
+                    target: "nexus::codex_bridge",
+                    thread_id = %thread_id,
+                    reason = ?reason,
+                    "codex bridge: refusing unverified warm resume because thread/loaded/list was incomplete"
+                );
+                return Err(CodexRpcError::Decode(format!(
+                    "cannot verify cold load for codex thread {thread_id}: thread/loaded/list incomplete ({reason:?})"
+                )));
+            }
+        }
+    };
+
+    if !already_loaded || matches_stored {
+        if !matches_stored {
+            invalidate_launch_config_digest(
+                transport,
+                owner,
+                loaded_config_digests,
+                runtime_store,
+                session,
+                server_pid,
+                thread_id,
+            )
+            .await?;
+        }
+        let resume = client
+            .thread_resume_with_config_timeout(
+                thread_id,
+                resume_cwd,
+                policy,
+                thread_config,
+                resume_timeout,
+            )
+            .await?;
+        return Ok(ReconcileOutcome::Ready {
+            resume,
+            verified_digest: expected_digest,
+            thread_guard,
+        });
+    }
+
+    let resume = client
+        .thread_resume_with_config_timeout(
+            thread_id,
+            resume_cwd,
+            policy,
+            thread_config,
+            resume_timeout,
+        )
+        .await?;
+    let active = resumed_active_turn_id(&resume, thread_id)?;
+    let thread_status = resume
+        .pointer("/thread/status/type")
+        .and_then(Value::as_str);
+    if active.is_some()
+        || owner.active_turn_id(thread_id).is_some()
+        || thread_status.is_some_and(|status| status != "idle")
+    {
+        tracing::warn!(
+            target: "nexus::codex_bridge",
+            thread_id = %thread_id,
+            active_turn = active.as_deref().unwrap_or(""),
+            thread_status = thread_status.unwrap_or(""),
+            "codex bridge: deferring launch-config reload because thread is not idle"
+        );
+        return Ok(ReconcileOutcome::DeferredActiveTurn { resume });
+    }
+
+    tracing::info!(
+        target: "nexus::codex_bridge",
+        thread_id = %thread_id,
+        server_pid = server_pid.unwrap_or(0),
+        "codex bridge: reloading already-loaded idle thread to apply per-thread launch config"
+    );
+    invalidate_launch_config_digest(
+        transport,
+        owner,
+        loaded_config_digests,
+        runtime_store,
+        session,
+        server_pid,
+        thread_id,
+    )
+    .await?;
+    match restorations
+        .archive_and_unarchive_detached(restoration_key, client.clone(), captured_process)
+        .await?
+    {
+        RestorationResult::RestoredCold => {
+            let fresh_resume = client
+                .thread_resume_with_config_timeout(
+                    thread_id,
+                    resume_cwd,
+                    policy,
+                    thread_config,
+                    resume_timeout,
+                )
+                .await?;
+            Ok(ReconcileOutcome::Ready {
+                resume: fresh_resume,
+                verified_digest: expected_digest,
+                thread_guard,
+            })
+        }
+        RestorationResult::ArchiveRefused { code, message } => {
+            // Idle-to-archive boundary race: a native turn may have started after our idle
+            // snapshot and caused the server to refuse `thread/archive`. Re-check state; if
+            // active, defer with a fenced gate rather than failing or persisting a false digest.
+            let recheck = client
+                .thread_resume_with_config_timeout(
+                    thread_id,
+                    resume_cwd,
+                    policy,
+                    thread_config,
+                    resume_timeout,
+                )
+                .await?;
+            let recheck_active = resumed_active_turn_id(&recheck, thread_id)?;
+            let recheck_status = recheck
+                .pointer("/thread/status/type")
+                .and_then(Value::as_str);
+            if recheck_active.is_some()
+                || owner.active_turn_id(thread_id).is_some()
+                || recheck_status.is_some_and(|status| status != "idle")
+            {
+                tracing::warn!(
+                    target: "nexus::codex_bridge",
+                    thread_id = %thread_id,
+                    code,
+                    message = %message,
+                    "codex bridge: thread/archive refused at idle-to-archive boundary because turn became active; deferring with fenced gate"
+                );
+                return Ok(ReconcileOutcome::DeferredActiveTurn { resume: recheck });
+            }
+            Err(CodexRpcError::Rpc {
+                code,
+                message,
+                data: None,
+            })
+        }
+        RestorationResult::Unresolved(err) => Err(CodexRpcError::Connect(format!(
+            "codex thread {thread_id} archive restoration unresolved: {err}"
+        ))),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn create_and_bind_thread(
     handles: Arc<Mutex<HashMap<SessionId, Handle>>>,
     transport: CodexAppServerTransport,
+    loaded_config_digests: Arc<Mutex<HashMap<(u32, String), String>>>,
     attempt: BindingAttempt,
     session: SessionId,
     socket: PathBuf,
+    app_server_pid: Option<u32>,
     rollout_root: PathBuf,
     cwd: Option<PathBuf>,
     on_thread_discovered: Option<ThreadDiscovered>,
@@ -1912,6 +3025,10 @@ async fn create_and_bind_thread(
             &thread_config,
         ))
         .await?;
+    let has_thread_config = thread_config.config.as_ref().is_some_and(|c| !c.is_empty());
+    let verified_digest = app_server_pid
+        .filter(|_| has_thread_config)
+        .map(|pid| thread_launch_config_digest(pid, &thread_id, policy, &thread_config));
     attempt.0.owner.seed_idle(&thread_id, before_start);
     attempt
         .0
@@ -1922,15 +3039,24 @@ async fn create_and_bind_thread(
         return Err(stale_binding());
     }
 
+    record_in_memory_digest(
+        &loaded_config_digests,
+        app_server_pid,
+        &thread_id,
+        verified_digest.as_deref(),
+    );
     if let Some(store) = &runtime_store {
-        CodexRuntimeStateRepo::new(store)
-            .set_thread(&session, &thread_id, None)
+        let repo = CodexRuntimeStateRepo::new(store);
+        repo.set_thread(&session, &thread_id, None)
             .await
             .map_err(|error| {
                 CodexRpcError::Connect(format!(
                     "persist eagerly created codex thread for {session}: {error}"
                 ))
             })?;
+        let _ = repo
+            .set_launch_config_digest(&session, verified_digest.as_deref())
+            .await;
     }
     let forwarder = spawn_codex_forwarder_with_hooks(
         session.clone(),
@@ -1973,9 +3099,12 @@ fn spawn_binding_task(
     lifecycle_guard: OwnedMutexGuard<()>,
     handles: Arc<Mutex<HashMap<SessionId, Handle>>>,
     transport: CodexAppServerTransport,
+    loaded_config_digests: Arc<Mutex<HashMap<(u32, String), String>>>,
+    restorations: ArchiveRestorationRegistry,
     attempt: BindingAttempt,
     discovery_session: SessionId,
     discovery_sock: PathBuf,
+    app_server_pid: Option<u32>,
     rollout_root: PathBuf,
     known_thread_id: Option<String>,
     resume_cwd: Option<PathBuf>,
@@ -1995,9 +3124,12 @@ fn spawn_binding_task(
         if let Err(error) = bind_thread(
             handles,
             transport,
+            loaded_config_digests,
+            restorations,
             attempt,
             discovery_session.clone(),
             discovery_sock,
+            app_server_pid,
             rollout_root,
             known_thread_id,
             resume_cwd,
@@ -2027,9 +3159,12 @@ fn spawn_binding_task(
 async fn bind_thread(
     handles: Arc<Mutex<HashMap<SessionId, Handle>>>,
     transport: CodexAppServerTransport,
+    loaded_config_digests: Arc<Mutex<HashMap<(u32, String), String>>>,
+    restorations: ArchiveRestorationRegistry,
     attempt: BindingAttempt,
     discovery_session: SessionId,
     discovery_sock: PathBuf,
+    app_server_pid: Option<u32>,
     rollout_root: PathBuf,
     known_thread_id: Option<String>,
     resume_cwd: Option<PathBuf>,
@@ -2097,15 +3232,62 @@ async fn bind_thread(
         rollout_path.as_deref(),
     );
     let before_resume = attempt.0.owner.native_revision();
-    let resume = attempt
-        .setup(client.thread_resume_with_config_timeout(
+    let outcome = attempt
+        .setup(resume_with_config_reconciliation(
+            &transport,
+            &client,
+            &attempt.0.owner,
+            &restorations,
+            &loaded_config_digests,
+            runtime_store.as_deref(),
+            Some(&discovery_session),
+            &discovery_sock,
             &thread_id,
             resume_cwd.as_deref(),
             policy,
             &thread_config,
             resume_timeout,
+            app_server_pid,
         ))
         .await?;
+    let (resume, verified_digest, reconcile_gate, _thread_guard): (
+        Value,
+        Option<String>,
+        Option<Arc<dyn ConfigReconcileGate>>,
+        Option<OwnedMutexGuard<()>>,
+    ) = match outcome {
+        ReconcileOutcome::Ready {
+            resume,
+            verified_digest,
+            thread_guard,
+        } => (resume, verified_digest, None, Some(thread_guard)),
+        ReconcileOutcome::DeferredActiveTurn { resume } => {
+            let gate = Arc::new(DeferredConfigReconcile::new(
+                Some(discovery_session.clone()),
+                transport.clone(),
+                client.clone(),
+                discovery_sock.clone(),
+                thread_id.clone(),
+                resume_cwd.clone(),
+                policy,
+                thread_config.clone(),
+                resume_timeout,
+                app_server_pid,
+                loaded_config_digests.clone(),
+                runtime_store.clone(),
+                restorations.clone(),
+            ));
+            (resume, None, Some(gate), None)
+        }
+    };
+    // Record the effective digest actually loaded in the app-server while still holding
+    // `_thread_guard`, even if this attempt was superseded right after cold resume.
+    record_in_memory_digest(
+        &loaded_config_digests,
+        app_server_pid,
+        &thread_id,
+        verified_digest.as_deref(),
+    );
     if !attempt.is_current() {
         return Err(stale_binding());
     }
@@ -2124,7 +3306,8 @@ async fn bind_thread(
         rollout_path.clone(),
     );
     if let Some(store) = &runtime_store {
-        if let Err(e) = CodexRuntimeStateRepo::new(store)
+        let repo = CodexRuntimeStateRepo::new(store);
+        if let Err(e) = repo
             .set_thread(&discovery_session, &thread_id, rollout_path.clone())
             .await
         {
@@ -2135,6 +3318,9 @@ async fn bind_thread(
                 "codex bridge: failed to persist runtime thread state"
             );
         }
+        let _ = repo
+            .set_launch_config_digest(&discovery_session, verified_digest.as_deref())
+            .await;
     }
     let forwarder = spawn_codex_forwarder_with_hooks(
         discovery_session.clone(),
@@ -2152,11 +3338,12 @@ async fn bind_thread(
     let mut map = handles.lock().unwrap();
     if let Some(handle) = map.get_mut(&discovery_session) {
         if !Arc::ptr_eq(&handle.identity, &attempt.0.handle)
-            || !transport.publish_binding(
+            || !transport.publish_binding_with_reconcile(
                 &discovery_session,
                 &attempt.0.owner,
                 client,
                 thread_id.clone(),
+                reconcile_gate,
             )
         {
             forwarder.abort();
@@ -2184,6 +3371,7 @@ async fn bind_thread(
         )));
     }
     drop(map);
+    drop(_thread_guard);
     if let Some(callback) = on_thread_discovered {
         defer_thread_persistence(attempt, callback, thread_id.clone());
     }

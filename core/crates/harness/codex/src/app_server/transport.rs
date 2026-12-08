@@ -223,6 +223,27 @@ impl CapturedSharedBinding {
     }
 }
 
+/// Per-binding gate attached when launch-config reconciliation was deferred because a native
+/// turn was already active on a surviving `codex app-server` (T-997 R2).
+///
+/// While `!is_ready()`:
+/// - Steers into the stale active turn are refused visibly.
+/// - Successor turn starts wait for native idle, take `Binding::start_lock`, and call
+///   [`Self::ensure_ready`] on this exact owner so the stale thread is cold-reloaded with the
+///   new MCP/shell identity BEFORE `turn/start` ever runs.
+#[async_trait]
+pub(super) trait ConfigReconcileGate: Send + Sync {
+    fn is_ready(&self) -> bool;
+    async fn ensure_ready(&self, tracker: &CodexTurnTracker) -> PortResult<()>;
+}
+
+pub(super) fn config_reconcile_pending_error() -> ContractError {
+    ContractError {
+        code: -32004,
+        message: "codex launch-config reconciliation is pending until the active turn settles; refusing dispatch on stale thread configuration".into(),
+    }
+}
+
 #[derive(Clone)]
 struct Binding {
     client: Arc<CodexAppServerClient>,
@@ -233,9 +254,24 @@ struct Binding {
     operator_waiting: Arc<std::sync::atomic::AtomicUsize>,
     operator_released: Arc<tokio::sync::Notify>,
     selection_lock: Arc<AsyncMutex<()>>,
+    config_reconcile: Option<Arc<dyn ConfigReconcileGate>>,
 }
 
 impl Binding {
+    fn config_reconcile_pending(&self) -> bool {
+        self.config_reconcile
+            .as_ref()
+            .is_some_and(|gate| !gate.is_ready())
+    }
+
+    async fn ensure_config_ready(&self) -> PortResult<()> {
+        if let Some(gate) = &self.config_reconcile {
+            if !gate.is_ready() {
+                gate.ensure_ready(&self.tracker).await?;
+            }
+        }
+        Ok(())
+    }
     /// Take the `turn/start` lane. Operator prompts go ahead of bus input that has not started;
     /// the lane is held only through the start and its echo, never while a turn runs.
     async fn lock_start(&self, operator: bool) -> tokio::sync::OwnedMutexGuard<()> {
@@ -515,6 +551,12 @@ pub(super) struct AcpBinding {
 struct SessionSlot {
     binding: Option<Binding>,
     candidate: Option<CodexTurnTracker>,
+    /// True while `candidate` is performing a launch-config reconciliation that must fence
+    /// dispatch on any prior published `binding` (even when that prior binding had
+    /// `config_reconcile: None`) until reconciliation either publishes or rolls back cleanly
+    /// before native mutation.
+    candidate_fences_binding: bool,
+    candidate_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Drop for PromptAcceptanceCleanup {
@@ -611,10 +653,18 @@ impl CodexAppServerTransport {
         session: &SessionId,
     ) -> Result<AcpBinding, nexus_contracts::AcpPortError> {
         let sessions = self.sessions.lock().unwrap();
-        let binding = sessions
+        let slot = sessions
             .get(session)
-            .and_then(|slot| slot.binding.as_ref())
             .ok_or(nexus_contracts::AcpPortError::Unsupported)?;
+        let binding = slot
+            .binding
+            .as_ref()
+            .ok_or(nexus_contracts::AcpPortError::Unsupported)?;
+        if binding.config_reconcile_pending()
+            || (slot.candidate.is_some() && slot.candidate_fences_binding)
+        {
+            return Err(nexus_contracts::AcpPortError::StaleBinding);
+        }
         let raw = binding
             .client
             .capture_raw_turn()
@@ -831,12 +881,13 @@ impl CodexAppServerTransport {
             .new_owner_with_reporting(thread, reporting)
     }
 
-    pub(super) fn publish_unpublished_binding(
+    pub(super) fn publish_unpublished_binding_with_reconcile(
         &self,
         session: &SessionId,
         owner: &CodexTurnTracker,
         client: Arc<CodexAppServerClient>,
         thread_id: String,
+        config_reconcile: Option<Arc<dyn ConfigReconcileGate>>,
     ) -> bool {
         {
             let mut sessions = self.sessions.lock().unwrap();
@@ -845,8 +896,10 @@ impl CodexAppServerTransport {
                 previous.revoke_owner();
             }
             slot.candidate = Some(owner.clone());
+            slot.candidate_fences_binding = false;
+            slot.candidate_notify.notify_waiters();
         }
-        self.publish_binding(session, owner, client, thread_id)
+        self.publish_binding_with_reconcile(session, owner, client, thread_id, config_reconcile)
     }
 
     pub(super) fn begin_binding_with_reporting(
@@ -864,7 +917,79 @@ impl CodexAppServerTransport {
             .turn_tracker
             .new_owner_with_reporting(thread, reporting);
         slot.candidate = Some(owner.clone());
+        slot.candidate_fences_binding = false;
+        slot.candidate_notify.notify_waiters();
         owner
+    }
+
+    /// Fence any prior live binding for `session` while `owner` is the active candidate
+    /// performing launch-config reconciliation.
+    pub(super) fn fence_binding_while_candidate(
+        &self,
+        session: &SessionId,
+        owner: &CodexTurnTracker,
+    ) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(slot) = sessions.get_mut(session) {
+            if slot
+                .candidate
+                .as_ref()
+                .is_some_and(|candidate| candidate.same_owner(owner))
+            {
+                slot.candidate_fences_binding = true;
+                slot.candidate_notify.notify_waiters();
+            }
+        }
+    }
+
+    /// Synchronously revoke and unbind any previously published binding for `session` or
+    /// `thread_id` whose owner is not `owner`. Called strictly BEFORE invalidating a stored
+    /// launch-config digest or mutating native thread state (archive/unarchive/cold resume) so
+    /// neither mid-flight prompts nor a post-mutation timeout/drop can dispatch on a stale prior
+    /// binding (T-997 R2).
+    pub(super) fn revoke_bindings_for_thread_except(
+        &self,
+        session: Option<&SessionId>,
+        thread_id: &str,
+        owner: &CodexTurnTracker,
+    ) {
+        let mut sessions = self.sessions.lock().unwrap();
+        let mut to_remove = Vec::new();
+        for (sess_id, slot) in sessions.iter_mut() {
+            let matches = session.is_some_and(|sid| sid == sess_id)
+                || slot
+                    .binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.thread_id == thread_id);
+            if !matches {
+                continue;
+            }
+            if slot
+                .binding
+                .as_ref()
+                .is_some_and(|binding| !binding.tracker.same_owner(owner))
+            {
+                if let Some(previous) = slot.binding.take() {
+                    previous.tracker.revoke_owner();
+                    slot.candidate_notify.notify_waiters();
+                }
+            }
+            if slot.binding.is_none() && slot.candidate.is_none() {
+                to_remove.push(sess_id.clone());
+            }
+        }
+        for sess_id in to_remove {
+            sessions.remove(&sess_id);
+        }
+    }
+
+    pub(super) fn candidate_notify(&self, session: &SessionId) -> Arc<tokio::sync::Notify> {
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions
+            .entry(session.clone())
+            .or_default()
+            .candidate_notify
+            .clone()
     }
 
     pub(super) fn binding_is_current(&self, session: &SessionId, owner: &CodexTurnTracker) -> bool {
@@ -912,6 +1037,8 @@ impl CodexAppServerTransport {
                 .is_some_and(|candidate| candidate.same_owner(owner))
             {
                 slot.candidate = None;
+                slot.candidate_fences_binding = false;
+                slot.candidate_notify.notify_waiters();
             }
             if slot.binding.is_none() && slot.candidate.is_none() {
                 sessions.remove(session);
@@ -923,6 +1050,7 @@ impl CodexAppServerTransport {
     pub(super) fn unbind_all(&self) {
         let mut sessions = self.sessions.lock().unwrap();
         for (_, slot) in sessions.drain() {
+            slot.candidate_notify.notify_waiters();
             if let Some(binding) = slot.binding {
                 binding.tracker.revoke_owner();
             }
@@ -938,6 +1066,17 @@ impl CodexAppServerTransport {
         owner: &CodexTurnTracker,
         client: Arc<CodexAppServerClient>,
         thread_id: String,
+    ) -> bool {
+        self.publish_binding_with_reconcile(session, owner, client, thread_id, None)
+    }
+
+    pub(super) fn publish_binding_with_reconcile(
+        &self,
+        session: &SessionId,
+        owner: &CodexTurnTracker,
+        client: Arc<CodexAppServerClient>,
+        thread_id: String,
+        config_reconcile: Option<Arc<dyn ConfigReconcileGate>>,
     ) -> bool {
         let mut sessions = self.sessions.lock().unwrap();
         let Some(slot) = sessions.get_mut(session) else {
@@ -964,9 +1103,22 @@ impl CodexAppServerTransport {
             operator_waiting: Arc::default(),
             operator_released: Arc::default(),
             selection_lock: Arc::new(AsyncMutex::new(())),
+            config_reconcile,
         });
         slot.candidate = None;
+        slot.candidate_fences_binding = false;
+        slot.candidate_notify.notify_waiters();
         true
+    }
+
+    /// True when the bound session still has a deferred launch-config reconciliation pending.
+    pub(super) fn config_reconcile_pending(&self, session: &SessionId) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(session)
+            .and_then(|slot| slot.binding.as_ref())
+            .is_some_and(Binding::config_reconcile_pending)
     }
 
     /// Whether `session` has a bound codex app-server client. O(1); no I/O.
@@ -1043,6 +1195,7 @@ impl CodexAppServerTransport {
     /// Remove the binding for `session` (called on kill/cleanup by `PtySupervisor`).
     pub fn unbind(&self, session: &SessionId) {
         if let Some(slot) = self.sessions.lock().unwrap().remove(session) {
+            slot.candidate_notify.notify_waiters();
             if let Some(binding) = slot.binding {
                 binding.tracker.revoke_owner();
             }
@@ -1269,6 +1422,14 @@ impl CodexAppServerTransport {
                 return Err(binding_revoked());
             }
             if binding.tracker.active_turn_id(&binding.thread_id).is_none() {
+                binding.ensure_config_ready().await?;
+                if binding.tracker.is_revoked() {
+                    return Err(binding_revoked());
+                }
+                if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
+                    drop(guard);
+                    continue;
+                }
                 return Ok(guard);
             }
         }
@@ -1358,6 +1519,9 @@ impl CodexAppServerTransport {
                 return Err(binding_revoked());
             }
             if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
+                if binding.config_reconcile_pending() {
+                    return Err(config_reconcile_pending_error());
+                }
                 match self
                     .steer_until_echo(
                         &binding,
@@ -1374,6 +1538,17 @@ impl CodexAppServerTransport {
                 }
             }
             let guard = binding.lock_start(operator).await;
+            if binding.tracker.is_revoked() {
+                return Err(binding_revoked());
+            }
+            if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
+                drop(guard);
+                continue;
+            }
+            binding.ensure_config_ready().await?;
+            if binding.tracker.is_revoked() {
+                return Err(binding_revoked());
+            }
             if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
                 drop(guard);
                 continue;
@@ -1614,6 +1789,9 @@ impl CodexAppServerTransport {
                 return Err(binding_revoked());
             }
             if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
+                if binding.config_reconcile_pending() {
+                    return Err(config_reconcile_pending_error());
+                }
                 match self
                     .steer_awaiting_echo(
                         &binding,
@@ -1639,6 +1817,17 @@ impl CodexAppServerTransport {
                 }
             }
             let guard = binding.lock_start(false).await;
+            if binding.tracker.is_revoked() {
+                return Err(binding_revoked());
+            }
+            if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
+                drop(guard);
+                continue;
+            }
+            binding.ensure_config_ready().await?;
+            if binding.tracker.is_revoked() {
+                return Err(binding_revoked());
+            }
             if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
                 drop(guard);
                 continue;
@@ -1669,12 +1858,16 @@ impl CodexAppServerTransport {
         events: Arc<dyn EventSink>,
         accepted_event: WsEvent,
     ) -> PortResult<SteerResponse> {
+        let binding = self.client_for(recipient)?;
+        if binding.config_reconcile_pending() {
+            return Err(config_reconcile_pending_error());
+        }
         let Binding {
             client,
             thread_id,
             tracker,
             ..
-        } = self.client_for(recipient)?;
+        } = binding;
         let queued_event = tracker.queue_accepted_event_on_native_user_input(
             &thread_id,
             events,
@@ -1780,9 +1973,13 @@ impl CodexAppServerTransport {
     /// through `turn/start` just hands the model a literal chat message). Completion is
     /// signalled by the `thread/compacted` notification on the forwarded stream.
     pub async fn compact(&self, recipient: &SessionId) -> PortResult<()> {
+        let binding = self.client_for(recipient)?;
+        if binding.config_reconcile_pending() {
+            return Err(config_reconcile_pending_error());
+        }
         let Binding {
             client, thread_id, ..
-        } = self.client_for(recipient)?;
+        } = binding;
         client
             .thread_compact_start(&thread_id)
             .await
@@ -1903,16 +2100,28 @@ impl CodexAppServerTransport {
 
     fn client_for(&self, recipient: &SessionId) -> PortResult<Binding> {
         let map = self.sessions.lock().unwrap();
-        let binding = map
-            .get(recipient)
-            .and_then(|slot| slot.binding.clone())
-            .ok_or_else(|| ContractError {
+        let slot = map.get(recipient).ok_or_else(|| ContractError {
+            code: -32004,
+            message: format!(
+                "no codex app-server client bound for session {}",
+                recipient.0
+            ),
+        })?;
+        let binding = slot.binding.clone().ok_or_else(|| ContractError {
+            code: -32004,
+            message: format!(
+                "no codex app-server client bound for session {}",
+                recipient.0
+            ),
+        })?;
+        if slot.candidate.is_some()
+            && (slot.candidate_fences_binding || binding.config_reconcile_pending())
+        {
+            return Err(ContractError {
                 code: -32004,
-                message: format!(
-                    "no codex app-server client bound for session {}",
-                    recipient.0
-                ),
-            })?;
+                message: "codex session binding is being replaced while launch-config reconciliation is pending; refusing dispatch on stale binding".into(),
+            });
+        }
         let mismatched_boot_owner = CODEX_BOOT_OWNER
             .try_with(|(transport, session, owner)| {
                 session != recipient

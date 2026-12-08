@@ -137,6 +137,82 @@ fn ambient_identity_rejects_agent_id_without_client_key() {
     );
 }
 
+#[test]
+fn t997_ambient_identity_refuses_operator_fallback_inside_agent_harness_shells() {
+    for (marker, value) in [
+        ("CODEX_THREAD_ID", "019f4d4b-e617-7ea1-afce-a750c981a95c"),
+        ("CODEX_SESSION_ID", "019f4d4b-e617-7ea1-afce-a750c981a95c"),
+        ("CODEX_SANDBOX", "workspace-write"),
+        ("CLAUDECODE", "1"),
+        ("CLAUDE_CODE_SESSION_ID", "claude-session-123"),
+        ("CLAUDE_CODE_ENTRYPOINT", "cli"),
+        ("ANTIGRAVITY_AGENT", "1"),
+        ("ANTIGRAVITY_CONVERSATION_ID", "conv-123"),
+        ("NEXUS_SESSION_ID", "s_428cdd0f367e443a88416d238ad35778"),
+        ("NEXUS_CLIENT_KEY", "ck_orphan"),
+        ("NEXUS_AGENT", "codex"),
+        ("NEXUS_MCP_TOKEN", "tok_mcp_agent"),
+    ] {
+        with_test_env_vars(
+            &[
+                ("NEXUS_NAME", None),
+                ("NEXUS_AGENT_ID", None),
+                ("NEXUS_CLIENT_KEY", None),
+                ("NEXUS_SESSION_ID", None),
+                ("NEXUS_AGENT", None),
+                ("NEXUS_MCP_TOKEN", None),
+                ("CODEX_THREAD_ID", None),
+                ("CODEX_SESSION_ID", None),
+                ("CODEX_SANDBOX", None),
+                ("CLAUDECODE", None),
+                ("CLAUDE_CODE_SESSION_ID", None),
+                ("CLAUDE_CODE_ENTRYPOINT", None),
+                ("ANTIGRAVITY_AGENT", None),
+                ("ANTIGRAVITY_CONVERSATION_ID", None),
+                (marker, Some(value)),
+            ],
+            || {
+                let error = nexus::cli::ambient::identity_from_env_result()
+                    .expect_err("agent harness shell must never silently fall back to operator");
+                assert_eq!(error.code, nexus_contracts::codes::UNAUTHORIZED);
+                assert!(
+                    error.message.contains(marker),
+                    "error should name {marker}: {}",
+                    error.message
+                );
+                assert!(error.message.contains("local-operator"));
+            },
+        );
+    }
+}
+
+#[test]
+fn t997_ambient_identity_allows_envless_human_shell() {
+    with_test_env_vars(
+        &[
+            ("NEXUS_NAME", None),
+            ("NEXUS_AGENT_ID", None),
+            ("NEXUS_CLIENT_KEY", None),
+            ("NEXUS_SESSION_ID", None),
+            ("NEXUS_AGENT", None),
+            ("NEXUS_MCP_TOKEN", None),
+            ("CODEX_THREAD_ID", None),
+            ("CODEX_SESSION_ID", None),
+            ("CODEX_SANDBOX", None),
+            ("CLAUDECODE", None),
+            ("CLAUDE_CODE_SESSION_ID", None),
+            ("CLAUDE_CODE_ENTRYPOINT", None),
+            ("ANTIGRAVITY_AGENT", None),
+            ("ANTIGRAVITY_CONVERSATION_ID", None),
+        ],
+        || {
+            assert!(nexus::cli::ambient::identity_from_env_result()
+                .expect("clean human shell")
+                .is_none());
+        },
+    );
+}
+
 /// A validated [`nexus_contracts::HarnessId`] from a literal (panics on invalid — test-only).
 fn hid(s: &str) -> nexus_contracts::HarnessId {
     nexus_contracts::HarnessId::new(s).expect("valid harness id literal")

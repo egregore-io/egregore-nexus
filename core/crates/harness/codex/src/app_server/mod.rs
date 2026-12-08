@@ -35,7 +35,9 @@ pub use bridge::{
 pub use bridge::{
     thread_spawn_meta, thread_spawn_meta_with_budget, RolloutScanBudget, ThreadSpawnMeta,
 };
-pub use client::CodexAppServerClient;
+pub use client::{
+    CodexAppServerClient, LoadedThreadInventory, LoadedThreadInventoryUncertainty,
+};
 pub use forwarder::{
     notification_thread_identity, route_notification, spawn_codex_forwarder,
     spawn_codex_forwarder_scoped, spawn_codex_forwarder_with_child_observer,
@@ -52,9 +54,10 @@ pub use jsonrpc::{CodexRpcError, JsonRpc, Notification};
 pub use policy::CodexPolicy;
 pub use protocol::method;
 pub use protocol::{
-    initialize_params, thread_id_of, thread_resume_params, thread_resume_params_with_config,
-    thread_start_params, thread_start_params_with_config, turn_interrupt_params, turn_start_params,
-    turn_steer_params, ThreadLaunchConfig,
+    initialize_params, thread_archive_params, thread_id_of, thread_launch_config_digest,
+    thread_loaded_list_params, thread_resume_params, thread_resume_params_with_config,
+    thread_start_params, thread_start_params_with_config, thread_unarchive_params,
+    turn_interrupt_params, turn_start_params, turn_steer_params, ThreadLaunchConfig,
 };
 pub use questions::{CodexQuestionConfig, QuestionPort};
 #[doc(hidden)]

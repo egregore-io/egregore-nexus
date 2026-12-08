@@ -7,6 +7,25 @@
 
 use nexus_contracts::{codes, AgentId, ContractError, HarnessId, Kind, RegisterRequest, Tier};
 
+/// Environment markers that prove the CLI is running inside an agent harness shell (or with
+/// partial Nexus runtime identity) rather than a human operator terminal. When any of these is
+/// present without a complete Nexus identity (`NEXUS_NAME`/`NEXUS_AGENT_ID` + `NEXUS_CLIENT_KEY`),
+/// the CLI must fail closed instead of silently escalating to `local-operator` (`Tier::Admin`).
+const AGENT_SHELL_MARKERS: &[&str] = &[
+    "NEXUS_SESSION_ID",
+    "NEXUS_CLIENT_KEY",
+    "NEXUS_AGENT",
+    "NEXUS_MCP_TOKEN",
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+    "CODEX_SANDBOX",
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
+];
+
 #[cfg(test)]
 const IDENTITY_ENV_KEYS: &[&str] = &[
     "NEXUS_NAME",
@@ -17,7 +36,15 @@ const IDENTITY_ENV_KEYS: &[&str] = &[
     "NEXUS_TIER",
     "NEXUS_KIND",
     "NEXUS_SESSION_ID",
+    "NEXUS_MCP_TOKEN",
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+    "CODEX_SANDBOX",
+    "CLAUDECODE",
     "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
 ];
 
 /// Read an ambient identity from the environment, if present.
@@ -40,6 +67,18 @@ pub fn identity_from_env_result() -> Result<Option<RegisterRequest>, ContractErr
         .filter(|s| !s.is_empty())
         .map(AgentId);
     if name.is_none() && agent_id.is_none() {
+        if let Some(marker) = AGENT_SHELL_MARKERS
+            .iter()
+            .copied()
+            .find(|key| std::env::var(key).ok().is_some_and(|v| !v.is_empty()))
+        {
+            return Err(ContractError {
+                code: codes::UNAUTHORIZED,
+                message: format!(
+                    "agent shell marker {marker} is set without NEXUS_NAME/NEXUS_AGENT_ID and NEXUS_CLIENT_KEY; refusing implicit local-operator fallback"
+                ),
+            });
+        }
         return Ok(None);
     }
     let client_key = std::env::var("NEXUS_CLIENT_KEY")
