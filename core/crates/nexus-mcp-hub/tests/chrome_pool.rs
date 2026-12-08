@@ -40,9 +40,13 @@ for line in sys.stdin:
    for name in ['list_pages','new_page','select_page','close_page','navigate_page','evaluate_script','take_snapshot','take_screenshot','press_key','handle_dialog','wait_for','resize_page','click','browser_global_unsafe']:
     prop={}
     if name=='new_page':prop={'url':{'type':'string'},'isolatedContext':{'type':'string'}}
-    if name in ['select_page','close_page']:prop={'pageId':{'type':'number'}}
-    if name=='evaluate_script':prop={'function':{'type':'string'},'args':{'type':'array'}}
-    if name=='take_screenshot':prop={'uid':{'type':'string'}}
+    if name not in ['list_pages','new_page','browser_global_unsafe']:
+     prop['pageId']={'type':'number'}
+    if name=='evaluate_script':prop.update({'function':{'type':'string'},'args':{'type':'array'}})
+    if name=='take_screenshot':prop['uid']={'type':'string'}
+    if name not in ['list_pages','new_page','select_page','close_page']:
+     if os.path.exists(log+'.no-page-routing'):prop.pop('pageId',None)
+     if os.path.exists(log+'.string-page-routing'):prop['pageId']={'type':'string'}
     tools.append({'name':name,'description':name,'inputSchema':{'type':'object','properties':prop}})
    if os.path.exists(log+'.badcatalog'):
     os.unlink(log+'.badcatalog');tools.append({'name':'take_snapshot','inputSchema':None})
@@ -50,6 +54,17 @@ for line in sys.stdin:
   else:
    name=r['params']['name'];a=r['params']['arguments']
    with open(log,'a') as f:f.write(json.dumps({'event':'call','name':name,'arguments':a})+'\n')
+   if name not in ['list_pages','new_page','select_page','close_page'] and os.path.exists(log+'.close-selected-before-action'):
+    os.unlink(log+'.close-selected-before-action')
+    pages.pop(selected,None)
+    pages.pop(0,None) # leave B as the first global page in this autonomous-close schedule
+    selected=next(iter(pages))
+   target=a.get('pageId',selected)
+   if name not in ['list_pages','new_page','select_page','close_page']:
+    if target not in pages:
+     print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result('page no longer exists',True)}),flush=True)
+     continue
+    with open(log,'a') as f:f.write(json.dumps({'event':'page-effect','name':name,'target':target})+'\n')
    if name=='list_pages':
     out=result(structured=not text_only)
     if string_id:
@@ -70,11 +85,11 @@ for line in sys.stdin:
     elif a['pageId'] in pages:
      pages.pop(a['pageId']);selected=next(iter(pages));out=result('closed')
     else:out=result('unknown',True)
-   elif name=='evaluate_script':out=result(pages[selected]['url'])
-   elif name=='navigate_page':pages[selected]['url']=a['url'];out=result('navigated')
+   elif name=='evaluate_script':out=result(pages[target]['url'])
+   elif name=='navigate_page':pages[target]['url']=a['url'];out=result('navigated')
    elif name=='take_snapshot':
-    out=result();out['structuredContent']['snapshot']={'uid':'owned-'+str(selected),'name':pages[selected]['url']}
-   else:out=result('page '+str(selected))
+    out=result();out['structuredContent']['snapshot']={'uid':'owned-'+str(target),'name':pages[target]['url']}
+   else:out=result('page '+str(target))
   print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':out}),flush=True)
  except Exception:
   print(json.dumps({'jsonrpc':'2.0','id':r.get('id',0),'error':{'code':-32603,'message':'fake failed'}}),flush=True)
@@ -275,6 +290,7 @@ async fn unsupported_global_context_and_cross_page_uid_ports_refuse_before_start
     let (_d, p, _g, _l, _sessions) = fixture(0);
     for (tool, args) in [
         ("browser_global_unsafe", json!({})),
+        ("resize_page", json!({"width":800,"height":600})),
         ("click", json!({"uid":"foreign"})),
         (
             "new_page",
@@ -827,4 +843,100 @@ async fn http_delete_then_initialize_reconnects_through_the_same_hub_session_aut
     assert!(!encoded.contains("old-http"));
     assert_eq!(provider.spawn_count(), 1);
     provider.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_snapshot_fallback_cannot_redirect_an_owned_action_to_another_page() {
+    let (_d, p, _g, log, _sessions) = fixture(0);
+    let a = new_page(&p, caller("a"), "https://a-disappears.invalid/").await;
+    let aid = ids(&a)[0];
+    let b = new_page(&p, caller("b"), "https://b-survives.invalid/").await;
+    let bid = ids(&b)[0];
+    // Native1.2 refreshes before every RPC and auto-selects a global fallback if A closed.
+    // Close A only AFTER the wrapper's successful selection and BEFORE the action RPC.
+    std::fs::write(
+        format!("{}.close-selected-before-action", log.display()),
+        b"once",
+    )
+    .unwrap();
+    let out = p
+        .call_tool(request(
+            caller("a"),
+            "navigate_page",
+            json!({"url":"https://must-not-mutate-b.invalid/"}),
+        ))
+        .await
+        .unwrap();
+    assert!(out.is_error);
+    assert!(!serde_json::to_string(&out).unwrap().contains("b-survives"));
+    assert!(!events(&log)
+        .iter()
+        .any(|e| e["event"] == "page-effect" && e["name"] == "navigate_page"));
+    let action = events(&log)
+        .into_iter()
+        .find(|e| e["event"] == "call" && e["name"] == "navigate_page")
+        .unwrap();
+    assert_eq!(action["arguments"]["pageId"], aid);
+    let b = p
+        .call_tool(request(
+            caller("b"),
+            "evaluate_script",
+            json!({"function":"() => location.href"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        b.structured_content.unwrap()["message"],
+        "https://b-survives.invalid/"
+    );
+    assert_ne!(aid, bid);
+    p.shutdown().await;
+}
+
+#[tokio::test]
+async fn page_actions_require_actual_numeric_routing_schema_not_a_synthetic_wrapper_field() {
+    assert!(ChromePoolConfig::default_npx()
+        .upstream
+        .args
+        .iter()
+        .any(|s| s == "--experimentalPageIdRouting"));
+    for suffix in ["no-page-routing", "string-page-routing"] {
+        let (_d, p, _g, log, _sessions) = fixture(0);
+        std::fs::write(format!("{}.{suffix}", log.display()), b"fixture-mode").unwrap();
+        let tools = p.list_tools().await.unwrap();
+        assert!(tools.iter().any(|t| t.id == "new_page"));
+        assert!(tools.iter().any(|t| t.id == "select_page"));
+        assert!(!tools
+            .iter()
+            .any(|t| t.id == "navigate_page" || t.id == "evaluate_script"));
+        assert!(matches!(
+            p.call_tool(request(
+                caller("a"),
+                "evaluate_script",
+                json!({"function":"x"})
+            ))
+            .await,
+            Err(HubError::UnknownTool(_))
+        ));
+        assert!(!events(&log).iter().any(|e| e["event"] == "call"));
+        p.shutdown().await;
+    }
+    let (_d, p, _g, log, _sessions) = fixture(0);
+    let tools = p.list_tools().await.unwrap();
+    assert!(tools.iter().any(|t| t.id == "navigate_page"));
+    let first = new_page(&p, caller("a"), "https://numeric-route.invalid/").await;
+    let id = ids(&first)[0];
+    p.call_tool(request(
+        caller("a"),
+        "evaluate_script",
+        json!({"function":"x"}),
+    ))
+    .await
+    .unwrap();
+    let action = events(&log)
+        .into_iter()
+        .find(|e| e["event"] == "call" && e["name"] == "evaluate_script")
+        .unwrap();
+    assert_eq!(action["arguments"]["pageId"], id);
+    p.shutdown().await;
 }

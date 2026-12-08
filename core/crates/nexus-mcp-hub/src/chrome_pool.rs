@@ -38,7 +38,6 @@ const TOOLS: &[&str] = &[
     "press_key",
     "wait_for",
     "handle_dialog",
-    "resize_page",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +59,7 @@ impl ChromePoolConfig {
                     "--headless".into(),
                     "--isolated".into(),
                     "--experimentalStructuredContent".into(),
+                    "--experimentalPageIdRouting".into(),
                     "--usageStatistics=false".into(),
                 ],
                 env: Default::default(),
@@ -422,6 +422,18 @@ impl SharedChromeProvider {
                 .and_then(Value::as_object_mut)
                 .ok_or_else(unsupported)?;
             properties.remove("isolatedContext");
+            if !matches!(name, "list_pages" | "new_page")
+                && properties
+                    .get("pageId")
+                    .and_then(|p| p.get("type"))
+                    .and_then(Value::as_str)
+                    != Some("number")
+            {
+                // A wrapper selection mutex cannot stop autonomous page closure. Native1.2
+                // refreshes pages before each RPC and may silently select another page. Only
+                // an explicit numeric native route can make a missing target fail closed.
+                continue;
+            }
             // 1.2 UID lookup searches every page, not only selected-page context. Do not expose
             // a UID or script argument port until that independent resource fence is qualified.
             properties.remove("uid");
@@ -595,6 +607,9 @@ impl SharedChromeProvider {
         let mut tx = self.inner.transaction(remaining).await?;
         Self::catalog(&mut state, &mut tx).await?;
         self.started.store(true, Ordering::Release);
+        if !state.catalog.iter().any(|tool| tool.id == req.tool_id) {
+            return Err(HubError::UnknownTool(req.tool_id));
+        }
         self.admit(
             &req.caller,
             &req.tool_id,
@@ -663,9 +678,9 @@ impl SharedChromeProvider {
                 return Err(owned_denial());
             }
             caller.selected = Some(page);
-            if matches!(req.tool_id.as_str(), "select_page" | "close_page") {
-                arguments.insert("pageId".into(), json!(page));
-            }
+            // Forward the owned ID even when the caller omitted it. If the page disappears
+            // after selection, native must reject this ID, never act on its global fallback.
+            arguments.insert("pageId".into(), json!(page));
         }
         let outcome = Self::native(&mut tx, &req.tool_id, Value::Object(arguments), &admit).await?;
         // new_page navigation errors may still create a page. Reconcile success and errors
