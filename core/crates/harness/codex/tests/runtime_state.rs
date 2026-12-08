@@ -32,6 +32,7 @@ fn revive_seed_prefers_persisted_codex_thread_and_home() {
         tmux_socket: None,
         tmux_session: None,
         rollout_path: None,
+        launch_config_digest: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -67,6 +68,7 @@ fn revive_seed_ignores_loopback_endpoint_as_a_filesystem_path() {
         tmux_socket: None,
         tmux_session: None,
         rollout_path: None,
+        launch_config_digest: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -113,6 +115,7 @@ fn revive_seed_extracts_state_dir_from_shared_codex_app_server_socket() {
         tmux_socket: None,
         tmux_session: None,
         rollout_path: None,
+        launch_config_digest: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -136,6 +139,7 @@ fn revive_viewer_backend_preserves_the_persisted_spawn_mode() {
         tmux_socket: None,
         tmux_session: None,
         rollout_path: None,
+        launch_config_digest: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -412,4 +416,76 @@ async fn seed_identity_session(
         .set_agent_id(runtime, agent_id)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn codex_runtime_state_persists_and_clears_launch_config_digest() {
+    let store = store().await;
+    let repo = CodexRuntimeStateRepo::new(&store);
+    let runtime = SessionId("s_digest_runtime".into());
+
+    repo.upsert_launch(CodexRuntimeLaunch {
+        runtime_id: runtime.clone(),
+        codex_thread_id: Some("tid-digest".into()),
+        codex_home: PathBuf::from("/tmp/codex-home"),
+        app_server_sock: PathBuf::from("/tmp/codex.sock"),
+        app_server_pid: Some(4242),
+        mcp_sidecar_pids_json: None,
+        app_server_adopted: false,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.find_by_runtime_id(&runtime)
+            .await
+            .unwrap()
+            .unwrap()
+            .launch_config_digest,
+        None
+    );
+
+    repo.set_launch_config_digest(&runtime, Some("abc123digest"))
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.find_by_runtime_id(&runtime)
+            .await
+            .unwrap()
+            .unwrap()
+            .launch_config_digest
+            .as_deref(),
+        Some("abc123digest")
+    );
+
+    // Subsequent launch-row refresh must preserve existing launch_config_digest so revive can compare.
+    repo.upsert_launch(CodexRuntimeLaunch {
+        runtime_id: runtime.clone(),
+        codex_thread_id: Some("tid-digest".into()),
+        codex_home: PathBuf::from("/tmp/codex-home"),
+        app_server_sock: PathBuf::from("/tmp/codex.sock"),
+        app_server_pid: Some(4242),
+        mcp_sidecar_pids_json: None,
+        app_server_adopted: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.find_by_runtime_id(&runtime)
+            .await
+            .unwrap()
+            .unwrap()
+            .launch_config_digest
+            .as_deref(),
+        Some("abc123digest")
+    );
+
+    repo.set_launch_config_digest(&runtime, None).await.unwrap();
+    assert_eq!(
+        repo.find_by_runtime_id(&runtime)
+            .await
+            .unwrap()
+            .unwrap()
+            .launch_config_digest,
+        None
+    );
 }

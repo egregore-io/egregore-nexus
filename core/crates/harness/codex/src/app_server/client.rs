@@ -15,8 +15,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::jsonrpc::{CodexRpcError, JsonRpc, Notification, REQUEST_TIMEOUT};
 use super::policy::CodexPolicy;
 use super::protocol::{
-    initialize_params, method, thread_compact_params, thread_read_saved_params,
-    thread_resume_params_with_config, thread_start_params_with_config, turn_interrupt_params,
+    initialize_params, method, thread_archive_params, thread_compact_params,
+    thread_loaded_list_params, thread_read_saved_params, thread_resume_params_with_config,
+    thread_start_params_with_config, thread_unarchive_params, turn_interrupt_params,
     turn_start_params, turn_steer_params, ThreadLaunchConfig,
 };
 use super::turn_completion::CodexTurnTracker;
@@ -81,6 +82,35 @@ fn thread_id_from_result(result: &Value) -> Option<String> {
         .or_else(|| result["threadId"].as_str())
         .map(str::to_owned)
 }
+
+/// Why a `thread/loaded/list` traversal could not positively prove the full loaded-thread set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadedThreadInventoryUncertainty {
+    /// Server does not implement `thread/loaded/list` (JSON-RPC `-32601`).
+    UnsupportedMethod,
+    /// Response omitted `data`, contained a non-id entry, or returned a non-string `nextCursor`.
+    MalformedResponse,
+    /// Pagination repeated an already-visited cursor.
+    RepeatedCursor,
+    /// Server still reported a `nextCursor` after traversing the bounded 64-page cap.
+    PageCapExceeded,
+}
+
+/// Result of traversing `thread/loaded/list` on a `codex app-server`.
+///
+/// Only `Complete` can positively prove a thread is NOT loaded (cold). An `Incomplete` traversal
+/// can still positively prove presence if the target thread appears in `observed`, but absence
+/// from `observed` is unproven and must fail closed rather than assume a cold load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadedThreadInventory {
+    Complete(Vec<String>),
+    Incomplete {
+        observed: Vec<String>,
+        reason: LoadedThreadInventoryUncertainty,
+    },
+}
+
+const THREAD_LOADED_LIST_MAX_PAGES: usize = 64;
 
 impl CodexAppServerClient {
     pub(super) fn check_queued_start_settled(&self) -> nexus_contracts::ports::PortResult<()> {
@@ -237,6 +267,25 @@ impl CodexAppServerClient {
         }
     }
 
+    async fn request_reconcile_with_timeout(
+        &self,
+        thread_id: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, CodexRpcError> {
+        match self.origin_tracker() {
+            Some(origin) => {
+                self.rpc
+                    .request_with_admission_timeout(method, params, timeout, |submit| {
+                        origin.admit_reconcile(thread_id, submit)
+                    })
+                    .await
+            }
+            None => self.rpc.request_with_timeout(method, params, timeout).await,
+        }
+    }
+
     pub(super) async fn model_list_page(&self, params: Value) -> Result<Value, CodexRpcError> {
         self.rpc.request(method::MODEL_LIST, params).await
     }
@@ -367,7 +416,8 @@ impl CodexAppServerClient {
         timeout: Duration,
     ) -> Result<Value, CodexRpcError> {
         let result = self
-            .request_setup_with_timeout(
+            .request_reconcile_with_timeout(
+                Some(thread_id),
                 method::THREAD_RESUME,
                 thread_resume_params_with_config(thread_id, cwd, policy, launch),
                 timeout,
@@ -376,11 +426,137 @@ impl CodexAppServerClient {
         self.remember_attached(thread_id);
         if self
             .origin_tracker()
-            .is_some_and(|origin| !origin.observe_setup_model(thread_id, &result))
+            .is_some_and(|origin| !origin.observe_reconcile_model(thread_id, &result))
         {
             return Err(CodexRpcError::Closed);
         }
         Ok(result)
+    }
+
+    /// List thread IDs currently loaded in this `codex app-server` process (`thread/loaded/list`).
+    ///
+    /// Returns [`LoadedThreadInventory::Complete`] only when pagination reaches a terminal page
+    /// with valid entries and no `nextCursor`. Unsupported `-32601`, malformed shapes, repeated
+    /// cursors, or 64-page truncation return [`LoadedThreadInventory::Incomplete`] so callers
+    /// never mistake an incomplete traversal for proof of a cold thread.
+    pub async fn thread_loaded_list(&self) -> Result<LoadedThreadInventory, CodexRpcError> {
+        let mut loaded = Vec::new();
+        let mut seen_cursors = std::collections::HashSet::new();
+        let mut cursor: Option<String> = None;
+        for page in 0..THREAD_LOADED_LIST_MAX_PAGES {
+            let result = match self
+                .request_reconcile_with_timeout(
+                    None,
+                    method::THREAD_LOADED_LIST,
+                    thread_loaded_list_params(cursor.as_deref()),
+                    REQUEST_TIMEOUT,
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(CodexRpcError::Rpc { code: -32601, .. }) => {
+                    return Ok(LoadedThreadInventory::Incomplete {
+                        observed: loaded,
+                        reason: LoadedThreadInventoryUncertainty::UnsupportedMethod,
+                    });
+                }
+                Err(err) => return Err(err),
+            };
+            let Some(entries) = result.get("data").and_then(Value::as_array) else {
+                return Ok(LoadedThreadInventory::Incomplete {
+                    observed: loaded,
+                    reason: LoadedThreadInventoryUncertainty::MalformedResponse,
+                });
+            };
+            for entry in entries {
+                if let Some(id) = entry.as_str().filter(|s| !s.is_empty()) {
+                    loaded.push(id.to_string());
+                } else if let Some(id) = entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    loaded.push(id.to_string());
+                } else {
+                    return Ok(LoadedThreadInventory::Incomplete {
+                        observed: loaded,
+                        reason: LoadedThreadInventoryUncertainty::MalformedResponse,
+                    });
+                }
+            }
+            match result.get("nextCursor") {
+                None | Some(Value::Null) => return Ok(LoadedThreadInventory::Complete(loaded)),
+                Some(Value::String(next)) if next.is_empty() => {
+                    return Ok(LoadedThreadInventory::Complete(loaded));
+                }
+                Some(Value::String(next)) => {
+                    if !seen_cursors.insert(next.clone()) {
+                        return Ok(LoadedThreadInventory::Incomplete {
+                            observed: loaded,
+                            reason: LoadedThreadInventoryUncertainty::RepeatedCursor,
+                        });
+                    }
+                    if page + 1 == THREAD_LOADED_LIST_MAX_PAGES {
+                        return Ok(LoadedThreadInventory::Incomplete {
+                            observed: loaded,
+                            reason: LoadedThreadInventoryUncertainty::PageCapExceeded,
+                        });
+                    }
+                    cursor = Some(next.clone());
+                }
+                Some(_) => {
+                    return Ok(LoadedThreadInventory::Incomplete {
+                        observed: loaded,
+                        reason: LoadedThreadInventoryUncertainty::MalformedResponse,
+                    });
+                }
+            }
+        }
+        Ok(LoadedThreadInventory::Incomplete {
+            observed: loaded,
+            reason: LoadedThreadInventoryUncertainty::PageCapExceeded,
+        })
+    }
+
+    /// Archive a thread (`thread/archive`), unloading it from the app-server's in-memory loaded
+    /// thread table without deleting its rollout file.
+    pub async fn thread_archive(&self, thread_id: &str) -> Result<Value, CodexRpcError> {
+        self.request_reconcile_with_timeout(
+            Some(thread_id),
+            method::THREAD_ARCHIVE,
+            thread_archive_params(thread_id),
+            REQUEST_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Unarchive a thread (`thread/unarchive`) so it returns to active rollout history ready for a
+    /// cold `thread/resume` that applies per-thread `config` overrides.
+    pub async fn thread_unarchive(&self, thread_id: &str) -> Result<Value, CodexRpcError> {
+        self.request_reconcile_with_timeout(
+            Some(thread_id),
+            method::THREAD_UNARCHIVE,
+            thread_unarchive_params(thread_id),
+            REQUEST_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Runtime-owned restoration `thread/unarchive` after a dispatched `thread/archive` (T-997 R3).
+    ///
+    /// Unlike initial setup RPCs, restoring a thread that was already archived by this runtime
+    /// must still execute even after the originating binding attempt's owner has been revoked.
+    pub(super) async fn thread_unarchive_restoration(
+        &self,
+        thread_id: &str,
+    ) -> Result<Value, CodexRpcError> {
+        self.rpc
+            .request_with_timeout(
+                method::THREAD_UNARCHIVE,
+                thread_unarchive_params(thread_id),
+                REQUEST_TIMEOUT,
+            )
+            .await
     }
 
     /// Submit a user turn to an existing thread.

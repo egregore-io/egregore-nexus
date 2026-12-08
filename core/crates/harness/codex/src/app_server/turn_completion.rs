@@ -495,6 +495,44 @@ impl CodexTurnTracker {
         true
     }
 
+    /// A setup or post-publish deferred-reconciliation response belongs only to the
+    /// live provisional or published owner for `thread` (never a revoked or foreign owner).
+    pub(super) fn observe_reconcile_model(&self, thread: &str, result: &Value) -> bool {
+        let mut inner = self.lock(thread);
+        let phase_ok = matches!(
+            &inner.phase,
+            OwnerPhase::Provisional(expected) if expected.as_deref().is_none_or(|id| id == thread)
+        ) || matches!(&inner.phase, OwnerPhase::Published(root) if root == thread);
+        if inner.disconnected || !phase_ok {
+            return false;
+        }
+        if result.pointer("/thread/id").and_then(Value::as_str) == Some(thread) {
+            inner.model_switch.model_provider = result["modelProvider"]
+                .as_str()
+                .filter(|provider| !provider.trim().is_empty())
+                .map(str::to_owned);
+        }
+        let Some(value) = super::model_reporting::decode_configured(result, thread) else {
+            return inner.model_reporting.is_none();
+        };
+        if let nexus_contracts::model_report::ModelEvidenceValue::Observed(observation) = &value {
+            inner
+                .model_switch
+                .observe(observation, result["reasoningEffort"].as_str());
+        }
+        let Some(reporting) = inner.model_reporting.as_ref() else {
+            return true;
+        };
+        reporting.sink().bind_native_root(thread)
+            && reporting
+                .sink()
+                .observe(nexus_contracts::model_report::NativeModelUpdate {
+                    native_session_id: thread.into(),
+                    field: nexus_contracts::model_report::ModelEvidenceField::Configured,
+                    value,
+                })
+    }
+
     /// A setup response belongs only to the provisional connection that submitted it.
     pub(super) fn observe_setup_model(&self, thread: &str, result: &Value) -> bool {
         let mut inner = self.lock(thread);
@@ -620,6 +658,31 @@ impl CodexTurnTracker {
     ) -> Result<T, CodexRpcError> {
         let inner = self.lock("");
         if !matches!(inner.phase, OwnerPhase::Provisional(_)) {
+            return Err(CodexRpcError::Closed);
+        }
+        submit()
+    }
+
+    /// Admit a launch-config reconciliation RPC (`thread/loaded/list`, `thread/resume`,
+    /// `thread/archive`, `thread/unarchive`) on either a provisional setup owner or a live
+    /// published owner bound to the exact target thread (T-997 R2). Revoked or disconnected
+    /// owners fail closed with [`CodexRpcError::Closed`].
+    pub(super) fn admit_reconcile<T>(
+        &self,
+        thread: Option<&str>,
+        submit: impl FnOnce() -> Result<T, CodexRpcError>,
+    ) -> Result<T, CodexRpcError> {
+        let inner = self.lock(thread.unwrap_or(""));
+        let phase_ok = match &inner.phase {
+            OwnerPhase::Provisional(expected) => thread
+                .zip(expected.as_deref())
+                .is_none_or(|(t, exp)| t == exp),
+            OwnerPhase::Published(root) => {
+                !inner.disconnected && thread.is_none_or(|t| root == t)
+            }
+            OwnerPhase::Revoked | OwnerPhase::Legacy => false,
+        };
+        if !phase_ok {
             return Err(CodexRpcError::Closed);
         }
         submit()
@@ -826,8 +889,11 @@ impl CodexTurnTracker {
     /// if no newer native notification arrived while that setup request was pending.
     pub(super) fn seed_idle(&self, thread: &str, before: u64) {
         let mut inner = self.lock(thread);
+        let phase_ok = matches!(inner.phase, OwnerPhase::Provisional(_))
+            || (!inner.disconnected
+                && matches!(&inner.phase, OwnerPhase::Published(root) if root == thread));
         if !thread.is_empty()
-            && matches!(inner.phase, OwnerPhase::Provisional(_))
+            && phase_ok
             && inner.native_revision == before
             && !inner.active_turn_ids.contains_key(thread)
             && inner.idle_threads.insert(thread.to_string())
@@ -871,7 +937,10 @@ impl CodexTurnTracker {
 
     pub(super) fn seed_resume(&self, thread: &str, turn: Option<&str>, before: u64) {
         let mut inner = self.lock(thread);
-        if matches!(inner.phase, OwnerPhase::Provisional(_)) && inner.native_revision == before {
+        let phase_ok = matches!(inner.phase, OwnerPhase::Provisional(_))
+            || (!inner.disconnected
+                && matches!(&inner.phase, OwnerPhase::Published(root) if root == thread));
+        if phase_ok && inner.native_revision == before {
             if let Some(turn) = turn {
                 if !inner
                     .native_terminals

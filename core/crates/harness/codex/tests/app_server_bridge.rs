@@ -2113,3 +2113,1801 @@ async fn shared_cancelled_admitted_start_never_reports_false_idle_retirement() {
         .unwrap();
     fixture.bridge.finalize_for_shutdown().await;
 }
+
+#[cfg(unix)]
+fn read_json_lines(path: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect()
+}
+
+#[cfg(unix)]
+fn t997_agent_opts(
+    shared_dir: &std::path::Path,
+    codex_home: &std::path::Path,
+    cwd: &std::path::Path,
+    req_log: &std::path::Path,
+    effective_probe: &std::path::Path,
+    extra_env: &[(&str, &str)],
+    name: &str,
+    sid: &str,
+    key: &str,
+) -> SupervisorOpts {
+    let mut env = vec![
+        ("NEXUS_NO_SYSTEMD_SCOPE".into(), "1".into()),
+        (
+            "FAKE_CODEX_REQUEST_LOG".into(),
+            req_log.display().to_string(),
+        ),
+        (
+            "FAKE_CODEX_EFFECTIVE_CONFIG_PROBE".into(),
+            effective_probe.display().to_string(),
+        ),
+        ("FAKE_CODEX_UNIQUE_THREADS".into(), "1".into()),
+        ("NEXUS_NAME".into(), name.into()),
+        ("NEXUS_SESSION_ID".into(), sid.into()),
+        ("NEXUS_AGENT_ID".into(), format!("a_{name}")),
+        ("NEXUS_PROJECT".into(), "default".into()),
+        ("NEXUS_CLIENT_KEY".into(), key.into()),
+        ("NEXUS_AGENT".into(), "codex".into()),
+        ("NEXUS_TIER".into(), "peer".into()),
+    ];
+    for (k, v) in extra_env {
+        env.push(((*k).into(), (*v).into()));
+    }
+    SupervisorOpts {
+        mcp_hub: None,
+        codex_exe: FAKE_BIN.into(),
+        session_dir: shared_dir.to_path_buf(),
+        codex_home: Some(codex_home.to_path_buf()),
+        model: Some("gpt-5-codex".into()),
+        bus_mcp: Some(nexus_harness_codex::BusMcp {
+            command: "/usr/local/bin/nexus".into(),
+            args: vec![
+                "mcp".into(),
+                "--name".into(),
+                name.into(),
+                "--key".into(),
+                key.into(),
+            ],
+        }),
+        cwd: Some(cwd.to_path_buf()),
+        env,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t997_stale_loaded_idle_thread_reloads_and_applies_identity_and_mcp_config() {
+    let root = tempdir("t997-stale-idle");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("work-bob");
+    for d in [&shared_dir, &codex_home, &cwd] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let tid = "019f4d4b-stale-idle";
+    write_rollout(&root, tid);
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    // Start a shared app-server via bridge1 (owning the fake process), then simulate a bare
+    // external thread/resume (e.g. TUI or pre-T-997 daemon) loading `tid` without `config`.
+    let bridge1 = CodexBridge::new();
+    let s_anchor = SessionId("s_t997_anchor".into());
+    bridge1
+        .launch_with_options(
+            s_anchor.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "anchor",
+                &s_anchor.0,
+                "key-anchor",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch anchor on shared server");
+    let server_pid = bridge1
+        .process_ledger(&s_anchor)
+        .expect("shared server pid")
+        .os_pid;
+
+    let bare_client = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "bare-tui")
+        .await
+        .unwrap();
+    bare_client.thread_resume(tid).await.unwrap();
+    drop(bare_client);
+
+    let before_probe: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&effective_probe).unwrap()).unwrap();
+    assert!(
+        before_probe["loaded"][tid].is_null(),
+        "pre-loaded bare thread must start without Nexus config: {before_probe}"
+    );
+
+    // Clear request log before daemon-restart revive so we observe exact revive RPCs.
+    std::fs::write(&req_log, "").unwrap();
+
+    let bridge2 = CodexBridge::new();
+    let s_bob = SessionId("s_t997_bob".into());
+    let bob_opts = t997_agent_opts(
+        &shared_dir,
+        &codex_home,
+        &cwd,
+        &req_log,
+        &effective_probe,
+        &[],
+        "bob",
+        &s_bob.0,
+        "key-bob-v1",
+    );
+    let unpublished = bridge2
+        .adopt_unpublished_revive_with_timeout_base(
+            bob_opts,
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("adopt revive")
+        .expect("shared server must be adopted");
+    bridge2
+        .publish_revive(s_bob.clone(), unpublished)
+        .await
+        .expect("publish revive");
+
+    let methods: Vec<String> = read_json_lines(&req_log)
+        .into_iter()
+        .filter_map(|v| v["method"].as_str().map(str::to_owned))
+        .filter(|m| m != "initialize")
+        .collect();
+    assert_eq!(
+        methods,
+        vec![
+            "thread/loaded/list",
+            "thread/resume",
+            "thread/archive",
+            "thread/unarchive",
+            "thread/resume",
+        ],
+        "stale already-loaded idle thread must reconcile via archive -> unarchive -> cold resume"
+    );
+
+    let after_probe: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&effective_probe).unwrap()).unwrap();
+    assert_eq!(
+        after_probe["loaded"][tid]["shell_environment_policy"]["set"]["NEXUS_NAME"].as_str(),
+        Some("bob"),
+        "cold resume after archive/unarchive must apply shell_environment_policy: {after_probe}"
+    );
+    assert_eq!(
+        after_probe["loaded"][tid]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"].as_str(),
+        Some("key-bob-v1")
+    );
+    assert!(
+        after_probe["loaded"][tid]["mcp_servers"]["nexus-bus"]["args"]
+            .to_string()
+            .contains("key-bob-v1"),
+        "cold resume must apply per-thread nexus-bus MCP config: {after_probe}"
+    );
+    assert_eq!(
+        after_probe["archived"],
+        serde_json::json!([]),
+        "thread must not remain archived after reload"
+    );
+
+    let state = nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&s_bob)
+        .await
+        .unwrap()
+        .expect("runtime state persisted");
+    let digest = state
+        .launch_config_digest
+        .expect("launch_config_digest must be persisted after verified load");
+    assert_eq!(digest.len(), 64);
+    assert!(!digest.contains("key-bob-v1"));
+
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t997_healthy_surviving_thread_with_matching_digest_does_not_reload() {
+    let root = tempdir("t997-healthy-skip");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("work-alpha");
+    for d in [&shared_dir, &codex_home, &cwd] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let bridge1 = CodexBridge::new();
+    let s_alpha = SessionId("s_t997_alpha".into());
+    let alpha_opts = t997_agent_opts(
+        &shared_dir,
+        &codex_home,
+        &cwd,
+        &req_log,
+        &effective_probe,
+        &[],
+        "alpha",
+        &s_alpha.0,
+        "key-alpha-v1",
+    );
+    bridge1
+        .launch_with_options(
+            s_alpha.clone(),
+            alpha_opts.clone(),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch alpha");
+    let tid = bridge1
+        .transport()
+        .bound_thread_id(&s_alpha)
+        .expect("created thread id");
+    write_rollout(&root, &tid);
+    let server_pid = bridge1
+        .process_ledger(&s_alpha)
+        .expect("shared server pid")
+        .os_pid;
+
+    let persisted_before = nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&s_alpha)
+        .await
+        .unwrap()
+        .expect("row persisted")
+        .launch_config_digest
+        .expect("digest persisted after thread/start");
+
+    // Simulate daemon restart adopting the same surviving shared server with identical config.
+    std::fs::write(&req_log, "").unwrap();
+    let bridge2 = CodexBridge::new();
+    let unpublished = bridge2
+        .adopt_unpublished_revive_with_timeout_base(
+            alpha_opts,
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.clone()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("adopt revive")
+        .expect("shared server adopted");
+    bridge2
+        .publish_revive(s_alpha.clone(), unpublished)
+        .await
+        .expect("publish revive");
+
+    let methods: Vec<String> = read_json_lines(&req_log)
+        .into_iter()
+        .filter_map(|v| v["method"].as_str().map(str::to_owned))
+        .filter(|m| m != "initialize")
+        .collect();
+    assert_eq!(
+        methods,
+        vec!["thread/loaded/list", "thread/resume"],
+        "matching launch_config_digest must NOT archive/unarchive a healthy thread"
+    );
+
+    let persisted_after = nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&s_alpha)
+        .await
+        .unwrap()
+        .unwrap()
+        .launch_config_digest
+        .unwrap();
+    assert_eq!(persisted_before, persisted_after);
+
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t997_config_changed_revive_reloads_and_rotates_effective_config() {
+    let root = tempdir("t997-config-rotate");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("work-alpha");
+    for d in [&shared_dir, &codex_home, &cwd] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let bridge1 = CodexBridge::new();
+    let s_alpha = SessionId("s_t997_rotate".into());
+    bridge1
+        .launch_with_options(
+            s_alpha.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "alpha",
+                &s_alpha.0,
+                "key-v1",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch alpha v1");
+    let tid = bridge1
+        .transport()
+        .bound_thread_id(&s_alpha)
+        .expect("created thread id");
+    write_rollout(&root, &tid);
+    let server_pid = bridge1
+        .process_ledger(&s_alpha)
+        .expect("shared server pid")
+        .os_pid;
+
+    let digest_v1 = nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&s_alpha)
+        .await
+        .unwrap()
+        .unwrap()
+        .launch_config_digest
+        .unwrap();
+
+    std::fs::write(&req_log, "").unwrap();
+    let bridge2 = CodexBridge::new();
+    let unpublished = bridge2
+        .adopt_unpublished_revive_with_timeout_base(
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "alpha",
+                &s_alpha.0,
+                "key-v2",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.clone()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("adopt revive v2")
+        .expect("shared server adopted");
+    bridge2
+        .publish_revive(s_alpha.clone(), unpublished)
+        .await
+        .expect("publish revive v2");
+
+    let methods: Vec<String> = read_json_lines(&req_log)
+        .into_iter()
+        .filter_map(|v| v["method"].as_str().map(str::to_owned))
+        .filter(|m| m != "initialize")
+        .collect();
+    assert_eq!(
+        methods,
+        vec![
+            "thread/loaded/list",
+            "thread/resume",
+            "thread/archive",
+            "thread/unarchive",
+            "thread/resume",
+        ]
+    );
+
+    let probe: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&effective_probe).unwrap()).unwrap();
+    assert_eq!(
+        probe["loaded"][&tid]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"].as_str(),
+        Some("key-v2")
+    );
+    assert!(probe["loaded"][&tid]["mcp_servers"]["nexus-bus"]["args"]
+        .to_string()
+        .contains("key-v2"));
+
+    let digest_v2 = nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&s_alpha)
+        .await
+        .unwrap()
+        .unwrap()
+        .launch_config_digest
+        .unwrap();
+    assert_ne!(digest_v1, digest_v2);
+    assert!(!digest_v2.contains("key-v2"));
+
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t997_stale_active_thread_defers_reload_without_archiving() {
+    let root = tempdir("t997-stale-active");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("work-active");
+    for d in [&shared_dir, &codex_home, &cwd] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let tid = "019f4d4b-stale-active";
+    write_rollout(&root, tid);
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let active_resume = serde_json::json!({
+        "thread": {
+            "id": tid,
+            "status": { "type": "active" },
+            "turns": [
+                { "id": "turn-live-1", "status": "inProgress", "items": [] }
+            ]
+        }
+    })
+    .to_string();
+
+    let bridge1 = CodexBridge::new();
+    let s_anchor = SessionId("s_t997_active_anchor".into());
+    bridge1
+        .launch_with_options(
+            s_anchor.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[("FAKE_CODEX_RESUME_RESPONSE", &active_resume)],
+                "anchor",
+                &s_anchor.0,
+                "key-anchor",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch anchor");
+    let server_pid = bridge1
+        .process_ledger(&s_anchor)
+        .expect("shared server pid")
+        .os_pid;
+
+    let bare_client = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "bare-tui")
+        .await
+        .unwrap();
+    bare_client.thread_resume(tid).await.unwrap();
+    drop(bare_client);
+
+    std::fs::write(&req_log, "").unwrap();
+    let bridge2 = CodexBridge::new();
+    let s_active = SessionId("s_t997_active".into());
+    let unpublished = bridge2
+        .adopt_unpublished_revive_with_timeout_base(
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_active.0,
+                "key-bob-active",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("adopt active thread")
+        .expect("shared server adopted");
+    bridge2
+        .publish_revive(s_active.clone(), unpublished)
+        .await
+        .expect("publish active thread");
+
+    let methods: Vec<String> = read_json_lines(&req_log)
+        .into_iter()
+        .filter_map(|v| v["method"].as_str().map(str::to_owned))
+        .filter(|m| m != "initialize")
+        .collect();
+    assert_eq!(
+        methods,
+        vec!["thread/loaded/list", "thread/resume"],
+        "active turn must NEVER be interrupted by thread/archive"
+    );
+    assert!(
+        bridge2
+            .transport()
+            .active_turn_sessions()
+            .contains(&s_active),
+        "active turn must remain tracked after deferred config reload"
+    );
+    let state = nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&s_active)
+        .await
+        .unwrap()
+        .expect("runtime state persisted");
+    assert!(
+        state.launch_config_digest.is_none(),
+        "deferred reload must leave launch_config_digest unset so the next idle revive reconciles it"
+    );
+
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+async fn wait_for_path_exists(path: &std::path::Path) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {}",
+            path.display()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t997_r1_incomplete_loaded_list_fails_closed_without_persisting_digest() {
+    let root = tempdir("t997-r1-incomplete");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("work-r1");
+    for d in [&shared_dir, &codex_home, &cwd] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let tid = "019f4d4b-r1-loaded-stale";
+    write_rollout(&root, tid);
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let mode_file = root.join("loaded_list_mode.txt");
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let bridge1 = CodexBridge::new();
+    let s_anchor = SessionId("s_t997_r1_anchor".into());
+    bridge1
+        .launch_with_options(
+            s_anchor.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[(
+                    "FAKE_CODEX_LOADED_LIST_MODE_FILE",
+                    mode_file.to_str().unwrap(),
+                )],
+                "anchor",
+                &s_anchor.0,
+                "key-anchor",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch anchor");
+    let server_pid = bridge1
+        .process_ledger(&s_anchor)
+        .expect("shared server pid")
+        .os_pid;
+
+    // Pre-load `tid` bare (without Nexus config) so the server genuinely holds a stale entry.
+    let bare = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "bare-r1")
+        .await
+        .unwrap();
+    bare.thread_resume(tid).await.unwrap();
+    drop(bare);
+
+    let bridge2 = CodexBridge::new();
+    let s_bob = SessionId("s_t997_r1_bob".into());
+    for mode in [
+        "unsupported",
+        "malformed_missing_data",
+        "malformed_entry",
+        "malformed_cursor",
+        "repeated_cursor",
+        "page_cap",
+    ] {
+        std::fs::write(&mode_file, mode).unwrap();
+        let err = bridge2
+            .launch_with_options(
+                s_bob.clone(),
+                t997_agent_opts(
+                    &shared_dir,
+                    &codex_home,
+                    &cwd,
+                    &req_log,
+                    &effective_probe,
+                    &[],
+                    "bob",
+                    &s_bob.0,
+                    "key-bob-r1",
+                ),
+                Arc::new(RecSink::default()),
+                BridgeLaunchOptions {
+                    known_thread_id: Some(tid.into()),
+                    runtime_store: Some(store.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err(&format!(
+                "mode {mode} must fail closed on incomplete inventory"
+            ));
+        assert!(
+            err.to_string().contains("incomplete"),
+            "mode {mode} should report incomplete inventory: {err}"
+        );
+        assert!(
+            !bridge2.transport().is_bound(&s_bob),
+            "mode {mode} must not install a usable binding"
+        );
+        let persisted = nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&store)
+            .find_by_runtime_id(&s_bob)
+            .await
+            .unwrap()
+            .and_then(|row| row.launch_config_digest);
+        assert!(
+            persisted.is_none(),
+            "mode {mode} must never persist a verified launch_config_digest"
+        );
+    }
+
+    // Positive control: once complete inventory returns, reload succeeds and persists digest.
+    let _ = std::fs::remove_file(&mode_file);
+    bridge2
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-bob-r1",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("complete inventory reload must succeed");
+    assert!(bridge2.transport().is_bound(&s_bob));
+    let probe: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&effective_probe).unwrap()).unwrap();
+    assert_eq!(
+        probe["loaded"][tid]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
+        "key-bob-r1"
+    );
+
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_successor_turn() {
+    let root = tempdir("t997-r2-deferred");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("work-r2");
+    for d in [&shared_dir, &codex_home, &cwd] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let tid = "019f4d4b-r2-active";
+    write_rollout(&root, tid);
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let resume_file = root.join("resume_response.json");
+    let complete_file = root.join("complete_active.json");
+    let turn_cfg_log = root.join("turn_start_configs.jsonl");
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let active_resume = serde_json::json!({
+        "thread": {
+            "id": tid,
+            "status": { "type": "active" },
+            "turns": [
+                { "id": "turn-live-r2", "status": "inProgress", "items": [] }
+            ]
+        }
+    });
+    let idle_resume = serde_json::json!({
+        "thread": {
+            "id": tid,
+            "status": { "type": "idle" },
+            "turns": [
+                { "id": "turn-live-r2", "status": "completed", "items": [] }
+            ]
+        }
+    });
+    std::fs::write(&resume_file, active_resume.to_string()).unwrap();
+
+    let bridge1 = CodexBridge::new();
+    let s_anchor = SessionId("s_t997_r2_anchor".into());
+    bridge1
+        .launch_with_options(
+            s_anchor.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[
+                    (
+                        "FAKE_CODEX_RESUME_RESPONSE_FILE",
+                        resume_file.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_COMPLETE_ACTIVE_FILE",
+                        complete_file.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_TURN_START_CONFIG_LOG",
+                        turn_cfg_log.to_str().unwrap(),
+                    ),
+                ],
+                "anchor",
+                &s_anchor.0,
+                "key-anchor",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch anchor");
+    let server_pid = bridge1
+        .process_ledger(&s_anchor)
+        .expect("shared server pid")
+        .os_pid;
+
+    // Pre-load `tid` with stale config (`key-old`) so we can assert it is NEVER used on successor.
+    let stale_client = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "stale-r2")
+        .await
+        .unwrap();
+    let stale_cfg = nexus_harness_codex::app_server::thread_launch_config_from_opts(
+        &t997_agent_opts(
+            &shared_dir,
+            &codex_home,
+            &cwd,
+            &req_log,
+            &effective_probe,
+            &[],
+            "bob",
+            "s_t997_r2_bob",
+            "key-old",
+        ),
+    );
+    stale_client
+        .thread_resume_with_config_timeout(
+            tid,
+            Some(cwd.to_str().unwrap()),
+            nexus_harness_codex::CodexPolicy::Autonomous,
+            &stale_cfg,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    drop(stale_client);
+
+    // Revive with NEW config (`key-new`) while `turn-live-r2` is active.
+    std::fs::write(&req_log, "").unwrap();
+    let bridge2 = CodexBridge::new();
+    let s_bob = SessionId("s_t997_r2_bob".into());
+    let unpublished = bridge2
+        .adopt_unpublished_revive_with_timeout_base(
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-new",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("adopt active thread")
+        .expect("shared server adopted");
+    bridge2
+        .publish_revive(s_bob.clone(), unpublished)
+        .await
+        .expect("publish active thread");
+
+    // While the active turn is still running, steers and prompt admissions must be visibly refused.
+    let dummy_event = WsEvent::AgentUpdate {
+        session_id: s_bob.clone(),
+        kind: AgentUpdateKind::UserInput,
+        data: serde_json::json!({ "text": "blocked" }),
+    };
+    let steer_err = bridge2
+        .transport()
+        .steer_observed(
+            &s_bob,
+            "must not steer stale turn".into(),
+            Arc::new(RecSink::default()),
+            dummy_event.clone(),
+        )
+        .await
+        .expect_err("steer must be refused while config reconciliation is pending");
+    assert!(steer_err.message.contains("reconciliation is pending"));
+    let admit_err = bridge2
+        .transport()
+        .admit_operator_prompt(
+            &s_bob,
+            "must not steer via operator prompt".into(),
+            Arc::new(RecSink::default()),
+            dummy_event.clone(),
+        )
+        .await
+        .expect_err("active operator prompt must be refused while reconciliation is pending");
+    assert!(admit_err.message.contains("reconciliation is pending"));
+    let queue_err = bridge2
+        .transport()
+        .queue_prompt_observed(
+            &s_bob,
+            "must not steer via bus queue".into(),
+            Arc::new(RecSink::default()),
+            dummy_event,
+        )
+        .await
+        .expect_err("active bus prompt must be refused while reconciliation is pending");
+    assert!(queue_err.message.contains("reconciliation is pending"));
+
+    let methods_while_active: Vec<String> = read_json_lines(&req_log)
+        .into_iter()
+        .filter_map(|v| v["method"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        !methods_while_active
+            .iter()
+            .any(|m| matches!(m.as_str(), "thread/archive" | "turn/steer" | "turn/start")),
+        "no archive/steer/start may run while active turn is live: {methods_while_active:?}"
+    );
+
+    // Finish the live turn WITHOUT restarting daemon or dropping the binding.
+    std::fs::write(&resume_file, idle_resume.to_string()).unwrap();
+    std::fs::write(
+        &complete_file,
+        serde_json::json!({ "threadId": tid, "turnId": "turn-live-r2" }).to_string(),
+    )
+    .unwrap();
+    let idle_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while bridge2.transport().active_turn_sessions().contains(&s_bob) {
+        assert!(
+            tokio::time::Instant::now() < idle_deadline,
+            "timed out waiting for live turn completion"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Request a successor prompt on the existing binding: reconciliation MUST run BEFORE turn/start.
+    std::fs::write(&req_log, "").unwrap();
+    bridge2
+        .transport()
+        .prompt(&s_bob, "successor prompt".into())
+        .await
+        .expect("successor prompt must reconcile config and start");
+
+    let methods_on_successor: Vec<String> = read_json_lines(&req_log)
+        .into_iter()
+        .filter_map(|v| v["method"].as_str().map(str::to_owned))
+        .collect();
+    let archive_pos = methods_on_successor
+        .iter()
+        .position(|m| m == "thread/archive")
+        .expect("successor prompt must archive stale thread before turn/start");
+    let unarchive_pos = methods_on_successor
+        .iter()
+        .position(|m| m == "thread/unarchive")
+        .expect("successor prompt must unarchive before cold resume");
+    let turn_start_pos = methods_on_successor
+        .iter()
+        .position(|m| m == "turn/start")
+        .expect("successor prompt must send turn/start after reconciliation");
+    assert!(archive_pos < unarchive_pos && unarchive_pos < turn_start_pos);
+
+    let turn_cfgs = read_json_lines(&turn_cfg_log);
+    assert_eq!(turn_cfgs.len(), 1);
+    assert_eq!(
+        turn_cfgs[0]["config"]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
+        "key-new",
+        "successor turn/start MUST run with key-new, never key-old: {:?}",
+        turn_cfgs[0]
+    );
+    let persisted = nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&s_bob)
+        .await
+        .unwrap()
+        .and_then(|row| row.launch_config_digest);
+    assert!(
+        persisted.is_some(),
+        "post-idle reconciliation must persist verified launch_config_digest"
+    );
+
+    // Subsequent prompt on the now-healthy binding runs directly with ZERO extra reload.
+    std::fs::write(&req_log, "").unwrap();
+    bridge2
+        .transport()
+        .prompt(&s_bob, "healthy follow-up".into())
+        .await
+        .expect("follow-up prompt succeeds directly");
+    let methods_followup: Vec<String> = read_json_lines(&req_log)
+        .into_iter()
+        .filter_map(|v| v["method"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        !methods_followup.iter().any(|m| m == "thread/archive"),
+        "already-reconciled continuation must not reload again: {methods_followup:?}"
+    );
+
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t997_r2_existing_bound_launch_with_options_reconciles_changed_config() {
+    let root = tempdir("t997-r2-existing-bound");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("work-r2-bound");
+    for d in [&shared_dir, &codex_home, &cwd] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let tid = "019f4d4b-r2-bound";
+    write_rollout(&root, tid);
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let bridge = CodexBridge::new();
+    let s_bob = SessionId("s_t997_r2_bound".into());
+    bridge
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-v1",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("initial bind");
+    let server_pid = bridge.process_ledger(&s_bob).expect("pid").os_pid;
+
+    // Calling launch_with_options again with the SAME key must do ZERO reload (healthy skip).
+    std::fs::write(&req_log, "").unwrap();
+    bridge
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-v1",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("healthy repeat launch");
+    assert!(
+        read_json_lines(&req_log).is_empty(),
+        "matching-digest repeat launch_with_options must not rebind or reload"
+    );
+
+    // Calling launch_with_options with a ROTATED key must reconcile on the existing handle!
+    bridge
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-v2",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("rotated-key launch_with_options must reconcile");
+    let probe: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&effective_probe).unwrap()).unwrap();
+    assert_eq!(
+        probe["loaded"][tid]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
+        "key-v2"
+    );
+
+    bridge.finalize_for_shutdown().await;
+    assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t997_r3_cancelled_launch_while_archive_held_still_completes_unarchive_restoration() {
+    let root = tempdir("t997-r3-cancel");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("work-r3-cancel");
+    for d in [&shared_dir, &codex_home, &cwd] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let tid = "019f4d4b-r3-cancel";
+    write_rollout(&root, tid);
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let archive_entered = root.join("archive-entered");
+    let archive_release = root.join("archive-release");
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let bridge1 = CodexBridge::new();
+    let s_anchor = SessionId("s_t997_r3c_anchor".into());
+    bridge1
+        .launch_with_options(
+            s_anchor.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[
+                    (
+                        "FAKE_CODEX_ARCHIVE_ENTERED",
+                        archive_entered.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_ARCHIVE_RELEASE",
+                        archive_release.to_str().unwrap(),
+                    ),
+                ],
+                "anchor",
+                &s_anchor.0,
+                "key-anchor",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch anchor");
+    let server_pid = bridge1
+        .process_ledger(&s_anchor)
+        .expect("shared server pid")
+        .os_pid;
+
+    let bare = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "bare-r3c")
+        .await
+        .unwrap();
+    bare.thread_resume(tid).await.unwrap();
+    drop(bare);
+
+    let bridge2 = Arc::new(CodexBridge::new());
+    let s_bob = SessionId("s_t997_r3c_bob".into());
+    let launch_task = tokio::spawn({
+        let bridge2 = bridge2.clone();
+        let s_bob = s_bob.clone();
+        let store = store.clone();
+        let opts = t997_agent_opts(
+            &shared_dir,
+            &codex_home,
+            &cwd,
+            &req_log,
+            &effective_probe,
+            &[],
+            "bob",
+            &s_bob.0,
+            "key-bob-r3c",
+        );
+        async move {
+            bridge2
+                .launch_with_options(
+                    s_bob,
+                    opts,
+                    Arc::new(RecSink::default()),
+                    BridgeLaunchOptions {
+                        known_thread_id: Some(tid.into()),
+                        runtime_store: Some(store),
+                        ..Default::default()
+                    },
+                )
+                .await
+        }
+    });
+
+    // Wait until native server has confirmed archiving `tid` and is holding the response.
+    wait_for_path_exists(&archive_entered).await;
+    let mid_probe: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&effective_probe).unwrap()).unwrap();
+    assert_eq!(
+        mid_probe["archived"],
+        serde_json::json!([tid]),
+        "thread must be archived while response is held"
+    );
+    assert!(bridge2.has_pending_archive_restoration(
+        Some(server_pid),
+        &shared_dir.join("codex.sock"),
+        tid
+    ));
+
+    // Cancel/revoke the launch caller BEFORE releasing the archive response!
+    launch_task.abort();
+    assert!(launch_task.await.unwrap_err().is_cancelled());
+
+    // Now release the held archive response and prove the detached task STILL unarchives `tid`!
+    std::fs::write(&archive_release, b"go").unwrap();
+    let restore_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let probe: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&effective_probe).unwrap()).unwrap();
+        if probe["archived"] == serde_json::json!([])
+            && !bridge2.has_pending_archive_restoration(
+                Some(server_pid),
+                &shared_dir.join("codex.sock"),
+                tid,
+            )
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < restore_deadline,
+            "detached restoration must unarchive exact thread after caller cancellation; probe={probe}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t997_r3_unarchive_failure_retains_obligation_and_recovers_without_duplicate_archive_or_turns(
+) {
+    let root = tempdir("t997-r3-unarchive-fail");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("work-r3-uf");
+    for d in [&shared_dir, &codex_home, &cwd] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let tid = "019f4d4b-r3-uf";
+    write_rollout(&root, tid);
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let unarchive_fail = root.join("unarchive-fail");
+    std::fs::write(&unarchive_fail, b"fail").unwrap();
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let bridge1 = CodexBridge::new();
+    let s_anchor = SessionId("s_t997_r3uf_anchor".into());
+    bridge1
+        .launch_with_options(
+            s_anchor.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[(
+                    "FAKE_CODEX_UNARCHIVE_FAIL_FILE",
+                    unarchive_fail.to_str().unwrap(),
+                )],
+                "anchor",
+                &s_anchor.0,
+                "key-anchor",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch anchor");
+    let server_pid = bridge1
+        .process_ledger(&s_anchor)
+        .expect("shared server pid")
+        .os_pid;
+
+    let bare = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "bare-r3uf")
+        .await
+        .unwrap();
+    bare.thread_resume(tid).await.unwrap();
+    drop(bare);
+
+    // Attempt 1: archive succeeds, unarchive fails -> must fail closed and retain unresolved obligation!
+    std::fs::write(&req_log, "").unwrap();
+    let bridge2 = CodexBridge::new();
+    let s_bob = SessionId("s_t997_r3uf_bob".into());
+    let err = bridge2
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-bob-r3uf",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("unarchive failure after confirmed archive must fail closed");
+    assert!(err.to_string().contains("unresolved"));
+    assert!(!bridge2.transport().is_bound(&s_bob));
+    assert!(
+        bridge2.has_pending_archive_restoration(
+            Some(server_pid),
+            &shared_dir.join("codex.sock"),
+            tid
+        ),
+        "unresolved archive restoration obligation must be retained"
+    );
+
+    // Clear the unarchive fault and retry: must run thread/unarchive ONLY (no second thread/archive!)
+    // followed by cold thread/resume with new config, and ZERO duplicate user turns.
+    std::fs::remove_file(&unarchive_fail).unwrap();
+    std::fs::write(&req_log, "").unwrap();
+    bridge2
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-bob-r3uf",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("recovery after unarchive fault must restore and cold-resume");
+
+    let recovery_methods: Vec<String> = read_json_lines(&req_log)
+        .into_iter()
+        .filter_map(|v| v["method"].as_str().map(str::to_owned))
+        .filter(|m| m != "initialize")
+        .collect();
+    assert_eq!(
+        recovery_methods,
+        vec!["thread/unarchive", "thread/resume"],
+        "recovery must unarchive once without re-archiving or duplicating turns: {recovery_methods:?}"
+    );
+    assert!(!bridge2.has_pending_archive_restoration(
+        Some(server_pid),
+        &shared_dir.join("codex.sock"),
+        tid
+    ));
+    let probe: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&effective_probe).unwrap()).unwrap();
+    assert_eq!(probe["archived"], serde_json::json!([]));
+    assert_eq!(
+        probe["loaded"][tid]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
+        "key-bob-r3uf"
+    );
+
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t997_r3_held_idle_to_archive_boundary_active_refusal_defers_with_fenced_gate() {
+    let root = tempdir("t997-r3-idle-race");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("work-r3-race");
+    for d in [&shared_dir, &codex_home, &cwd] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let tid = "019f4d4b-r3-race";
+    write_rollout(&root, tid);
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let resume_file = root.join("resume_response.json");
+    let archive_refuse = root.join("archive-refuse");
+    let complete_file = root.join("complete_active.json");
+    let turn_cfg_log = root.join("turn_start_configs.jsonl");
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let idle_resume = serde_json::json!({
+        "thread": { "id": tid, "status": { "type": "idle" }, "turns": [] }
+    });
+    let raced_active_resume = serde_json::json!({
+        "thread": {
+            "id": tid,
+            "status": { "type": "active" },
+            "turns": [
+                { "id": "turn-raced-boundary", "status": "inProgress", "items": [] }
+            ]
+        }
+    });
+    // Start idle for the initial resume snapshot; when thread/archive arrives, the server refuses
+    // it with -32000 AND flips resume_file to `raced_active_resume` (simulating a turn starting at
+    // the exact idle-to-archive boundary!).
+    std::fs::write(&resume_file, idle_resume.to_string()).unwrap();
+    std::fs::write(&archive_refuse, raced_active_resume.to_string()).unwrap();
+
+    let bridge1 = CodexBridge::new();
+    let s_anchor = SessionId("s_t997_r3race_anchor".into());
+    bridge1
+        .launch_with_options(
+            s_anchor.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[
+                    (
+                        "FAKE_CODEX_RESUME_RESPONSE_FILE",
+                        resume_file.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_ARCHIVE_REFUSE_FILE",
+                        archive_refuse.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_COMPLETE_ACTIVE_FILE",
+                        complete_file.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_TURN_START_CONFIG_LOG",
+                        turn_cfg_log.to_str().unwrap(),
+                    ),
+                ],
+                "anchor",
+                &s_anchor.0,
+                "key-anchor",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch anchor");
+    let server_pid = bridge1
+        .process_ledger(&s_anchor)
+        .expect("shared server pid")
+        .os_pid;
+
+    let bare = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "bare-r3race")
+        .await
+        .unwrap();
+    bare.thread_resume(tid).await.unwrap();
+    drop(bare);
+
+    // Launch sees idle initially, hits active-turn refusal on thread/archive, rechecks thread/resume,
+    // sees `turn-raced-boundary`, and installs a fenced R2 deferred gate (no verified digest, no
+    // false archive obligation).
+    let bridge2 = CodexBridge::new();
+    let s_bob = SessionId("s_t997_r3race_bob".into());
+    bridge2
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-bob-race",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("active-turn boundary refusal must defer cleanly with fenced gate");
+    assert!(bridge2.transport().active_turn_sessions().contains(&s_bob));
+    assert!(!bridge2.has_pending_archive_restoration(
+        Some(server_pid),
+        &shared_dir.join("codex.sock"),
+        tid
+    ));
+    let persisted = nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&s_bob)
+        .await
+        .unwrap()
+        .and_then(|row| row.launch_config_digest);
+    assert!(persisted.is_none());
+
+    // Steer while `turn-raced-boundary` is live must be refused!
+    let dummy_event = WsEvent::AgentUpdate {
+        session_id: s_bob.clone(),
+        kind: AgentUpdateKind::UserInput,
+        data: serde_json::json!({ "text": "blocked" }),
+    };
+    assert!(bridge2
+        .transport()
+        .steer_observed(
+            &s_bob,
+            "blocked".into(),
+            Arc::new(RecSink::default()),
+            dummy_event,
+        )
+        .await
+        .is_err());
+
+    // Complete `turn-raced-boundary` and clear archive refusal; successor prompt reconciles & starts
+    // with `key-bob-race`!
+    let _ = std::fs::remove_file(&archive_refuse);
+    std::fs::write(&resume_file, idle_resume.to_string()).unwrap();
+    std::fs::write(
+        &complete_file,
+        serde_json::json!({ "threadId": tid, "turnId": "turn-raced-boundary" }).to_string(),
+    )
+    .unwrap();
+    let idle_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while bridge2.transport().active_turn_sessions().contains(&s_bob) {
+        assert!(tokio::time::Instant::now() < idle_deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    bridge2
+        .transport()
+        .prompt(&s_bob, "post-race successor".into())
+        .await
+        .expect("successor prompt after raced turn completes must reconcile and start");
+    let turn_cfgs = read_json_lines(&turn_cfg_log);
+    assert_eq!(turn_cfgs.len(), 1);
+    assert_eq!(
+        turn_cfgs[0]["config"]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
+        "key-bob-race"
+    );
+
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t997_r2_revocation_during_held_deferred_reconciliation_fences_prompt_and_restores_thread() {
+    let root = tempdir("t997-r2-cancel-reconcile");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("work-r2-cancel");
+    for d in [&shared_dir, &codex_home, &cwd] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let tid = "019f4d4b-r2-cancel";
+    write_rollout(&root, tid);
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let resume_file = root.join("resume_response.json");
+    let complete_file = root.join("complete_active.json");
+    let archive_entered = root.join("archive-entered");
+    let archive_release = root.join("archive-release");
+    let turn_cfg_log = root.join("turn_start_configs.jsonl");
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let active_resume = serde_json::json!({
+        "thread": {
+            "id": tid,
+            "status": { "type": "active" },
+            "turns": [
+                { "id": "turn-live-cancel", "status": "inProgress", "items": [] }
+            ]
+        }
+    });
+    let idle_resume = serde_json::json!({
+        "thread": {
+            "id": tid,
+            "status": { "type": "idle" },
+            "turns": [
+                { "id": "turn-live-cancel", "status": "completed", "items": [] }
+            ]
+        }
+    });
+    std::fs::write(&resume_file, active_resume.to_string()).unwrap();
+
+    let bridge1 = CodexBridge::new();
+    let s_anchor = SessionId("s_t997_r2c_anchor".into());
+    bridge1
+        .launch_with_options(
+            s_anchor.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[
+                    (
+                        "FAKE_CODEX_RESUME_RESPONSE_FILE",
+                        resume_file.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_COMPLETE_ACTIVE_FILE",
+                        complete_file.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_ARCHIVE_ENTERED",
+                        archive_entered.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_ARCHIVE_RELEASE",
+                        archive_release.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_TURN_START_CONFIG_LOG",
+                        turn_cfg_log.to_str().unwrap(),
+                    ),
+                ],
+                "anchor",
+                &s_anchor.0,
+                "key-anchor",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch anchor");
+    let server_pid = bridge1
+        .process_ledger(&s_anchor)
+        .expect("shared server pid")
+        .os_pid;
+
+    let bare = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "bare-r2c")
+        .await
+        .unwrap();
+    bare.thread_resume(tid).await.unwrap();
+    drop(bare);
+
+    let bridge2 = CodexBridge::new();
+    let s_bob = SessionId("s_t997_r2c_bob".into());
+    bridge2
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-bob-r2c",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("deferred active bind");
+
+    // Finish active turn so successor prompt enters deferred reconciliation.
+    std::fs::write(&resume_file, idle_resume.to_string()).unwrap();
+    std::fs::write(
+        &complete_file,
+        serde_json::json!({ "threadId": tid, "turnId": "turn-live-cancel" }).to_string(),
+    )
+    .unwrap();
+    let idle_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while bridge2.transport().active_turn_sessions().contains(&s_bob) {
+        assert!(tokio::time::Instant::now() < idle_deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let prompt_task = tokio::spawn({
+        let transport = bridge2.transport();
+        let s_bob = s_bob.clone();
+        async move { transport.prompt(&s_bob, "must not start after revoke".into()).await }
+    });
+
+    // Wait until deferred reconciliation reaches held thread/archive, then revoke the binding!
+    wait_for_path_exists(&archive_entered).await;
+    bridge2.transport().unbind(&s_bob);
+
+    // Revoked prompt must fail cleanly and never send turn/start.
+    let prompt_err = tokio::time::timeout(std::time::Duration::from_secs(5), prompt_task)
+        .await
+        .expect("revoked prompt must unblock promptly")
+        .unwrap()
+        .expect_err("revoked prompt must fail");
+    assert!(prompt_err.message.contains("revoked"));
+    assert!(
+        read_json_lines(&turn_cfg_log).is_empty(),
+        "revoked prompt must never dispatch turn/start"
+    );
+
+    // Releasing archive response must still restore `tid` via detached R3 unarchive!
+    std::fs::write(&archive_release, b"go").unwrap();
+    let restore_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let probe: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&effective_probe).unwrap()).unwrap();
+        if probe["archived"] == serde_json::json!([])
+            && !bridge2.has_pending_archive_restoration(
+                Some(server_pid),
+                &shared_dir.join("codex.sock"),
+                tid,
+            )
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < restore_deadline,
+            "detached restoration must unarchive thread after deferred reconciliation revocation"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
+    let _ = std::fs::remove_dir_all(root);
+}

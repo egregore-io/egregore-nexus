@@ -36,7 +36,7 @@
 //! If `FAKE_CODEX_CWD_PROBE` is set, the fake writes its process current directory to that path at
 //! startup. Supervisor tests use this to assert launch cwd propagation.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use futures::{SinkExt, StreamExt};
@@ -74,6 +74,32 @@ struct Subscriber {
 
 /// Process-global registry of subscribers (thread_id → outbound tx).
 type Registry = Arc<Mutex<Vec<Subscriber>>>;
+
+/// Process-global loaded/archived thread table mirroring real Codex 0.174.0 app-server behavior:
+/// `thread/start` and cold `thread/resume` capture `params.config`; a warm `thread/resume` on an
+/// already-loaded thread silently ignores `params.config`; `thread/archive` unloads the thread
+/// from memory; `thread/unarchive` clears the archived marker so a subsequent `thread/resume`
+/// cold-loads with its `params.config`.
+#[derive(Default)]
+struct ThreadTable {
+    loaded: BTreeMap<String, Option<Value>>,
+    archived: HashSet<String>,
+}
+
+type SharedThreadTable = Arc<Mutex<ThreadTable>>;
+
+fn write_effective_config_probe(table: &ThreadTable) {
+    let Ok(path) = std::env::var("FAKE_CODEX_EFFECTIVE_CONFIG_PROBE") else {
+        return;
+    };
+    let mut archived: Vec<&String> = table.archived.iter().collect();
+    archived.sort();
+    let payload = json!({
+        "loaded": table.loaded,
+        "archived": archived,
+    });
+    let _ = std::fs::write(path, serde_json::to_string(&payload).unwrap_or_default());
+}
 
 /// Load the notification script from `FAKE_CODEX_SCRIPT` or return the
 /// default two-notification sequence. Notifications use a placeholder
@@ -123,13 +149,17 @@ fn response_frame(id: &Value, result: Value) -> String {
     serde_json::to_string(&json!({ "jsonrpc": "2.0", "id": id, "result": result })).unwrap()
 }
 
-fn error_frame(id: &Value, message: &str, data: Option<Value>) -> String {
+fn error_frame_with_code(id: &Value, code: i64, message: &str, data: Option<Value>) -> String {
     serde_json::to_string(&json!({
         "jsonrpc": "2.0",
         "id": id,
-        "error": { "code": -32600, "message": message, "data": data }
+        "error": { "code": code, "message": message, "data": data }
     }))
     .unwrap()
+}
+
+fn error_frame(id: &Value, message: &str, data: Option<Value>) -> String {
+    error_frame_with_code(id, -32600, message, data)
 }
 
 fn input_parts_text(parts: Option<&Value>) -> String {
@@ -219,6 +249,7 @@ async fn handle_conn<S>(
     stream: S,
     script: Arc<Vec<Value>>,
     registry: Registry,
+    threads: SharedThreadTable,
 ) -> Result<(), BoxError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -349,6 +380,14 @@ where
                     .as_str()
                     .unwrap_or("fake-thread")
                     .to_string();
+                {
+                    let mut table = threads.lock().await;
+                    table.archived.remove(&thread_id);
+                    table
+                        .loaded
+                        .insert(thread_id.clone(), req.pointer("/params/config").cloned());
+                    write_effective_config_probe(&table);
+                }
                 // Register this connection as a subscriber for this thread,
                 // but only if this connection has not already subscribed to it.
                 if subscribed_threads.insert(thread_id.clone()) {
@@ -362,6 +401,142 @@ where
                 // let the bridge ship a bug that only real codex exposed.)
                 let _ = out_tx.send(response_frame(&id, start_result));
             }
+            "thread/loaded/list" => {
+                let mode = std::env::var("FAKE_CODEX_LOADED_LIST_MODE_FILE")
+                    .ok()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| std::env::var("FAKE_CODEX_LOADED_LIST_MODE").ok());
+                match mode.as_deref() {
+                    Some("unsupported") => {
+                        let _ = out_tx.send(error_frame_with_code(
+                            &id,
+                            -32601,
+                            "Method not found: thread/loaded/list",
+                            None,
+                        ));
+                    }
+                    Some("malformed_missing_data") => {
+                        let _ = out_tx.send(response_frame(&id, json!({ "items": [] })));
+                    }
+                    Some("malformed_entry") => {
+                        let _ = out_tx.send(response_frame(
+                            &id,
+                            json!({ "data": [123], "nextCursor": Value::Null }),
+                        ));
+                    }
+                    Some("malformed_cursor") => {
+                        let _ = out_tx.send(response_frame(
+                            &id,
+                            json!({ "data": [], "nextCursor": 99 }),
+                        ));
+                    }
+                    Some("repeated_cursor") => {
+                        let _ = out_tx.send(response_frame(
+                            &id,
+                            json!({ "data": ["other-thread"], "nextCursor": "cur-loop" }),
+                        ));
+                    }
+                    Some("page_cap") => {
+                        let page: usize = req
+                            .pointer("/params/cursor")
+                            .and_then(Value::as_str)
+                            .and_then(|c| c.strip_prefix("page-"))
+                            .and_then(|n| n.parse().ok())
+                            .unwrap_or(0);
+                        let _ = out_tx.send(response_frame(
+                            &id,
+                            json!({
+                                "data": [format!("other-page-{page}")],
+                                "nextCursor": format!("page-{}", page + 1),
+                            }),
+                        ));
+                    }
+                    _ => {
+                        let data: Vec<String> = {
+                            let table = threads.lock().await;
+                            table.loaded.keys().cloned().collect()
+                        };
+                        let _ = out_tx.send(response_frame(
+                            &id,
+                            json!({ "data": data, "nextCursor": Value::Null }),
+                        ));
+                    }
+                }
+            }
+            "thread/archive" => {
+                let thread_id = req
+                    .get("params")
+                    .and_then(|p| p.get("threadId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("fake-thread")
+                    .to_string();
+                let refuse_path = std::env::var("FAKE_CODEX_ARCHIVE_REFUSE_FILE")
+                    .ok()
+                    .filter(|p| std::path::Path::new(p).exists());
+                if let Some(refuse_file) = refuse_path {
+                    if let Ok(next_resume) = std::fs::read_to_string(&refuse_file) {
+                        if next_resume.trim_start().starts_with('{') {
+                            if let Ok(resume_path) = std::env::var("FAKE_CODEX_RESUME_RESPONSE_FILE") {
+                                let _ = std::fs::write(resume_path, next_resume);
+                            }
+                        }
+                    }
+                    let _ = out_tx.send(error_frame_with_code(
+                        &id,
+                        -32000,
+                        "cannot archive thread with active turn",
+                        None,
+                    ));
+                } else {
+                    {
+                        let mut table = threads.lock().await;
+                        table.loaded.remove(&thread_id);
+                        table.archived.insert(thread_id);
+                        write_effective_config_probe(&table);
+                    }
+                    if let (Ok(entered), Ok(release)) = (
+                        std::env::var("FAKE_CODEX_ARCHIVE_ENTERED"),
+                        std::env::var("FAKE_CODEX_ARCHIVE_RELEASE"),
+                    ) {
+                        std::fs::write(entered, b"entered")?;
+                        while !std::path::Path::new(&release).exists() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                    let _ = out_tx.send(response_frame(&id, json!({})));
+                }
+            }
+            "thread/unarchive" => {
+                let thread_id = req
+                    .get("params")
+                    .and_then(|p| p.get("threadId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("fake-thread")
+                    .to_string();
+                let fail = std::env::var("FAKE_CODEX_UNARCHIVE_FAIL_FILE")
+                    .ok()
+                    .is_some_and(|p| std::path::Path::new(&p).exists());
+                if fail {
+                    let _ = out_tx.send(error_frame_with_code(
+                        &id,
+                        -32001,
+                        "transient unarchive failure",
+                        None,
+                    ));
+                } else {
+                    {
+                        let mut table = threads.lock().await;
+                        table.archived.remove(&thread_id);
+                        write_effective_config_probe(&table);
+                    }
+                    let _ = out_tx.send(response_frame(
+                        &id,
+                        json!({ "thread": { "id": thread_id } }),
+                    ));
+                }
+            }
             "thread/resume" => {
                 // Register this connection as a subscriber for the given thread,
                 // but only if this connection has not already subscribed to it.
@@ -371,13 +546,29 @@ where
                     .and_then(Value::as_str)
                     .unwrap_or("fake-thread")
                     .to_string();
+                {
+                    let mut table = threads.lock().await;
+                    // Real Codex 0.174.0 ignores params.config when thread_id is already loaded.
+                    table
+                        .loaded
+                        .entry(thread_id.clone())
+                        .or_insert_with(|| req.pointer("/params/config").cloned());
+                    write_effective_config_probe(&table);
+                }
                 if subscribed_threads.insert(thread_id.clone()) {
                     registry.lock().await.push(Subscriber {
                         thread_id: thread_id.clone(),
                         tx: out_tx.clone(),
                     });
                 }
-                let resume_result = if let Ok(raw) = std::env::var("FAKE_CODEX_RESUME_RESPONSES") {
+                let resume_result = if let Some(raw) = std::env::var("FAKE_CODEX_RESUME_RESPONSE_FILE")
+                    .ok()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    serde_json::from_str::<Value>(&raw)
+                        .expect("FAKE_CODEX_RESUME_RESPONSE_FILE: invalid JSON")
+                } else if let Ok(raw) = std::env::var("FAKE_CODEX_RESUME_RESPONSES") {
                     serde_json::from_str::<Value>(&raw)?
                         .get(&thread_id)
                         .expect("explicit resume response missing requested fixture root")
@@ -442,6 +633,24 @@ where
                     .and_then(Value::as_str)
                     .unwrap_or("fake-thread")
                     .to_string();
+                if let Ok(log_path) = std::env::var("FAKE_CODEX_TURN_START_CONFIG_LOG") {
+                    let effective = {
+                        let table = threads.lock().await;
+                        table.loaded.get(&thread_id).cloned().flatten()
+                    };
+                    if let Ok(mut file) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(log_path)
+                    {
+                        use std::io::Write;
+                        let _ = writeln!(
+                            file,
+                            "{}",
+                            json!({ "threadId": thread_id, "config": effective })
+                        );
+                    }
+                }
                 let turn_id = "t1";
                 let reply_before_notifications =
                     std::env::var_os("FAKE_CODEX_REPLY_BEFORE_NOTIFICATIONS").is_some();
@@ -767,16 +976,53 @@ pub(super) async fn run() {
     // Load the notification script once — shared across all connections.
     let script = Arc::new(load_script());
 
-    // Process-global subscriber registry.
+    // Process-global subscriber registry and loaded-thread table.
     let registry: Registry = Arc::new(Mutex::new(Vec::new()));
+    let threads: SharedThreadTable = Arc::new(Mutex::new(ThreadTable::default()));
+
+    if let Ok(trigger_path) = std::env::var("FAKE_CODEX_COMPLETE_ACTIVE_FILE") {
+        let reg = Arc::clone(&registry);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                if let Ok(raw) = std::fs::read_to_string(&trigger_path) {
+                    let _ = std::fs::remove_file(&trigger_path);
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        let thread_id = v
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("fake-thread")
+                            .to_string();
+                        let turn_id = v
+                            .get("turnId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("turn-live")
+                            .to_string();
+                        let frame = notification_frame(
+                            "turn/completed",
+                            &json!({
+                                "threadId": thread_id,
+                                "turn": { "id": turn_id, "status": "completed" }
+                            }),
+                        );
+                        let subscribers = reg.lock().await;
+                        for sub in subscribers.iter().filter(|s| s.thread_id == thread_id) {
+                            let _ = sub.tx.send(frame.clone());
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     loop {
         let (stream, _addr) = listener.accept().await.expect("accept failed");
 
         let script = Arc::clone(&script);
         let registry = Arc::clone(&registry);
+        let threads = Arc::clone(&threads);
         tokio::spawn(async move {
-            let _ = handle_conn(stream, script, registry).await;
+            let _ = handle_conn(stream, script, registry, threads).await;
         });
     }
 }
