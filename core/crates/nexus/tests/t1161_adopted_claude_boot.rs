@@ -182,6 +182,7 @@ fn local_operator_whoami_request(request_id: &str) -> DaemonIpcRequest {
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "whoami".into(),
