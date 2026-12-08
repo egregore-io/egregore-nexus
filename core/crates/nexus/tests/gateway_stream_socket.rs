@@ -1358,5 +1358,122 @@ async fn gateway_stream_forwards_session_model_state_without_session_lane_subscr
     server_task.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn ws_sink_enriches_spawned_and_removed_fleet_events_with_single_member_row() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_patch".to_string());
+    let agent_id = "a_patch";
+    Agents::new(&store)
+        .create(NewAgent {
+            agent_id: agent_id.to_string(),
+            project: "default".to_string(),
+            name: Some("patcher".to_string()),
+            default_harness: Some("claude".to_string()),
+            role: None,
+            tier: Some("agent".to_string()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    Sessions::new(&store)
+        .create(NewSession {
+            session_id: session.clone(),
+            name: Some("patcher".to_string()),
+            agent: Some("claude".to_string()),
+            kind: "agent".to_string(),
+            role: None,
+            tier: "agent".to_string(),
+            harness_session_id: None,
+            client_key: Some("ck_patch".to_string()),
+            cwd: None,
+            project: "default".to_string(),
+            transport: Some("pty".to_string()),
+        })
+        .await
+        .unwrap();
+    Sessions::new(&store).set_agent_id(&session, agent_id).await.unwrap();
+    AgentRuntimes::new(&store)
+        .create(NewAgentRuntime {
+            runtime_id: session.0.clone(),
+            agent_id: agent_id.to_string(),
+            harness: "claude".to_string(),
+            cwd: None,
+            transport: Some("pty".to_string()),
+            presence: Some("online".to_string()),
+            active: true,
+        })
+        .await
+        .unwrap();
+
+    let publisher = GatewayStreamPublisher::new(16);
+    let mut frames = publisher.subscribe();
+    let sink = WsSink::new(16, Some(store)).with_gateway_stream(publisher);
+
+    sink.emit(WsEvent::AgentSpawned {
+        session_id: session.clone(),
+        name: Some("patcher".to_string()),
+        agent_id: Some(agent_id.to_string()),
+    })
+    .await;
+
+    let frame = timeout(Duration::from_secs(1), frames.recv())
+        .await
+        .expect("spawned fleet timeout")
+        .expect("spawned channel");
+    match frame {
+        GatewayStreamFrame::DeveloperEvent { session_id, event } => {
+            assert_eq!(session_id, FLEET_SESSION_KEY);
+            assert_eq!(event.lifecycle.as_deref(), Some("spawned"));
+            assert_eq!(
+                event.data.as_ref().and_then(|d| d.get("member")),
+                Some(&json!({
+                    "name": "patcher",
+                    "sessionId": "s_patch",
+                    "agentId": "a_patch",
+                    "agent": "claude",
+                    "kind": "local.agent",
+                    "tier": "agent",
+                    "presence": "online",
+                }))
+            );
+        }
+        other => panic!("expected fleet developer.event, got {other:?}"),
+    }
+
+    sink.emit(WsEvent::AgentRemoved {
+        session_id: session.clone(),
+        name: Some("patcher".to_string()),
+    })
+    .await;
+
+    let frame = loop {
+        let next = timeout(Duration::from_secs(1), frames.recv())
+            .await
+            .expect("removed fleet timeout")
+            .expect("removed channel");
+        if matches!(next, GatewayStreamFrame::DeveloperEvent { .. }) {
+            break next;
+        }
+    };
+    match frame {
+        GatewayStreamFrame::DeveloperEvent { session_id, event } => {
+            assert_eq!(session_id, FLEET_SESSION_KEY);
+            assert_eq!(event.lifecycle.as_deref(), Some("removed"));
+            assert_eq!(
+                event.data,
+                Some(json!({
+                    "removed": true,
+                    "agentId": "a_patch",
+                    "sessionId": "s_patch",
+                    "name": "patcher",
+                    "member": null,
+                }))
+            );
+        }
+        other => panic!("expected removed fleet developer.event, got {other:?}"),
+    }
+}
+
 #[path = "unit/gateway_stream_observation.rs"]
 mod observation_tests;

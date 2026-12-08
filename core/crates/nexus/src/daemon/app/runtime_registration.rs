@@ -562,6 +562,57 @@ impl AppState {
             .append_agent_lifecycle(name, session, lifecycle, None, now())
             .await?;
         self.store.events().session_lifecycle_changed().signal();
+        let fleet_lifecycle = match lifecycle {
+            "started" => Some("started"),
+            "resume" => Some("resume"),
+            "stopped" => Some("stopped"),
+            "offline" => Some("offline"),
+            "rename" => Some("rename"),
+            _ => None,
+        };
+        if let (Some(fleet_lifecycle), Some(publisher)) =
+            (fleet_lifecycle, self.ws.gateway_stream_publisher())
+        {
+            if let Ok(Some(row)) = Sessions::new(&self.store).find_by_session_id(session).await {
+                if row.is_agent() {
+                    if let Some(agent_id) = row.agent_id.as_deref() {
+                        let agent_row = Agents::new(&self.store).find_by_id(agent_id).await.ok().flatten();
+                        let runtime_row = AgentRuntimes::new(&self.store)
+                            .find_by_runtime_id(&session.0)
+                            .await
+                            .ok()
+                            .flatten();
+                        let presence_override = match fleet_lifecycle {
+                            "stopped" | "offline" => Some("offline"),
+                            _ => None,
+                        };
+                        let member = crate::daemon::services::ws_sink::build_fleet_member_row(
+                            Some(&row),
+                            agent_row.as_ref(),
+                            runtime_row.as_ref(),
+                            agent_id,
+                            Some(name),
+                            session,
+                            presence_override,
+                        );
+                        publisher.publish_fleet_status(
+                            crate::daemon::services::fleet_events::FleetStatusObservation {
+                                lifecycle: fleet_lifecycle,
+                                agent: Some(name.to_string()),
+                                session_id: session.clone(),
+                                current_work: row.current_work.clone(),
+                                data: Some(serde_json::json!({
+                                    "agentId": agent_id,
+                                    "presence": member.get("presence").cloned().unwrap_or(serde_json::Value::Null),
+                                    "paused": row.paused,
+                                    "member": member,
+                                })),
+                            },
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

@@ -160,6 +160,7 @@ export function createGatewayPushEvents() {
       error: input.error ?? null,
       incarnation,
       incarnationRevision,
+      ...(input.member !== undefined ? { member: input.member ?? null } : {}),
       ts,
     };
 

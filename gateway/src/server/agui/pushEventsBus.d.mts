@@ -26,6 +26,7 @@ export interface AgentLifecycleFrame {
   error: string | null;
   incarnation: AgentLifecycleIncarnation | null;
   incarnationRevision: number | null;
+  member?: Record<string, unknown> | null;
   ts: string;
 }
 
@@ -78,6 +79,7 @@ export interface GatewayPushEvents {
     error?: string | null;
     incarnation?: AgentLifecycleIncarnation | null;
     incarnationRevision?: number | null;
+    member?: Record<string, unknown> | null;
     ts?: string;
   }): AgentLifecycleFrame | undefined;
   replayAgentLifecycleSince(afterSeq: number): Array<Record<string, unknown>>;

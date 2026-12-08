@@ -7483,8 +7483,8 @@ impl PtySupervisor {
                 let last_state = last_state.clone();
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn(async move {
-                        use nexus_agent::adapter::HarnessBackend;
-                        if let Ok(state) = harness.acp_state().await {
+                        use nexus_pty::HarnessInput;
+                        if let Ok(state) = HarnessInput::acp_state(&*harness).await {
                             let mut last = last_state.lock().unwrap();
                             if last.as_ref() != Some(&state) {
                                 *last = Some(state.clone());

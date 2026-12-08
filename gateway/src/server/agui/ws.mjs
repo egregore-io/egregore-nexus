@@ -2615,6 +2615,7 @@ class DeveloperEventSubscriptions {
     const unsubscribePeerRoster = gatewayChangeBus.subscribe("peer-roster", () => {
       sendRosterResync("peer_roster");
     });
+    let fleetPending = Promise.resolve();
     const unsubscribeDaemon = this.#daemonFleetSource.subscribe(topic, afterSeq, {
       onEvent: (event) => {
         if (!state.active || this.#closed) return;
@@ -2624,7 +2625,17 @@ class DeveloperEventSubscriptions {
         // to move an ahead-of-boot cursor backwards; otherwise every event in the new boot would
         // be suppressed forever by a cursor retained from the old one.
         if (!isResync && seq <= state.cursor) return;
-        this.#sendEvent(state, event);
+        if (isResync || typeof this.#deps.resolveFleetMember !== "function") {
+          this.#sendEvent(state, event);
+          return;
+        }
+        fleetPending = fleetPending.then(async () => {
+          if (!state.active || this.#closed) return;
+          const enriched = await this.#enrichFleetStatusEvent(event);
+          if (!state.active || this.#closed) return;
+          if (seq <= state.cursor) return;
+          this.#sendEvent(state, enriched);
+        });
       },
       onGap: (frame) => {
         if (!state.active || this.#closed) return;
@@ -2643,6 +2654,53 @@ class DeveloperEventSubscriptions {
       },
     });
     state.daemonUnsubscribe = () => { unsubscribeIdentityRemoved(); unsubscribePeerRoster(); unsubscribeDaemon(); };
+  }
+
+  async #enrichFleetStatusEvent(event) {
+    if (!event || typeof event !== "object" || event.lifecycle === "resync") return event;
+    const lifecycle = stringField(event.lifecycle);
+    const data = event.data && typeof event.data === "object" && !Array.isArray(event.data)
+      ? event.data
+      : {};
+    if (lifecycle === "removed") {
+      if (data.removed === true && "member" in data && data.member === null) return event;
+      let agentId = stringField(data.agentId);
+      if (!agentId && typeof this.#deps.resolveFleetMember === "function") {
+        const existing = await this.#deps.resolveFleetMember({
+          sessionId: stringField(event.sessionId),
+        }).catch(() => undefined);
+        agentId = stringField(existing?.agentId);
+      }
+      return {
+        ...event,
+        data: {
+          ...data,
+          removed: true,
+          ...(agentId ? { agentId } : {}),
+          ...(stringField(event.sessionId) ? { sessionId: stringField(event.sessionId) } : {}),
+          ...(stringField(event.agent) && !stringField(data.name) ? { name: stringField(event.agent) } : {}),
+          member: null,
+        },
+      };
+    }
+    if (data.member && typeof data.member === "object" && !Array.isArray(data.member)) {
+      return event;
+    }
+    if (typeof this.#deps.resolveFleetMember !== "function") return event;
+    const member = await this.#deps.resolveFleetMember({
+      agentId: stringField(data.agentId),
+      sessionId: stringField(event.sessionId),
+    }).catch(() => undefined);
+    if (!member) return event;
+    return {
+      ...event,
+      data: {
+        ...data,
+        ...(member.agentId ? { agentId: member.agentId } : {}),
+        ...(member.presence ? { presence: member.presence } : {}),
+        member,
+      },
+    };
   }
 
   async #authorizeObserveGate(target) {

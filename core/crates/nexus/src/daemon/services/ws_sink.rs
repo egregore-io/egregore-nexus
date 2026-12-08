@@ -92,6 +92,79 @@ pub struct WsSink {
     projection_serial: Arc<tokio::sync::Mutex<()>>,
 }
 
+fn normalize_fleet_presence(raw: Option<&str>) -> String {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(value) => {
+            let lower = value.to_ascii_lowercase();
+            if lower == "stopped" || lower == "offline" {
+                "offline".to_string()
+            } else {
+                lower
+            }
+        }
+        None => "offline".to_string(),
+    }
+}
+
+pub(crate) fn build_fleet_member_row(
+    session: Option<&nexus_store::types::SessionRow>,
+    agent: Option<&nexus_store::types::AgentRow>,
+    runtime: Option<&nexus_store::types::AgentRuntimeRow>,
+    agent_id: &str,
+    name: Option<&str>,
+    session_id: &nexus_contracts::SessionId,
+    presence_override: Option<&str>,
+) -> serde_json::Value {
+    let kind = session
+        .map(|row| row.kind.clone())
+        .unwrap_or_else(|| "agent".to_string());
+    let is_agent_kind = kind == "agent" || kind.ends_with(".agent");
+    let harness = runtime
+        .map(|row| row.harness.as_str())
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| agent.and_then(|row| row.default_harness.as_deref()))
+        .or_else(|| session.and_then(|row| row.agent.as_deref()))
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let tier = agent
+        .map(|row| row.tier.as_str())
+        .or_else(|| session.map(|row| row.tier.as_str()));
+    let presence = normalize_fleet_presence(
+        presence_override
+            .or_else(|| runtime.and_then(|row| row.presence.as_deref()))
+            .or_else(|| session.and_then(|row| row.presence.as_deref())),
+    );
+    let resolved_name = name
+        .or_else(|| agent.and_then(|row| row.name.as_deref()))
+        .or_else(|| session.and_then(|row| row.name.as_deref()))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(agent_id);
+    let current_work = session
+        .and_then(|row| row.current_work.as_deref())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let mut obj = serde_json::json!({
+        "name": resolved_name,
+        "sessionId": session_id.0,
+        "agentId": agent_id,
+        "kind": kind,
+        "presence": presence,
+    });
+    if is_agent_kind {
+        if let Some(h) = harness {
+            obj["agent"] = serde_json::json!(h);
+        }
+    }
+    if let Some(t) = tier {
+        obj["tier"] = serde_json::json!(t);
+    }
+    if let Some(work) = current_work {
+        obj["currentWork"] = serde_json::json!(work);
+    }
+    obj
+}
+
 impl WsSink {
     /// New sink with a bounded broadcast buffer and an optional durable store for stream capture.
     pub fn new(capacity: usize, store: Option<Arc<Store>>) -> Self {
@@ -236,27 +309,92 @@ impl WsSink {
                     }
                     None => None,
                 };
+                let resolved_agent_id = agent_id
+                    .clone()
+                    .or_else(|| row.as_ref().and_then(|r| r.agent_id.clone()));
+                let (agent_row, runtime_row) = match (&self.store, resolved_agent_id.as_deref()) {
+                    (Some(store), Some(aid)) => (
+                        Agents::new(store).find_by_id(aid).await.ok().flatten(),
+                        AgentRuntimes::new(store)
+                            .find_by_runtime_id(&session_id.0)
+                            .await
+                            .ok()
+                            .flatten(),
+                    ),
+                    (Some(store), None) => (
+                        None,
+                        AgentRuntimes::new(store)
+                            .find_by_runtime_id(&session_id.0)
+                            .await
+                            .ok()
+                            .flatten(),
+                    ),
+                    (None, _) => (None, None),
+                };
+                let resolved_name = name
+                    .clone()
+                    .or_else(|| agent_row.as_ref().and_then(|r| r.name.clone()))
+                    .or_else(|| row.as_ref().and_then(|r| r.name.clone()));
+                let member = resolved_agent_id.as_deref().map(|aid| {
+                    build_fleet_member_row(
+                        row.as_ref(),
+                        agent_row.as_ref(),
+                        runtime_row.as_ref(),
+                        aid,
+                        resolved_name.as_deref(),
+                        session_id,
+                        None,
+                    )
+                });
                 Some(FleetStatusObservation {
                     lifecycle: "spawned",
-                    agent: name
-                        .clone()
-                        .or_else(|| row.as_ref().and_then(|row| row.name.clone())),
+                    agent: resolved_name,
                     session_id: session_id.clone(),
                     current_work: row.as_ref().and_then(|row| row.current_work.clone()),
                     data: Some(serde_json::json!({
-                        "agentId": agent_id,
+                        "agentId": resolved_agent_id,
                         "presence": row.as_ref().and_then(|row| row.presence.clone()),
                         "paused": row.as_ref().map(|row| row.paused).unwrap_or(false),
+                        "member": member,
                     })),
                 })
             }
-            WsEvent::AgentRemoved { session_id, name } => Some(FleetStatusObservation {
-                lifecycle: "removed",
-                agent: name.clone(),
-                session_id: session_id.clone(),
-                current_work: None,
-                data: None,
-            }),
+            WsEvent::AgentRemoved { session_id, name } => {
+                let resolved_agent_id = match &self.store {
+                    Some(store) => {
+                        let from_session = Sessions::new(store)
+                            .find_by_session_id(session_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|row| row.agent_id);
+                        if from_session.is_some() {
+                            from_session
+                        } else {
+                            AgentRuntimes::new(store)
+                                .find_by_runtime_id(&session_id.0)
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|row| row.agent_id)
+                        }
+                    }
+                    None => None,
+                };
+                Some(FleetStatusObservation {
+                    lifecycle: "removed",
+                    agent: name.clone(),
+                    session_id: session_id.clone(),
+                    current_work: None,
+                    data: Some(serde_json::json!({
+                        "removed": true,
+                        "agentId": resolved_agent_id,
+                        "sessionId": session_id.0,
+                        "name": name,
+                        "member": serde_json::Value::Null,
+                    })),
+                })
+            }
             _ => None,
         }
     }

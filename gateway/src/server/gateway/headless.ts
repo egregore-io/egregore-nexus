@@ -15,7 +15,7 @@ import { makeAcpContextWiring } from "../acp/contextWiring";
 import { createSessionAcpBackend } from "../acp/session";
 import { observeScoped, canObserveAgentSession } from "../httpApi/agui.observe";
 import { boundAcpGrants } from "../acp/authority";
-import { attachAguiWsUpgrade } from "../agui/ws.mjs";
+import { attachAguiWsUpgrade, type AguiWsDaemonToolCallEventSource } from "../agui/ws.mjs";
 import {
   aguiAcpBridgeEnabled,
   createAguiAcpLaneBridge,
@@ -31,6 +31,7 @@ import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
 import {
   canonicalAgentAccessGrantsByAgentId,
   canonicalAgentSessionTarget,
+  canonicalMemberByTarget,
 } from "../read/canonical";
 import type { GatewayCallerIdentity } from "../api/http";
 import { closeSharedDaemonPushConnector } from "../agui/daemonPushRelay.mjs";
@@ -213,6 +214,7 @@ export interface HeadlessGatewayWsOptions {
   developerEvents?: GatewayDeveloperEventSource;
   runtimeSnapshots?: RuntimeSnapshotSource;
   sessionModels?: SessionModelSource;
+  daemonFleetStatusEvents?: AguiWsDaemonToolCallEventSource | null;
   peerLinkManager?: PeerLinkManager;
   peerRelay?: PeerRelay;
 }
@@ -578,6 +580,18 @@ export async function attachHeadlessGatewayWs(
       rawState: payload.state,
     });
   });
+  const resolveFleetMember = async (
+    target: { agentId?: string; sessionId?: string },
+  ): Promise<Record<string, unknown> | undefined> => {
+    const db = await resolveCanonicalDb();
+    if (!db) return undefined;
+    const member = await canonicalMemberByTarget(db, {
+      agentId: target.agentId,
+      sessionId: target.sessionId,
+      includeOffline: true,
+    }).catch(() => undefined);
+    return member ? ({ ...member } as Record<string, unknown>) : undefined;
+  };
   const acpTransport = options.acp ? createAcpWebSocketTransport(options.acp) : undefined;
   const acpLaneBridge =
     options.acpLaneBridge ??
@@ -590,7 +604,9 @@ export async function attachHeadlessGatewayWs(
       developerEvents,
       runtimeSnapshots,
       sessionModels,
+      ...(options.daemonFleetStatusEvents !== undefined ? { daemonFleetStatusEvents: options.daemonFleetStatusEvents } : {}),
       authorizeObserve,
+      resolveFleetMember,
       pushEvents: gatewayPushEvents,
       acpTransport,
       acpLaneBridge,

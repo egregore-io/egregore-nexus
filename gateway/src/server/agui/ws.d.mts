@@ -115,6 +115,7 @@ export interface AguiWsDeps {
   pushEvents?: import("./pushEventsBus.mjs").GatewayPushEvents;
   sessionModels?: import("./sessionModels").SessionModelSource;
   authorizeObserve?: (request: Request, target: { agentId?: string; sessionId?: string }) => Promise<boolean> | boolean;
+  resolveFleetMember?: (target: { agentId?: string; sessionId?: string }) => Promise<Record<string, unknown> | null | undefined>;
 }
 
 export interface CommandQueueHubHandlers {

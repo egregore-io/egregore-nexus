@@ -91,6 +91,84 @@ function liveSubagentsFor(
   return Array.isArray(rows) && rows.length > 0 ? rows : undefined;
 }
 
+function buildMemberRowFromDb(
+  row: Row,
+  subagentsByRuntimeId: Record<string, RuntimeSubagentSummary[]> | undefined,
+): MemberRow {
+  const agentId = String(row.agent_id);
+  const metadata = parseObject(row.metadata_json);
+  const status = canonicalPresence(row.status);
+  const kind = optionalString(metadata.kind) ?? "agent";
+  const harness = optionalString(row.harness) ?? optionalString(metadata.defaultHarness);
+  const runtimeId = optionalString(row.runtime_id) ?? optionalString(row.session_id);
+  const subagents = liveSubagentsFor(subagentsByRuntimeId, runtimeId, status !== "offline");
+  return {
+    name: optionalString(row.name) ?? agentId,
+    sessionId: optionalString(row.session_id) ?? optionalString(row.runtime_id) ?? "",
+    agentId,
+    ...(isAgentMemberKind(kind) && harness ? { agent: harness } : {}),
+    kind,
+    tier: optionalString(row.tier),
+    presence: status,
+    currentWork: optionalString(metadata.currentWork),
+    ...(subagents ? { subagents } : {}),
+  };
+}
+
+/** Project one single `/api/v1/members` row by agentId or sessionId for fine-grained fleet patching. */
+export async function canonicalMemberByTarget(
+  db: Client,
+  options: {
+    agentId?: string;
+    sessionId?: string;
+    includeOffline?: boolean;
+    subagentsByRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
+  },
+): Promise<MemberRow | undefined> {
+  const agentId = optionalString(options.agentId);
+  const sessionId = optionalString(options.sessionId);
+  if (!agentId && !sessionId) return undefined;
+  const where = agentId
+    ? "WHERE i.agent_id = ?"
+    : "WHERE r.session_id = ? OR r.runtime_id = ?";
+  const result = await db.execute({
+    sql: `SELECT i.agent_id, i.name, i.tier, i.metadata_json,
+                 r.runtime_id, r.session_id, r.harness, r.status, r.updated_at
+          FROM identities i
+          LEFT JOIN runtime_descriptors r ON r.agent_id = i.agent_id
+          ${where}
+          ORDER BY CASE WHEN lower(COALESCE(r.status, 'stopped')) = 'stopped' THEN 1 ELSE 0 END ASC,
+            r.updated_at DESC
+          LIMIT 1`,
+    args: [agentId ?? sessionId!],
+  });
+  const row = result.rows[0];
+  if (row) {
+    const member = buildMemberRowFromDb(row, options.subagentsByRuntimeId);
+    if (options.includeOffline !== true && member.presence === "offline") return undefined;
+    return member;
+  }
+  const remoteAgents = await listProjectedRemoteAgents(db).catch(() => []);
+  const remote = remoteAgents.find((r) =>
+    (agentId ? r.agentId === agentId : (r.sessionId === sessionId || r.runtimeId === sessionId)),
+  );
+  if (!remote) return undefined;
+  if (options.includeOffline !== true && remote.presence === "offline") return undefined;
+  return {
+    name: remote.qualifiedName,
+    sessionId: remote.sessionId ?? remote.runtimeId ?? "",
+    agentId: remote.agentId,
+    agent: remote.harness,
+    kind: "trusted.agent",
+    tier: remote.tier ?? "agent",
+    presence: remote.presence,
+    currentWork: remote.currentWork,
+    remote: true,
+    node: remote.node,
+    remoteName: remote.remoteName,
+  };
+}
+
 /** Project the roster from Gateway-owned identity and latest-runtime state. */
 export async function canonicalMembers(
   db: Client,
@@ -115,23 +193,9 @@ export async function canonicalMembers(
     if (members.has(agentId)) continue;
     const metadata = parseObject(row.metadata_json);
     if (options.project && identityProject(metadata) !== options.project) continue;
-    const status = canonicalPresence(row.status);
-    if (options.includeOffline !== true && status === "offline") continue;
-    const kind = optionalString(metadata.kind) ?? "agent";
-    const harness = optionalString(row.harness) ?? optionalString(metadata.defaultHarness);
-    const runtimeId = optionalString(row.runtime_id) ?? optionalString(row.session_id);
-    const subagents = liveSubagentsFor(options.subagentsByRuntimeId, runtimeId, status !== "offline");
-    members.set(agentId, {
-      name: optionalString(row.name) ?? agentId,
-      sessionId: optionalString(row.session_id) ?? optionalString(row.runtime_id) ?? "",
-      agentId,
-      ...(isAgentMemberKind(kind) && harness ? { agent: harness } : {}),
-      kind,
-      tier: optionalString(row.tier),
-      presence: status,
-      currentWork: optionalString(metadata.currentWork),
-      ...(subagents ? { subagents } : {}),
-    });
+    const member = buildMemberRowFromDb(row, options.subagentsByRuntimeId);
+    if (options.includeOffline !== true && member.presence === "offline") continue;
+    members.set(agentId, member);
   }
   if (!options.project) {
     const remoteAgents = await listProjectedRemoteAgents(db);

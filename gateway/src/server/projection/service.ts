@@ -16,6 +16,7 @@ import {
   type GatewayProjectionRetentionConfig,
 } from "../store/config";
 import { gatewayChangeBus, type GatewayChangeBus } from "../store/changeBus";
+import { canonicalMemberByTarget } from "../read/canonical";
 import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
 import {
   getProjectionCursor,
@@ -974,6 +975,11 @@ async function publishProjectionPushEvents(
       if (Number.isFinite(rawStarted) && rawStarted > 0) startedAt = rawStarted;
     }
     const effectiveStartedAt = startedAt ?? (event.occurredAt > 0 ? event.occurredAt : Date.now());
+    const member = await canonicalMemberByTarget(db, {
+      agentId,
+      sessionId,
+      includeOffline: true,
+    }).catch(() => undefined);
     const active = gatewayPushEvents.activeLifecycleCommandFor(agentId);
     gatewayPushEvents.emitAgentLifecycle({
       commandId: active?.commandId ?? null,
@@ -984,6 +990,7 @@ async function publishProjectionPushEvents(
       detail: isStopped ? "stopped" : (typeof payload.presence === "string" ? payload.presence : "online"),
       incarnation: { id: runtimeId, startedAt: effectiveStartedAt },
       incarnationRevision: seq,
+      member: member ? { ...member } : null,
     });
     if (payload.modelReport != null) {
       gatewayPushEvents.invalidateSessionModel({ agentId, sessionId, runtimeId });
@@ -1014,6 +1021,11 @@ async function publishProjectionPushEvents(
       Number.isFinite(rawStarted) && rawStarted > 0
         ? rawStarted
         : (event.occurredAt > 0 ? event.occurredAt : Date.now());
+    const member = await canonicalMemberByTarget(db, {
+      agentId,
+      sessionId,
+      includeOffline: true,
+    }).catch(() => undefined);
     const active = gatewayPushEvents.activeLifecycleCommandFor(agentId);
     gatewayPushEvents.emitAgentLifecycle({
       commandId: active?.commandId ?? null,
@@ -1024,6 +1036,7 @@ async function publishProjectionPushEvents(
       detail: "stopped",
       incarnation: { id: runtimeId, startedAt: effectiveStartedAt },
       incarnationRevision: seq,
+      member: member ? { ...member } : null,
     });
     return;
   }
@@ -1041,6 +1054,7 @@ async function publishProjectionPushEvents(
       detail: "deleted",
       incarnation: null,
       incarnationRevision: null,
+      member: null,
     });
   }
 }
