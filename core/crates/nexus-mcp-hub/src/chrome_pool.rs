@@ -5,7 +5,7 @@
 //! forwarded as text; results are rebuilt from validated structured data. This is a closed
 //! page-tool adapter, not a generic Chrome/extension/browser administration interface.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::grants::GrantStore;
+use crate::session::SessionTable;
 use crate::types::{
     wire_tool_name, HubError, McpProvider, ProviderKind, ToolCallOutcome, ToolCallRequest,
     ToolEffect, ToolSpec, VerifiedCaller, CHROME_DEVTOOLS_PROVIDER_ID, DEFAULT_TOOL_TIMEOUT_MS,
@@ -74,13 +75,15 @@ struct CallerKey {
     agent: String,
     session: String,
     incarnation: String,
+    close_epoch: u64,
 }
 impl CallerKey {
-    fn from(caller: &VerifiedCaller) -> Self {
+    fn from(caller: &VerifiedCaller, close_epoch: u64) -> Self {
         Self {
             agent: caller.agent_id.clone(),
             session: caller.session_id.clone(),
             incarnation: caller.incarnation_id.clone(),
+            close_epoch,
         }
     }
     fn context(&self, generation: u64) -> String {
@@ -91,6 +94,7 @@ impl CallerKey {
             hash.update(value.as_bytes());
         }
         hash.update(generation.to_be_bytes());
+        hash.update(self.close_epoch.to_be_bytes());
         format!("nexus-{}", hex::encode(hash.finalize()))
     }
 }
@@ -124,8 +128,9 @@ pub struct SharedChromeProvider {
     inner: ManagedStdioProvider,
     timeout_ms: u64,
     grants: Arc<GrantStore>,
+    sessions: Arc<SessionTable>,
     state: AsyncMutex<PoolState>,
-    closed: Mutex<HashSet<(String, String)>>,
+    close_epochs: Mutex<BTreeMap<(String, String), u64>>,
     started: AtomicBool,
     fenced: AtomicBool,
 }
@@ -136,6 +141,9 @@ fn public_error(error: HubError) -> HubError {
     match error {
         HubError::Timeout(ms) => HubError::Timeout(ms),
         HubError::PermissionDenied(_) => HubError::PermissionDenied("Chrome call denied".into()),
+        HubError::SessionNotFound(_) => {
+            HubError::SessionNotFound("Chrome MCP session is no longer current".into())
+        }
         HubError::SessionForbidden(_) => {
             HubError::SessionForbidden("Chrome session is closed".into())
         }
@@ -163,7 +171,11 @@ fn owned_denial() -> HubError {
 }
 
 impl SharedChromeProvider {
-    pub fn new(config: ChromePoolConfig, grants: Arc<GrantStore>) -> Result<Self, HubError> {
+    pub fn new(
+        config: ChromePoolConfig,
+        grants: Arc<GrantStore>,
+        sessions: Arc<SessionTable>,
+    ) -> Result<Self, HubError> {
         if config.upstream.id != CHROME_DEVTOOLS_PROVIDER_ID {
             return Err(invalid("shared Chrome provider id must be chrome_devtools"));
         }
@@ -175,8 +187,9 @@ impl SharedChromeProvider {
             inner: ManagedStdioProvider::new(config.upstream)?,
             timeout_ms,
             grants,
+            sessions,
             state: AsyncMutex::new(PoolState::default()),
-            closed: Mutex::new(HashSet::new()),
+            close_epochs: Mutex::new(BTreeMap::new()),
             started: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
         })
@@ -189,19 +202,29 @@ impl SharedChromeProvider {
         self.inner.current_pid().await
     }
 
-    fn admit(&self, caller: &VerifiedCaller, tool: &str) -> Result<(), HubError> {
+    fn capture_epoch(&self, caller: &VerifiedCaller) -> Result<u64, HubError> {
+        let mut epochs = self
+            .close_epochs
+            .lock()
+            .map_err(|_| HubError::Internal("Chrome close fence poisoned".into()))?;
+        let key = (caller.agent_id.clone(), caller.session_id.clone());
+        if !epochs.contains_key(&key) && epochs.len() >= MAX_CALLERS {
+            return Err(HubError::ProviderOffline(
+                "Chrome caller fence capacity exhausted".into(),
+            ));
+        }
+        Ok(*epochs.entry(key).or_insert(0))
+    }
+
+    fn admit(
+        &self,
+        caller: &VerifiedCaller,
+        tool: &str,
+        epoch: u64,
+        mcp_session_id: Option<&str>,
+    ) -> Result<(), HubError> {
         if self.fenced.load(Ordering::Acquire) {
             return Err(HubError::ProviderOffline("Chrome provider retired".into()));
-        }
-        if self
-            .closed
-            .lock()
-            .map_err(|_| HubError::Internal("Chrome session fence poisoned".into()))?
-            .contains(&(caller.agent_id.clone(), caller.session_id.clone()))
-        {
-            return Err(HubError::SessionForbidden(
-                "Chrome caller session is closed".into(),
-            ));
         }
         if !self
             .grants
@@ -212,6 +235,28 @@ impl SharedChromeProvider {
                 "Chrome tool denied by MCP grants".into(),
             ));
         }
+        // Canonical transport ownership may have been checked before a queued call or a
+        // DELETE. Revalidate it at each final write instead of treating saved caller metadata
+        // as proof that an old MCP session remains active.
+        if let Some(sid) = mcp_session_id {
+            self.sessions.verify_owner(sid, caller)?;
+        }
+        let epochs = self
+            .close_epochs
+            .lock()
+            .map_err(|_| HubError::Internal("Chrome close fence poisoned".into()))?;
+        if epochs
+            .get(&(caller.agent_id.clone(), caller.session_id.clone()))
+            .copied()
+            != Some(epoch)
+        {
+            return Err(if mcp_session_id.is_some() {
+                HubError::SessionNotFound("Chrome caller was closed while queued".into())
+            } else {
+                HubError::SessionForbidden("Chrome caller was closed while queued".into())
+            });
+        }
+        drop(epochs);
         Ok(())
     }
 
@@ -502,7 +547,13 @@ impl SharedChromeProvider {
         if !TOOLS.contains(&req.tool_id.as_str()) {
             return Err(HubError::UnknownTool(req.tool_id));
         }
-        self.admit(&req.caller, &req.tool_id)?;
+        let close_epoch = self.capture_epoch(&req.caller)?;
+        self.admit(
+            &req.caller,
+            &req.tool_id,
+            close_epoch,
+            req.mcp_session_id.as_deref(),
+        )?;
         let mut arguments = req
             .arguments
             .as_object()
@@ -529,7 +580,12 @@ impl SharedChromeProvider {
         let mut state = tokio::time::timeout_at(deadline, self.state.lock())
             .await
             .map_err(|_| HubError::Timeout(timeout))?;
-        self.admit(&req.caller, &req.tool_id)?;
+        self.admit(
+            &req.caller,
+            &req.tool_id,
+            close_epoch,
+            req.mcp_session_id.as_deref(),
+        )?;
         let remaining = deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .as_millis() as u64;
@@ -539,15 +595,27 @@ impl SharedChromeProvider {
         let mut tx = self.inner.transaction(remaining).await?;
         Self::catalog(&mut state, &mut tx).await?;
         self.started.store(true, Ordering::Release);
-        self.admit(&req.caller, &req.tool_id)?;
-        let key = CallerKey::from(&req.caller);
+        self.admit(
+            &req.caller,
+            &req.tool_id,
+            close_epoch,
+            req.mcp_session_id.as_deref(),
+        )?;
+        let key = CallerKey::from(&req.caller, close_epoch);
         if !state.callers.contains_key(&key) && state.callers.len() >= MAX_CALLERS {
             return Err(HubError::ProviderOffline(
                 "Chrome caller capacity exhausted".into(),
             ));
         }
         state.callers.entry(key.clone()).or_default();
-        let admit = || self.admit(&req.caller, &req.tool_id);
+        let admit = || {
+            self.admit(
+                &req.caller,
+                &req.tool_id,
+                close_epoch,
+                req.mcp_session_id.as_deref(),
+            )
+        };
         let before = Self::native(&mut tx, "list_pages", json!({}), &admit).await?;
         let pages = Self::pages(&before)?;
         Self::reconcile(&mut state, &pages);
@@ -695,23 +763,31 @@ impl McpProvider for SharedChromeProvider {
         self.execute(req).await.map_err(public_error)
     }
     async fn close_caller_session(&self, agent_id: &str, session_id: &str) {
-        // Fence queued calls before waiting for the provider transaction. Closed sessions stay
-        // closed for this provider lifetime; limits refuse new callers rather than evict fences.
-        if let Ok(mut closed) = self.closed.lock() {
-            if closed.len() >= MAX_CALLERS {
-                self.fenced.store(true, Ordering::Release);
-            } else {
-                closed.insert((agent_id.into(), session_id.into()));
+        // DELETE closes an MCP transport, not the Nexus session. Advance a fence before
+        // waiting, so already-queued calls cannot reopen; later initialized/stateless calls
+        // capture the new epoch and get a fresh context. Old cleanup ownership is retained.
+        let cutoff = if let Ok(mut epochs) = self.close_epochs.lock() {
+            let key = (agent_id.to_string(), session_id.to_string());
+            if !epochs.contains_key(&key) && epochs.len() >= MAX_CALLERS {
+                return;
             }
+            let epoch = epochs.entry(key).or_insert(0);
+            let Some(next) = epoch.checked_add(1) else {
+                self.fenced.store(true, Ordering::Release);
+                return;
+            };
+            *epoch = next;
+            next
         } else {
             self.fenced.store(true, Ordering::Release);
-        }
+            return;
+        };
         let mut state = self.state.lock().await;
         let generation = state.generation;
         let keys: Vec<_> = state
             .callers
             .keys()
-            .filter(|k| k.agent == agent_id && k.session == session_id)
+            .filter(|k| k.agent == agent_id && k.session == session_id && k.close_epoch < cutoff)
             .cloned()
             .collect();
         let Ok(Some(mut tx)) = self.inner.existing_transaction(generation, 3000).await else {
