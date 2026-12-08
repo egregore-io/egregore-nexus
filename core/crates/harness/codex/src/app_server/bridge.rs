@@ -1324,6 +1324,7 @@ impl CodexBridge {
             );
             let before = owner.native_revision();
             let outcome = resume_with_config_reconciliation(
+                &transport_for_gate,
                 &c,
                 &owner,
                 &restorations,
@@ -1635,9 +1636,7 @@ impl CodexBridge {
             let bound_thread_id = self.transport.bound_thread_id(&session);
             let has_thread_config = thread_config.config.as_ref().is_some_and(|c| !c.is_empty());
             let config_needs_reconcile = match (desired_thread_id.as_deref(), bound_thread_id.as_deref()) {
-                (Some(tid), Some(bound)) if tid == bound && has_thread_config => {
-                    let expected = known_pid
-                        .map(|pid| thread_launch_config_digest(pid, tid, policy, &thread_config));
+                (Some(tid), Some(bound)) if tid == bound => {
                     let stored = stored_launch_config_digest(
                         &self.loaded_config_digests,
                         runtime_store.as_deref(),
@@ -1646,9 +1645,15 @@ impl CodexBridge {
                         tid,
                     )
                     .await;
-                    self.transport.config_reconcile_pending(&session)
-                        || expected.is_none()
-                        || stored != expected
+                    if has_thread_config {
+                        let expected = known_pid
+                            .map(|pid| thread_launch_config_digest(pid, tid, policy, &thread_config));
+                        self.transport.config_reconcile_pending(&session)
+                            || expected.is_none()
+                            || stored != expected
+                    } else {
+                        self.transport.config_reconcile_pending(&session) || stored.is_some()
+                    }
                 }
                 _ => false,
             };
@@ -1666,14 +1671,19 @@ impl CodexBridge {
                     {
                         return Err(stale_binding());
                     }
-                    BindingAttempt::new(
+                    let attempt = BindingAttempt::new(
                         self.transport(),
                         session.clone(),
                         identity.clone(),
                         desired_thread_id.clone(),
                         self.lifecycle(&session),
                         model_reporting.clone(),
-                    )
+                    );
+                    if config_needs_reconcile {
+                        self.transport
+                            .fence_binding_while_candidate(&session, &attempt.0.owner);
+                    }
+                    attempt
                 };
                 let lifecycle_guard = attempt.enter().await?;
                 if create_thread_if_missing && desired_thread_id.is_none() {
@@ -2076,17 +2086,23 @@ async fn stored_launch_config_digest(
     row.and_then(|state| state.launch_config_digest)
 }
 
-/// Clear any cached or persisted launch-config digest for `thread_id` BEFORE performing a
-/// mutating archive/reload or cold `thread/resume` (T-997 R2). If the in-flight reload or cold
-/// resume is cancelled, revoked, or times out after mutating native app-server state, no stale
-/// prior digest can survive to let a subsequent launch warm-resume over the wrong config.
+/// Revoke any prior published live binding for `session`/`thread_id` (other than `owner`) and
+/// clear any previously verified launch-config digest from BOTH in-memory and durable state BEFORE
+/// any mutating archive/reload or cold `thread/resume` (T-997 R2). If the in-flight reload or cold
+/// resume is cancelled, revoked, dropped, or times out after mutating native app-server state, no
+/// stale prior binding remains callable and no stale prior digest can survive to let a subsequent
+/// launch warm-resume over the wrong config.
+#[allow(clippy::too_many_arguments)]
 async fn invalidate_launch_config_digest(
+    transport: &CodexAppServerTransport,
+    owner: &CodexTurnTracker,
     digests: &Mutex<HashMap<(u32, String), String>>,
     runtime_store: Option<&Store>,
     session: Option<&SessionId>,
     server_pid: Option<u32>,
     thread_id: &str,
 ) -> Result<(), CodexRpcError> {
+    transport.revoke_bindings_for_thread_except(session, thread_id, owner);
     record_in_memory_digest(digests, server_pid, thread_id, None);
     let Some(store) = runtime_store else {
         return Ok(());
@@ -2601,6 +2617,7 @@ impl ConfigReconcileGate for DeferredConfigReconcile {
         }
         let before = tracker.native_revision();
         let reconcile_fut = resume_with_config_reconciliation(
+            &self.transport,
             &self.client,
             tracker,
             &self.restorations,
@@ -2694,6 +2711,7 @@ impl ConfigReconcileGate for DeferredConfigReconcile {
 /// verified cold `thread/resume` (T-997 R2).
 #[allow(clippy::too_many_arguments)]
 async fn resume_with_config_reconciliation(
+    transport: &CodexAppServerTransport,
     client: &Arc<CodexAppServerClient>,
     owner: &CodexTurnTracker,
     restorations: &ArchiveRestorationRegistry,
@@ -2730,6 +2748,8 @@ async fn resume_with_config_reconciliation(
         match restored {
             RestorationResult::RestoredCold => {
                 invalidate_launch_config_digest(
+                    transport,
+                    owner,
                     loaded_config_digests,
                     runtime_store,
                     session,
@@ -2773,6 +2793,8 @@ async fn resume_with_config_reconciliation(
 
     if !has_thread_config {
         invalidate_launch_config_digest(
+            transport,
+            owner,
             loaded_config_digests,
             runtime_store,
             session,
@@ -2830,6 +2852,8 @@ async fn resume_with_config_reconciliation(
     if !already_loaded || matches_stored {
         if !matches_stored {
             invalidate_launch_config_digest(
+                transport,
+                owner,
                 loaded_config_digests,
                 runtime_store,
                 session,
@@ -2888,6 +2912,8 @@ async fn resume_with_config_reconciliation(
         "codex bridge: reloading already-loaded idle thread to apply per-thread launch config"
     );
     invalidate_launch_config_digest(
+        transport,
+        owner,
         loaded_config_digests,
         runtime_store,
         session,
@@ -3208,6 +3234,7 @@ async fn bind_thread(
     let before_resume = attempt.0.owner.native_revision();
     let outcome = attempt
         .setup(resume_with_config_reconciliation(
+            &transport,
             &client,
             &attempt.0.owner,
             &restorations,

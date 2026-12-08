@@ -551,6 +551,11 @@ pub(super) struct AcpBinding {
 struct SessionSlot {
     binding: Option<Binding>,
     candidate: Option<CodexTurnTracker>,
+    /// True while `candidate` is performing a launch-config reconciliation that must fence
+    /// dispatch on any prior published `binding` (even when that prior binding had
+    /// `config_reconcile: None`) until reconciliation either publishes or rolls back cleanly
+    /// before native mutation.
+    candidate_fences_binding: bool,
     candidate_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -648,10 +653,18 @@ impl CodexAppServerTransport {
         session: &SessionId,
     ) -> Result<AcpBinding, nexus_contracts::AcpPortError> {
         let sessions = self.sessions.lock().unwrap();
-        let binding = sessions
+        let slot = sessions
             .get(session)
-            .and_then(|slot| slot.binding.as_ref())
             .ok_or(nexus_contracts::AcpPortError::Unsupported)?;
+        let binding = slot
+            .binding
+            .as_ref()
+            .ok_or(nexus_contracts::AcpPortError::Unsupported)?;
+        if binding.config_reconcile_pending()
+            || (slot.candidate.is_some() && slot.candidate_fences_binding)
+        {
+            return Err(nexus_contracts::AcpPortError::StaleBinding);
+        }
         let raw = binding
             .client
             .capture_raw_turn()
@@ -883,6 +896,7 @@ impl CodexAppServerTransport {
                 previous.revoke_owner();
             }
             slot.candidate = Some(owner.clone());
+            slot.candidate_fences_binding = false;
             slot.candidate_notify.notify_waiters();
         }
         self.publish_binding_with_reconcile(session, owner, client, thread_id, config_reconcile)
@@ -903,8 +917,70 @@ impl CodexAppServerTransport {
             .turn_tracker
             .new_owner_with_reporting(thread, reporting);
         slot.candidate = Some(owner.clone());
+        slot.candidate_fences_binding = false;
         slot.candidate_notify.notify_waiters();
         owner
+    }
+
+    /// Fence any prior live binding for `session` while `owner` is the active candidate
+    /// performing launch-config reconciliation.
+    pub(super) fn fence_binding_while_candidate(
+        &self,
+        session: &SessionId,
+        owner: &CodexTurnTracker,
+    ) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(slot) = sessions.get_mut(session) {
+            if slot
+                .candidate
+                .as_ref()
+                .is_some_and(|candidate| candidate.same_owner(owner))
+            {
+                slot.candidate_fences_binding = true;
+                slot.candidate_notify.notify_waiters();
+            }
+        }
+    }
+
+    /// Synchronously revoke and unbind any previously published binding for `session` or
+    /// `thread_id` whose owner is not `owner`. Called strictly BEFORE invalidating a stored
+    /// launch-config digest or mutating native thread state (archive/unarchive/cold resume) so
+    /// neither mid-flight prompts nor a post-mutation timeout/drop can dispatch on a stale prior
+    /// binding (T-997 R2).
+    pub(super) fn revoke_bindings_for_thread_except(
+        &self,
+        session: Option<&SessionId>,
+        thread_id: &str,
+        owner: &CodexTurnTracker,
+    ) {
+        let mut sessions = self.sessions.lock().unwrap();
+        let mut to_remove = Vec::new();
+        for (sess_id, slot) in sessions.iter_mut() {
+            let matches = session.is_some_and(|sid| sid == sess_id)
+                || slot
+                    .binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.thread_id == thread_id);
+            if !matches {
+                continue;
+            }
+            if slot
+                .binding
+                .as_ref()
+                .is_some_and(|binding| !binding.tracker.same_owner(owner))
+            {
+                if let Some(previous) = slot.binding.take() {
+                    previous.tracker.revoke_owner();
+                    slot.candidate_notify.notify_waiters();
+                }
+            }
+            if slot.binding.is_none() && slot.candidate.is_none() {
+                to_remove.push(sess_id.clone());
+            }
+        }
+        for sess_id in to_remove {
+            sessions.remove(&sess_id);
+        }
     }
 
     pub(super) fn candidate_notify(&self, session: &SessionId) -> Arc<tokio::sync::Notify> {
@@ -961,6 +1037,7 @@ impl CodexAppServerTransport {
                 .is_some_and(|candidate| candidate.same_owner(owner))
             {
                 slot.candidate = None;
+                slot.candidate_fences_binding = false;
                 slot.candidate_notify.notify_waiters();
             }
             if slot.binding.is_none() && slot.candidate.is_none() {
@@ -1029,6 +1106,7 @@ impl CodexAppServerTransport {
             config_reconcile,
         });
         slot.candidate = None;
+        slot.candidate_fences_binding = false;
         slot.candidate_notify.notify_waiters();
         true
     }
@@ -2036,7 +2114,9 @@ impl CodexAppServerTransport {
                 recipient.0
             ),
         })?;
-        if slot.candidate.is_some() && binding.config_reconcile_pending() {
+        if slot.candidate.is_some()
+            && (slot.candidate_fences_binding || binding.config_reconcile_pending())
+        {
             return Err(ContractError {
                 code: -32004,
                 message: "codex session binding is being replaced while launch-config reconciliation is pending; refusing dispatch on stale binding".into(),

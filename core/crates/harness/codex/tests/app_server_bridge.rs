@@ -4922,3 +4922,240 @@ async fn t997_r3_finish_existing_refuses_direct_unarchive_on_rebound_client_whil
     assert!(nexus_common::process_ids::runtime_process_ids_for_pid(pid_p).is_none());
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t997_r2_dropped_existing_handle_reconcile_revokes_prior_live_binding() {
+    let root = tempdir("t997-r2-drop-existing-handle");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("cwd");
+    for d in [&shared_dir, &codex_home, &cwd] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let tid = "019a0000-0000-7000-8000-000000009911";
+    write_rollout(&root, tid);
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let turn_cfg_log = root.join("turn-configs.jsonl");
+    let archive_entered = root.join("archive-entered");
+    let archive_release = root.join("archive-release");
+    let resume_entered = root.join("resume-entered");
+    let resume_release = root.join("resume-release");
+    std::fs::write(&resume_release, b"go").unwrap();
+
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let bridge1 = CodexBridge::new();
+    let s_anchor = SessionId("s_t997_r2drop_anchor".into());
+    bridge1
+        .launch_with_options(
+            s_anchor.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[
+                    ("FAKE_CODEX_ARCHIVE_ENTERED", archive_entered.to_str().unwrap()),
+                    ("FAKE_CODEX_ARCHIVE_RELEASE", archive_release.to_str().unwrap()),
+                    ("FAKE_CODEX_RESUME_GATE_THREAD", tid),
+                    ("FAKE_CODEX_RESUME_ENTERED", resume_entered.to_str().unwrap()),
+                    ("FAKE_CODEX_RESUME_RELEASE", resume_release.to_str().unwrap()),
+                    ("FAKE_CODEX_TURN_START_CONFIG_LOG", turn_cfg_log.to_str().unwrap()),
+                ],
+                "anchor",
+                &s_anchor.0,
+                "key-anchor",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch anchor");
+    let server_pid = bridge1
+        .process_ledger(&s_anchor)
+        .expect("shared server pid")
+        .os_pid;
+
+    // 1) Certify `tid` with config B (`key-B`) so Binding_B is live with `config_reconcile: None`.
+    let bridge2 = Arc::new(CodexBridge::new());
+    let s_bob = SessionId("s_t997_r2drop_bob".into());
+    bridge2
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-B",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("certify initial live Binding_B");
+
+    // 2) Start a config-changing `launch_with_options(configA)` against the SAME existing handle
+    // (no `kill_and_wait`, no unbind).
+    let b2_for_a = Arc::clone(&bridge2);
+    let s_bob_a = s_bob.clone();
+    let opts_a = t997_agent_opts(
+        &shared_dir,
+        &codex_home,
+        &cwd,
+        &req_log,
+        &effective_probe,
+        &[],
+        "bob",
+        &s_bob.0,
+        "key-A",
+    );
+    let store_a = store.clone();
+    let task_a = tokio::spawn(async move {
+        b2_for_a
+            .launch_with_options(
+                s_bob_a,
+                opts_a,
+                Arc::new(RecSink::default()),
+                BridgeLaunchOptions {
+                    known_thread_id: Some(tid.into()),
+                    runtime_store: Some(store_a),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+
+    // Wait for `thread/archive` to enter: prior Binding_B MUST already be fenced mid-flight.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !archive_entered.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "configA reload never reached thread/archive"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    bridge2
+        .transport()
+        .prompt(&s_bob, "must-not-run-mid-archive".into())
+        .await
+        .expect_err("prior Binding_B must be fenced/revoked while configA archive is in flight");
+
+    // Arm the cold-resume gate and release archive so native server loads `key-A`.
+    let _ = std::fs::remove_file(&resume_release);
+    let _ = std::fs::remove_file(&resume_entered);
+    std::fs::write(&archive_release, b"go").unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !resume_entered.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cold thread/resume(configA) never entered server gate"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let probe_a: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&effective_probe).unwrap()).unwrap();
+    assert_eq!(
+        probe_a["loaded"][tid]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
+        "key-A",
+        "native server must have already loaded configA before future drop"
+    );
+
+    // Mid-flight prompt during paused cold `thread/resume(configA)` MUST fail closed.
+    bridge2
+        .transport()
+        .prompt(&s_bob, "must-not-run-mid-resume".into())
+        .await
+        .expect_err("prior Binding_B must not dispatch onto native configA while cold resume is blocked");
+
+    // 3) Drop/abort the launch future WITHOUT `kill_and_wait` so `AttemptInner::drop` runs
+    // `transport.cancel_binding` against the surviving handle.
+    task_a.abort();
+    let _ = task_a.await;
+    std::fs::write(&resume_release, b"go").unwrap();
+
+    // Post-drop: prior Binding_B MUST NOT remain live/callable in transport, zero turns may have
+    // dispatched onto native configA, and durable digestB must stay invalidated.
+    bridge2
+        .transport()
+        .prompt(&s_bob, "must-not-use-stale-binding-B-after-drop".into())
+        .await
+        .expect_err("post-drop transport MUST NOT leave stale Binding_B callable over native configA");
+    assert!(
+        read_json_lines(&turn_cfg_log).is_empty(),
+        "zero turns may execute on native configA before reconciliation"
+    );
+    let persisted_after_drop = nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&s_bob)
+        .await
+        .unwrap()
+        .and_then(|row| row.launch_config_digest);
+    assert_eq!(
+        persisted_after_drop, None,
+        "durable launch_config_digest must remain cleared after dropped cold resume"
+    );
+
+    // 4) Follow-up launch requesting config B MUST reload over configA and execute turns on key-B.
+    bridge2
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-B",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("follow-up config B launch must recover cleanly");
+    let probe_final: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&effective_probe).unwrap()).unwrap();
+    assert_eq!(
+        probe_final["loaded"][tid]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
+        "key-B",
+        "follow-up config B must reload over native configA: {probe_final}"
+    );
+    bridge2
+        .transport()
+        .prompt(&s_bob, "turn-after-reload-B".into())
+        .await
+        .expect("prompt after reload to config B succeeds");
+    let turn_cfgs = read_json_lines(&turn_cfg_log);
+    assert_eq!(turn_cfgs.len(), 1);
+    assert_eq!(
+        turn_cfgs[0]["config"]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
+        "key-B",
+        "dispatched turn must execute with effective key-B and zero prior A turns: {:?}",
+        turn_cfgs[0]
+    );
+
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
