@@ -36,6 +36,25 @@ impl MuxStream {
             Ok(Self::ClientPipe(client))
         }
     }
+
+    /// Return the kernel-attested peer PID (`SO_PEERCRED` / `LOCAL_PEERPID`) when available.
+    pub fn peer_pid(&self) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            match self {
+                Self::Unix(s) => s
+                    .peer_cred()
+                    .ok()
+                    .and_then(|cred| cred.pid())
+                    .and_then(|pid| u32::try_from(pid).ok())
+                    .filter(|&pid| pid > 0),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
 }
 
 impl AsyncRead for MuxStream {

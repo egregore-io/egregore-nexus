@@ -212,7 +212,11 @@ fn t1155_hung_same_owner_mux_surfaces_unresponsive_state_and_witness_metadata() 
     const ENV_ROOT: &str = "NEXUS_T1155_ROOT";
     const ENV_CASE: &str = "NEXUS_T1155_CASE";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
-        for case in ["explicit_hung_owner", "startup_revive_hung_owner"] {
+        for case in [
+            "explicit_hung_owner",
+            "startup_revive_hung_owner",
+            "explicit_foreign_stalled_owner",
+        ] {
             spawn_child_case(
                 "t1155_hung_same_owner_mux_surfaces_unresponsive_state_and_witness_metadata",
                 case,
@@ -222,6 +226,7 @@ fn t1155_hung_same_owner_mux_surfaces_unresponsive_state_and_witness_metadata() 
     };
     let case = std::env::var(ENV_CASE).unwrap();
     let is_startup = case.starts_with("startup_revive_");
+    let is_foreign = case == "explicit_foreign_stalled_owner";
 
     let bin = root.join("bin");
     let tmp = root.join("tmp");
@@ -251,7 +256,11 @@ fn t1155_hung_same_owner_mux_surfaces_unresponsive_state_and_witness_metadata() 
             }
         });
 
-        let host_pid = std::process::id();
+        let host_pid = if is_foreign {
+            unsafe { libc::getppid() as u32 }
+        } else {
+            std::process::id()
+        };
         let manifest = MuxManifest {
             session_id: sid.0.clone(),
             pid: host_pid,
@@ -300,11 +309,6 @@ fn t1155_hung_same_owner_mux_surfaces_unresponsive_state_and_witness_metadata() 
                 .expect_err("explicit resume must fail closed on hung-but-alive mux owner");
             assert_eq!(err.code, -32004, "unexpected error code: {err:?}");
             assert!(
-                err.message.contains("unresponsive live owner"),
-                "expected unresponsive live owner classification, got: {}",
-                err.message
-            );
-            assert!(
                 !err.message.contains("pid=<unknown>"),
                 "must preserve manifest pid instead of pid=<unknown>, got: {}",
                 err.message
@@ -315,15 +319,38 @@ fn t1155_hung_same_owner_mux_surfaces_unresponsive_state_and_witness_metadata() 
                 err.message
             );
             assert!(
-                err.message.contains("child_pid=7777"),
-                "expected child_pid=7777, got: {}",
-                err.message
-            );
-            assert!(
                 err.message.contains(&format!("scope_unit={SCOPE_UNIT}")),
                 "expected exact scope_unit={SCOPE_UNIT}, got: {}",
                 err.message
             );
+            if is_foreign {
+                assert!(
+                    err.message.contains("unverified live owner"),
+                    "foreign stalled listener must fail closed as unverified live owner, got: {}",
+                    err.message
+                );
+                assert!(
+                    err.message.contains("foreign listener"),
+                    "expected foreign listener detail, got: {}",
+                    err.message
+                );
+            } else {
+                assert!(
+                    err.message.contains("unresponsive live owner"),
+                    "expected unresponsive live owner classification, got: {}",
+                    err.message
+                );
+                assert!(
+                    err.message.contains("child_pid=7777"),
+                    "expected child_pid=7777, got: {}",
+                    err.message
+                );
+                assert!(
+                    err.message.contains(&format!("peer_pid={host_pid}")),
+                    "expected peer_pid={host_pid}, got: {}",
+                    err.message
+                );
+            }
             state.teardown_owned_transports_for_shutdown().await;
         } else {
             DaemonState::new(&store)

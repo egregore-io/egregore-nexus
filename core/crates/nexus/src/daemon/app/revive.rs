@@ -508,8 +508,9 @@ impl AppState {
                                 manifest.pid
                             )));
                         }
-                        nexus_mux::MuxOwnerProbe::LiveUnverified {
+                        nexus_mux::MuxOwnerProbe::LiveUnresponsive {
                             socket_path,
+                            manifest,
                             reason,
                             ..
                         } => {
@@ -519,8 +520,33 @@ impl AppState {
                                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                                 continue;
                             }
+                            let scope_detail = manifest.scope_unit.as_deref().unwrap_or("<none>");
                             return Err(conflict(&format!(
-                                "unverified live mux owner at {socket_path} ({reason}); cannot switch to headless"
+                                "unresponsive live mux-host owner (pid={}, scope_unit={scope_detail}) at {socket_path} ({reason}); cannot switch to headless",
+                                manifest.pid
+                            )));
+                        }
+                        nexus_mux::MuxOwnerProbe::LiveUnverified {
+                            socket_path,
+                            manifest,
+                            reason,
+                        } => {
+                            if wait_deadline
+                                .is_some_and(|deadline| tokio::time::Instant::now() < deadline)
+                            {
+                                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                                continue;
+                            }
+                            let pid_detail = manifest
+                                .as_ref()
+                                .map(|m| m.pid.to_string())
+                                .unwrap_or_else(|| "<unknown>".to_owned());
+                            let scope_detail = manifest
+                                .as_ref()
+                                .and_then(|m| m.scope_unit.as_deref())
+                                .unwrap_or("<none>");
+                            return Err(conflict(&format!(
+                                "unverified live mux owner (pid={pid_detail}, scope_unit={scope_detail}) at {socket_path} ({reason}); cannot switch to headless"
                             )));
                         }
                         nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
