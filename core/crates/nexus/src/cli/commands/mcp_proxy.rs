@@ -1123,6 +1123,12 @@ impl<W: AsyncWrite + Unpin + Send + 'static> ProxyContext<W> {
 
             match serde_json::from_slice::<Value>(trimmed) {
                 Ok(mut val) => {
+                    if request_id.is_none() && val.get("method").is_none() {
+                        // JSON-RPC 2.0 §4.1 defense-in-depth: never emit an unsolicited reply
+                        // (such as an `id: null` error from an older hub) to stdout for a client
+                        // notification or client response.
+                        return Ok(());
+                    }
                     redact_json_value(&mut val, &self.token);
                     self.write_stdout(&val, framing, write_timeout).await?;
                 }

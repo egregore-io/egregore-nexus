@@ -72,6 +72,14 @@ Important launch rules:
 - Antigravity's CLI uses the canonical harness token `agy`. `nexus launch antigravity`
   refuses with an `agy` hint; change old launch/config spellings explicitly. Existing prototype
   stored records are [migrated separately](adding-a-harness.md#agy-token-compatibility).
+- Headed `agy` launches generate a launch-local plugin named `nx-<8hex>` under
+  `<cwd>/.agents/plugins/` so MCP tool names (`mcp_nx-<8hex>_nexus-bus_<tool>`) stay within
+  `agy`'s 64-character tool-name limit, and connect to Nexus MCP Hub via stdio
+  `nexus mcp-proxy --url <hub_url>` (inheriting `NEXUS_MCP_TOKEN` from the process environment
+  with zero tokens on disk or in `argv`). Existing operator `permissions.deny` and
+  `permissions.ask` rules targeting legacy `nexus-bridge-*` or `nexus-bridge-<session>_nexus-bus`
+  names are automatically aliased to `nx-<8hex>_nexus-bus` inside the launch-local `--settings`
+  file without mutating `~/.gemini/antigravity-cli/settings.json` or custom `--settings` files.
 - A name is optional. Without `--name` the agent starts unnamed and claims its own name with
   `nexus rename` once it is up.
 - In a non-interactive shell, launch defaults to headless. In an interactive terminal, Nexus

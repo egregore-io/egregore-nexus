@@ -7,10 +7,11 @@ use nexus_contracts::ids::SessionId;
 use nexus_contracts::ports::EventSink;
 use nexus_contracts::AgentUpdateKind;
 use nexus_harness_antigravity::native::bridge::{
-    default_transcript_path_for_conversation, mcp_server_name_for_session, plugin_dir_for_session,
-    plugin_name_for_session, render_hook_script, session_settings,
-    session_settings_with_mcp_permissions, validate_conversation_id,
-    validate_transcript_path_under_brain_root, write_launch_bridge,
+    default_transcript_path_for_conversation, mcp_hub_server_name_for_session,
+    mcp_server_name_for_session, plugin_dir_for_session, plugin_name_for_session,
+    render_hook_script, session_settings, session_settings_with_custom_and_mcp_hub_permissions,
+    session_settings_with_mcp_hub_permissions, session_settings_with_mcp_permissions,
+    validate_conversation_id, validate_transcript_path_under_brain_root, write_launch_bridge,
     write_launch_bridge_with_user_settings, AntigravityNativeBridgePaths, NEXUS_BUS_ALLOWED_TOOLS,
 };
 use nexus_harness_antigravity::native::forwarder::{
@@ -337,8 +338,17 @@ fn write_launch_bridge_creates_plugin_hooks_mcp_and_settings() {
         json!(false),
         "session settings must disable the proactive feedback survey banner"
     );
+    let expected_plugin_name = plugin_name_for_session(Some(&session));
+    assert!(
+        expected_plugin_name.starts_with("nx-")
+            && expected_plugin_name.len() == 11
+            && expected_plugin_name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+        "expected short kebab-case nx-<8hex> plugin name, got {expected_plugin_name}"
+    );
     let expected_server = mcp_server_name_for_session(&session.0);
-    assert_eq!(expected_server, "nexus-bridge-s_agy_bridge_nexus-bus");
+    assert_eq!(expected_server, format!("{expected_plugin_name}_nexus-bus"));
     let allow_entries = settings["permissions"]["allow"]
         .as_array()
         .expect("sessioned bridge settings must include permissions.allow");
@@ -367,12 +377,11 @@ fn write_launch_bridge_creates_plugin_hooks_mcp_and_settings() {
     assert!(paths.hook_script_path.exists());
     assert!(paths.identity_path.exists());
 
-    let expected_plugin_name = plugin_name_for_session(Some(&session));
-    assert_eq!(expected_plugin_name, "nexus-bridge-s_agy_bridge");
     let pdir = plugin_dir_for_session(&cwd, Some(&session));
     let plugin_json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(pdir.join("plugin.json")).unwrap()).unwrap();
     assert_eq!(plugin_json["name"], expected_plugin_name);
+    assert_eq!(plugin_json["version"], "1.0.0");
 
     let hooks_json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(pdir.join("hooks.json")).unwrap()).unwrap();
@@ -730,8 +739,17 @@ fn two_agents_launched_from_same_user_folder_remain_completely_isolated() {
         serde_json::from_slice(&std::fs::read(pdir_alpha.join("plugin.json")).unwrap()).unwrap();
     let plugin_beta: serde_json::Value =
         serde_json::from_slice(&std::fs::read(pdir_beta.join("plugin.json")).unwrap()).unwrap();
-    assert_eq!(plugin_alpha["name"], "nexus-bridge-s_alpha_1");
-    assert_eq!(plugin_beta["name"], "nexus-bridge-s_beta_2");
+    assert_eq!(
+        plugin_alpha["name"],
+        plugin_name_for_session(Some(&session_alpha))
+    );
+    assert_eq!(
+        plugin_beta["name"],
+        plugin_name_for_session(Some(&session_beta))
+    );
+    assert_ne!(plugin_alpha["name"], plugin_beta["name"]);
+    assert_eq!(plugin_alpha["version"], "1.0.0");
+    assert_eq!(plugin_beta["version"], "1.0.0");
 
     let mcp_alpha = std::fs::read_to_string(pdir_alpha.join("mcp_config.json")).unwrap();
     let mcp_beta = std::fs::read_to_string(pdir_beta.join("mcp_config.json")).unwrap();
@@ -5624,7 +5642,13 @@ fn session_settings_with_mcp_permissions_union_merges_user_permissions_and_dedup
     let root = temp_dir("settings-union-merge");
     let user_settings_path = root.join("settings.json");
     let server = mcp_server_name_for_session("s_t361_merge");
-    assert_eq!(server, "nexus-bridge-s_t361_merge_nexus-bus");
+    assert_eq!(
+        server,
+        format!(
+            "{}_nexus-bus",
+            plugin_name_for_session(Some(&SessionId("s_t361_merge".into())))
+        )
+    );
 
     let initial_user_json = serde_json::to_string_pretty(&json!({
         "theme": "dark",
@@ -5746,6 +5770,8 @@ fn session_settings_with_mcp_permissions_respects_operator_deny_and_ask_override
         "mcp(*/*)".to_string(),
         format!("mcp({server})"),
         format!("mcp({server}/*)"),
+        "mcp(nx-*/*)".to_string(),
+        "mcp(nx-*)".to_string(),
         "mcp(nexus-bridge-*/*)".to_string(),
         "mcp(*_nexus-bus/*)".to_string(),
         "mcp(nexus-bridge-*)".to_string(),
@@ -5774,7 +5800,12 @@ fn session_settings_with_mcp_permissions_respects_operator_deny_and_ask_override
                 json!(["mcp(user-sentinel/ping)"]),
                 "{block_key} rule '{rule}' must prevent auto-allowing any bus tool"
             );
-            assert_eq!(blocked["permissions"][block_key], json!([rule]));
+            let expected_block = if rule.starts_with("mcp(nexus-bridge-") {
+                json!([rule, format!("mcp({server}/*)")])
+            } else {
+                json!([rule])
+            };
+            assert_eq!(blocked["permissions"][block_key], expected_block);
         }
     }
 
@@ -5815,13 +5846,14 @@ fn session_settings_with_mcp_permissions_respects_operator_deny_and_ask_override
     }
 
     // Consistent session_id trimming between plugin_name_for_session and mcp_server_name_for_session.
+    let trimmed_plugin = plugin_name_for_session(Some(&SessionId("s_trim_1".into())));
     assert_eq!(
         plugin_name_for_session(Some(&SessionId("  s_trim_1  ".into()))),
-        "nexus-bridge-s_trim_1"
+        trimmed_plugin
     );
     assert_eq!(
         mcp_server_name_for_session("  s_trim_1  "),
-        "nexus-bridge-s_trim_1_nexus-bus"
+        format!("{trimmed_plugin}_nexus-bus")
     );
 
     let _ = std::fs::remove_dir_all(&root);
@@ -6065,6 +6097,509 @@ fn write_launch_bridge_regenerates_scoped_mcp_permissions_across_revives() {
     assert!(!allow2
         .iter()
         .any(|v| v.as_str() == Some(format!("mcp({srv1}/dm)").as_str())));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn t1135_short_plugin_name_fits_agy_tool_limit_and_cleans_stale_legacy_dir() {
+    let root = temp_dir("t1135-plugin-budget-cleanup");
+    let state_root = root.join("state");
+    let cwd = root.join("session-cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    // Production 34-char session ID that previously overflowed agy's 64-char tool-name limit.
+    let sid = SessionId("s_464800d462144f83a7782d60abbd01e4".into());
+    let plugin_name = plugin_name_for_session(Some(&sid));
+    assert!(
+        plugin_name.starts_with("nx-")
+            && plugin_name.len() == 11
+            && plugin_name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+        "plugin name must be strict 11-char kebab-case nx-<8hex>, got {plugin_name}"
+    );
+    let server = mcp_server_name_for_session(&sid.0);
+    let tool_prefix = format!("mcp_{server}_");
+    assert_eq!(tool_prefix.len(), 26);
+    for tool in NEXUS_BUS_ALLOWED_TOOLS {
+        let full_tool_name = format!("{tool_prefix}{tool}");
+        assert!(
+            full_tool_name.len() <= 64,
+            "tool {full_tool_name} ({} chars) exceeds agy 64-char limit",
+            full_tool_name.len()
+        );
+    }
+
+    // Seed a pre-T-1135 legacy plugin directory for this session plus an unrelated sibling dir.
+    let plugins_dir = cwd.join(".agents").join("plugins");
+    let stale_legacy_dir = plugins_dir.join(format!("nexus-bridge-{}", sid.0));
+    let sibling_dir = plugins_dir.join("nexus-bridge-s_other_session");
+    std::fs::create_dir_all(&stale_legacy_dir).unwrap();
+    std::fs::create_dir_all(&sibling_dir).unwrap();
+    std::fs::write(stale_legacy_dir.join("plugin.json"), b"{\"name\":\"old\"}").unwrap();
+    std::fs::write(sibling_dir.join("plugin.json"), b"{\"name\":\"other\"}").unwrap();
+
+    let paths = AntigravityNativeBridgePaths::new(&state_root, &sid);
+    write_launch_bridge_with_user_settings(
+        &paths,
+        &cwd,
+        &[],
+        None,
+        "alan",
+        Some(&sid),
+        "default",
+        "/usr/local/bin/nexus",
+        "ck_1",
+        "agy",
+    )
+    .unwrap();
+
+    assert!(
+        !stale_legacy_dir.exists(),
+        "stale legacy plugin dir for this session must be removed on bridge write"
+    );
+    assert!(
+        sibling_dir.is_dir(),
+        "unrelated sibling plugin dir must remain untouched"
+    );
+    let new_pdir = plugin_dir_for_session(&cwd, Some(&sid));
+    let plugin_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(new_pdir.join("plugin.json")).unwrap()).unwrap();
+    assert_eq!(plugin_json["name"], plugin_name);
+    assert_eq!(plugin_json["version"], "1.0.0");
+
+    // Symlink at legacy path must NEVER be followed or deleted.
+    #[cfg(unix)]
+    {
+        let victim = root.join("victim-dir");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), b"safe").unwrap();
+        std::os::unix::fs::symlink(&victim, &stale_legacy_dir).unwrap();
+
+        write_launch_bridge_with_user_settings(
+            &paths,
+            &cwd,
+            &[],
+            None,
+            "alan",
+            Some(&sid),
+            "default",
+            "/usr/local/bin/nexus",
+            "ck_1",
+            "agy",
+        )
+        .unwrap();
+
+        assert!(
+            victim.join("keep.txt").is_file(),
+            "legacy cleanup must never follow symlinks"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn test_glob_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn rule_matches_mcp_tool(rule: &str, server: &str, tool: &str) -> bool {
+    let rule = rule.trim();
+    if matches!(rule, "*" | "mcp") {
+        return true;
+    }
+    if let Some(inner) = rule.strip_prefix("mcp(").and_then(|s| s.strip_suffix(')')) {
+        let inner = inner.trim();
+        return match inner.split_once('/') {
+            Some((server_pat, tool_pat)) => {
+                test_glob_match(server_pat.trim(), server) && test_glob_match(tool_pat.trim(), tool)
+            }
+            None => test_glob_match(inner, server),
+        };
+    }
+    false
+}
+
+/// Evaluate effective Antigravity MCP policy (`deny` > `ask` > `allow` > `default`) for a
+/// `(server, tool)` pair against composed launch-local `permissions`.
+fn effective_mcp_policy(perms: &serde_json::Value, server: &str, tool: &str) -> &'static str {
+    for (key, verdict) in [("deny", "deny"), ("ask", "ask"), ("allow", "allow")] {
+        if let Some(rules) = perms.get(key).and_then(|v| v.as_array()) {
+            if rules
+                .iter()
+                .filter_map(|v| v.as_str())
+                .any(|rule| rule_matches_mcp_tool(rule, server, tool))
+            {
+                return verdict;
+            }
+        }
+    }
+    "default"
+}
+
+fn sample_mcp_hub_config() -> nexus_common::McpHubLaunchConfig {
+    nexus_common::McpHubLaunchConfig {
+        hub_url: "http://127.0.0.1:41999/mcp".to_string(),
+        token: "nxmcp_test_t1135_r1".to_string(),
+        suppressed_servers: vec![],
+    }
+}
+
+#[test]
+fn t1135_r1_legacy_deny_and_ask_rules_preserve_effective_policy_for_renamed_server() {
+    let root = temp_dir("t1135-r1-legacy-policy-migration");
+    let sid = "s_021129db79c3493b98bb1d5962411594";
+    let new_server = mcp_hub_server_name_for_session(sid);
+    assert_eq!(new_server, mcp_server_name_for_session(sid));
+    let exact_legacy_server = format!("nexus-bridge-{sid}_nexus-bus");
+    let other_legacy_server = "nexus-bridge-s_other_session_nexus-bus";
+    let hub = sample_mcp_hub_config();
+
+    for use_hub in [false, true] {
+        let hub_opt = use_hub.then_some(&hub);
+        let label = if use_hub { "hub" } else { "stdio" };
+
+        // 1. Broad allow `mcp(*/*)` + wildcard legacy per-tool deny `mcp(nexus-bridge-*/post)`:
+        //    `post` MUST remain effectively denied on `nx-<8hex>_nexus-bus`, while `dm` and
+        //    unrelated server tools remain allowed and global settings on disk are untouched.
+        let global_path = root.join(format!("global-wildcard-deny-{label}.json"));
+        let global_bytes = serde_json::to_vec_pretty(&json!({
+            "permissions": {
+                "allow": ["mcp(*/*)"],
+                "deny": ["mcp(nexus-bridge-*/post)"]
+            }
+        }))
+        .unwrap();
+        std::fs::write(&global_path, &global_bytes).unwrap();
+
+        let composed = session_settings_with_mcp_hub_permissions(
+            "/work/repo",
+            &[],
+            Some(&global_path),
+            Some(sid),
+            hub_opt,
+        );
+        assert_eq!(
+            std::fs::read(&global_path).unwrap(),
+            global_bytes,
+            "global user settings must never be mutated ({label})"
+        );
+        let perms = &composed["permissions"];
+        assert_eq!(
+            effective_mcp_policy(perms, &new_server, "post"),
+            "deny",
+            "wildcard legacy per-tool deny must override broad allow mcp(*/*) ({label})"
+        );
+        assert_eq!(
+            effective_mcp_policy(perms, &new_server, "dm"),
+            "allow",
+            "unblocked bus tool must remain allowed under broad allow ({label})"
+        );
+        assert_eq!(
+            effective_mcp_policy(perms, "github", "post"),
+            "allow",
+            "unrelated server tool must not be denied ({label})"
+        );
+        assert!(
+            perms.get("ask").is_none(),
+            "deny migration must not fabricate an ask list ({label})"
+        );
+
+        // 2. Broad allow `mcp(*/*)` + exact legacy session server+tool deny:
+        //    only that session's renamed server tool is denied; other tools and servers unchanged.
+        let exact_path = root.join(format!("global-exact-deny-{label}.json"));
+        std::fs::write(
+            &exact_path,
+            serde_json::to_vec(&json!({
+                "permissions": {
+                    "allow": ["mcp(*/*)"],
+                    "deny": [format!("mcp({exact_legacy_server}/reply)")]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let exact_composed = session_settings_with_mcp_hub_permissions(
+            "/work/repo",
+            &[],
+            Some(&exact_path),
+            Some(sid),
+            hub_opt,
+        );
+        assert_eq!(
+            effective_mcp_policy(&exact_composed["permissions"], &new_server, "reply"),
+            "deny",
+            "exact legacy session per-tool deny must remain denied despite allow mcp(*/*) ({label})"
+        );
+        assert_eq!(
+            effective_mcp_policy(&exact_composed["permissions"], &new_server, "dm"),
+            "allow",
+            "other bus tools must stay allowed ({label})"
+        );
+        assert_eq!(
+            effective_mcp_policy(&exact_composed["permissions"], "github", "reply"),
+            "allow",
+            "unrelated server must stay allowed ({label})"
+        );
+
+        // 3. Broad allow `mcp(*/*)` + exact & wildcard legacy server-wide deny:
+        //    every bus tool on the renamed server stays denied while unrelated servers stay allowed.
+        for (idx, legacy_rule) in [
+            "mcp(nexus-bridge-*/*)".to_string(),
+            "mcp(nexus-bridge-*)".to_string(),
+            format!("mcp({exact_legacy_server}/*)"),
+            format!("mcp({exact_legacy_server})"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let server_deny_path = root.join(format!("global-server-deny-{label}-{idx}.json"));
+            std::fs::write(
+                &server_deny_path,
+                serde_json::to_vec(&json!({
+                    "permissions": {
+                        "allow": ["mcp(*/*)"],
+                        "deny": [legacy_rule]
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let server_composed = session_settings_with_mcp_hub_permissions(
+                "/work/repo",
+                &[],
+                Some(&server_deny_path),
+                Some(sid),
+                hub_opt,
+            );
+            for tool in ["dm", "post", "reply", "members"] {
+                assert_eq!(
+                    effective_mcp_policy(&server_composed["permissions"], &new_server, tool),
+                    "deny",
+                    "legacy server deny '{legacy_rule}' must deny {tool} despite broad allow ({label})"
+                );
+            }
+            assert_eq!(
+                effective_mcp_policy(&server_composed["permissions"], "github", "create_issue"),
+                "allow",
+                "legacy server deny '{legacy_rule}' must not deny unrelated server ({label})"
+            );
+        }
+
+        // 4. Broad allow `mcp(*/*)` + legacy wildcard & exact `ask` rules:
+        //    `ask` stays effectively `ask` (not escalated to `deny` and not bypassed by `allow`).
+        let ask_path = root.join(format!("global-ask-{label}.json"));
+        std::fs::write(
+            &ask_path,
+            serde_json::to_vec(&json!({
+                "permissions": {
+                    "allow": ["mcp(*/*)"],
+                    "ask": [
+                        "mcp(nexus-bridge-*/post)",
+                        format!("mcp({exact_legacy_server}/reply)")
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let ask_composed = session_settings_with_mcp_hub_permissions(
+            "/work/repo",
+            &[],
+            Some(&ask_path),
+            Some(sid),
+            hub_opt,
+        );
+        assert_eq!(
+            effective_mcp_policy(&ask_composed["permissions"], &new_server, "post"),
+            "ask",
+            "wildcard legacy ask rule must keep post as ask despite allow mcp(*/*) ({label})"
+        );
+        assert_eq!(
+            effective_mcp_policy(&ask_composed["permissions"], &new_server, "reply"),
+            "ask",
+            "exact legacy ask rule must keep reply as ask despite allow mcp(*/*) ({label})"
+        );
+        assert_eq!(
+            effective_mcp_policy(&ask_composed["permissions"], &new_server, "dm"),
+            "allow",
+            "non-asked bus tool must remain allowed ({label})"
+        );
+        assert!(
+            ask_composed["permissions"].get("deny").is_none(),
+            "ask migration must not escalate to deny ({label})"
+        );
+
+        // 5. Unrelated server and OTHER legacy session deny/ask rules must NOT affect this session,
+        //    and ordinary no-rule bus tools must remain auto-allowed.
+        let unrelated_path = root.join(format!("global-unrelated-{label}.json"));
+        std::fs::write(
+            &unrelated_path,
+            serde_json::to_vec(&json!({
+                "permissions": {
+                    "deny": [
+                        format!("mcp({other_legacy_server}/*)"),
+                        "mcp(github/*)"
+                    ],
+                    "ask": [
+                        format!("mcp({other_legacy_server}/post)"),
+                        "mcp(slack/send)"
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let unrelated_composed = session_settings_with_mcp_hub_permissions(
+            "/work/repo",
+            &[],
+            Some(&unrelated_path),
+            Some(sid),
+            hub_opt,
+        );
+        assert_eq!(
+            unrelated_composed["permissions"]["deny"],
+            json!([format!("mcp({other_legacy_server}/*)"), "mcp(github/*)"]),
+            "unrelated deny rules must not add any rule for this session ({label})"
+        );
+        assert_eq!(
+            unrelated_composed["permissions"]["ask"],
+            json!([format!("mcp({other_legacy_server}/post)"), "mcp(slack/send)"]),
+            "unrelated ask rules must not add any rule for this session ({label})"
+        );
+        for tool in NEXUS_BUS_ALLOWED_TOOLS {
+            assert_eq!(
+                effective_mcp_policy(&unrelated_composed["permissions"], &new_server, tool),
+                "allow",
+                "ordinary bus tool {tool} must remain auto-allowed when only unrelated servers are blocked ({label})"
+            );
+        }
+
+        // 6. Ordinary no-rule positive control: no deny/ask emitted, all bus tools allowed.
+        let clean_composed = session_settings_with_mcp_hub_permissions(
+            "/work/repo",
+            &[],
+            None,
+            Some(sid),
+            hub_opt,
+        );
+        assert!(clean_composed["permissions"].get("deny").is_none());
+        assert!(clean_composed["permissions"].get("ask").is_none());
+        for tool in NEXUS_BUS_ALLOWED_TOOLS {
+            assert_eq!(
+                effective_mcp_policy(&clean_composed["permissions"], &new_server, tool),
+                "allow",
+                "ordinary no-rule bus tool {tool} must remain auto-allowed ({label})"
+            );
+        }
+
+        // 7. Custom --settings with broad `allow: ["mcp(*/*)"]` composed with global user
+        //    `deny`/`ask` targeting legacy `nexus-bridge-*`: effective policy preserved in the
+        //    composed launch-local settings without mutating either input file.
+        let custom_path = root.join(format!("custom-allow-all-{label}.json"));
+        let custom_bytes = serde_json::to_vec_pretty(&json!({
+            "permissions": {
+                "allow": ["mcp(*/*)"]
+            }
+        }))
+        .unwrap();
+        std::fs::write(&custom_path, &custom_bytes).unwrap();
+        let global_mix_path = root.join(format!("global-mix-{label}.json"));
+        let global_mix_bytes = serde_json::to_vec_pretty(&json!({
+            "permissions": {
+                "deny": ["mcp(nexus-bridge-*/post)"],
+                "ask": [format!("mcp({exact_legacy_server}/dm)")]
+            }
+        }))
+        .unwrap();
+        std::fs::write(&global_mix_path, &global_mix_bytes).unwrap();
+
+        let composed_custom = session_settings_with_custom_and_mcp_hub_permissions(
+            "/work/repo",
+            &[],
+            Some(&global_mix_path),
+            Some(&custom_path),
+            Some(sid),
+            hub_opt,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&custom_path).unwrap(), custom_bytes);
+        assert_eq!(std::fs::read(&global_mix_path).unwrap(), global_mix_bytes);
+        assert_eq!(
+            effective_mcp_policy(&composed_custom["permissions"], &new_server, "post"),
+            "deny",
+            "global legacy deny must remain effective over custom --settings allow mcp(*/*) ({label})"
+        );
+        assert_eq!(
+            effective_mcp_policy(&composed_custom["permissions"], &new_server, "dm"),
+            "ask",
+            "global legacy ask must remain effective over custom --settings allow mcp(*/*) ({label})"
+        );
+        assert_eq!(
+            effective_mcp_policy(&composed_custom["permissions"], &new_server, "members"),
+            "allow"
+        );
+        assert_eq!(
+            effective_mcp_policy(&composed_custom["permissions"], "github", "post"),
+            "allow"
+        );
+
+        // 8. Custom --settings with broad allow + legacy deny when global settings fail closed
+        //    (malformed JSON): custom legacy deny STILL migrates while no auto-allow is added.
+        let bad_user_path = root.join(format!("malformed-user-{label}.json"));
+        std::fs::write(&bad_user_path, b"{not valid json").unwrap();
+        let custom_self_deny = root.join(format!("custom-self-deny-{label}.json"));
+        std::fs::write(
+            &custom_self_deny,
+            serde_json::to_vec(&json!({
+                "permissions": {
+                    "allow": ["mcp(*/*)"],
+                    "deny": ["mcp(nexus-bridge-*/post)"]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let composed_fc = session_settings_with_custom_and_mcp_hub_permissions(
+            "/work/repo",
+            &[],
+            Some(&bad_user_path),
+            Some(&custom_self_deny),
+            Some(sid),
+            hub_opt,
+        )
+        .unwrap();
+        assert_eq!(
+            effective_mcp_policy(&composed_fc["permissions"], &new_server, "post"),
+            "deny",
+            "custom legacy deny must still migrate when user settings fail closed ({label})"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -1783,6 +1783,95 @@ fn token_registry_from_file_fails_honestly_on_corrupt_store() {
     assert!(TokenRegistry::from_file("desk", corrupt).is_err());
 }
 
+#[tokio::test]
+async fn t1135_client_notifications_return_202_accepted_with_empty_body() {
+    let (hub, _broker) = test_hub();
+    let issued = hub
+        .tokens()
+        .issue(IssueTokenRequest {
+            agent_id: "a_agy_notif".into(),
+            session_id: "s_agy_notif".into(),
+            incarnation_id: "inc_1".into(),
+            name: "alan".into(),
+            project: "default".into(),
+            role: "agent".into(),
+            harness: Some("agy".into()),
+            client_key: None,
+        })
+        .unwrap();
+
+    let (init_status, init_headers, _init_body) = send_json(
+        &hub,
+        Method::POST,
+        "/mcp",
+        Some(&issued.token),
+        None,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        })),
+    )
+    .await;
+    assert_eq!(init_status, StatusCode::OK);
+    let sid = init_headers
+        .get(MCP_SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .expect("Mcp-Session-Id header")
+        .to_string();
+
+    for method in [
+        "notifications/initialized",
+        "notifications/roots/list_changed",
+        "notifications/cancelled",
+        "notifications/progress",
+    ] {
+        let (status, _headers, body) = send_json(
+            &hub,
+            Method::POST,
+            "/mcp",
+            Some(&issued.token),
+            Some(&sid),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": {}
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "notification {method} must return 202 Accepted per JSON-RPC 2.0 / MCP 2025-03-26"
+        );
+        assert_eq!(
+            body,
+            Value::Null,
+            "notification {method} must have an empty body, never an id:null JSON-RPC error"
+        );
+    }
+
+    // Requests WITH an id for unsupported methods still return JSON-RPC -32601.
+    let (status, _headers, body) = send_json(
+        &hub,
+        Method::POST,
+        "/mcp",
+        Some(&issued.token),
+        Some(&sid),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "server/discover",
+            "params": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["id"], json!(99));
+    assert_eq!(body["error"]["code"], json!(-32601));
+}
+
 #[test]
 fn zero_client_specific_baking_in_mcp_hub_crate() {
     let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

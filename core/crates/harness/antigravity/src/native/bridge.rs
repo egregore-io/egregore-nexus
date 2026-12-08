@@ -96,28 +96,46 @@ pub fn bridge_dir(state_root: &Path, runtime_id: &SessionId) -> PathBuf {
 
 /// Plugin folder name under `<cwd>/.agents/plugins/` for a specific runtime session.
 ///
-/// Using a per-session unique plugin name (`nexus-bridge-<session_id>`) prevents a stale
-/// `nexus-bridge` plugin discovered by `agy` in `$HOME/.agents/plugins/` or an `--add-dir`
-/// ancestor directory from shadowing this session's MCP config or hooks.
+/// Using a short, strict kebab-case, per-session unique plugin name (`nx-<8hex>`, 11 chars)
+/// serves two requirements verified empirically on `agy 1.5.26`:
+/// 1. Prevents a stale `nexus-bridge` plugin discovered by `agy` in `$HOME/.agents/plugins/`
+///    or an `--add-dir` ancestor directory from shadowing this session's MCP config or hooks.
+/// 2. Keeps the full MCP tool prefix `mcp_<plugin>_nexus-bus_` (26 chars) well under `agy`'s
+///    64-character tool-name limit (`^[a-zA-Z0-9_-]{1,64}$`), leaving 38 characters for tool
+///    names instead of dropping `post`, `reply`, `members`, etc.
 pub fn plugin_name_for_session(session_id: Option<&SessionId>) -> String {
     match session_id {
         Some(sid) if !sid.0.trim().is_empty() => {
-            let safe: String = sid
-                .0
-                .trim()
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            format!("{PLUGIN_NAME}-{safe}")
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(sid.0.trim().as_bytes());
+            format!(
+                "nx-{:02x}{:02x}{:02x}{:02x}",
+                digest[0], digest[1], digest[2], digest[3]
+            )
         }
         _ => PLUGIN_NAME.to_string(),
     }
+}
+
+/// Legacy pre-T-1135 plugin folder name (`nexus-bridge-<sanitized_session_id>`), retained
+/// exclusively for safe stale-directory cleanup on session resume and backward-compatible
+/// operator `deny`/`ask` glob matching (`mcp(nexus-bridge-*/*)`).
+fn legacy_plugin_name_for_session(session_id: Option<&SessionId>) -> Option<String> {
+    let sid = session_id?.0.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    let safe: String = sid
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Some(format!("{PLUGIN_NAME}-{safe}"))
 }
 
 /// Plugin directory path inside a runtime's launch `cwd` for `session_id`.
@@ -135,7 +153,7 @@ pub fn plugin_dir(cwd: &Path) -> PathBuf {
 /// MCP server identifier registered by Antigravity for a launch-local plugin's `nexus-bus` server.
 ///
 /// Antigravity namespaces plugin MCP servers as `<plugin_name>_<server_key>` (verified on
-/// `agy 1.5.20`: `nexus-bridge-<session_id>_nexus-bus`).
+/// `agy 1.5.26`: `nx-<8hex>_nexus-bus`).
 pub fn mcp_server_name_for_session(session_id: &str) -> String {
     let sid = SessionId(session_id.to_string());
     format!("{}_nexus-bus", plugin_name_for_session(Some(&sid)))
@@ -154,7 +172,7 @@ fn mcp_hub_server_name_for_opt_session(session_id: Option<&str>) -> String {
 }
 
 /// MCP server identifier registered by Antigravity for a launch-local plugin's single
-/// `"nexus-bus"` MCP Hub entry (`nexus-bridge-<session_id>_nexus-bus`).
+/// `"nexus-bus"` MCP Hub entry (`nx-<8hex>_nexus-bus`).
 pub fn mcp_hub_server_name_for_session(session_id: &str) -> String {
     mcp_hub_server_name_for_opt_session(Some(session_id))
 }
@@ -606,6 +624,7 @@ pub fn session_settings_with_mcp_hub_permissions_and_owned_root(
     if let Some(sid) = sid {
         let deny_rules = extract_permission_rules(&perms, "deny");
         let ask_rules = extract_permission_rules(&perms, "ask");
+        migrate_legacy_session_mcp_policy_rules(&mut perms, &deny_rules, &ask_rules, sid, mcp_hub);
         insert_session_mcp_allow_rule(&mut perms, &deny_rules, &ask_rules, sid, mcp_hub);
     }
     if let Some(hub) = mcp_hub {
@@ -730,6 +749,13 @@ pub fn session_settings_with_custom_mcp_hub_and_owned_root(
                     if let Some(sid) = sid {
                         let deny_rules = extract_permission_rules(perms, "deny");
                         let ask_rules = extract_permission_rules(perms, "ask");
+                        migrate_legacy_session_mcp_policy_rules(
+                            perms,
+                            &deny_rules,
+                            &ask_rules,
+                            sid,
+                            mcp_hub,
+                        );
                         insert_session_mcp_allow_rule(perms, &deny_rules, &ask_rules, sid, mcp_hub);
                     }
                     if let Some(hub) = mcp_hub {
@@ -753,10 +779,27 @@ pub fn session_settings_with_custom_mcp_hub_and_owned_root(
             }
             if let Some(sid) = sid {
                 match user_perms_load {
-                    UserPermissionsLoad::UnsafeFailClosed => {}
+                    UserPermissionsLoad::UnsafeFailClosed => {
+                        let deny_rules = extract_permission_rules(&custom_perms, "deny");
+                        let ask_rules = extract_permission_rules(&custom_perms, "ask");
+                        migrate_legacy_session_mcp_policy_rules(
+                            &mut custom_perms,
+                            &deny_rules,
+                            &ask_rules,
+                            sid,
+                            mcp_hub,
+                        );
+                    }
                     UserPermissionsLoad::Empty => {
                         let deny_rules = extract_permission_rules(&custom_perms, "deny");
                         let ask_rules = extract_permission_rules(&custom_perms, "ask");
+                        migrate_legacy_session_mcp_policy_rules(
+                            &mut custom_perms,
+                            &deny_rules,
+                            &ask_rules,
+                            sid,
+                            mcp_hub,
+                        );
                         insert_session_mcp_allow_rule(
                             &mut custom_perms,
                             &deny_rules,
@@ -770,6 +813,13 @@ pub fn session_settings_with_custom_mcp_hub_and_owned_root(
                         deny_rules.extend(extract_permission_rules(&user_perms, "deny"));
                         let mut ask_rules = extract_permission_rules(&custom_perms, "ask");
                         ask_rules.extend(extract_permission_rules(&user_perms, "ask"));
+                        migrate_legacy_session_mcp_policy_rules(
+                            &mut custom_perms,
+                            &deny_rules,
+                            &ask_rules,
+                            sid,
+                            mcp_hub,
+                        );
                         insert_session_mcp_allow_rule(
                             &mut custom_perms,
                             &deny_rules,
@@ -811,6 +861,118 @@ fn extract_permission_rules(perms: &serde_json::Map<String, Value>, key: &str) -
         .unwrap_or_default()
 }
 
+/// Preserve effective operator `deny` and `ask` rules written against the legacy
+/// `nexus-bridge-<session>_nexus-bus` server name (or `nexus-bridge-*` globs) by appending
+/// launch-local aliases targeting the compact `nx-<8hex>_nexus-bus` server name.
+///
+/// Global and custom settings files on disk are never mutated, already-matching wildcards
+/// (`*`, `mcp`, `mcp(*/*)`, `mcp(*_nexus-bus/*)`) are not duplicated, and rules targeting
+/// unrelated servers or other sessions are left untouched.
+fn migrate_legacy_session_mcp_policy_rules(
+    perms: &mut serde_json::Map<String, Value>,
+    deny_rules: &[String],
+    ask_rules: &[String],
+    sid: &str,
+    mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
+) {
+    let Some(legacy_plugin) = legacy_plugin_name_for_session(Some(&SessionId(sid.to_string())))
+    else {
+        return;
+    };
+    let legacy_server = format!("{legacy_plugin}_{}", nexus_common::MCP_HUB_ENTRY_NAME);
+    let new_server = if mcp_hub.is_some() {
+        mcp_hub_server_name_for_session(sid)
+    } else {
+        mcp_server_name_for_session(sid)
+    };
+    if legacy_server == new_server {
+        return;
+    }
+
+    for (key, rules) in [("deny", deny_rules), ("ask", ask_rules)] {
+        let mut migrated = Vec::new();
+        for rule in rules {
+            for alias in translate_legacy_mcp_rule(rule, &legacy_server, &new_server) {
+                if !migrated.contains(&alias) {
+                    migrated.push(alias);
+                }
+            }
+        }
+        if migrated.is_empty() {
+            continue;
+        }
+        let mut list = perms
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut changed = false;
+        for alias in migrated {
+            if !list.iter().any(|v| v.as_str() == Some(alias.as_str())) {
+                list.push(Value::String(alias));
+                changed = true;
+            }
+        }
+        if changed {
+            perms.insert(key.to_string(), Value::Array(list));
+        }
+    }
+}
+
+fn translate_legacy_mcp_rule(rule: &str, legacy_server: &str, new_server: &str) -> Vec<String> {
+    let trimmed = rule.trim();
+    if trimmed.is_empty() || matches!(trimmed, "*" | "mcp") {
+        return Vec::new();
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("mcp(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let inner = inner.trim();
+        if inner.is_empty() {
+            return Vec::new();
+        }
+        return match inner.split_once('/') {
+            Some((server_pat, tool_pat)) => {
+                let server_pat = server_pat.trim();
+                let tool_pat = tool_pat.trim();
+                if !tool_pat.is_empty()
+                    && glob_match(server_pat, legacy_server)
+                    && !glob_match(server_pat, new_server)
+                {
+                    vec![format!("mcp({new_server}/{tool_pat})")]
+                } else {
+                    Vec::new()
+                }
+            }
+            None => {
+                if glob_match(inner, legacy_server) && !glob_match(inner, new_server) {
+                    vec![format!("mcp({new_server}/*)")]
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+    }
+    if trimmed.contains('*') {
+        let legacy_wildcard = format!("mcp({legacy_server}/*)");
+        let new_wildcard = format!("mcp({new_server}/*)");
+        if glob_match(trimmed, &legacy_wildcard) && !glob_match(trimmed, &new_wildcard) {
+            return vec![new_wildcard];
+        }
+        let mut translated = Vec::new();
+        for tool in NEXUS_BUS_ALLOWED_TOOLS {
+            let legacy_tool = format!("mcp({legacy_server}/{tool})");
+            let new_tool = format!("mcp({new_server}/{tool})");
+            if glob_match(trimmed, &legacy_tool) && !glob_match(trimmed, &new_tool) {
+                translated.push(new_tool);
+            }
+        }
+        return translated;
+    }
+    Vec::new()
+}
+
 fn insert_session_mcp_allow_rule(
     perms: &mut serde_json::Map<String, Value>,
     deny_rules: &[String],
@@ -823,6 +985,8 @@ fn insert_session_mcp_allow_rule(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let legacy_server = legacy_plugin_name_for_session(Some(&SessionId(sid.to_string())))
+        .map(|legacy| format!("{legacy}_{}", nexus_common::MCP_HUB_ENTRY_NAME));
 
     if mcp_hub.is_some() {
         let server = mcp_hub_server_name_for_session(sid);
@@ -833,6 +997,10 @@ fn insert_session_mcp_allow_rule(
         let blocked = deny_rules.iter().chain(ask_rules.iter()).any(|rule| {
             operator_rule_blocks_mcp_tool(rule, &server, "*")
                 || operator_rule_targets_server_tool(rule, &server)
+                || legacy_server.as_deref().is_some_and(|legacy| {
+                    operator_rule_blocks_mcp_tool(rule, legacy, "*")
+                        || operator_rule_targets_server_tool(rule, legacy)
+                })
         });
         if !already_allowed && !blocked {
             allow_list.push(Value::String(entry));
@@ -844,10 +1012,12 @@ fn insert_session_mcp_allow_rule(
             let already_allowed = allow_list
                 .iter()
                 .any(|v| v.as_str() == Some(entry.as_str()));
-            let blocked = deny_rules
-                .iter()
-                .chain(ask_rules.iter())
-                .any(|rule| operator_rule_blocks_mcp_tool(rule, &server, tool));
+            let blocked = deny_rules.iter().chain(ask_rules.iter()).any(|rule| {
+                operator_rule_blocks_mcp_tool(rule, &server, tool)
+                    || legacy_server
+                        .as_deref()
+                        .is_some_and(|legacy| operator_rule_blocks_mcp_tool(rule, legacy, tool))
+            });
             if !already_allowed && !blocked {
                 allow_list.push(Value::String(entry));
             }
@@ -1115,16 +1285,25 @@ pub fn plugin_mcp_config(
     })
 }
 
-/// Build the plugin `mcp_config.json` wiring strictly the single `"nexus-bus"` HTTP MCP Hub
-/// entry referencing `${NEXUS_MCP_TOKEN}` (zero tokens on disk or in `argv`).
-pub fn plugin_mcp_hub_config(hub: &nexus_common::McpHubLaunchConfig) -> Value {
+/// Build the plugin `mcp_config.json` wiring strictly the single `"nexus-bus"` MCP Hub entry
+/// via stdio `nexus mcp-proxy --url <hub_url>` (zero bearer tokens on disk or in `argv`).
+///
+/// Antigravity (`agy`) does not expand `${ENV_VAR}` placeholders in HTTP `mcp_config.json`
+/// headers, so an HTTP entry with `"Authorization": "Bearer ${NEXUS_MCP_TOKEN}"` sends the
+/// literal placeholder and fails with HTTP 401. Spawning `nexus mcp-proxy` reads
+/// `NEXUS_MCP_TOKEN` from the inherited launch environment while keeping secrets off disk and
+/// out of `argv`.
+pub fn plugin_mcp_hub_config(nexus_exe: &str, hub: &nexus_common::McpHubLaunchConfig) -> Value {
+    let command = if nexus_exe.trim().is_empty() {
+        "nexus"
+    } else {
+        nexus_exe
+    };
     json!({
         "mcpServers": {
             nexus_common::MCP_HUB_ENTRY_NAME: {
-                "url": hub.hub_url,
-                "headers": {
-                    "Authorization": format!("Bearer ${{{}}}", nexus_common::NEXUS_MCP_TOKEN_ENV)
-                }
+                "command": command,
+                "args": ["mcp-proxy", "--url", hub.hub_url],
             }
         }
     })
@@ -2704,7 +2883,10 @@ pub fn write_launch_bridge_with_custom_settings_and_mcp_hub(
     let pdir = ensure_chain_no_symlink(cwd, &[".agents", "plugins", &plugin_name], 0o700)?;
     write_file_atomic_no_symlink(
         &pdir.join("plugin.json"),
-        &serde_json::to_vec_pretty(&json!({ "name": plugin_name }))?,
+        &serde_json::to_vec_pretty(&json!({
+            "name": plugin_name,
+            "version": "1.0.0",
+        }))?,
         0o600,
     )?;
     write_file_atomic_no_symlink(
@@ -2718,7 +2900,7 @@ pub fn write_launch_bridge_with_custom_settings_and_mcp_hub(
 
     let mcp_path = pdir.join("mcp_config.json");
     if let Some(hub) = mcp_hub {
-        let mcp = plugin_mcp_hub_config(hub);
+        let mcp = plugin_mcp_hub_config(nexus_exe, hub);
         reject_existing_symlink(&mcp_path)?;
         nexus_common::write_private_file_atomic(&mcp_path, &serde_json::to_string_pretty(&mcp)?)?;
     } else {
@@ -2735,8 +2917,38 @@ pub fn write_launch_bridge_with_custom_settings_and_mcp_hub(
     }
 
     install_plugin_bus_skill(&pdir)?;
+    remove_stale_legacy_plugin_dir(cwd, session_id, &plugin_name)?;
 
     Ok(settings)
+}
+
+fn remove_stale_legacy_plugin_dir(
+    cwd: &Path,
+    session_id: Option<&SessionId>,
+    active_plugin_name: &str,
+) -> std::io::Result<()> {
+    let Some(legacy_name) = legacy_plugin_name_for_session(session_id) else {
+        return Ok(());
+    };
+    if legacy_name == active_plugin_name {
+        return Ok(());
+    }
+    let legacy_dir = cwd.join(".agents").join("plugins").join(&legacy_name);
+    match std::fs::symlink_metadata(&legacy_dir) {
+        Ok(meta) => {
+            if !meta.file_type().is_symlink() && meta.file_type().is_dir() {
+                match std::fs::remove_dir_all(&legacy_dir) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(err),
+                }
+            } else {
+                Ok(())
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Write the bridge-local identity manifest (`0o600`, no symlinks) enforced by `hook.sh`.

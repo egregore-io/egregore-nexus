@@ -265,6 +265,7 @@ async fn handle_mcp_post(
         }
     };
 
+    let is_notification = req.get("id").is_none();
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let Some(method) = req.get("method").and_then(Value::as_str) else {
         return (
@@ -309,6 +310,14 @@ async fn handle_mcp_post(
             )
                 .into_response();
         }
+    }
+
+    // Per JSON-RPC 2.0 §4.1 and MCP 2025-03-26 Streamable HTTP, client notifications (messages
+    // without an `"id"` field, e.g. `notifications/initialized`, `notifications/roots/list_changed`,
+    // `notifications/cancelled`) must receive `202 Accepted` with an empty body — never a
+    // JSON-RPC error object with `"id": null` (which aborts strict clients like `agy 1.5.26`).
+    if is_notification {
+        return StatusCode::ACCEPTED.into_response();
     }
 
     match method {
