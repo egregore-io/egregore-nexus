@@ -390,6 +390,9 @@ enum CommandDrainOutcome {
     TimedOut,
 }
 
+/// Join the worker once, then spend only the remaining drain deadline on active turns.
+/// A timeout after the join must not poll the consumed `JoinHandle` again. Only a join that
+/// timed out still owns an unconsumed handle to abort and reap; native turns are not killed.
 async fn drain_command_worker<F>(
     mut worker: tokio::task::JoinHandle<()>,
     active_turns: F,
@@ -398,19 +401,26 @@ async fn drain_command_worker<F>(
 where
     F: Future<Output = ()>,
 {
-    let graceful_drain = async {
-        let worker_result = (&mut worker).await;
-        active_turns.await;
-        worker_result
-    };
-    match tokio::time::timeout_at(deadline, graceful_drain).await {
-        Ok(Ok(())) => CommandDrainOutcome::Drained,
-        Ok(Err(error)) => CommandDrainOutcome::WorkerFailed(error),
+    let worker_result = match tokio::time::timeout_at(deadline, &mut worker).await {
+        Ok(result) => result,
         Err(_) => {
             worker.abort();
             let _ = worker.await;
-            CommandDrainOutcome::TimedOut
+            return CommandDrainOutcome::TimedOut;
         }
+    };
+    if tokio::time::timeout_at(deadline, active_turns)
+        .await
+        .is_err()
+    {
+        if let Err(error) = worker_result {
+            tracing::warn!(%error, "nexus daemon command worker ended abnormally before active-turn drain timed out");
+        }
+        return CommandDrainOutcome::TimedOut;
+    }
+    match worker_result {
+        Ok(()) => CommandDrainOutcome::Drained,
+        Err(error) => CommandDrainOutcome::WorkerFailed(error),
     }
 }
 
