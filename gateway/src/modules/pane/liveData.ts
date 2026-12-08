@@ -26,6 +26,7 @@ import type {
   MemberRow,
   NotificationRow,
   RemoteAccessPolicyDto,
+  RemoteDeviceResourcesDto,
   RouteRuleRow,
   ThreadRow,
 } from "@shared/readView";
@@ -954,11 +955,25 @@ export function useRefuseEnrollment() {
 export function useUpdateDeviceGrants() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async ({ deviceId, scopes }: { deviceId: string; scopes: DeviceScope[] }) => {
+    mutationFn: async ({
+      deviceId,
+      scopes,
+      resources,
+      operateTtlMs,
+    }: {
+      deviceId: string;
+      scopes: DeviceScope[];
+      resources?: RemoteDeviceResourcesDto;
+      operateTtlMs?: number;
+    }) => {
       const res = await gatewayFetch(`/api/v1/devices/${encodeURIComponent(deviceId)}/grants`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ scopes }),
+        body: JSON.stringify({
+          scopes,
+          ...(resources !== undefined ? { resources } : {}),
+          ...(operateTtlMs !== undefined ? { operateTtlMs } : {}),
+        }),
       });
       if (!res.ok) throw await gatewayError(res, `update-grants → HTTP ${res.status}`);
       return res.json();

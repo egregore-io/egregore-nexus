@@ -1,12 +1,14 @@
-import { createPublicKey, verify as nodeVerify } from "node:crypto";
+import { createPublicKey, generateKeyPairSync, sign as nodeSign, verify as nodeVerify } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   claimDeviceEnrollment,
   clearSavedOwnerDevice,
   forgetSavedOwnerDevice,
+  formatDeviceAuthErrorMessage,
   formatDeviceScopeBadge,
   hasDeviceScope,
+  isBrowserWebAuthnSupported,
   loadSavedOwnerDevice,
   OWNER_DEVICE_STORAGE_KEY,
   parsePairingInput,
@@ -15,7 +17,12 @@ import {
   signInRegisteredDevice,
   type DeviceKeyStore,
 } from "./deviceAuth";
-import { canonicalDeviceAuthPayload, canonicalEnrollmentProofPayload } from "@server/devices/crypto";
+import {
+  canonicalEnrollmentProofPayload,
+  sha256Base64Url,
+  sha256Buffer,
+  verifyWebAuthnAssertion,
+} from "@server/devices/crypto";
 
 function makeMemoryKeyStore(): DeviceKeyStore & { map: Map<string, CryptoKeyPair> } {
   const map = new Map<string, CryptoKeyPair>();
@@ -31,6 +38,65 @@ function makeMemoryKeyStore(): DeviceKeyStore & { map: Map<string, CryptoKeyPair
       map.delete(keyId);
     },
   };
+}
+
+function installMockWebAuthn(origin = "https://node.example.com") {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const spkiDer = publicKey.export({ format: "der", type: "spki" }) as Buffer;
+  const rawId = Buffer.from("cred_raw_id_1234", "utf8");
+  const createCalls: unknown[] = [];
+  const getCalls: unknown[] = [];
+
+  Object.defineProperty(window, "isSecureContext", {
+    configurable: true,
+    value: true,
+  });
+  vi.stubGlobal("PublicKeyCredential", function PublicKeyCredential() {});
+  Object.defineProperty(navigator, "credentials", {
+    configurable: true,
+    value: {
+      create: vi.fn(async (opts: unknown) => {
+        createCalls.push(opts);
+        return {
+          rawId: rawId.buffer.slice(rawId.byteOffset, rawId.byteOffset + rawId.byteLength),
+          response: {
+            getPublicKey: () =>
+              spkiDer.buffer.slice(spkiDer.byteOffset, spkiDer.byteOffset + spkiDer.byteLength),
+          },
+        };
+      }),
+      get: vi.fn(async (opts: { publicKey: { challenge: ArrayBuffer } }) => {
+        getCalls.push(opts);
+        const rpId = window.location.hostname || "localhost";
+        const authData = Buffer.alloc(37);
+        sha256Buffer(rpId).copy(authData, 0);
+        authData[32] = 0x05; // UP=1, UV=1, BE=0, BS=0
+        authData.writeUInt32BE(1, 33);
+        const challengeB64 = Buffer.from(opts.publicKey.challenge).toString("base64url");
+        const clientDataJSON = Buffer.from(
+          JSON.stringify({
+            type: "webauthn.get",
+            challenge: challengeB64,
+            origin: window.location.origin === "null" ? origin : window.location.origin,
+            crossOrigin: false,
+          }),
+          "utf8",
+        );
+        const signed = Buffer.concat([authData, sha256Buffer(clientDataJSON)]);
+        const signature = nodeSign("sha256", signed, privateKey);
+        return {
+          rawId: rawId.buffer.slice(rawId.byteOffset, rawId.byteOffset + rawId.byteLength),
+          response: {
+            authenticatorData: authData.buffer.slice(authData.byteOffset, authData.byteOffset + authData.byteLength),
+            clientDataJSON: clientDataJSON.buffer.slice(clientDataJSON.byteOffset, clientDataJSON.byteOffset + clientDataJSON.byteLength),
+            signature: signature.buffer.slice(signature.byteOffset, signature.byteOffset + signature.byteLength),
+          },
+        };
+      }),
+    },
+  });
+
+  return { spkiDer, createCalls, getCalls };
 }
 
 describe("deviceAuth", () => {
@@ -106,8 +172,8 @@ describe("deviceAuth", () => {
     expect(keyStore.map.size).toBe(0);
   });
 
-  it("claims enrollment using WebCrypto Ed25519 and signs canonical enroll + auth challenges", async () => {
-    const keyStore = makeMemoryKeyStore();
+  it("claims enrollment using mandatory WebAuthn (UV=required) and signs enroll + auth challenges without Ed25519 fallback", async () => {
+    const mockWa = installMockWebAuthn();
     let capturedClaimBody: Record<string, unknown> | undefined;
     let capturedVerifyBody: Record<string, unknown> | undefined;
 
@@ -145,7 +211,7 @@ describe("deviceAuth", () => {
       if (url === "/api/v1/device-auth/challenge") {
         return Response.json({
           challengeId: "dchg_1",
-          challengeB64: "random-challenge-b64url",
+          challengeB64: Buffer.from("random-challenge-32bytes-padding!").toString("base64url"),
           deviceId: "dev_42",
           nodeId: "node-xyz",
           keyEpoch: 3,
@@ -169,34 +235,43 @@ describe("deviceAuth", () => {
     const claimed = await claimDeviceEnrollment({
       pairingInput: "nx_pair_manual_code",
       label: "Work Laptop",
-      keyStore,
       fetchImpl: fakeFetch,
     });
 
     expect(claimed.nodeId).toBe("node-xyz");
-    expect(claimed.authKind).toBe("ed25519");
+    expect(claimed.authKind).toBe("webauthn_es256");
     expect(claimed.confirmationCode).toBe("482-915");
-    expect(capturedClaimBody?.authKind).toBe("ed25519");
+    expect(capturedClaimBody?.authKind).toBe("webauthn_es256");
+    expect(capturedClaimBody?.deviceKind).toBe("browser");
 
-    // Verify the Ed25519 proof signature against node:crypto using the canonical payload.
-    const spkiB64 = String(capturedClaimBody!.publicKeySpkiB64);
-    const pubKeyObj = createPublicKey({
-      key: Buffer.from(spkiB64, "base64"),
-      format: "der",
-      type: "spki",
+    // Verify userVerification: "required" and platform residentKey options on credentials.create + credentials.get.
+    expect(mockWa.createCalls[0]).toMatchObject({
+      publicKey: {
+        authenticatorSelection: {
+          authenticatorAttachment: "platform",
+          residentKey: "required",
+          requireResidentKey: true,
+          userVerification: "required",
+        },
+      },
     });
+    expect(mockWa.getCalls[0]).toMatchObject({
+      publicKey: { userVerification: "required" },
+    });
+
+    const spkiB64 = String(capturedClaimBody!.publicKeySpkiB64);
     const enrollPayload = canonicalEnrollmentProofPayload({
       nodeId: "node-xyz",
       enrollmentCode: "nx_pair_manual_code",
       publicKeyFingerprint: claimed.publicKeyFingerprint,
     });
-    const enrollSigValid = nodeVerify(
-      null,
-      enrollPayload,
-      pubKeyObj,
-      Buffer.from(String(capturedClaimBody!.proofSignatureB64), "base64url"),
-    );
-    expect(enrollSigValid).toBe(true);
+    const enrollCheck = verifyWebAuthnAssertion({
+      publicKeySpkiB64: spkiB64,
+      expectedChallengeB64: sha256Base64Url(enrollPayload),
+      allowedOrigins: [window.location.origin],
+      assertion: capturedClaimBody!.proofAssertion as never,
+    });
+    expect(enrollCheck.ok).toBe(true);
 
     const status = await pollEnrollmentStatus({
       enrollmentId: claimed.enrollmentId,
@@ -213,34 +288,53 @@ describe("deviceAuth", () => {
         nodeId: status.nodeId!,
         keyEpoch: status.keyEpoch!,
         publicKeyFingerprint: claimed.publicKeyFingerprint,
-        localKeyId: claimed.localKeyId,
+        credentialId: claimed.credentialId,
       });
     }
 
     const verified = await signInRegisteredDevice("dev_42", {
-      keyStore,
       fetchImpl: fakeFetch,
     });
     expect(verified.deviceId).toBe("dev_42");
     expect(verified.scopes).toEqual(["read"]);
-
-    const authPayload = canonicalDeviceAuthPayload({
-      nodeId: "node-xyz",
-      deviceId: "dev_42",
-      keyEpoch: 3,
-      challengeB64: "random-challenge-b64url",
+    expect(mockWa.getCalls[1]).toMatchObject({
+      publicKey: { userVerification: "required" },
     });
-    const authSigValid = nodeVerify(
-      null,
-      authPayload,
-      pubKeyObj,
-      Buffer.from(String(capturedVerifyBody!.signatureB64), "base64url"),
-    );
-    expect(authSigValid).toBe(true);
+    expect(capturedVerifyBody?.assertion).toBeDefined();
+  });
+
+  it("fails closed without Ed25519 downgrade when WebAuthn or secure context is unsupported, and formats BE/BS/UV errors clearly", async () => {
+    Object.defineProperty(window, "isSecureContext", {
+      configurable: true,
+      value: false,
+    });
+    expect(isBrowserWebAuthnSupported()).toBe(false);
+    await expect(
+      claimDeviceEnrollment({
+        pairingInput: "nx_pair_no_https",
+        label: "Insecure Tab",
+      }),
+    ).rejects.toThrow(/WebAuthn passkeys are required/i);
+
+    saveOwnerDevice({
+      deviceId: "dev_legacy_ed",
+      label: "Legacy Ed",
+      deviceKind: "browser",
+      authKind: "ed25519",
+      nodeId: "node-1",
+      keyEpoch: 1,
+      publicKeyFingerprint: "aa".repeat(32),
+    });
+    installMockWebAuthn();
+    await expect(signInRegisteredDevice("dev_legacy_ed")).rejects.toThrow(/Ed25519 keys are no longer supported/i);
+
+    expect(formatDeviceAuthErrorMessage("backup_eligible_credential_rejected", "fallback")).toMatch(/backup-eligible/i);
+    expect(formatDeviceAuthErrorMessage("backed_up_credential_rejected", "fallback")).toMatch(/backed up/i);
+    expect(formatDeviceAuthErrorMessage("user_verification_required", "fallback")).toMatch(/User verification/i);
   });
 
   it("refuses enrollment claim when /device-auth/info reports remoteAccessEnabled=false", async () => {
-    const keyStore = makeMemoryKeyStore();
+    installMockWebAuthn();
     const fakeFetch = vi.fn(async () =>
       Response.json({
         nodeId: "node-off",
@@ -253,7 +347,6 @@ describe("deviceAuth", () => {
       claimDeviceEnrollment({
         pairingInput: "nx_pair_off",
         label: "Browser",
-        keyStore,
         fetchImpl: fakeFetch,
       }),
     ).rejects.toThrow(/Remote access is disabled/i);

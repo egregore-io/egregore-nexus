@@ -8,11 +8,11 @@ import {
   claimDeviceEnrollment,
   detectBrowserDeviceLabel,
   forgetSavedOwnerDevice,
+  isBrowserWebAuthnSupported,
   loadSavedOwnerDevice,
   pollEnrollmentStatus,
   saveOwnerDevice,
   signInRegisteredDevice,
-  supportsWebAuthn,
   type ClaimEnrollmentResult,
   type SavedOwnerDevice,
 } from "@app/deviceAuth";
@@ -83,13 +83,12 @@ export function LoginPage({
   const [showPairForm, setShowPairForm] = useState<boolean>(() => !loadSavedOwnerDevice() || Boolean(pairParam));
   const [pairInput, setPairInput] = useState(pairParam);
   const [deviceLabel, setDeviceLabel] = useState(() => detectBrowserDeviceLabel());
-  const [preferWebAuthn, setPreferWebAuthn] = useState(false);
   const [devicePending, setDevicePending] = useState(false);
   const [deviceError, setDeviceError] = useState<string | null>(null);
   const [claimed, setClaimed] = useState<ClaimEnrollmentResult | null>(null);
   const [enrollmentOutcome, setEnrollmentOutcome] = useState<"waiting" | "refused" | "expired">("waiting");
 
-  const webAuthnAvailable = supportsWebAuthn();
+  const webAuthnAvailable = isBrowserWebAuthnSupported();
   const banner = reasonBannerText(reason);
 
   // Detect directLoopback from GET /api/login on mount to choose the default tab.
@@ -255,7 +254,6 @@ export function LoginPage({
       const result = await claimDeviceEnrollment({
         pairingInput: pairInput,
         label: deviceLabel,
-        preferWebAuthn,
       });
       setClaimed(result);
       setEnrollmentOutcome("waiting");
@@ -496,15 +494,10 @@ export function LoginPage({
                   />
                 </div>
 
-                {webAuthnAvailable && (
-                  <label className="flex items-center gap-2 text-[12px] text-text-muted">
-                    <input
-                      type="checkbox"
-                      checked={preferWebAuthn}
-                      onChange={(e) => setPreferWebAuthn(e.target.checked)}
-                    />
-                    Use passkey (WebAuthn)
-                  </label>
+                {!webAuthnAvailable && (
+                  <p role="alert" className="rounded-2 border border-[color:var(--lens-alert)]/40 bg-bg-tertiary px-3 py-2 text-[12px] text-[color:var(--lens-alert)]">
+                    Hardware-bound WebAuthn passkeys require a secure HTTPS (or localhost) origin. Software key fallback is disabled.
+                  </p>
                 )}
 
                 {deviceError && (
@@ -515,7 +508,7 @@ export function LoginPage({
 
                 <button
                   type="submit"
-                  disabled={devicePending}
+                  disabled={devicePending || !webAuthnAvailable}
                   className="mt-1 w-full rounded-btn bg-[color:var(--lens-fill-active)] px-4 py-[9px] text-[13px] font-semibold text-text-normal outline-none transition-colors hover:bg-bg-hover disabled:opacity-50"
                 >
                   {devicePending ? "Pairing…" : "Pair this browser"}

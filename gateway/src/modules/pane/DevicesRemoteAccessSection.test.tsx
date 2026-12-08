@@ -77,13 +77,23 @@ describe("DevicesRemoteAccessSection", () => {
           deviceId: "dev_active_1",
           label: "Work Browser",
           deviceKind: "browser" as const,
-          authKind: "ed25519" as const,
+          authKind: "webauthn_es256" as const,
           publicKeySpkiB64: "spki",
           publicKeyFingerprint: "ef".repeat(32),
           credentialId: null,
           keyEpoch: 1,
+          grantRevision: 1,
           status: "active" as const,
           scopes: ["read" as const],
+          resources: {
+            agentIds: [],
+            threadIds: [],
+            projectIds: [],
+            operateActions: [],
+            denyAgentIds: [],
+            denyThreadIds: [],
+          },
+          operateExpiresAt: null,
           createdAt: 1_700_000_000_000,
           approvedAt: 1_700_000_001_000,
           lastSeenAt: Date.now() - 30_000,
@@ -180,7 +190,14 @@ describe("DevicesRemoteAccessSection", () => {
           overviewState = {
             ...overviewState,
             devices: overviewState.devices.map((d) =>
-              d.deviceId === "dev_active_1" ? { ...d, scopes: body.scopes } : d,
+              d.deviceId === "dev_active_1"
+                ? {
+                    ...d,
+                    scopes: body.scopes,
+                    grantRevision: d.grantRevision + 1,
+                    ...(body.resources ? { resources: body.resources } : {}),
+                  }
+                : d,
             ),
           };
           return Response.json({ ok: true, deviceId: "dev_active_1", scopes: body.scopes });
@@ -253,6 +270,34 @@ describe("DevicesRemoteAccessSection", () => {
             c.method === "PUT" &&
             JSON.stringify((c.body as { scopes: string[] }).scopes) ===
               JSON.stringify(["read", "message"]),
+        ),
+      ).toBe(true),
+    );
+
+    // Edit Allowed Agent IDs, Allowed Thread IDs, and Stop operate action, then Save grants.
+    fireEvent.change(screen.getByLabelText("Work Browser allowed agent IDs"), {
+      target: { value: "a_trisha, a_vega" },
+    });
+    fireEvent.change(screen.getByLabelText("Work Browser allowed thread IDs"), {
+      target: { value: "t_design" },
+    });
+    fireEvent.click(screen.getByLabelText("Work Browser Stop operate action"));
+    fireEvent.click(screen.getByLabelText("Save resources for Work Browser"));
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) =>
+            c.url === "/api/v1/devices/dev_active_1/grants" &&
+            c.method === "PUT" &&
+            JSON.stringify((c.body as { resources?: unknown }).resources) ===
+              JSON.stringify({
+                agentIds: ["a_trisha", "a_vega"],
+                threadIds: ["t_design"],
+                projectIds: [],
+                operateActions: ["stop"],
+                denyAgentIds: [],
+                denyThreadIds: [],
+              }),
         ),
       ).toBe(true),
     );

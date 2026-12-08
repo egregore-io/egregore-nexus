@@ -1,14 +1,60 @@
 // TDD for the /login page (Local Login + Owner Device pairing & sign-in).
+import { generateKeyPairSync, sign as nodeSign } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 
 import {
   clearSavedOwnerDevice,
-  indexedDbDeviceKeyStore,
   loadSavedOwnerDevice,
   saveOwnerDevice,
 } from "@app/deviceAuth";
+import { sha256Buffer } from "@server/devices/crypto";
 import { LoginPage } from "./login";
+
+function installWebAuthnBrowserMock() {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const spkiDer = publicKey.export({ format: "der", type: "spki" }) as Buffer;
+  const rawId = Buffer.from("login_cred_1", "utf8");
+
+  Object.defineProperty(window, "isSecureContext", { configurable: true, value: true });
+  vi.stubGlobal("PublicKeyCredential", function PublicKeyCredential() {});
+  Object.defineProperty(navigator, "credentials", {
+    configurable: true,
+    value: {
+      create: vi.fn(async () => ({
+        rawId: rawId.buffer.slice(rawId.byteOffset, rawId.byteOffset + rawId.byteLength),
+        response: {
+          getPublicKey: () =>
+            spkiDer.buffer.slice(spkiDer.byteOffset, spkiDer.byteOffset + spkiDer.byteLength),
+        },
+      })),
+      get: vi.fn(async (opts: { publicKey: { challenge: ArrayBuffer } }) => {
+        const authData = Buffer.alloc(37);
+        sha256Buffer(window.location.hostname || "localhost").copy(authData, 0);
+        authData[32] = 0x05;
+        authData.writeUInt32BE(1, 33);
+        const clientDataJSON = Buffer.from(
+          JSON.stringify({
+            type: "webauthn.get",
+            challenge: Buffer.from(opts.publicKey.challenge).toString("base64url"),
+            origin: window.location.origin,
+            crossOrigin: false,
+          }),
+          "utf8",
+        );
+        const signature = nodeSign("sha256", Buffer.concat([authData, sha256Buffer(clientDataJSON)]), privateKey);
+        return {
+          rawId: rawId.buffer.slice(rawId.byteOffset, rawId.byteOffset + rawId.byteLength),
+          response: {
+            authenticatorData: authData.buffer.slice(authData.byteOffset, authData.byteOffset + authData.byteLength),
+            clientDataJSON: clientDataJSON.buffer.slice(clientDataJSON.byteOffset, clientDataJSON.byteOffset + clientDataJSON.byteLength),
+            signature: signature.buffer.slice(signature.byteOffset, signature.byteOffset + signature.byteLength),
+          },
+        };
+      }),
+    },
+  });
+}
 
 type FetchMock = ReturnType<typeof vi.fn>;
 
@@ -125,28 +171,18 @@ describe("LoginPage component", () => {
     });
   });
 
-  it("supports 1-click sign-in and forgetting a saved owner device", async () => {
-    const keys = new Map<string, CryptoKeyPair>();
-    const pair = (await crypto.subtle.generateKey(
-      { name: "Ed25519" },
-      false,
-      ["sign", "verify"],
-    )) as CryptoKeyPair;
-    keys.set("local_k1", pair);
-    vi.spyOn(indexedDbDeviceKeyStore, "get").mockImplementation(async (id) => keys.get(id) ?? null);
-    vi.spyOn(indexedDbDeviceKeyStore, "delete").mockImplementation(async (id) => {
-      keys.delete(id);
-    });
+  it("supports 1-click passkey sign-in, forgets a saved device, and shows no WebAuthn toggle", async () => {
+    installWebAuthnBrowserMock();
 
     saveOwnerDevice({
       deviceId: "dev_saved_1",
       label: "Earl Browser",
       deviceKind: "browser",
-      authKind: "ed25519",
+      authKind: "webauthn_es256",
       nodeId: "node-1",
       keyEpoch: 1,
       publicKeyFingerprint: "ab".repeat(32),
-      localKeyId: "local_k1",
+      credentialId: Buffer.from("login_cred_1", "utf8").toString("base64url"),
     });
 
     vi.stubGlobal(
@@ -162,7 +198,7 @@ describe("LoginPage component", () => {
         if (url === "/api/v1/device-auth/challenge") {
           return Response.json({
             challengeId: "dchg_saved",
-            challengeB64: "abc",
+            challengeB64: Buffer.from("abc-challenge-bytes").toString("base64url"),
             deviceId: "dev_saved_1",
             nodeId: "node-1",
             keyEpoch: 1,
@@ -195,17 +231,18 @@ describe("LoginPage component", () => {
     fireEvent.click(screen.getByRole("button", { name: "Forget saved device" }));
     await waitFor(() => expect(loadSavedOwnerDevice()).toBeNull());
     expect(screen.getByRole("button", { name: "Pair this browser" })).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Use passkey/i)).not.toBeInTheDocument();
   });
 
-  it("pairs a browser, displays the confirmation code, polls status, and signs in on approval", async () => {
-    const keys = new Map<string, CryptoKeyPair>();
-    vi.spyOn(indexedDbDeviceKeyStore, "put").mockImplementation(async (id, pair) => {
-      keys.set(id, pair);
-    });
-    vi.spyOn(indexedDbDeviceKeyStore, "get").mockImplementation(async (id) => keys.get(id) ?? null);
-    vi.spyOn(indexedDbDeviceKeyStore, "delete").mockImplementation(async (id) => {
-      keys.delete(id);
-    });
+  it("fails closed with clear message on unsupported non-HTTPS browser without downgrade", () => {
+    Object.defineProperty(window, "isSecureContext", { configurable: true, value: false });
+    render(<LoginPage onSuccess={() => void 0} initialTab="device" initialPair="nx_pair_1" />);
+    expect(screen.getByRole("alert")).toHaveTextContent(/Software key fallback is disabled/i);
+    expect(screen.getByRole("button", { name: "Pair this browser" })).toBeDisabled();
+  });
+
+  it("pairs a browser via mandatory WebAuthn, displays the confirmation code, polls status, and signs in on approval", async () => {
+    installWebAuthnBrowserMock();
 
     let statusPolls = 0;
     vi.stubGlobal(

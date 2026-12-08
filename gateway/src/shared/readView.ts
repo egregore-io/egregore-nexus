@@ -59,13 +59,26 @@ export interface ProjectRow {
 }
 
 export type DeviceScope = "read" | "message" | "operate";
+export type DeviceOperateAction = "stop" | "resume" | "launch";
+
+export interface RemoteDeviceResourcesDto {
+  agentIds: string[];
+  threadIds: string[];
+  projectIds: string[];
+  operateActions: DeviceOperateAction[];
+  denyAgentIds: string[];
+  denyThreadIds: string[];
+}
 
 export interface DevicePrincipalSummary {
   deviceId: string;
   sessionId: string;
   keyEpoch: number;
   policyRevision: number;
+  grantRevision?: number;
   scopes: DeviceScope[];
+  resources?: RemoteDeviceResourcesDto;
+  operateExpiresAt?: number | null;
 }
 
 export interface OwnerDeviceRecordDto {
@@ -77,8 +90,11 @@ export interface OwnerDeviceRecordDto {
   publicKeyFingerprint: string;
   credentialId: string | null;
   keyEpoch: number;
+  grantRevision: number;
   status: "active" | "revoked";
   scopes: DeviceScope[];
+  resources: RemoteDeviceResourcesDto;
+  operateExpiresAt: number | null;
   createdAt: number;
   approvedAt: number;
   lastSeenAt: number | null;

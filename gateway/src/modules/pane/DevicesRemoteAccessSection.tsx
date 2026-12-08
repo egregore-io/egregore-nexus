@@ -7,9 +7,11 @@ import { useCurrentIdentity } from "@app/identity";
 import { renderQrSvg } from "@app/qrSvg";
 import type {
   DeviceEnrollmentRecordDto,
+  DeviceOperateAction,
   DeviceScope,
   IssuedEnrollmentDto,
   OwnerDeviceRecordDto,
+  RemoteDeviceResourcesDto,
 } from "@shared/readView";
 import { cn } from "@shared/ui";
 
@@ -32,6 +34,27 @@ const DEVICE_SCOPES: ReadonlyArray<{ scope: DeviceScope; label: string }> = [
   { scope: "message", label: "Message" },
   { scope: "operate", label: "Operate" },
 ];
+
+const OPERATE_ACTIONS: ReadonlyArray<{ action: DeviceOperateAction; label: string }> = [
+  { action: "stop", label: "Stop" },
+  { action: "resume", label: "Resume" },
+  { action: "launch", label: "Launch" },
+];
+
+function emptyResources(): RemoteDeviceResourcesDto {
+  return {
+    agentIds: [],
+    threadIds: [],
+    projectIds: [],
+    operateActions: [],
+    denyAgentIds: [],
+    denyThreadIds: [],
+  };
+}
+
+function parseCsvIds(raw: string): string[] {
+  return [...new Set(raw.split(",").map((s) => s.trim()).filter(Boolean))];
+}
 
 function formatCountdown(expiresAt: number, now: number): string {
   const remainingMs = Math.max(0, expiresAt - now);
@@ -216,6 +239,9 @@ export function DevicesRemoteAccessSection() {
   const [issuedEnrollment, setIssuedEnrollment] = useState<IssuedEnrollmentDto | null>(null);
   const [pairError, setPairError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [resourceDrafts, setResourceDrafts] = useState<
+    Record<string, { agentIdsText: string; threadIdsText: string; operateActions: DeviceOperateAction[] }>
+  >({});
 
   const overview = overviewQuery.data;
 
@@ -225,6 +251,16 @@ export function DevicesRemoteAccessSection() {
     setCarrierMode(overview.remoteAccess.carrierMode);
     setPublicUrl(overview.remoteAccess.publicUrl ?? "");
     setRelayUrl(overview.remoteAccess.relayUrl ?? "");
+    const drafts: Record<string, { agentIdsText: string; threadIdsText: string; operateActions: DeviceOperateAction[] }> = {};
+    for (const dev of overview.devices) {
+      const res = dev.resources ?? emptyResources();
+      drafts[dev.deviceId] = {
+        agentIdsText: res.agentIds.join(", "),
+        threadIdsText: res.threadIds.join(", "),
+        operateActions: [...res.operateActions],
+      };
+    }
+    setResourceDrafts(drafts);
   }, [overview]);
 
   const forbidden =
@@ -306,10 +342,43 @@ export function DevicesRemoteAccessSection() {
     if (checked) nextSet.add(scope);
     else nextSet.delete(scope);
     const nextScopes = DEVICE_SCOPES.map((s) => s.scope).filter((s) => nextSet.has(s));
+    const draft = resourceDrafts[device.deviceId];
+    const base = device.resources ?? emptyResources();
+    const resources: RemoteDeviceResourcesDto = draft
+      ? {
+          ...base,
+          agentIds: parseCsvIds(draft.agentIdsText),
+          threadIds: parseCsvIds(draft.threadIdsText),
+          operateActions: draft.operateActions,
+        }
+      : base;
     try {
-      await updateGrants.mutateAsync({ deviceId: device.deviceId, scopes: nextScopes });
+      await updateGrants.mutateAsync({ deviceId: device.deviceId, scopes: nextScopes, resources });
     } catch (err) {
       setActionError(errorMessageOf(err, "Failed to update device grants."));
+    }
+  }
+
+  async function handleSaveResources(device: OwnerDeviceRecordDto) {
+    setActionError(null);
+    const draft = resourceDrafts[device.deviceId];
+    const base = device.resources ?? emptyResources();
+    const resources: RemoteDeviceResourcesDto = draft
+      ? {
+          ...base,
+          agentIds: parseCsvIds(draft.agentIdsText),
+          threadIds: parseCsvIds(draft.threadIdsText),
+          operateActions: draft.operateActions,
+        }
+      : base;
+    try {
+      await updateGrants.mutateAsync({
+        deviceId: device.deviceId,
+        scopes: device.scopes,
+        resources,
+      });
+    } catch (err) {
+      setActionError(errorMessageOf(err, "Failed to save device resource grants."));
     }
   }
 
@@ -552,8 +621,13 @@ export function DevicesRemoteAccessSection() {
                       <td className={cell}>
                         <div className="font-semibold text-text-normal">{d.label}</div>
                         <div className="text-[11px] text-text-faint">
-                          {d.deviceKind} · {d.authKind}
+                          {d.deviceKind} · {d.authKind} · rev {d.grantRevision ?? 1}
                         </div>
+                        {d.operateExpiresAt && (
+                          <div className="text-[10px] text-text-muted">
+                            Operate expires in {formatCountdown(d.operateExpiresAt, Date.now())}
+                          </div>
+                        )}
                       </td>
                       <td className={cell}>
                         <span
@@ -567,30 +641,127 @@ export function DevicesRemoteAccessSection() {
                       </td>
                       <td className={cell}>{formatLastSeen(d.lastSeenAt)}</td>
                       <td className={cell}>
-                        <div className="flex flex-wrap items-center gap-3">
-                          {DEVICE_SCOPES.map(({ scope, label }) => {
-                            const checked = d.scopes.includes(scope);
-                            return (
-                              <label
-                                key={scope}
-                                className={cn(
-                                  "flex items-center gap-1.5 text-[12px]",
-                                  active ? "text-text-normal" : "text-text-faint",
-                                )}
-                              >
+                        <div className="flex flex-col gap-2">
+                          <div className="flex flex-wrap items-center gap-3">
+                            {DEVICE_SCOPES.map(({ scope, label }) => {
+                              const checked = d.scopes.includes(scope);
+                              return (
+                                <label
+                                  key={scope}
+                                  className={cn(
+                                    "flex items-center gap-1.5 text-[12px]",
+                                    active ? "text-text-normal" : "text-text-faint",
+                                  )}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`${d.label} ${label} scope`}
+                                    checked={checked}
+                                    disabled={!active || updateGrants.isPending}
+                                    onChange={(e) => {
+                                      void handleToggleScope(d, scope, e.target.checked);
+                                    }}
+                                  />
+                                  {label}
+                                </label>
+                              );
+                            })}
+                          </div>
+                          {active && (
+                            <div className="flex flex-col gap-1.5 rounded-2 border border-border-subtle bg-bg-tertiary p-2">
+                              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                                 <input
-                                  type="checkbox"
-                                  aria-label={`${d.label} ${label} scope`}
-                                  checked={checked}
-                                  disabled={!active || updateGrants.isPending}
+                                  type="text"
+                                  aria-label={`${d.label} allowed agent IDs`}
+                                  placeholder="Allowed Agent IDs (comma-separated)"
+                                  value={resourceDrafts[d.deviceId]?.agentIdsText ?? ""}
+                                  disabled={updateGrants.isPending}
                                   onChange={(e) => {
-                                    void handleToggleScope(d, scope, e.target.checked);
+                                    const val = e.target.value;
+                                    setResourceDrafts((prev) => ({
+                                      ...prev,
+                                      [d.deviceId]: {
+                                        agentIdsText: val,
+                                        threadIdsText: prev[d.deviceId]?.threadIdsText ?? "",
+                                        operateActions: prev[d.deviceId]?.operateActions ?? [],
+                                      },
+                                    }));
                                   }}
+                                  className="rounded-2 border border-border-subtle bg-bg-secondary px-2 py-1 font-mono text-[11px] text-text-normal placeholder:text-text-faint outline-none focus:ring-1 focus:ring-[color:var(--lens-focus-halo)]"
                                 />
-                                {label}
-                              </label>
-                            );
-                          })}
+                                <input
+                                  type="text"
+                                  aria-label={`${d.label} allowed thread IDs`}
+                                  placeholder="Allowed Thread IDs (comma-separated)"
+                                  value={resourceDrafts[d.deviceId]?.threadIdsText ?? ""}
+                                  disabled={updateGrants.isPending}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setResourceDrafts((prev) => ({
+                                      ...prev,
+                                      [d.deviceId]: {
+                                        agentIdsText: prev[d.deviceId]?.agentIdsText ?? "",
+                                        threadIdsText: val,
+                                        operateActions: prev[d.deviceId]?.operateActions ?? [],
+                                      },
+                                    }));
+                                  }}
+                                  className="rounded-2 border border-border-subtle bg-bg-secondary px-2 py-1 font-mono text-[11px] text-text-normal placeholder:text-text-faint outline-none focus:ring-1 focus:ring-[color:var(--lens-focus-halo)]"
+                                />
+                              </div>
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-2.5">
+                                  <span className="text-[11px] text-text-muted">Operate actions:</span>
+                                  {OPERATE_ACTIONS.map(({ action, label }) => {
+                                    const checked =
+                                      resourceDrafts[d.deviceId]?.operateActions.includes(action) ?? false;
+                                    return (
+                                      <label key={action} className="flex items-center gap-1 text-[11px] text-text-normal">
+                                        <input
+                                          type="checkbox"
+                                          aria-label={`${d.label} ${label} operate action`}
+                                          checked={checked}
+                                          disabled={updateGrants.isPending}
+                                          onChange={(e) => {
+                                            const isChecked = e.target.checked;
+                                            setResourceDrafts((prev) => {
+                                              const cur = prev[d.deviceId] ?? {
+                                                agentIdsText: "",
+                                                threadIdsText: "",
+                                                operateActions: [],
+                                              };
+                                              const nextActions = isChecked
+                                                ? [...new Set([...cur.operateActions, action])]
+                                                : cur.operateActions.filter((a) => a !== action);
+                                              return {
+                                                ...prev,
+                                                [d.deviceId]: {
+                                                  ...cur,
+                                                  operateActions: nextActions,
+                                                },
+                                              };
+                                            });
+                                          }}
+                                        />
+                                        {label}
+                                      </label>
+                                    );
+                                  })}
+                                </div>
+                                <button
+                                  type="button"
+                                  aria-label={`Save resources for ${d.label}`}
+                                  disabled={updateGrants.isPending}
+                                  onClick={() => {
+                                    void handleSaveResources(d);
+                                  }}
+                                  className="rounded-2 border border-border-subtle bg-[color:var(--lens-fill-active)] px-2.5 py-0.5 text-[11px] font-semibold text-text-normal hover:bg-bg-hover disabled:opacity-50"
+                                >
+                                  Save grants
+                                </button>
+                              </div>
+                            </div>
+                          )}
                         </div>
                       </td>
                       <td className={cell}>

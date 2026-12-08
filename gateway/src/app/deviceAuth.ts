@@ -340,22 +340,43 @@ export function parsePairingInput(raw: string): ParsedPairingInput {
   return { pairingCode: trimmed };
 }
 
-export async function supportsWebCryptoEd25519(): Promise<boolean> {
-  if (typeof crypto === "undefined" || !crypto.subtle) return false;
-  try {
-    const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]);
-    return Boolean(pair && "privateKey" in pair && "publicKey" in pair);
-  } catch {
-    return false;
-  }
+export function isBrowserWebAuthnSupported(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    window.isSecureContext === true &&
+    typeof navigator !== "undefined" &&
+    typeof navigator.credentials?.create === "function" &&
+    typeof navigator.credentials?.get === "function" &&
+    typeof PublicKeyCredential !== "undefined"
+  );
 }
 
 export function supportsWebAuthn(): boolean {
-  return (
-    typeof navigator !== "undefined" &&
-    typeof navigator.credentials?.create === "function" &&
-    typeof navigator.credentials?.get === "function"
-  );
+  return isBrowserWebAuthnSupported();
+}
+
+export function formatDeviceAuthErrorMessage(
+  codeOrMessage: string | undefined,
+  fallback: string,
+): string {
+  const raw = (codeOrMessage ?? "").trim();
+  if (!raw) return fallback;
+  if (raw.includes("backup_eligible_credential_rejected")) {
+    return "This passkey is backup-eligible (cloud-synced) and was rejected. Pair a device-bound hardware passkey instead.";
+  }
+  if (raw.includes("backed_up_credential_rejected")) {
+    return "This passkey is backed up/synced and was rejected. Use a non-synced hardware-bound passkey.";
+  }
+  if (raw.includes("user_verification_required")) {
+    return "User verification (Touch ID, Face ID, Windows Hello, or device PIN) is required.";
+  }
+  if (raw.includes("browser_webauthn_required")) {
+    return "Browsers must pair using a hardware-bound WebAuthn passkey.";
+  }
+  if (raw.includes("missing_webauthn_assertion")) {
+    return "A WebAuthn passkey assertion is required.";
+  }
+  return raw;
 }
 
 async function readApiError(res: Response, fallback: string): Promise<string> {
@@ -363,11 +384,21 @@ async function readApiError(res: Response, fallback: string): Promise<string> {
     | { error?: string | { code?: string; message?: string }; message?: string }
     | null;
   if (!body) return fallback;
-  if (typeof body.error === "string" && body.error.trim()) return body.error;
-  if (body.error && typeof body.error === "object" && typeof body.error.message === "string") {
-    return body.error.message;
+  if (typeof body.error === "string" && body.error.trim()) {
+    return formatDeviceAuthErrorMessage(body.error, fallback);
   }
-  if (typeof body.message === "string" && body.message.trim()) return body.message;
+  if (body.error && typeof body.error === "object") {
+    const code = typeof body.error.code === "string" ? body.error.code : "";
+    const msg = typeof body.error.message === "string" ? body.error.message : "";
+    if (code) {
+      const formatted = formatDeviceAuthErrorMessage(code, "");
+      if (formatted && formatted !== code) return formatted;
+    }
+    if (msg) return formatDeviceAuthErrorMessage(msg, fallback);
+  }
+  if (typeof body.message === "string" && body.message.trim()) {
+    return formatDeviceAuthErrorMessage(body.message, fallback);
+  }
   return fallback;
 }
 
@@ -401,14 +432,18 @@ function bufferSourceOf(bytes: Uint8Array): ArrayBuffer {
 export async function claimDeviceEnrollment(params: {
   pairingInput: string;
   label: string;
-  preferWebAuthn?: boolean;
   keyStore?: DeviceKeyStore;
   fetchImpl?: typeof gatewayFetch;
 }): Promise<ClaimEnrollmentResult> {
   const fetchImpl = params.fetchImpl ?? gatewayFetch;
-  const keyStore = params.keyStore ?? indexedDbDeviceKeyStore;
   const parsed = parsePairingInput(params.pairingInput);
   const label = params.label.trim() || detectBrowserDeviceLabel();
+
+  if (!isBrowserWebAuthnSupported()) {
+    throw new Error(
+      "Hardware-bound WebAuthn passkeys are required for browser pairing. Open this page over HTTPS (or localhost) in a WebAuthn-capable browser.",
+    );
+  }
 
   let nodeId = parsed.nodeId;
   let keyEpoch = parsed.keyEpoch;
@@ -421,105 +456,52 @@ export async function claimDeviceEnrollment(params: {
     keyEpoch = info.keyEpoch;
   }
 
-  const useWebAuthn = params.preferWebAuthn
-    ? true
-    : !(await supportsWebCryptoEd25519());
-
-  if (useWebAuthn) {
-    if (!supportsWebAuthn()) {
-      throw new Error("WebAuthn passkeys are not available in this browser.");
-    }
-    const rpId = typeof window !== "undefined" ? window.location.hostname : "localhost";
-    const createChallenge = crypto.getRandomValues(new Uint8Array(32));
-    const userId = crypto.getRandomValues(new Uint8Array(16));
-    const created = (await navigator.credentials.create({
-      publicKey: {
-        challenge: bufferSourceOf(createChallenge),
-        rp: { name: "Nexus Gateway", id: rpId },
-        user: { id: bufferSourceOf(userId), name: label, displayName: label },
-        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
-        authenticatorSelection: { userVerification: "preferred" },
-        timeout: 60_000,
+  const rpId = typeof window !== "undefined" ? window.location.hostname : "localhost";
+  const createChallenge = crypto.getRandomValues(new Uint8Array(32));
+  const userId = crypto.getRandomValues(new Uint8Array(16));
+  const created = (await navigator.credentials.create({
+    publicKey: {
+      challenge: bufferSourceOf(createChallenge),
+      rp: { name: "Nexus Gateway", id: rpId },
+      user: { id: bufferSourceOf(userId), name: label, displayName: label },
+      pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+      authenticatorSelection: {
+        authenticatorAttachment: "platform",
+        residentKey: "required",
+        requireResidentKey: true,
+        userVerification: "required",
       },
-    })) as PublicKeyCredential | null;
-    if (!created) {
-      throw new Error("Passkey registration was cancelled.");
-    }
-    const attest = created.response as AuthenticatorAttestationResponse;
-    const spkiBuf = typeof attest.getPublicKey === "function" ? attest.getPublicKey() : null;
-    if (!spkiBuf) {
-      throw new Error("Browser passkey did not return an SPKI public key.");
-    }
-    const spkiBytes = new Uint8Array(spkiBuf);
-    const publicKeySpkiB64 = toBase64(spkiBytes);
-    const publicKeyFingerprint = await sha256Hex(spkiBytes);
-    const credentialId = toBase64Url(new Uint8Array(created.rawId));
-
-    const canonicalPayload = new TextEncoder().encode(
-      `nexus-device-enroll-v1|${nodeId}|${parsed.pairingCode}|${publicKeyFingerprint}`,
-    );
-    const proofChallenge = await sha256Bytes(canonicalPayload);
-    const assertion = (await navigator.credentials.get({
-      publicKey: {
-        challenge: bufferSourceOf(proofChallenge),
-        allowCredentials: [{ id: created.rawId, type: "public-key" }],
-        userVerification: "preferred",
-        timeout: 60_000,
-      },
-    })) as PublicKeyCredential | null;
-    if (!assertion) {
-      throw new Error("Passkey proof-of-possession signature was cancelled.");
-    }
-
-    const res = await fetchImpl("/api/v1/device-auth/enroll/claim", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        pairingCode: parsed.pairingCode,
-        label,
-        deviceKind: "browser",
-        authKind: "webauthn_es256",
-        publicKeySpkiB64,
-        credentialId,
-        proofAssertion: buildAssertionPayload(assertion),
-      }),
-    });
-    if (!res.ok) {
-      throw new Error(await readApiError(res, `Device pairing claim failed (HTTP ${res.status})`));
-    }
-    const claimed = (await res.json()) as {
-      enrollmentId: string;
-      confirmationCode: string;
-      expiresAt: number;
-    };
-    return {
-      ...claimed,
-      publicKeyFingerprint,
-      nodeId,
-      ...(keyEpoch !== undefined ? { keyEpoch } : {}),
-      authKind: "webauthn_es256",
-      label,
-      deviceKind: "browser",
-      credentialId,
-    };
+      timeout: 60_000,
+    },
+  })) as PublicKeyCredential | null;
+  if (!created) {
+    throw new Error("Passkey registration was cancelled.");
   }
-
-  const pair = (await crypto.subtle.generateKey(
-    { name: "Ed25519" },
-    false,
-    ["sign", "verify"],
-  )) as CryptoKeyPair;
-  const spkiBytes = new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey));
+  const attest = created.response as AuthenticatorAttestationResponse;
+  const spkiBuf = typeof attest.getPublicKey === "function" ? attest.getPublicKey() : null;
+  if (!spkiBuf) {
+    throw new Error("Browser passkey did not return an SPKI public key.");
+  }
+  const spkiBytes = new Uint8Array(spkiBuf);
   const publicKeySpkiB64 = toBase64(spkiBytes);
   const publicKeyFingerprint = await sha256Hex(spkiBytes);
-  const localKeyId = `pending:${crypto.randomUUID()}`;
-  await keyStore.put(localKeyId, pair);
+  const credentialId = toBase64Url(new Uint8Array(created.rawId));
 
   const canonicalPayload = new TextEncoder().encode(
     `nexus-device-enroll-v1|${nodeId}|${parsed.pairingCode}|${publicKeyFingerprint}`,
   );
-  const sigBuf = await crypto.subtle.sign("Ed25519", pair.privateKey, bufferSourceOf(canonicalPayload));
-  const proofSignatureB64 = toBase64Url(new Uint8Array(sigBuf));
+  const proofChallenge = await sha256Bytes(canonicalPayload);
+  const assertion = (await navigator.credentials.get({
+    publicKey: {
+      challenge: bufferSourceOf(proofChallenge),
+      allowCredentials: [{ id: created.rawId, type: "public-key" }],
+      userVerification: "required",
+      timeout: 60_000,
+    },
+  })) as PublicKeyCredential | null;
+  if (!assertion) {
+    throw new Error("Passkey proof-of-possession signature was cancelled.");
+  }
 
   const res = await fetchImpl("/api/v1/device-auth/enroll/claim", {
     method: "POST",
@@ -528,13 +510,13 @@ export async function claimDeviceEnrollment(params: {
       pairingCode: parsed.pairingCode,
       label,
       deviceKind: "browser",
-      authKind: "ed25519",
+      authKind: "webauthn_es256",
       publicKeySpkiB64,
-      proofSignatureB64,
+      credentialId,
+      proofAssertion: buildAssertionPayload(assertion),
     }),
   });
   if (!res.ok) {
-    await keyStore.delete(localKeyId).catch(() => undefined);
     throw new Error(await readApiError(res, `Device pairing claim failed (HTTP ${res.status})`));
   }
   const claimed = (await res.json()) as {
@@ -547,10 +529,10 @@ export async function claimDeviceEnrollment(params: {
     publicKeyFingerprint,
     nodeId,
     ...(keyEpoch !== undefined ? { keyEpoch } : {}),
-    authKind: "ed25519",
+    authKind: "webauthn_es256",
     label,
     deviceKind: "browser",
-    localKeyId,
+    credentialId,
   };
 }
 
@@ -583,10 +565,19 @@ export async function signInRegisteredDevice(
   },
 ): Promise<VerifyDeviceSessionResponse> {
   const fetchImpl = options?.fetchImpl ?? gatewayFetch;
-  const keyStore = options?.keyStore ?? indexedDbDeviceKeyStore;
   const saved = options?.device ?? loadSavedOwnerDevice();
   if (!saved || saved.deviceId !== deviceId) {
     throw new Error("No matching saved device credentials were found in this browser.");
+  }
+  if (saved.authKind !== "webauthn_es256") {
+    throw new Error(
+      "Legacy browser Ed25519 keys are no longer supported. Forget this saved device and re-pair with a hardware-bound WebAuthn passkey.",
+    );
+  }
+  if (!isBrowserWebAuthnSupported()) {
+    throw new Error(
+      "WebAuthn passkeys require a secure HTTPS (or localhost) browser context.",
+    );
   }
 
   const chRes = await fetchImpl("/api/v1/device-auth/challenge", {
@@ -606,52 +597,26 @@ export async function signInRegisteredDevice(
     expiresAt: number;
   };
 
-  let verifyBody: Record<string, unknown>;
-  if (saved.authKind === "ed25519") {
-    const keyId = saved.localKeyId ?? deviceId;
-    const pair = (await keyStore.get(keyId)) ?? (keyId !== deviceId ? await keyStore.get(deviceId) : null);
-    if (!pair) {
-      throw new Error("Saved Ed25519 device key is missing from IndexedDB. Re-pair this browser.");
-    }
-    const canonicalPayload = new TextEncoder().encode(
-      `nexus-device-auth-v1|${challenge.nodeId}|${deviceId}|${challenge.keyEpoch}|${challenge.challengeB64}`,
-    );
-    const sigBuf = await crypto.subtle.sign(
-      "Ed25519",
-      pair.privateKey,
-      bufferSourceOf(canonicalPayload),
-    );
-    verifyBody = {
-      deviceId,
-      challengeId: challenge.challengeId,
-      keyEpoch: challenge.keyEpoch,
-      signatureB64: toBase64Url(new Uint8Array(sigBuf)),
-    };
-  } else {
-    if (!supportsWebAuthn()) {
-      throw new Error("WebAuthn passkeys are unavailable in this browser.");
-    }
-    const challengeBytes = fromBase64Url(challenge.challengeB64);
-    const assertion = (await navigator.credentials.get({
-      publicKey: {
-        challenge: bufferSourceOf(challengeBytes),
-        ...(saved.credentialId
-          ? { allowCredentials: [{ id: bufferSourceOf(fromBase64Url(saved.credentialId)), type: "public-key" }] }
-          : {}),
-        userVerification: "preferred",
-        timeout: 60_000,
-      },
-    })) as PublicKeyCredential | null;
-    if (!assertion) {
-      throw new Error("Passkey sign-in was cancelled.");
-    }
-    verifyBody = {
-      deviceId,
-      challengeId: challenge.challengeId,
-      keyEpoch: challenge.keyEpoch,
-      assertion: buildAssertionPayload(assertion),
-    };
+  const challengeBytes = fromBase64Url(challenge.challengeB64);
+  const assertion = (await navigator.credentials.get({
+    publicKey: {
+      challenge: bufferSourceOf(challengeBytes),
+      ...(saved.credentialId
+        ? { allowCredentials: [{ id: bufferSourceOf(fromBase64Url(saved.credentialId)), type: "public-key" }] }
+        : {}),
+      userVerification: "required",
+      timeout: 60_000,
+    },
+  })) as PublicKeyCredential | null;
+  if (!assertion) {
+    throw new Error("Passkey sign-in was cancelled.");
   }
+  const verifyBody: Record<string, unknown> = {
+    deviceId,
+    challengeId: challenge.challengeId,
+    keyEpoch: challenge.keyEpoch,
+    assertion: buildAssertionPayload(assertion),
+  };
 
   const verifyRes = await fetchImpl("/api/v1/device-auth/verify", {
     method: "POST",
