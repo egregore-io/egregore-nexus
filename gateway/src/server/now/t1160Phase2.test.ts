@@ -297,7 +297,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     ).toBe(true);
     const rtGone = store.getRuntimes({ includeStopped: true }).find((r) => r.runtimeId === "rt_gone");
     expect(rtGone?.active).toBe(false);
-    expect(rtGone?.presence).toBe("stopped");
+    expect(rtGone?.presence).toBe("offline");
     expect(rtGone?.startedAt).toBe(1_700_000_002_000);
 
     // Verify canonicalRuntimes SQLite fallback returns true started_at (and 0 if missing, NEVER updated_at)
@@ -581,9 +581,10 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     // Wait until Class A presence hits RAM NowStore BEFORE sending Class B message:
     await waitFor(() => nowStore.getMembers().some((m) => m.agentId === "a_msg" && m.presence === "busy"));
     const projectionAppendsBeforeMsg = hotCacheAppendSpy.mock.calls.filter(
-      ([entry]) => entry.lane === "projection",
+      ([entry]) => entry.laneKey === "projection",
     );
     expect(projectionAppendsBeforeMsg).toEqual([]);
+    expect((await db.execute("SELECT count(*) AS n FROM projection_events")).rows[0]?.n).toBe(0);
 
     emitFrame({
       t: "projection",
@@ -606,9 +607,11 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
 
     await waitFor(() => durableNotified.some((e) => e.topic === "evt.message.accepted"));
 
-    expect(hotCacheAppendSpy.mock.calls.filter(([entry]) => entry.lane === "projection")).toEqual([]);
+    expect(hotCacheAppendSpy.mock.calls.filter(([entry]) => entry.laneKey === "projection")).toEqual([]);
     expect(afterReceipt).toHaveBeenCalledTimes(1);
-    expect((await db.execute("SELECT count(*) AS n FROM projection_events")).rows[0]?.n).toBe(0);
+    expect((await db.execute("SELECT seq, kind FROM projection_events ORDER BY seq")).rows).toEqual([
+      { seq: 4, kind: "message.accepted" },
+    ]);
 
     const durableRow = await db.execute("SELECT seq FROM durable_events WHERE event_id = 'msg:m_1'");
     const busRow = await db.execute("SELECT rowid FROM bus_messages WHERE message_id = 'm_1'");
