@@ -551,6 +551,7 @@ pub(super) struct AcpBinding {
 struct SessionSlot {
     binding: Option<Binding>,
     candidate: Option<CodexTurnTracker>,
+    candidate_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Drop for PromptAcceptanceCleanup {
@@ -882,6 +883,7 @@ impl CodexAppServerTransport {
                 previous.revoke_owner();
             }
             slot.candidate = Some(owner.clone());
+            slot.candidate_notify.notify_waiters();
         }
         self.publish_binding_with_reconcile(session, owner, client, thread_id, config_reconcile)
     }
@@ -901,7 +903,17 @@ impl CodexAppServerTransport {
             .turn_tracker
             .new_owner_with_reporting(thread, reporting);
         slot.candidate = Some(owner.clone());
+        slot.candidate_notify.notify_waiters();
         owner
+    }
+
+    pub(super) fn candidate_notify(&self, session: &SessionId) -> Arc<tokio::sync::Notify> {
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions
+            .entry(session.clone())
+            .or_default()
+            .candidate_notify
+            .clone()
     }
 
     pub(super) fn binding_is_current(&self, session: &SessionId, owner: &CodexTurnTracker) -> bool {
@@ -949,6 +961,7 @@ impl CodexAppServerTransport {
                 .is_some_and(|candidate| candidate.same_owner(owner))
             {
                 slot.candidate = None;
+                slot.candidate_notify.notify_waiters();
             }
             if slot.binding.is_none() && slot.candidate.is_none() {
                 sessions.remove(session);
@@ -960,6 +973,7 @@ impl CodexAppServerTransport {
     pub(super) fn unbind_all(&self) {
         let mut sessions = self.sessions.lock().unwrap();
         for (_, slot) in sessions.drain() {
+            slot.candidate_notify.notify_waiters();
             if let Some(binding) = slot.binding {
                 binding.tracker.revoke_owner();
             }
@@ -1015,6 +1029,7 @@ impl CodexAppServerTransport {
             config_reconcile,
         });
         slot.candidate = None;
+        slot.candidate_notify.notify_waiters();
         true
     }
 
@@ -1102,6 +1117,7 @@ impl CodexAppServerTransport {
     /// Remove the binding for `session` (called on kill/cleanup by `PtySupervisor`).
     pub fn unbind(&self, session: &SessionId) {
         if let Some(slot) = self.sessions.lock().unwrap().remove(session) {
+            slot.candidate_notify.notify_waiters();
             if let Some(binding) = slot.binding {
                 binding.tracker.revoke_owner();
             }
@@ -2006,16 +2022,26 @@ impl CodexAppServerTransport {
 
     fn client_for(&self, recipient: &SessionId) -> PortResult<Binding> {
         let map = self.sessions.lock().unwrap();
-        let binding = map
-            .get(recipient)
-            .and_then(|slot| slot.binding.clone())
-            .ok_or_else(|| ContractError {
+        let slot = map.get(recipient).ok_or_else(|| ContractError {
+            code: -32004,
+            message: format!(
+                "no codex app-server client bound for session {}",
+                recipient.0
+            ),
+        })?;
+        let binding = slot.binding.clone().ok_or_else(|| ContractError {
+            code: -32004,
+            message: format!(
+                "no codex app-server client bound for session {}",
+                recipient.0
+            ),
+        })?;
+        if slot.candidate.is_some() && binding.config_reconcile_pending() {
+            return Err(ContractError {
                 code: -32004,
-                message: format!(
-                    "no codex app-server client bound for session {}",
-                    recipient.0
-                ),
-            })?;
+                message: "codex session binding is being replaced while launch-config reconciliation is pending; refusing dispatch on stale binding".into(),
+            });
+        }
         let mismatched_boot_owner = CODEX_BOOT_OWNER
             .try_with(|(transport, session, owner)| {
                 session != recipient

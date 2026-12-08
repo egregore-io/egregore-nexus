@@ -506,6 +506,12 @@ where
                         }
                     }
                     let _ = out_tx.send(response_frame(&id, json!({})));
+                    if let Ok(close_flag) = std::env::var("FAKE_CODEX_CLOSE_AFTER_ARCHIVE_FILE") {
+                        if std::path::Path::new(&close_flag).exists() {
+                            let _ = std::fs::remove_file(&close_flag);
+                            break;
+                        }
+                    }
                 }
             }
             "thread/unarchive" => {
@@ -896,6 +902,12 @@ where
         }
     }
 
+    // Detach this connection from the subscriber registry before dropping `out_tx` so
+    // `writer_task` drains pending frames, exits, and actually closes the socket.
+    registry
+        .lock()
+        .await
+        .retain(|sub| !sub.tx.same_channel(&out_tx));
     // Close the outbound channel so the writer task exits.
     drop(out_tx);
     let _ = writer_task.await;

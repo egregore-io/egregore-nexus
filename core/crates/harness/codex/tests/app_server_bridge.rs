@@ -3911,3 +3911,604 @@ async fn t997_r2_revocation_during_held_deferred_reconciliation_fences_prompt_an
     assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t997_r2_concurrent_replacement_during_held_reconciliation_certifies_winner_config() {
+    let root = tempdir("t997-r2-replace");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("work-r2-replace");
+    for d in [&shared_dir, &codex_home, &cwd] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let tid = "019f4d4b-r2-replace";
+    write_rollout(&root, tid);
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let resume_file = root.join("resume_response.json");
+    let complete_file = root.join("complete_active.json");
+    let archive_entered = root.join("archive-entered");
+    let archive_release = root.join("archive-release");
+    let turn_cfg_log = root.join("turn_start_configs.jsonl");
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let active_resume = serde_json::json!({
+        "thread": {
+            "id": tid,
+            "status": { "type": "active" },
+            "turns": [
+                { "id": "turn-live-replace", "status": "inProgress", "items": [] }
+            ]
+        }
+    });
+    let idle_resume = serde_json::json!({
+        "thread": {
+            "id": tid,
+            "status": { "type": "idle" },
+            "turns": [
+                { "id": "turn-live-replace", "status": "completed", "items": [] }
+            ]
+        }
+    });
+    std::fs::write(&resume_file, active_resume.to_string()).unwrap();
+
+    let bridge1 = CodexBridge::new();
+    let s_anchor = SessionId("s_t997_r2rep_anchor".into());
+    bridge1
+        .launch_with_options(
+            s_anchor.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[
+                    (
+                        "FAKE_CODEX_RESUME_RESPONSE_FILE",
+                        resume_file.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_COMPLETE_ACTIVE_FILE",
+                        complete_file.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_ARCHIVE_ENTERED",
+                        archive_entered.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_ARCHIVE_RELEASE",
+                        archive_release.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_TURN_START_CONFIG_LOG",
+                        turn_cfg_log.to_str().unwrap(),
+                    ),
+                ],
+                "anchor",
+                &s_anchor.0,
+                "key-anchor",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch anchor");
+    let server_pid = bridge1
+        .process_ledger(&s_anchor)
+        .expect("shared server pid")
+        .os_pid;
+
+    // Pre-load `tid` with stale config `key-old`.
+    let stale_client = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "stale-r2rep")
+        .await
+        .unwrap();
+    let stale_cfg = nexus_harness_codex::app_server::thread_launch_config_from_opts(
+        &t997_agent_opts(
+            &shared_dir,
+            &codex_home,
+            &cwd,
+            &req_log,
+            &effective_probe,
+            &[],
+            "bob",
+            "s_t997_r2rep_bob",
+            "key-old",
+        ),
+    );
+    stale_client
+        .thread_resume_with_config_timeout(
+            tid,
+            Some(cwd.to_str().unwrap()),
+            nexus_harness_codex::CodexPolicy::Autonomous,
+            &stale_cfg,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    drop(stale_client);
+
+    // Bind published A with config `key-A` while `turn-live-replace` is active (defers gate A).
+    let bridge2 = Arc::new(CodexBridge::new());
+    let s_bob = SessionId("s_t997_r2rep_bob".into());
+    let opts_a = t997_agent_opts(
+        &shared_dir,
+        &codex_home,
+        &cwd,
+        &req_log,
+        &effective_probe,
+        &[],
+        "bob",
+        &s_bob.0,
+        "key-A",
+    );
+    let opts_b = t997_agent_opts(
+        &shared_dir,
+        &codex_home,
+        &cwd,
+        &req_log,
+        &effective_probe,
+        &[],
+        "bob",
+        &s_bob.0,
+        "key-B",
+    );
+    let expected_digest_a = nexus_harness_codex::app_server::thread_launch_config_digest(
+        server_pid,
+        tid,
+        nexus_harness_codex::CodexPolicy::Autonomous,
+        &nexus_harness_codex::app_server::thread_launch_config_from_opts(&opts_a),
+    );
+    let expected_digest_b = nexus_harness_codex::app_server::thread_launch_config_digest(
+        server_pid,
+        tid,
+        nexus_harness_codex::CodexPolicy::Autonomous,
+        &nexus_harness_codex::app_server::thread_launch_config_from_opts(&opts_b),
+    );
+    bridge2
+        .launch_with_options(
+            s_bob.clone(),
+            opts_a,
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("deferred active bind A");
+
+    // Complete `turn-live-replace` so A's next prompt enters deferred reconciliation and holds archive.
+    std::fs::write(&resume_file, idle_resume.to_string()).unwrap();
+    std::fs::write(
+        &complete_file,
+        serde_json::json!({ "threadId": tid, "turnId": "turn-live-replace" }).to_string(),
+    )
+    .unwrap();
+    let idle_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while bridge2.transport().active_turn_sessions().contains(&s_bob) {
+        assert!(tokio::time::Instant::now() < idle_deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let prompt_a_task = tokio::spawn({
+        let transport = bridge2.transport();
+        let s_bob = s_bob.clone();
+        async move { transport.prompt(&s_bob, "prompt-on-A".into()).await }
+    });
+    wait_for_path_exists(&archive_entered).await;
+
+    // Concurrent replacement B starts on the SAME session/thread WITHOUT explicit unbind while A
+    // holds archive. Replacement candidate B MUST immediately fence A's deferred gate and stale
+    // dispatch BEFORE archive releases.
+    let launch_b_task = tokio::spawn({
+        let bridge2 = bridge2.clone();
+        let s_bob = s_bob.clone();
+        let store = store.clone();
+        async move {
+            bridge2
+                .launch_with_options(
+                    s_bob,
+                    opts_b,
+                    Arc::new(RecSink::default()),
+                    BridgeLaunchOptions {
+                        known_thread_id: Some(tid.into()),
+                        runtime_store: Some(store),
+                        ..Default::default()
+                    },
+                )
+                .await
+        }
+    });
+
+    let prompt_a_err = tokio::time::timeout(std::time::Duration::from_secs(5), prompt_a_task)
+        .await
+        .expect("A's deferred prompt must unblock immediately when replacement B competes")
+        .unwrap()
+        .expect_err("superseded A prompt must fail visibly");
+    assert!(
+        prompt_a_err.message.contains("superseded") || prompt_a_err.message.contains("revoked"),
+        "unexpected error for superseded prompt A: {prompt_a_err:?}"
+    );
+
+    // Any new dispatch on the stale published binding while B is competing must also be refused.
+    let stale_dispatch_err = bridge2
+        .transport()
+        .prompt(&s_bob, "must-not-use-stale-A".into())
+        .await
+        .expect_err("dispatch on stale binding A must be refused while replacement B is pending");
+    assert!(
+        stale_dispatch_err.message.contains("replaced")
+            || stale_dispatch_err.message.contains("superseded")
+            || stale_dispatch_err.message.contains("pending"),
+        "unexpected stale dispatch error: {stale_dispatch_err:?}"
+    );
+
+    // Release archive so detached restoration completes and winner B performs the sole cold resume.
+    std::fs::write(&archive_release, b"go").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), launch_b_task)
+        .await
+        .expect("replacement B must finish promptly after archive release")
+        .unwrap()
+        .expect("replacement B launch must succeed");
+
+    // Verify effective server config (both shell env AND MCP args) and persisted digest match B!
+    let probe: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&effective_probe).unwrap()).unwrap();
+    assert_eq!(
+        probe["loaded"][tid]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
+        "key-B",
+        "winner B must have effective shell config key-B, never key-A or key-old: {probe}"
+    );
+    assert!(
+        probe["loaded"][tid]["mcp_servers"]["nexus-bus"]["args"]
+            .to_string()
+            .contains("key-B"),
+        "winner B must have effective MCP config key-B: {probe}"
+    );
+    let persisted = nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&s_bob)
+        .await
+        .unwrap()
+        .and_then(|row| row.launch_config_digest);
+    assert_eq!(persisted.as_deref(), Some(expected_digest_b.as_str()));
+    assert_ne!(persisted.as_deref(), Some(expected_digest_a.as_str()));
+
+    // Dispatch on winner B runs with effective config key-B (and A never sent turn/start).
+    bridge2
+        .transport()
+        .prompt(&s_bob, "prompt-on-winner-B".into())
+        .await
+        .expect("winner B prompt succeeds");
+    let turn_cfgs = read_json_lines(&turn_cfg_log);
+    assert_eq!(turn_cfgs.len(), 1);
+    assert_eq!(
+        turn_cfgs[0]["config"]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
+        "key-B",
+        "winner B turn/start must execute with key-B: {:?}",
+        turn_cfgs[0]
+    );
+
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t997_r3_same_verified_process_reconnect_completes_unarchive_and_reconciles() {
+    let root = tempdir("t997-r3-same-peer");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("work-r3-same-peer");
+    for d in [&shared_dir, &codex_home, &cwd] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let tid = "019f4d4b-r3-same-peer";
+    write_rollout(&root, tid);
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let close_after_archive = root.join("close-after-archive");
+    std::fs::write(&close_after_archive, b"1").unwrap();
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let bridge1 = CodexBridge::new();
+    let s_anchor = SessionId("s_t997_r3same_anchor".into());
+    bridge1
+        .launch_with_options(
+            s_anchor.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[(
+                    "FAKE_CODEX_CLOSE_AFTER_ARCHIVE_FILE",
+                    close_after_archive.to_str().unwrap(),
+                )],
+                "anchor",
+                &s_anchor.0,
+                "key-anchor",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch anchor");
+    let server_pid = bridge1
+        .process_ledger(&s_anchor)
+        .expect("shared server pid")
+        .os_pid;
+
+    // Pre-load `tid` with stale config so reload triggers thread/archive -> connection close.
+    let bare = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "bare-r3same")
+        .await
+        .unwrap();
+    bare.thread_resume(tid).await.unwrap();
+    drop(bare);
+
+    std::fs::write(&req_log, "").unwrap();
+    let bridge2 = CodexBridge::new();
+    let s_bob = SessionId("s_t997_r3same_bob".into());
+    // First attempt: thread/archive succeeds, server closes that connection before unarchive,
+    // detached restoration reconnects to the SAME verified PID+incarnation and unarchives `tid`.
+    let _first = bridge2
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-same-peer",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+
+    // Detached verified-peer reconnect must have unarchived `tid` and cleared the obligation.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let probe: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&effective_probe).unwrap()).unwrap();
+        if probe["archived"] == serde_json::json!([])
+            && !bridge2.has_pending_archive_restoration(
+                Some(server_pid),
+                &shared_dir.join("codex.sock"),
+                tid,
+            )
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "verified same-process reconnect must unarchive thread and clear obligation: {probe}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Subsequent launch cold-resumes with `key-same-peer` and issues ZERO duplicate archives.
+    bridge2
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-same-peer",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("follow-up launch must cold-resume cleanly after verified reconnect restoration");
+
+    let methods: Vec<String> = read_json_lines(&req_log)
+        .into_iter()
+        .filter_map(|v| v["method"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        methods.iter().filter(|m| m.as_str() == "thread/archive").count(),
+        1,
+        "must issue exactly one thread/archive: {methods:?}"
+    );
+    assert_eq!(
+        methods.iter().filter(|m| m.as_str() == "thread/unarchive").count(),
+        1,
+        "verified same-process reconnect must issue exactly one thread/unarchive: {methods:?}"
+    );
+    let probe: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&effective_probe).unwrap()).unwrap();
+    assert_eq!(
+        probe["loaded"][tid]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
+        "key-same-peer"
+    );
+
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t997_r3_replaced_endpoint_reconnect_refused_without_mutating_q_or_clearing_obligation() {
+    let root = tempdir("t997-r3-replaced-peer");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("work-r3-replaced-peer");
+    for d in [&shared_dir, &codex_home, &cwd] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let tid = "019f4d4b-r3-replaced-peer";
+    write_rollout(&root, tid);
+    let p_req_log = root.join("p-requests.jsonl");
+    let p_probe = root.join("p-effective.json");
+    let q_req_log = root.join("q-requests.jsonl");
+    let q_probe = root.join("q-effective.json");
+    let unarchive_fail = root.join("unarchive-fail");
+    std::fs::write(&unarchive_fail, b"1").unwrap();
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    // Launch process P with unarchive failure enabled so P archives `tid` and retains an
+    // Unresolved obligation bound to P's captured PID + Linux start_time_ticks.
+    let bridge_p = CodexBridge::new();
+    let s_anchor_p = SessionId("s_t997_r3p_anchor".into());
+    bridge_p
+        .launch_with_options(
+            s_anchor_p.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &p_req_log,
+                &p_probe,
+                &[(
+                    "FAKE_CODEX_UNARCHIVE_FAIL_FILE",
+                    unarchive_fail.to_str().unwrap(),
+                )],
+                "anchor-p",
+                &s_anchor_p.0,
+                "key-anchor-p",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch P");
+    let pid_p = bridge_p
+        .process_ledger(&s_anchor_p)
+        .expect("P pid")
+        .os_pid;
+    let sock = shared_dir.join("codex.sock");
+
+    let bare = CodexAppServerClient::connect(&sock, "bare-p")
+        .await
+        .unwrap();
+    bare.thread_resume(tid).await.unwrap();
+    drop(bare);
+
+    let bridge2 = CodexBridge::new();
+    let s_bob = SessionId("s_t997_r3p_bob".into());
+    let err = bridge2
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &p_req_log,
+                &p_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-bob-p",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("transient unarchive failure on P must fail closed and retain obligation");
+    assert!(err.to_string().contains("unresolved"));
+    assert!(bridge2.has_pending_archive_restoration(Some(pid_p), &sock, tid));
+
+    // P exits and a DIFFERENT process Q binds the EXACT SAME socket path `sock`!
+    bridge_p.finalize_for_shutdown().await;
+    assert!(nexus_common::process_ids::runtime_process_ids_for_pid(pid_p).is_none());
+
+    let bridge_q = CodexBridge::new();
+    let s_anchor_q = SessionId("s_t997_r3q_anchor".into());
+    bridge_q
+        .launch_with_options(
+            s_anchor_q.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &q_req_log,
+                &q_probe,
+                &[],
+                "anchor-q",
+                &s_anchor_q.0,
+                "key-anchor-q",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch replacement server Q on same socket path");
+    let pid_q = bridge_q
+        .process_ledger(&s_anchor_q)
+        .expect("Q pid")
+        .os_pid;
+    assert_ne!(pid_p, pid_q);
+
+    // Clear Q's request log, then attempt restoration reconnect for P's old obligation.
+    std::fs::write(&q_req_log, "").unwrap();
+    let retry_err = bridge2
+        .retry_pending_archive_restoration_via_reconnect(Some(pid_p), &sock, tid)
+        .await
+        .expect_err("restoration reconnect MUST refuse replaced endpoint Q");
+    assert!(
+        retry_err.to_string().contains("replaced endpoint")
+            || retry_err.to_string().contains("expected pid"),
+        "unexpected reconnect refusal error: {retry_err}"
+    );
+    // Q must receive ZERO JSON-RPC requests (not even initialize or thread/unarchive)!
+    let q_requests = read_json_lines(&q_req_log);
+    assert!(
+        q_requests.is_empty(),
+        "replaced endpoint Q must receive zero restoration RPCs: {q_requests:?}"
+    );
+    // P's restoration obligation MUST stay retained in Unresolved state (never cleared by Q!).
+    assert!(
+        bridge2.has_pending_archive_restoration(Some(pid_p), &sock, tid),
+        "P's unresolved archive restoration obligation must remain retained after refusing Q"
+    );
+
+    bridge2.finalize_for_shutdown().await;
+    bridge_q.finalize_for_shutdown().await;
+    assert!(nexus_common::process_ids::runtime_process_ids_for_pid(pid_q).is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
