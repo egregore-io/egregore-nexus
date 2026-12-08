@@ -11,6 +11,7 @@
 pub mod admin;
 pub mod agents;
 pub mod attach;
+pub mod desktop;
 pub mod discover;
 pub mod gateway;
 pub mod lifecycle;

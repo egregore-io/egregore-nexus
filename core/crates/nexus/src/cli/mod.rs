@@ -141,6 +141,9 @@ pub enum Command {
     /// Streamable HTTP MCP stdio proxy to the local Nexus MCP Hub.
     #[command(name = "mcp-proxy")]
     McpProxy(commands::mcp_proxy::McpProxyArgs),
+    /// Connect external desktop-app agents (OpenCode, Codex, Claude Desktop) to Nexus.
+    #[command(subcommand)]
+    Desktop(commands::desktop::DesktopCmd),
 }
 
 /// `nexus msg <command>`: every messaging command. Flags and output match the hidden pre-1.0 flat
@@ -315,6 +318,7 @@ pub async fn run(cli: Cli) -> ExitCode {
         Command::Mcp(a) => commands::mcp::run_mcp(a).await,
         Command::McpHub(a) => commands::mcp_hub::run(a, json).await,
         Command::McpProxy(a) => commands::mcp_proxy::run_mcp_proxy(a).await,
+        Command::Desktop(c) => commands::desktop::run(c, json).await,
     }
 }
 

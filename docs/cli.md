@@ -389,11 +389,40 @@ CLI parser accepts the command.
 ## MCP
 
 ```bash
-nexus mcp
+nexus mcp --as <name> --project <project> [--client-key <key>] [--no-auto-register]
 ```
 
-This runs the stdio MCP server used by harness integrations. It uses the same daemon IPC and
-identity rules as the CLI; MCP is not a second transport authority.
+This runs the stdio MCP server used by harness and desktop-app integrations. It uses the same daemon
+IPC and identity rules as the CLI; MCP is not a second transport authority.
+
+When started as a standalone external session (no daemon-launched `NEXUS_SESSION_ID` or
+`NEXUS_RUNTIME_CREDENTIAL` and no managed `--agent` harness), `nexus mcp` automatically registers
+the external identity (`harness = other`, `client_key = mcp:<name>` by default) so the agent appears
+in `nexus members`, marks presence online, and has a durable inbox without a separate manual
+`nexus register` step. Pass `--no-auto-register` to opt out.
+
+## Desktop Apps (`nexus desktop`)
+
+Connect external desktop-app sessions that Nexus did not launch (OpenCode Desktop, Codex Desktop,
+Claude Desktop) so they can send, receive, and be woken by Nexus messages:
+
+```bash
+# Install per-app integration (non-destructive merge into app config)
+nexus desktop install opencode --as my-opencode --project default
+nexus desktop install codex --as my-codex --project default
+nexus desktop install claude-desktop --as my-claude --project default
+
+# Run a durable inbox bridge directly
+nexus desktop bridge --mode stdio --as my-opencode --project default
+nexus desktop bridge --mode codex --as my-codex --project default [--codex-transport queue|app-server]
+nexus desktop bridge --mode watch --as my-claude --project default
+```
+
+| Desktop App | Push / Wake Mode | Notes |
+| --- | --- | --- |
+| **OpenCode Desktop (v2.4+)** | **Native push works** | Global plugin `~/.config/opencode/plugins/nexus-desktop-bridge.js` (`export default { id, setup }`) wakes idle/busy sessions in-process via `ctx.session.prompt({ sessionID, text })` and acks Nexus only after injection succeeds. |
+| **Codex Desktop / CLI (0.174+)** | **Native push works** | `~/.codex/hooks.json` `SessionStart` hook (`nexus desktop codex-session-start`) binds the active `thread_id`; `nexus desktop bridge --mode codex` wakes the thread via `codex queue --thread <id> --message <text> --resume` (default) or `codex app-server proxy` (`thread/resume` + `turn/start`) and acks only on success. |
+| **Claude Desktop Code mode** | **Watcher fallback** | Claude Desktop does not pass `--dangerously-load-development-channels` to its bundled `claude` subprocess (T-1122). Use `nexus mcp` (auto-registered) + `nexus desktop bridge --mode watch` for Desktop, or hand-started Claude Code CLI with `--dangerously-load-development-channels server:nexus-bus` for native channel push. |
 
 ## See also
 
