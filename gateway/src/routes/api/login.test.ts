@@ -523,11 +523,14 @@ describe("GET /api/login — session check", () => {
     expect(res.status).toBe(401);
   });
 
-  it("returns the local operator in local mode without requiring a cookie", async () => {
+  it("returns the local operator in local mode only on direct loopback without requiring a cookie", async () => {
     const handler = makeGetLoginHandler({ db: async () => db, authMode: "local" });
-    const req = new Request("http://localhost/api/login");
+    const req = new Request("http://127.0.0.1:4100/api/login");
 
-    const res = await handler(req);
+    const res = await runWithSocketLocality(
+      { remoteAddress: "127.0.0.1", forwarded: false },
+      () => handler(req),
+    );
 
     expect(res.status).toBe(200);
     const body = (await res.json()) as { name: string; project: string; mode: string };
@@ -536,11 +539,11 @@ describe("GET /api/login — session check", () => {
       project: "default",
       mode: "local",
       principalType: "human",
-      directLoopback: false,
+      directLoopback: true,
     });
   });
 
-  it("reports directLoopback=true only for direct non-forwarded loopback requests and false behind proxy headers", async () => {
+  it("U1: refuses credential-free GET /api/login with 401 directLoopback=false on remote sockets or forwarded proxy headers even in local-operator mode", async () => {
     const handler = makeGetLoginHandler({ db: async () => db, authMode: "local" });
     const directRes = await runWithSocketLocality(
       { remoteAddress: "127.0.0.1", forwarded: false },
@@ -552,18 +555,34 @@ describe("GET /api/login — session check", () => {
       directLoopback: true,
     });
 
-    const proxiedRes = await runWithSocketLocality(
-      { remoteAddress: "127.0.0.1", forwarded: true },
-      () =>
-        handler(
-          new Request("http://127.0.0.1:4100/api/login", {
-            headers: { "x-forwarded-proto": "https" },
-          }),
-        ),
-    );
-    expect(proxiedRes.status).toBe(200);
-    expect(await proxiedRes.json()).toMatchObject({
-      principalType: "human",
+    // Forwarded proxy headers on loopback -> 401 { error: "not logged in", directLoopback: false }
+    for (const headers of [
+      { "x-forwarded-for": "203.0.113.9" },
+      { forwarded: "for=203.0.113.9;proto=https" },
+      { "x-forwarded-host": "node.egregorelabs.io" },
+      { "x-forwarded-proto": "https" },
+    ] as Record<string, string>[]) {
+      const proxiedRes = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: false },
+        () => handler(new Request("http://127.0.0.1:4100/api/login", { headers })),
+      );
+      expect(proxiedRes.status).toBe(401);
+      expect(await proxiedRes.json()).toEqual({
+        error: "not logged in",
+        directLoopback: false,
+      });
+    }
+
+    // Remote socket without cookies in local-operator mode -> 401 { error: "not logged in", directLoopback: false }
+    const unauthLocalModeRemote = makeGetLoginHandler({
+      db: async () => db,
+      authMode: "local-operator",
+      remoteAddress: "203.0.113.99",
+    });
+    const remoteRes = await unauthLocalModeRemote(new Request("https://node.egregorelabs.io/api/login"));
+    expect(remoteRes.status).toBe(401);
+    expect(await remoteRes.json()).toEqual({
+      error: "not logged in",
       directLoopback: false,
     });
 

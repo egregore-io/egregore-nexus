@@ -1010,6 +1010,15 @@ function backpressureResumeFromError(error: unknown): SessionBackpressureResume 
   return error instanceof AguiWebSocketCloseError ? error.backpressureResume : null;
 }
 
+const SESSION_REVOCATION_REASONS = new Set([
+  "device_revoked",
+  "remote_access_disabled",
+  "device_logout",
+  "device_session_expired",
+  "device_session_idle_timeout",
+  "device_grants_changed",
+]);
+
 export function isAuthCloseError(error: unknown): error is AguiWebSocketCloseError {
   return (
     error instanceof AguiWebSocketCloseError &&
@@ -1536,10 +1545,12 @@ export function useAguiConversation(
           source = null;
           setLive(false);
           setRevokedReason(reason);
-          if (onAuthRevoked) {
-            onAuthRevoked(reason, error.code);
-          } else {
-            notifyAuthRevoked(reason);
+          if (error.code === 4401 || SESSION_REVOCATION_REASONS.has(reason)) {
+            if (onAuthRevoked) {
+              onAuthRevoked(reason, error.code);
+            } else {
+              notifyAuthRevoked(reason);
+            }
           }
           return;
         }

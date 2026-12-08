@@ -1,14 +1,26 @@
 // TDD for the /login page (Local Login + Owner Device pairing & sign-in).
 import { generateKeyPairSync, sign as nodeSign } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+
+const mockNavigate = vi.fn();
+vi.mock("@tanstack/react-router", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@tanstack/react-router")>();
+  return {
+    ...actual,
+    useNavigate: () => mockNavigate,
+  };
+});
 
 import {
   clearSavedOwnerDevice,
   loadSavedOwnerDevice,
+  notifyAuthRevoked,
   saveOwnerDevice,
 } from "@app/deviceAuth";
 import { sha256Buffer } from "@server/devices/crypto";
+import { AuthGate } from "./__root";
 import { LoginPage } from "./login";
 
 function installWebAuthnBrowserMock() {
@@ -66,6 +78,8 @@ function mockFetch(status: number, body: unknown): FetchMock {
 
 describe("LoginPage component", () => {
   afterEach(() => {
+    vi.useRealTimers();
+    mockNavigate.mockReset();
     clearSavedOwnerDevice();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -326,5 +340,353 @@ describe("LoginPage component", () => {
     expect(await screen.findByTestId("device-confirmation-code")).toHaveTextContent("731-904");
     await waitFor(() => expect(onSuccess).toHaveBeenCalledOnce());
     expect(loadSavedOwnerDevice()?.deviceId).toBe("dev_newly_paired");
+  });
+
+  it("U1: AuthGate redirects remote 401 (directLoopback=false) to /login Owner Device tab and clears QueryClient on auth revocation", async () => {
+    const qc = new QueryClient();
+    qc.setQueryData(["privileged", "test"], { secret: "data" });
+    const cancelSpy = vi.spyOn(qc, "cancelQueries");
+    const clearSpy = vi.spyOn(qc, "clear");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/login") {
+          return Response.json({ error: "not logged in", directLoopback: false }, { status: 401 });
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      }),
+    );
+
+    const { unmount } = render(
+      <QueryClientProvider client={qc}>
+        <AuthGate />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() =>
+      expect(mockNavigate).toHaveBeenCalledWith({
+        to: "/login",
+        search: { mode: "device" },
+      }),
+    );
+
+    // Explicit auth revocation clears QueryClient cache so Back never flashes cached privileged data.
+    act(() => {
+      notifyAuthRevoked("device_revoked");
+    });
+    expect(cancelSpy).toHaveBeenCalled();
+    expect(clearSpy).toHaveBeenCalled();
+    expect(qc.getQueryData(["privileged", "test"])).toBeUndefined();
+    expect(mockNavigate).toHaveBeenLastCalledWith({
+      to: "/login",
+      search: { reason: "device_revoked" },
+    });
+
+    unmount();
+
+    // Navigating to /login renders Owner Device tab directly when directLoopback=false.
+    render(<LoginPage onSuccess={() => void 0} />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Owner Device" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+    });
+  });
+
+  it("U2: single-flight approval polling executes exact 1 challenge/verify & 1 transition even when signInRegisteredDevice spans multiple 1.5s poll intervals", async () => {
+    installWebAuthnBrowserMock();
+    vi.useFakeTimers();
+
+    let statusPolls = 0;
+    let challengeCalls = 0;
+    let verifyCalls = 0;
+    let releaseVerify!: () => void;
+    const verifyGate = new Promise<void>((resolve) => {
+      releaseVerify = resolve;
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/login") {
+          return Response.json({ error: "not logged in", directLoopback: false }, { status: 401 });
+        }
+        if (url === "/api/v1/device-auth/info") {
+          return Response.json({ nodeId: "node-u2", keyEpoch: 1, remoteAccessEnabled: true });
+        }
+        if (url === "/api/v1/device-auth/enroll/claim") {
+          return Response.json(
+            {
+              status: "pending_approval",
+              enrollmentId: "denr_u2_1",
+              confirmationCode: "888-222",
+              expiresAt: Date.now() + 60_000,
+            },
+            { status: 202 },
+          );
+        }
+        if (url === "/api/v1/device-auth/enroll/status") {
+          statusPolls += 1;
+          return Response.json({
+            status: "approved",
+            enrollmentId: "denr_u2_1",
+            expiresAt: Date.now() + 60_000,
+            deviceId: "dev_u2_1",
+            keyEpoch: 1,
+            nodeId: "node-u2",
+          });
+        }
+        if (url === "/api/v1/device-auth/challenge") {
+          challengeCalls += 1;
+          return Response.json({
+            challengeId: "dchg_u2",
+            challengeB64: "chg_u2_b64",
+            deviceId: "dev_u2_1",
+            nodeId: "node-u2",
+            keyEpoch: 1,
+            expiresAt: Date.now() + 60_000,
+          });
+        }
+        if (url === "/api/v1/device-auth/verify") {
+          verifyCalls += 1;
+          await verifyGate;
+          return Response.json({
+            sessionId: "dvs_u2",
+            deviceId: "dev_u2_1",
+            keyEpoch: 1,
+            policyRevision: 1,
+            expiresAt: Date.now() + 3_600_000,
+            scopes: ["read"],
+          });
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      }),
+    );
+
+    const onSuccess = vi.fn();
+    render(
+      <LoginPage
+        onSuccess={onSuccess}
+        initialTab="device"
+        initialPair="nx_pair_u2"
+        pollIntervalMs={1500}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("device-confirmation-code")).toHaveTextContent("888-222");
+
+    // First 1.5s interval -> approved -> enters signInRegisteredDevice and holds on verifyGate.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(statusPolls).toBe(1);
+    expect(challengeCalls).toBe(1);
+    expect(verifyCalls).toBe(1);
+    expect(onSuccess).not.toHaveBeenCalled();
+
+    // Advance 6+ seconds (4+ extra 1.5s intervals) while verifyGate is STILL held -> ZERO extra polls/challenges/verifies!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6500);
+    });
+    expect(statusPolls).toBe(1);
+    expect(challengeCalls).toBe(1);
+    expect(verifyCalls).toBe(1);
+    expect(onSuccess).not.toHaveBeenCalled();
+
+    // Resolve verifyGate -> exact 1 transition!
+    await act(async () => {
+      releaseVerify();
+      await Promise.resolve();
+    });
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+  });
+
+  it("U2: refusal and expiry stop polling cleanly, and cancel or unmount while signInRegisteredDevice is held fires zero stale transitions", async () => {
+    installWebAuthnBrowserMock();
+    vi.useFakeTimers();
+
+    let mode: "refused" | "expired" | "approved" = "refused";
+    let statusPolls = 0;
+    let releaseVerify!: () => void;
+    let verifyGate = new Promise<void>((resolve) => {
+      releaseVerify = resolve;
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/login") {
+          return Response.json({ error: "not logged in", directLoopback: false }, { status: 401 });
+        }
+        if (url === "/api/v1/device-auth/info") {
+          return Response.json({ nodeId: "node-u2b", keyEpoch: 1, remoteAccessEnabled: true });
+        }
+        if (url === "/api/v1/device-auth/enroll/claim") {
+          return Response.json(
+            {
+              status: "pending_approval",
+              enrollmentId: "denr_u2_2",
+              confirmationCode: "111-333",
+              expiresAt: Date.now() + 60_000,
+            },
+            { status: 202 },
+          );
+        }
+        if (url === "/api/v1/device-auth/enroll/status") {
+          statusPolls += 1;
+          if (mode === "refused" || mode === "expired") {
+            return Response.json({
+              status: mode,
+              enrollmentId: "denr_u2_2",
+              expiresAt: Date.now() + 60_000,
+            });
+          }
+          return Response.json({
+            status: "approved",
+            enrollmentId: "denr_u2_2",
+            expiresAt: Date.now() + 60_000,
+            deviceId: "dev_u2_2",
+            keyEpoch: 1,
+            nodeId: "node-u2b",
+          });
+        }
+        if (url === "/api/v1/device-auth/challenge") {
+          return Response.json({
+            challengeId: "dchg_u2b",
+            challengeB64: "chg_u2b_b64",
+            deviceId: "dev_u2_2",
+            nodeId: "node-u2b",
+            keyEpoch: 1,
+            expiresAt: Date.now() + 60_000,
+          });
+        }
+        if (url === "/api/v1/device-auth/verify") {
+          await verifyGate;
+          return Response.json({
+            sessionId: "dvs_u2b",
+            deviceId: "dev_u2_2",
+            keyEpoch: 1,
+            policyRevision: 1,
+            expiresAt: Date.now() + 3_600_000,
+            scopes: ["read"],
+          });
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      }),
+    );
+
+    // 1. Refusal stops polling.
+    const onSuccessRefused = vi.fn();
+    const view1 = render(
+      <LoginPage
+        onSuccess={onSuccessRefused}
+        initialTab="device"
+        initialPair="nx_pair_refuse"
+        pollIntervalMs={1500}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(screen.getByText(/Pairing request was refused on the host/i)).toBeInTheDocument();
+    const pollsAfterRefuse = statusPolls;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(statusPolls).toBe(pollsAfterRefuse);
+    expect(onSuccessRefused).not.toHaveBeenCalled();
+    view1.unmount();
+
+    // 2. Expiry stops polling.
+    mode = "expired";
+    statusPolls = 0;
+    const view2 = render(
+      <LoginPage
+        onSuccess={() => void 0}
+        initialTab="device"
+        initialPair="nx_pair_expire"
+        pollIntervalMs={1500}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(screen.getByText(/Pairing code expired before approval/i)).toBeInTheDocument();
+    const pollsAfterExpire = statusPolls;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(statusPolls).toBe(pollsAfterExpire);
+    view2.unmount();
+
+    // 3. Cancel pairing while signInRegisteredDevice is held -> resolves with ZERO stale navigation!
+    mode = "approved";
+    const onSuccessCancel = vi.fn();
+    const view3 = render(
+      <LoginPage
+        onSuccess={onSuccessCancel}
+        initialTab="device"
+        initialPair="nx_pair_cancel"
+        pollIntervalMs={1500}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel pairing" }));
+    await act(async () => {
+      releaseVerify();
+      await Promise.resolve();
+    });
+    expect(onSuccessCancel).not.toHaveBeenCalled();
+    view3.unmount();
+
+    // 4. Unmount while signInRegisteredDevice is held -> resolves with ZERO stale navigation!
+    verifyGate = new Promise<void>((resolve) => {
+      releaseVerify = resolve;
+    });
+    const onSuccessUnmount = vi.fn();
+    const view4 = render(
+      <LoginPage
+        onSuccess={onSuccessUnmount}
+        initialTab="device"
+        initialPair="nx_pair_unmount"
+        pollIntervalMs={1500}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    view4.unmount();
+    await act(async () => {
+      releaseVerify();
+      await Promise.resolve();
+    });
+    expect(onSuccessUnmount).not.toHaveBeenCalled();
   });
 });

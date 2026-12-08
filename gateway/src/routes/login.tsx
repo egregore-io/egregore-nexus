@@ -90,6 +90,11 @@ export function LoginPage({
 
   const webAuthnAvailable = isBrowserWebAuthnSupported();
   const banner = reasonBannerText(reason);
+  const pollInFlightRef = useRef(false);
+  const signInInFlightRef = useRef(false);
+  const pairingAttemptRef = useRef(0);
+  const onSuccessRef = useRef(onSuccess);
+  onSuccessRef.current = onSuccess;
 
   // Detect directLoopback from GET /api/login on mount to choose the default tab.
   useEffect(() => {
@@ -116,16 +121,31 @@ export function LoginPage({
   // Poll enrollment status while waiting for local host approval.
   useEffect(() => {
     if (!claimed || enrollmentOutcome !== "waiting") return;
+    const attemptId = pairingAttemptRef.current;
     let cancelled = false;
+    let timer: ReturnType<typeof setInterval> | undefined;
+
+    const stopPolling = () => {
+      if (timer !== undefined) {
+        clearInterval(timer);
+        timer = undefined;
+      }
+    };
+
+    const isStale = () => cancelled || attemptId !== pairingAttemptRef.current;
 
     const checkStatus = async () => {
+      if (isStale() || pollInFlightRef.current || signInInFlightRef.current) return;
+      pollInFlightRef.current = true;
       try {
         const status = await pollEnrollmentStatus({
           enrollmentId: claimed.enrollmentId,
           publicKeyFingerprint: claimed.publicKeyFingerprint,
         });
-        if (cancelled) return;
+        if (isStale() || signInInFlightRef.current) return;
         if (status.status === "approved" && status.deviceId) {
+          stopPolling();
+          signInInFlightRef.current = true;
           const deviceMeta: SavedOwnerDevice = {
             deviceId: status.deviceId,
             label: claimed.label,
@@ -142,44 +162,53 @@ export function LoginPage({
           setDevicePending(true);
           try {
             await signInRegisteredDevice(deviceMeta.deviceId, { device: deviceMeta });
-            if (!cancelled) {
+            if (!isStale()) {
               setClaimed(null);
-              onSuccess();
+              onSuccessRef.current();
             }
           } catch (err) {
-            if (!cancelled) {
+            if (!isStale()) {
               setClaimed(null);
               setShowPairForm(false);
               setDeviceError(err instanceof Error ? err.message : "Device approved, but sign-in failed.");
             }
           } finally {
-            if (!cancelled) setDevicePending(false);
+            if (attemptId === pairingAttemptRef.current) {
+              signInInFlightRef.current = false;
+            }
+            if (!isStale()) setDevicePending(false);
           }
           return;
         }
         if (status.status === "refused") {
+          stopPolling();
           setEnrollmentOutcome("refused");
           return;
         }
         if (status.status === "expired") {
+          stopPolling();
           setEnrollmentOutcome("expired");
         }
       } catch (err) {
-        if (!cancelled) {
+        if (!isStale()) {
           setDeviceError(err instanceof Error ? err.message : "Failed to check enrollment status.");
+        }
+      } finally {
+        if (attemptId === pairingAttemptRef.current) {
+          pollInFlightRef.current = false;
         }
       }
     };
 
-    const timer = setInterval(() => {
+    timer = setInterval(() => {
       void checkStatus();
     }, pollIntervalMs);
 
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      stopPolling();
     };
-  }, [claimed, enrollmentOutcome, onSuccess, pollIntervalMs]);
+  }, [claimed, enrollmentOutcome, pollIntervalMs]);
 
   function selectTab(next: LoginTab) {
     userPickedTabRef.current = true;
@@ -255,6 +284,9 @@ export function LoginPage({
         pairingInput: pairInput,
         label: deviceLabel,
       });
+      pairingAttemptRef.current += 1;
+      pollInFlightRef.current = false;
+      signInInFlightRef.current = false;
       setClaimed(result);
       setEnrollmentOutcome("waiting");
     } catch (err) {
@@ -395,6 +427,10 @@ export function LoginPage({
             <button
               type="button"
               onClick={() => {
+                pairingAttemptRef.current += 1;
+                pollInFlightRef.current = false;
+                signInInFlightRef.current = false;
+                setDevicePending(false);
                 setClaimed(null);
                 setDeviceError(null);
                 setShowPairForm(true);

@@ -302,7 +302,7 @@ export function makeGetLoginHandler(deps: GetLoginHandlerDeps) {
       ? await currentHuman(humanToken, { db: await deps.db() }).catch(() => null)
       : null;
 
-    if (!identity && isLocalOperatorWebAuthMode(mode)) {
+    if (!identity && isLocalOperatorWebAuthMode(mode) && directLoopback) {
       const local = localOperatorCaller();
       return json({
         name: local.name,

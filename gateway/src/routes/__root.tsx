@@ -8,6 +8,7 @@ import {
 } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { useEffect } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 
 // Obsidian Void tokens + Tailwind entry. Importing here loads the stylesheet
 // into every route (the Vite/Tailwind plugin turns this into the app CSS).
@@ -56,11 +57,18 @@ export const Route = createRootRoute({
  * The check is a client-side effect so it doesn't block SSR; /login itself is
  * always reachable (we bail if already there).
  */
-function AuthGate() {
+export function AuthGate() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
 
   useEffect(() => {
+    const clearPrivilegedCache = () => {
+      void queryClient.cancelQueries();
+      queryClient.clear();
+    };
+
     const unregister = registerAuthRevokedHandler((reason) => {
+      clearPrivilegedCache();
       void navigate({ to: "/login", search: { reason } as never });
     });
 
@@ -72,9 +80,15 @@ function AuthGate() {
     void gatewayFetch("/api/login", { method: "GET", credentials: "include" })
       .then(async (res) => {
         if (res.status === 401) {
-          const body = (await res.json().catch(() => null)) as { code?: string } | null;
+          const body = (await res.json().catch(() => null)) as {
+            code?: string;
+            directLoopback?: boolean;
+          } | null;
           if (body?.code === "device_revoked") {
+            clearPrivilegedCache();
             void navigate({ to: "/login", search: { reason: "device_revoked" } as never });
+          } else if (body?.directLoopback === false) {
+            void navigate({ to: "/login", search: { mode: "device" } as never });
           } else {
             void navigate({ to: "/login" });
           }
@@ -83,6 +97,7 @@ function AuthGate() {
         if (res.status === 403) {
           const body = (await res.json().catch(() => null)) as { code?: string } | null;
           if (body?.code === "remote_access_disabled") {
+            clearPrivilegedCache();
             void navigate({ to: "/login", search: { reason: "remote_access_disabled" } as never });
           } else {
             void navigate({ to: "/login" });
@@ -94,7 +109,7 @@ function AuthGate() {
       });
 
     return unregister;
-  }, [navigate]);
+  }, [navigate, queryClient]);
 
   return null;
 }
