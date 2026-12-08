@@ -773,35 +773,44 @@ impl AppState {
             let needs_boot_prep = due_app_server
                 .iter()
                 .any(|c| matches!(c.state, CState::Pending | CState::Failed));
-            let boot_gate = {
+            let claim_boot_prep = {
                 let mut g = self.startup_revive.inner.lock().unwrap();
                 if self.startup_revive.shutdown.is_cancelled() {
                     return;
                 }
                 if !needs_boot_prep || g.shared_server_boot == SharedServerBootGate::Ready {
-                    SharedServerBootGate::Ready
+                    None
                 } else if g.shared_server_boot == SharedServerBootGate::NotStarted {
                     g.shared_server_boot = SharedServerBootGate::Preparing;
+                    Some(SharedServerBootGuard {
+                        coord: self.startup_revive.clone(),
+                    })
+                } else {
+                    return;
+                }
+            };
+            if let Some(guard) = claim_boot_prep {
+                let targets = self
+                    .collect_shared_app_server_boot_targets(&due_app_server)
+                    .await;
+                if targets.is_empty() {
+                    drop(guard);
+                    spawn_list(due_app_server, &plan.boot_epoch);
+                } else {
                     let st = self.clone();
-                    let prep_cands = due_app_server.clone();
                     let h = tokio::spawn(async move {
-                        let _guard = SharedServerBootGuard {
-                            coord: st.startup_revive.clone(),
-                        };
-                        st.prepare_shared_app_server_for_boot(&prep_cands).await;
+                        let _guard = guard;
+                        st.prepare_shared_app_server_targets(targets).await;
                         drop(_guard);
                         if !st.startup_revive.shutdown.is_cancelled() {
                             st.schedule_supervision_workers().await;
                         }
                     });
+                    let mut g = self.startup_revive.inner.lock().unwrap();
                     g.tasks.retain(|t| !t.is_finished());
                     g.tasks.push(h);
-                    SharedServerBootGate::Preparing
-                } else {
-                    SharedServerBootGate::Preparing
                 }
-            };
-            if boot_gate == SharedServerBootGate::Ready {
+            } else {
                 spawn_list(due_app_server, &plan.boot_epoch);
             }
         })
@@ -1208,17 +1217,6 @@ impl AppState {
                 .mark_terminal_locked(&lease, epoch, rid, aid, CState::Adopted, None)
                 .await;
         }
-        let adopt_mux_live = match revive_route(row.transport.as_deref()) {
-            ReviveRoute::Pty => match &self.pty {
-                Some(sup) => matches!(
-                    sup.probe_mux_owner(&row.session_id).await,
-                    nexus_mux::MuxOwnerProbe::LiveVerified { .. }
-                ),
-                None => false,
-            },
-            ReviveRoute::CodexAppServer => self.is_surviving_app_server_adoptable(&row).await,
-            _ => false,
-        };
         if cand.attempts == u32::MAX {
             return self
                 .mark_terminal_locked(
@@ -1231,17 +1229,30 @@ impl AppState {
                 )
                 .await;
         }
-        if cand.attempts >= max_att && !paced && !adopt_mux_live {
-            return self
-                .mark_terminal_locked(
-                    &lease,
-                    epoch,
-                    rid,
-                    aid,
-                    CState::Failed,
-                    Some("max_attempts_exceeded"),
-                )
-                .await;
+        if cand.attempts >= max_att && !paced {
+            let adopt_mux_live = match revive_route(row.transport.as_deref()) {
+                ReviveRoute::Pty => match &self.pty {
+                    Some(sup) => matches!(
+                        sup.probe_mux_owner(&row.session_id).await,
+                        nexus_mux::MuxOwnerProbe::LiveVerified { .. }
+                    ),
+                    None => false,
+                },
+                ReviveRoute::CodexAppServer => self.is_surviving_app_server_adoptable(&row).await,
+                _ => false,
+            };
+            if !adopt_mux_live {
+                return self
+                    .mark_terminal_locked(
+                        &lease,
+                        epoch,
+                        rid,
+                        aid,
+                        CState::Failed,
+                        Some("max_attempts_exceeded"),
+                    )
+                    .await;
+            }
         }
         let plan = match self
             .build_revive_plan_locked_with_key(&lease, &row, None)

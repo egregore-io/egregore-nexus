@@ -2,6 +2,15 @@
 
 use super::*;
 
+pub(super) struct SharedAppServerBootTarget {
+    state_dir: String,
+    harness_token: String,
+    cwd: Option<String>,
+    codex_home: Option<std::path::PathBuf>,
+    needs_spawn: bool,
+    defer_spawn: bool,
+}
+
 impl AppState {
     /// Reattach daemon-owned loop/stream observers for active headed PTY runtimes after a daemon
     /// restart. This is adoption only: it does not relaunch a harness or mutate tmux state.
@@ -547,41 +556,31 @@ impl AppState {
         !shared_replaced
     }
 
-    /// Adopt an existing shared app-server or start ONE before startup-revive resumes individual
-    /// app-server agents. Runs outside per-agent `revive_attempt_timeout`, is a strict no-op when
-    /// no eligible pending/backoff app-server candidates need revival, and respects MCP Hub token
-    /// isolation and legacy unrecorded stale-viewer safety.
-    pub(super) async fn prepare_shared_app_server_for_boot(
+    /// Fast read-only collection of shared app-server directories that actually need boot-time
+    /// adoption or pre-start. Skips legacy per-session sockets and unresponsive/unverified viewers
+    /// without probing upstream app-server sockets, so `schedule_supervision_workers` can spawn
+    /// per-agent workers immediately whenever no shared-server boot preparation is needed.
+    pub(super) async fn collect_shared_app_server_boot_targets(
         &self,
         candidates: &[nexus_store::repos::StartupReviveCandidate],
-    ) {
+    ) -> Vec<SharedAppServerBootTarget> {
         use nexus_store::repos::{
             HarnessDesiredState, Sessions, StartupReviveCandidateState as CState,
         };
         use std::collections::BTreeMap;
 
         let Some(sup) = &self.pty else {
-            return;
+            return Vec::new();
         };
-        // Keyed by canonical shared server directory ->
-        // (state_dir, harness_token, cwd, codex_home, defer_spawn_for_unrecorded_stale_viewer).
-        let mut targets: BTreeMap<
-            std::path::PathBuf,
-            (
-                String,
-                String,
-                Option<String>,
-                Option<std::path::PathBuf>,
-                bool,
-            ),
-        > = BTreeMap::new();
+        // Keyed by canonical shared server directory.
+        let mut targets: BTreeMap<std::path::PathBuf, SharedAppServerBootTarget> = BTreeMap::new();
 
         for c in candidates {
             if self.is_startup_revive_degraded()
                 || self.startup_revive.shutdown.is_cancelled()
                 || self.presence.is_background_offline_fenced()
             {
-                return;
+                return Vec::new();
             }
             if !matches!(c.state, CState::Pending | CState::Failed)
                 || revive_route(Some(c.transport.as_str())) != ReviveRoute::CodexAppServer
@@ -620,44 +619,57 @@ impl AppState {
             else {
                 continue;
             };
+            let (needs_spawn, defer_spawn) = match sup.probe_mux_owner(&row.session_id).await {
+                nexus_mux::MuxOwnerProbe::NoOwner { .. } => (true, false),
+                nexus_mux::MuxOwnerProbe::LiveVerified { .. } => {
+                    let Ok((sock, recorded_pid)) =
+                        self.codex_upstream_socket_and_pid(&row.session_id).await
+                    else {
+                        continue;
+                    };
+                    if !nexus_harness_codex::is_shared_app_server_socket(&sock) {
+                        continue;
+                    }
+                    (false, recorded_pid.is_none())
+                }
+                nexus_mux::MuxOwnerProbe::LiveUnverified { .. }
+                | nexus_mux::MuxOwnerProbe::LiveUnresponsive { .. } => continue,
+            };
             let shared_dir = nexus_harness_codex::CodexAppServer::shared_dir_for_state_dir(
                 std::path::Path::new(&sdir),
             );
             let key = nexus_harness_codex::app_server::canonicalize_codex_home_path(&shared_dir);
-            let mut defer_spawn = false;
-            if matches!(
-                sup.probe_mux_owner(&row.session_id).await,
-                nexus_mux::MuxOwnerProbe::LiveVerified { .. }
-            ) {
-                if let Ok((sock, recorded_pid)) =
-                    self.codex_upstream_socket_and_pid(&row.session_id).await
-                {
-                    if nexus_harness_codex::is_shared_app_server_socket(&sock)
-                        && recorded_pid.is_none()
-                        && matches!(
-                            nexus_harness_codex::CodexAppServer::probe_socket_state(&sock).await,
-                            nexus_harness_codex::SocketProbeState::AbsentOrRefused
-                        )
-                    {
-                        defer_spawn = true;
-                    }
-                }
-            }
-            let entry = targets.entry(key).or_insert_with(|| {
-                (
-                    sdir,
-                    row.agent.clone().unwrap_or_else(|| c.harness.clone()),
-                    row.cwd.clone(),
-                    homes.into_iter().next(),
-                    false,
-                )
-            });
-            entry.4 |= defer_spawn;
+            let entry = targets
+                .entry(key)
+                .or_insert_with(|| SharedAppServerBootTarget {
+                    state_dir: sdir,
+                    harness_token: row.agent.clone().unwrap_or_else(|| c.harness.clone()),
+                    cwd: row.cwd.clone(),
+                    codex_home: homes.into_iter().next(),
+                    needs_spawn: false,
+                    defer_spawn: false,
+                });
+            entry.needs_spawn |= needs_spawn;
+            entry.defer_spawn |= defer_spawn;
         }
 
+        targets.into_values().collect()
+    }
+
+    /// Adopt an existing shared app-server or start ONE before startup-revive resumes individual
+    /// app-server agents. Runs outside per-agent `revive_attempt_timeout`, is a strict no-op when
+    /// `targets` is empty, and respects MCP Hub token isolation and legacy unrecorded stale-viewer
+    /// safety.
+    pub(super) async fn prepare_shared_app_server_targets(
+        &self,
+        targets: Vec<SharedAppServerBootTarget>,
+    ) {
         if targets.is_empty() {
             return;
         }
+        let Some(sup) = &self.pty else {
+            return;
+        };
         let hub_live = crate::daemon::mcp_hub_client::is_live_hub_reachable_for_cutover(
             std::path::Path::new(&self.nexus_home),
         )
@@ -667,22 +679,22 @@ impl AppState {
             .and_then(|p| p.to_str().map(String::from))
             .unwrap_or_else(|| "nexus".into());
 
-        for (_key, (state_dir, harness_token, cwd, codex_home, defer_spawn)) in targets {
+        for target in targets {
             if self.startup_revive.shutdown.is_cancelled()
                 || self.presence.is_background_offline_fenced()
             {
                 break;
             }
-            let adopt_only = hub_live || defer_spawn;
+            let adopt_only = hub_live || target.defer_spawn || !target.needs_spawn;
             let res = tokio::select! {
                 biased;
                 _ = self.startup_revive.shutdown.cancelled() => break,
                 r = sup.ensure_shared_app_server_ready(
                     &exe,
-                    &harness_token,
-                    &state_dir,
-                    cwd.as_deref(),
-                    codex_home,
+                    &target.harness_token,
+                    &target.state_dir,
+                    target.cwd.as_deref(),
+                    target.codex_home,
                     adopt_only,
                 ) => r,
             };
@@ -700,7 +712,7 @@ impl AppState {
                 Err(error) => {
                     tracing::warn!(
                         target: "nexus::revive",
-                        state_dir = %state_dir,
+                        state_dir = %target.state_dir,
                         adopt_only,
                         error = %error,
                         "shared app-server boot preparation failed; falling through to per-agent revive"
@@ -728,13 +740,23 @@ impl AppState {
         {
             return false;
         }
-        let Some(cand) = self.load_cand(epoch, rid).await.filter(|c| {
+        let max_att = self.startup_revive.max_attempts.max(1);
+        let Some(_cand) = self.load_cand(epoch, rid).await.filter(|c| {
             c.agent_id == aid
                 && matches!(c.state, CState::Pending | CState::Failed)
                 && !c
                     .supervision
                     .as_ref()
                     .is_some_and(|s| s.desired != HarnessDesiredState::Running)
+                && (c.state == CState::Failed
+                    || c.attempts >= max_att
+                    || c.supervision.as_ref().is_some_and(|s| {
+                        matches!(
+                            s.report.state,
+                            nexus_contracts::RuntimeSupervisionState::Backoff
+                                | nexus_contracts::RuntimeSupervisionState::Capped
+                        ) || s.report.next_retry_at_ms.is_some()
+                    }))
         }) else {
             return false;
         };
@@ -807,9 +829,6 @@ impl AppState {
             .await;
             return true;
         }
-        if !self.is_surviving_app_server_adoptable(&row).await {
-            return false;
-        }
         let revocation_epoch = lease.revocation_epoch();
         let plan = match self
             .build_revive_plan_locked_with_key(&lease, &row, None)
@@ -866,7 +885,6 @@ impl AppState {
             unpublished.dispose_loser().await;
             return false;
         }
-        let _ = cand;
         match Box::pin(self.bind_published_runtime_locked(
             &lease,
             unpublished,

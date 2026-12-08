@@ -208,6 +208,13 @@ impl ServerRef {
         matches!(self, Self::Shared { .. })
     }
 
+    fn shared_entry(&self) -> Option<Arc<SharedServerEntry>> {
+        match self {
+            Self::Exclusive(_) => None,
+            Self::Shared { entry, .. } => Some(Arc::clone(entry)),
+        }
+    }
+
     fn socket(&self) -> PathBuf {
         match self {
             Self::Exclusive(server) => server.socket().to_path_buf(),
@@ -517,25 +524,46 @@ fn retire_handle(mut h: Handle) {
     }
 }
 
-/// Native-control authority and the forwarder remain live until the exact captured turn settles.
-/// Failure retains the observable owner with inputs fenced; it is not a successful detach.
+/// Native-control authority and the forwarder remain live until the exact captured turn settles,
+/// unless the shared `codex app-server` OS process itself is kernel-proven dead (in which case no
+/// live native turn can remain and supervision must be able to unbind and auto-recover).
+/// Failure while the shared server is alive or uncertain retains the observable owner with inputs
+/// fenced; it is not a successful detach.
 async fn retire_shared_session(
     handles: Arc<Mutex<HashMap<SessionId, Handle>>>,
     transport: CodexAppServerTransport,
     session: SessionId,
     lifecycle: Arc<Lifecycle>,
+    shared_server: Arc<SharedServerEntry>,
     captured: super::transport::CapturedSharedBinding,
     after_native: Option<Box<dyn FnOnce() -> bool + Send>>,
 ) -> bool {
-    let _start_reservation = match captured
-        .interrupt_and_settle(&transport, &session, Duration::from_secs(7))
-        .await
-    {
-        Ok(guard) => guard,
-        Err(reason) => {
-            tracing::warn!(session_id=%session.0, reason=%reason,
-                "shared Codex session retirement is unconfirmed; retaining fenced observer");
-            return false;
+    let _start_reservation = if shared_server.owned_child_alive() == Some(false) {
+        tracing::info!(
+            session_id = %session.0,
+            "shared Codex app-server process is proven dead; retiring stale session binding"
+        );
+        None
+    } else {
+        match captured
+            .interrupt_and_settle(&transport, &session, Duration::from_secs(7))
+            .await
+        {
+            Ok(guard) => Some(guard),
+            Err(reason) => {
+                if shared_server.owned_child_alive() == Some(false) {
+                    tracing::info!(
+                        session_id = %session.0,
+                        reason = %reason,
+                        "shared Codex app-server process exited during retirement; retiring stale session binding"
+                    );
+                    None
+                } else {
+                    tracing::warn!(session_id=%session.0, reason=%reason,
+                        "shared Codex session retirement is unconfirmed; retaining fenced observer");
+                    return false;
+                }
+            }
         }
     };
     let removed = {
@@ -914,10 +942,10 @@ impl CodexBridge {
             return false;
         };
         let handles = self.handles.lock().unwrap();
-        let Some(handle) = handles
-            .get(session)
-            .filter(|handle| handle.server.is_shared())
-        else {
+        let Some(handle) = handles.get(session) else {
+            return false;
+        };
+        let Some(shared_server) = handle.server.shared_entry() else {
             return false;
         };
         let Some(captured) = self.transport.capture_shared_binding(session) else {
@@ -937,6 +965,7 @@ impl CodexBridge {
                 transport,
                 session,
                 lifecycle,
+                shared_server,
                 captured,
                 Some(Box::new(complete)),
             )
@@ -957,10 +986,10 @@ impl CodexBridge {
     {
         let captured = {
             let handles = self.handles.lock().unwrap();
-            let Some(handle) = handles
-                .get(session)
-                .filter(|handle| handle.server.is_shared())
-            else {
+            let Some(handle) = handles.get(session) else {
+                return false;
+            };
+            let Some(shared_server) = handle.server.shared_entry() else {
                 return false;
             };
             let Some(captured) = self.transport.capture_shared_binding(session) else {
@@ -969,7 +998,7 @@ impl CodexBridge {
             if !captured.begin_retirement() {
                 return false;
             }
-            (Arc::clone(&handle.lifecycle), captured)
+            (Arc::clone(&handle.lifecycle), shared_server, captured)
         };
         retire_shared_session(
             Arc::clone(&self.handles),
@@ -977,6 +1006,7 @@ impl CodexBridge {
             session.clone(),
             captured.0,
             captured.1,
+            captured.2,
             Some(Box::new(complete)),
         )
         .await
@@ -1015,6 +1045,7 @@ impl CodexBridge {
             Exclusive(Handle),
             Shared {
                 lifecycle: Arc<Lifecycle>,
+                shared_server: Arc<SharedServerEntry>,
                 captured: Option<super::transport::CapturedSharedBinding>,
             },
         }
@@ -1028,6 +1059,10 @@ impl CodexBridge {
                 }
                 Some(handle) if handle.server.is_shared() => KillPlan::Shared {
                     lifecycle: Arc::clone(&handle.lifecycle),
+                    shared_server: handle
+                        .server
+                        .shared_entry()
+                        .expect("shared handle checked above"),
                     captured: self.transport.capture_shared_binding(session),
                 },
                 Some(_) => {
@@ -1054,6 +1089,7 @@ impl CodexBridge {
             }
             KillPlan::Shared {
                 lifecycle,
+                shared_server,
                 captured,
             } => {
                 let Some(captured) = captured else {
@@ -1067,6 +1103,7 @@ impl CodexBridge {
                     self.transport.clone(),
                     session.clone(),
                     lifecycle,
+                    shared_server,
                     captured,
                     None,
                 )
