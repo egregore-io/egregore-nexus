@@ -36,6 +36,17 @@ export { isTransientStorageError };
 export type ProjectionFrame =
   | { t: "projection"; event: CanonicalProjectionEvent }
   | {
+      t: "durable.event" | "raw.durable";
+      event?: CanonicalProjectionEvent;
+      eventId?: string;
+      daemonEpoch?: string;
+      seq?: number;
+      occurredAt?: number;
+      kind?: CanonicalProjectionEvent["kind"];
+      version?: number;
+      payload?: unknown;
+    }
+  | {
       t: "projection.gap";
       gap: {
         daemonEpoch: string;
@@ -88,6 +99,8 @@ export interface GatewayProjectionConsumerOptions {
   maxAckRetries?: number;
   /** Optional observer invoked when a non-transient afterCommit or ACK failure is recorded. */
   onSkippedFailure?: (failure: ProjectionSkippedFailure) => void;
+  /** Skip writing Class A status churn into `projection_events` (default true). */
+  skipClassAProjectionEventLog?: boolean;
 }
 
 export interface ProjectionFrameOutcome {
@@ -340,7 +353,11 @@ export class GatewayProjectionConsumer {
     if (events.length < 2) return;
     let attemptedCommit = false;
     try {
-      if (await commitDescriptorBurst(this.db, events, () => { attemptedCommit = true; })) {
+      if (
+        await commitDescriptorBurst(this.db, events, () => { attemptedCommit = true; }, {
+          skipClassAProjectionEventLog: this.options.skipClassAProjectionEventLog ?? true,
+        })
+      ) {
         for (const event of events) this.precommitted.add(event);
       }
     } catch (error) {
@@ -366,7 +383,9 @@ export class GatewayProjectionConsumer {
       return { outcome: "gap" };
     }
 
-    const event = frame.event;
+    const skipLegacyProjectionEventLog =
+      frame.t === "durable.event" || frame.t === "raw.durable";
+    const event = frame.t === "projection" ? frame.event : extractDurableEvent(frame);
     if (!isProjectionEvent(event)) {
       await this.quarantine(event, "malformed projection envelope");
       return { outcome: "quarantined" };
@@ -404,6 +423,8 @@ export class GatewayProjectionConsumer {
     try {
       result = await applyCanonicalProjection(this.db, event, {
         recordAfterCommitObligation: true,
+        skipClassAProjectionEventLog: this.options.skipClassAProjectionEventLog ?? true,
+        skipLegacyProjectionEventLog,
         onBeforeNewCommit: () => {
           attemptedNewCommit = true;
         },
@@ -706,6 +727,21 @@ export class GatewayProjectionConsumer {
       ],
     });
   }
+}
+
+function extractDurableEvent(
+  frame: Extract<ProjectionFrame, { t: "durable.event" | "raw.durable" }>,
+): unknown {
+  if (frame.event && typeof frame.event === "object") return frame.event;
+  return {
+    eventId: frame.eventId,
+    daemonEpoch: frame.daemonEpoch,
+    seq: frame.seq,
+    occurredAt: frame.occurredAt,
+    kind: frame.kind,
+    version: frame.version ?? 1,
+    payload: frame.payload,
+  };
 }
 
 function isProjectionEvent(value: unknown): value is CanonicalProjectionEvent {

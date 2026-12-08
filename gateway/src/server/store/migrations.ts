@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Client, InStatement } from "@libsql/client";
 
 import { GATEWAY_CANONICAL_TABLES } from "./schema";
@@ -516,6 +517,59 @@ const PROJECTION_EVENTS_STATS_TRIGGERS: InStatement[] = [
    END`,
 ];
 
+const DURABLE_EVENTS_SCHEMA: InStatement[] = [
+  `CREATE TABLE IF NOT EXISTS durable_queue_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    durable_epoch TEXT NOT NULL,
+    durable_floor_seq INTEGER NOT NULL DEFAULT 0 CHECK (durable_floor_seq >= 0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS durable_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    daemon_epoch TEXT NOT NULL,
+    daemon_seq INTEGER NOT NULL,
+    topic TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    occurred_at INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    payload_bytes INTEGER NOT NULL CHECK (payload_bytes >= 0)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_durable_events_occurred_at
+    ON durable_events(occurred_at, seq)`,
+  `CREATE INDEX IF NOT EXISTS idx_durable_events_topic_seq
+    ON durable_events(topic, seq)`,
+  `CREATE INDEX IF NOT EXISTS idx_durable_events_daemon_seq
+    ON durable_events(daemon_epoch, daemon_seq)`,
+  `CREATE TABLE IF NOT EXISTS durable_events_stats (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    row_count INTEGER NOT NULL DEFAULT 0 CHECK (row_count >= 0),
+    payload_bytes INTEGER NOT NULL DEFAULT 0 CHECK (payload_bytes >= 0)
+  )`,
+];
+
+const DURABLE_EVENTS_STATS_TRIGGERS: InStatement[] = [
+  `CREATE TRIGGER IF NOT EXISTS trg_durable_events_stats_insert
+   AFTER INSERT ON durable_events
+   BEGIN
+     INSERT INTO durable_events_stats (id, row_count, payload_bytes)
+     VALUES (1, 1, NEW.payload_bytes)
+     ON CONFLICT(id) DO UPDATE SET
+       row_count = durable_events_stats.row_count + 1,
+       payload_bytes = durable_events_stats.payload_bytes + NEW.payload_bytes;
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_durable_events_stats_delete
+   AFTER DELETE ON durable_events
+   BEGIN
+     INSERT INTO durable_events_stats (id, row_count, payload_bytes)
+     VALUES (1, 0, 0)
+     ON CONFLICT(id) DO UPDATE SET
+       row_count = MAX(0, durable_events_stats.row_count - 1),
+       payload_bytes = MAX(0, durable_events_stats.payload_bytes - OLD.payload_bytes);
+   END`,
+];
+
 const AGENT_METADATA_SCHEMA: InStatement[] = [
   `CREATE TABLE IF NOT EXISTS agent_metadata (
     agent_id      TEXT PRIMARY KEY,
@@ -590,6 +644,9 @@ const ADDITIVE_TABLES = new Set([
   "projection_after_commit_obligations",
   "projection_epoch_watermarks",
   "projection_events_stats",
+  "durable_queue_meta",
+  "durable_events",
+  "durable_events_stats",
   "agent_metadata",
   "mcp_acl",
   "mcp_acl_audit",
@@ -796,6 +853,7 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
         ...PROJECTION_AFTER_COMMIT_OBLIGATIONS_SCHEMA,
         ...PROJECTION_EPOCH_WATERMARKS_SCHEMA,
         ...PROJECTION_EVENTS_STATS_SCHEMA,
+        ...DURABLE_EVENTS_SCHEMA,
         ...HOOK_AUDIT_SCHEMA,
         ...MESSAGE_HOOK_PROJECTION_SCHEMA,
         ...BEARER_AUTHORITY_UPGRADE_SCHEMA,
@@ -828,6 +886,7 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
   await ensureProjectionEpochWatermarksTable(db);
   await ensureProjectionEventsRetentionIndex(db);
   await ensureProjectionEventsStatsTable(db);
+  await ensureDurableEventsTables(db);
   await ensureAgentMetadataTable(db);
   await ensurePeerLinkTables(db);
   await ensureMcpAclTables(db);
@@ -1431,6 +1490,100 @@ async function ensureProjectionEventsStatsTable(db: Client): Promise<void> {
     ],
     "write",
   );
+}
+
+async function ensureDurableEventsTables(db: Client): Promise<void> {
+  for (const statement of DURABLE_EVENTS_SCHEMA) {
+    await db.execute(statement);
+  }
+  const expectedMeta: ReadonlyArray<readonly [string, string, boolean, boolean]> = [
+    ["id", "INTEGER", false, true],
+    ["durable_epoch", "TEXT", true, false],
+    ["durable_floor_seq", "INTEGER", true, false],
+    ["created_at", "INTEGER", true, false],
+    ["updated_at", "INTEGER", true, false],
+  ];
+  const metaInfo = await db.execute("PRAGMA table_info(durable_queue_meta)");
+  for (const [name, type, notnull, pk] of expectedMeta) {
+    const found = metaInfo.rows.some(
+      (row) =>
+        row.name === name
+        && row.type === type
+        && (!notnull || row.notnull === 1)
+        && (!pk || row.pk === 1),
+    );
+    if (!found) {
+      throw new Error(`invalid durable queue meta schema column durable_queue_meta.${name}`);
+    }
+  }
+  const expectedEvents: ReadonlyArray<readonly [string, string, boolean, boolean]> = [
+    ["seq", "INTEGER", false, true],
+    ["event_id", "TEXT", true, false],
+    ["daemon_epoch", "TEXT", true, false],
+    ["daemon_seq", "INTEGER", true, false],
+    ["topic", "TEXT", true, false],
+    ["kind", "TEXT", true, false],
+    ["occurred_at", "INTEGER", true, false],
+    ["payload_json", "TEXT", true, false],
+    ["payload_bytes", "INTEGER", true, false],
+  ];
+  const eventsInfo = await db.execute("PRAGMA table_info(durable_events)");
+  for (const [name, type, notnull, pk] of expectedEvents) {
+    const found = eventsInfo.rows.some(
+      (row) =>
+        row.name === name
+        && row.type === type
+        && (!notnull || row.notnull === 1)
+        && (!pk || row.pk === 1),
+    );
+    if (!found) {
+      throw new Error(`invalid durable events schema column durable_events.${name}`);
+    }
+  }
+  const expectedStats: ReadonlyArray<readonly [string, string, boolean, boolean]> = [
+    ["id", "INTEGER", false, true],
+    ["row_count", "INTEGER", true, false],
+    ["payload_bytes", "INTEGER", true, false],
+  ];
+  const statsInfo = await db.execute("PRAGMA table_info(durable_events_stats)");
+  for (const [name, type, notnull, pk] of expectedStats) {
+    const found = statsInfo.rows.some(
+      (row) =>
+        row.name === name
+        && row.type === type
+        && (!notnull || row.notnull === 1)
+        && (!pk || row.pk === 1),
+    );
+    if (!found) {
+      throw new Error(`invalid durable events stats schema column durable_events_stats.${name}`);
+    }
+  }
+  const [metaRow, statsRow, insertTriggerExists, deleteTriggerExists] = await Promise.all([
+    db.execute("SELECT 1 FROM durable_queue_meta WHERE id = 1 LIMIT 1"),
+    db.execute("SELECT 1 FROM durable_events_stats WHERE id = 1 LIMIT 1"),
+    objectExists(db, "trigger", "trg_durable_events_stats_insert"),
+    objectExists(db, "trigger", "trg_durable_events_stats_delete"),
+  ]);
+  const now = Date.now();
+  const statements: InStatement[] = [];
+  if (metaRow.rows.length === 0) {
+    statements.push({
+      sql: `INSERT OR IGNORE INTO durable_queue_meta
+            (id, durable_epoch, durable_floor_seq, created_at, updated_at)
+            VALUES (1, ?, 0, ?, ?)`,
+      args: [randomUUID(), now, now],
+    });
+  }
+  if (statsRow.rows.length === 0 || !insertTriggerExists || !deleteTriggerExists) {
+    statements.push(
+      `INSERT OR REPLACE INTO durable_events_stats (id, row_count, payload_bytes)
+       SELECT 1, COUNT(*), COALESCE(SUM(payload_bytes), 0) FROM durable_events`,
+      ...DURABLE_EVENTS_STATS_TRIGGERS,
+    );
+  }
+  if (statements.length > 0) {
+    await db.batch(statements, "write");
+  }
 }
 
 async function ensureDeliveryOutcomesLastEventIdColumn(db: Client): Promise<void> {

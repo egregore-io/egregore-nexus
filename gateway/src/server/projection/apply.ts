@@ -8,9 +8,16 @@ import {
   getProjectionCursor,
   insertProjectionEvent,
   applyProjectionEvent,
+  isRetiredProjectionEpoch,
   type ApplyProjectionEventOptions,
   type GatewayProjectionRecord,
 } from "../store/repos/events";
+import {
+  durableTopicForKind,
+  insertDurableEvent,
+  type DurableEventTopic,
+} from "../store/repos/durableEvents";
+import { isClassAProjectionKind } from "../now/nowStore.mjs";
 import { enqueueAfterCommitObligation } from "../store/repos/afterCommitObligations";
 import { agentRoleChangeAuditStatement } from "../mcp/acl";
 import {
@@ -24,6 +31,16 @@ export interface ApplyCanonicalProjectionOptions extends ApplyProjectionEventOpt
    * exact same SQLite transaction as a newly inserted `bus_messages` row.
    */
   recordAfterCommitObligation?: boolean;
+  /**
+   * When true (Phase 2 default in GatewayProjectionService), Class A status churn is NOT
+   * written to `projection_events`.
+   */
+  skipClassAProjectionEventLog?: boolean;
+  /**
+   * When true (Phase 1 `durable.event` / `raw.durable` frames), Class B durable facts are
+   * written ONLY to `durable_events` and never to `projection_events`.
+   */
+  skipLegacyProjectionEventLog?: boolean;
 }
 
 export interface CanonicalProjectionEvent extends GatewayProjectionRecord {
@@ -32,6 +49,7 @@ export interface CanonicalProjectionEvent extends GatewayProjectionRecord {
     | "identity.upserted"
     | "identity.removed"
     | "identity.metadata.updated"
+    | "identity.lifecycle"
     | "runtime.upserted"
     | "runtime.stopped"
     | "thread.declared"
@@ -41,6 +59,7 @@ export interface CanonicalProjectionEvent extends GatewayProjectionRecord {
     | "message.accepted"
     | "delivery.settled"
     | "notification.emitted"
+    | "grant.audit"
     | "presence.changed"
     | "runtime.subagents.changed"
     | "runtime.supervision.changed";
@@ -56,11 +75,20 @@ export async function applyCanonicalProjection(
     throw new Error(`unsupported projection version ${event.version}`);
   }
   const recordAfterCommitObligation = options?.recordAfterCommitObligation ?? false;
-  const result = await applyProjectionEvent(
-    db,
-    "daemon",
-    event,
-    async (tx, context) => {
+  const isClassA = isClassAProjectionKind(event.kind);
+  const durableTopic = durableTopicForKind(event.kind);
+
+  let result: "applied" | "duplicate";
+  if (isClassA && options?.skipClassAProjectionEventLog) {
+    result = await applyClassAWithoutEventLog(db, "daemon", event, options);
+  } else if (durableTopic && options?.skipLegacyProjectionEventLog) {
+    result = await applyDurableOnlyEvent(db, "daemon", event, durableTopic, recordAfterCommitObligation, options);
+  } else {
+    result = await applyProjectionEvent(
+      db,
+      "daemon",
+      event,
+      async (tx, context) => {
         if (context.epochChanged) {
           await tx.execute({
             sql: `UPDATE runtime_descriptors
@@ -77,6 +105,9 @@ export async function applyCanonicalProjection(
         ) {
           return;
         }
+        if (durableTopic) {
+          await insertDurableEvent(tx, { ...event, topic: durableTopic });
+        }
         await materialize(tx, event, recordAfterCommitObligation);
       },
       {
@@ -87,15 +118,173 @@ export async function applyCanonicalProjection(
             : isAlreadyAppliedStableCanonicalEvent(tx, event),
       },
     );
+  }
   if (result === "applied" && event.kind === "message.accepted") notifyTransportOutbox();
   if (result === "applied" && event.kind === "delivery.settled") wakePeerDeliveryFailures();
   return result;
 }
 
+async function applyClassAWithoutEventLog(
+  db: Client,
+  source: string,
+  event: CanonicalProjectionEvent,
+  options?: ApplyCanonicalProjectionOptions,
+): Promise<"applied" | "duplicate"> {
+  const tx = await db.transaction("write");
+  try {
+    const cursor = await tx.execute({
+      sql: "SELECT daemon_epoch, through_seq FROM projection_cursors WHERE source = ? LIMIT 1",
+      args: [source],
+    });
+    const cursorRow = cursor.rows[0];
+    const previousEpoch = cursorRow?.daemon_epoch;
+    const previousSeq =
+      cursorRow?.through_seq !== undefined && cursorRow?.through_seq !== null
+        ? Number(cursorRow.through_seq)
+        : null;
+    const epochChanged =
+      previousEpoch !== undefined
+      && previousEpoch !== null
+      && String(previousEpoch) !== event.daemonEpoch;
+
+    if (await isRetiredProjectionEpoch(tx, source, event.daemonEpoch)) {
+      const retiredContext = { epochChanged: false, replayedFromPriorEpoch: true, retiredEpoch: true };
+      options?.onContext?.(retiredContext);
+      await tx.rollback();
+      return "duplicate";
+    }
+    if (!epochChanged && previousSeq !== null && event.seq <= previousSeq) {
+      const dupContext = { epochChanged: false, replayedFromPriorEpoch: false, retiredEpoch: false };
+      options?.onContext?.(dupContext);
+      options?.onBeforeCommit?.({ ...dupContext, outcome: "duplicate" });
+      await tx.commit();
+      return "duplicate";
+    }
+    if (epochChanged) {
+      await tx.execute({
+        sql: `UPDATE runtime_descriptors
+              SET status = 'stopped', updated_at = ?
+              WHERE lower(status) NOT IN ('stopped', 'offline')`,
+        args: [event.occurredAt],
+      });
+    }
+    const context = { epochChanged, replayedFromPriorEpoch: false, retiredEpoch: false };
+    await materialize(tx, event, false);
+    await advanceProjectionCursor(tx, source, event);
+    options?.onContext?.(context);
+    options?.onBeforeNewCommit?.();
+    options?.onBeforeCommit?.({ ...context, outcome: "applied" });
+    await tx.commit();
+    return "applied";
+  } catch (error) {
+    try { await tx.rollback(); } catch {}
+    throw error;
+  }
+}
+
+async function applyDurableOnlyEvent(
+  db: Client,
+  source: string,
+  event: CanonicalProjectionEvent,
+  topic: DurableEventTopic,
+  recordAfterCommitObligation: boolean,
+  options?: ApplyCanonicalProjectionOptions,
+): Promise<"applied" | "duplicate"> {
+  const tx = await db.transaction("write");
+  try {
+    const cursor = await tx.execute({
+      sql: "SELECT daemon_epoch, through_seq FROM projection_cursors WHERE source = ? LIMIT 1",
+      args: [source],
+    });
+    const cursorRow = cursor.rows[0];
+    const previousEpoch = cursorRow?.daemon_epoch;
+    const epochChanged =
+      previousEpoch !== undefined
+      && previousEpoch !== null
+      && String(previousEpoch) !== event.daemonEpoch;
+
+    if (await isRetiredProjectionEpoch(tx, source, event.daemonEpoch)) {
+      const retiredContext = { epochChanged: false, replayedFromPriorEpoch: true, retiredEpoch: true };
+      options?.onContext?.(retiredContext);
+      await tx.rollback();
+      return "duplicate";
+    }
+
+    const existing = await tx.execute({
+      sql: "SELECT seq, daemon_epoch FROM durable_events WHERE event_id = ? LIMIT 1",
+      args: [event.eventId],
+    });
+    if (existing.rows.length > 0) {
+      const replayedFromPriorEpoch = String(existing.rows[0]!.daemon_epoch) !== event.daemonEpoch;
+      const context = { epochChanged, replayedFromPriorEpoch, retiredEpoch: false };
+      if (epochChanged) {
+        await tx.execute({
+          sql: `UPDATE runtime_descriptors
+                SET status = 'stopped', updated_at = ?
+                WHERE lower(status) NOT IN ('stopped', 'offline')`,
+          args: [event.occurredAt],
+        });
+      }
+      await advanceProjectionCursor(tx, source, event);
+      options?.onContext?.(context);
+      options?.onBeforeCommit?.({ ...context, outcome: "duplicate" });
+      await tx.commit();
+      return "duplicate";
+    }
+
+    if (await isAlreadyAppliedStableCanonicalEvent(tx, event)) {
+      await insertDurableEvent(tx, { ...event, topic });
+      const context = {
+        epochChanged,
+        replayedFromPriorEpoch: true,
+        retiredEpoch: false,
+        alreadyAppliedStable: true,
+      };
+      if (epochChanged) {
+        await tx.execute({
+          sql: `UPDATE runtime_descriptors
+                SET status = 'stopped', updated_at = ?
+                WHERE lower(status) NOT IN ('stopped', 'offline')`,
+          args: [event.occurredAt],
+        });
+      }
+      await advanceProjectionCursor(tx, source, event);
+      options?.onContext?.(context);
+      options?.onBeforeCommit?.({ ...context, outcome: "duplicate" });
+      await tx.commit();
+      return "duplicate";
+    }
+
+    await insertDurableEvent(tx, { ...event, topic });
+    const context = { epochChanged, replayedFromPriorEpoch: false, retiredEpoch: false };
+    if (epochChanged) {
+      await tx.execute({
+        sql: `UPDATE runtime_descriptors
+              SET status = 'stopped', updated_at = ?
+              WHERE lower(status) NOT IN ('stopped', 'offline')`,
+        args: [event.occurredAt],
+      });
+    }
+    await materialize(tx, event, recordAfterCommitObligation);
+    await advanceProjectionCursor(tx, source, event);
+    options?.onContext?.(context);
+    options?.onBeforeNewCommit?.();
+    options?.onBeforeCommit?.({ ...context, outcome: "applied" });
+    await tx.commit();
+    return "applied";
+  } catch (error) {
+    try { await tx.rollback(); } catch {}
+    throw error;
+  }
+}
+
 /** Fast path for a contiguous burst of fresh descriptors. Replays, poison and epoch
  * changes use the ordinary per-frame path, including its collision and gap handling. */
 export async function commitDescriptorBurst(
-  db: Client, events: CanonicalProjectionEvent[], beforeCommit: () => void,
+  db: Client,
+  events: CanonicalProjectionEvent[],
+  beforeCommit: () => void,
+  options?: { skipClassAProjectionEventLog?: boolean },
 ): Promise<boolean> {
   const tx = await db.transaction("write");
   try {
@@ -108,7 +297,9 @@ export async function commitDescriptorBurst(
     // not read them. Within this transaction only the last row per agent is visible.
     const identities = new Map<string, CanonicalProjectionEvent>();
     for (const event of events) {
-      await insertProjectionEvent(tx, event);
+      if (!options?.skipClassAProjectionEventLog) {
+        await insertProjectionEvent(tx, event);
+      }
       if (event.kind === "identity.upserted") {
         identities.set(requiredString(objectPayload(event.payload), "agentId"), event);
       } else {
@@ -201,6 +392,60 @@ async function materialize(
       // Identity deletion retires every retained runtime for that exact owner.
       // Keep message history; a stop/eviction is deliberately not an identity delete.
       await purgeIdentityProjectionRows(tx, agentId);
+      return;
+    }
+    case "identity.lifecycle": {
+      const agentId = requiredString(payload, "agentId");
+      const action = optionalString(payload.action) ?? "upsert";
+      if (action === "delete" || action === "removed") {
+        await purgeIdentityProjectionRows(tx, agentId);
+        return;
+      }
+      if (action === "metadata" || action === "metadata.updated") {
+        const metadata = isPlainObject(payload.metadata) ? payload.metadata : objectOrEmpty(payload.metadata);
+        const revision = optionalNonNegativeInteger(payload.revision) ?? 0;
+        await upsertAgentMetadata(tx, agentId, metadata, revision, event.occurredAt);
+        return;
+      }
+      if (optionalString(payload.name) || isPlainObject(payload.agentMetadata) || isPlainObject(payload.metadata)) {
+        await tx.execute({
+          sql: `INSERT INTO identities
+                (agent_id, name, owner, role, tier, metadata_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(agent_id) DO UPDATE SET
+                  name = COALESCE(excluded.name, identities.name),
+                  owner = COALESCE(excluded.owner, identities.owner),
+                  role = COALESCE(excluded.role, identities.role),
+                  tier = COALESCE(excluded.tier, identities.tier),
+                  metadata_json = excluded.metadata_json,
+                  updated_at = excluded.updated_at`,
+          args: [
+            agentId,
+            optionalString(payload.name),
+            optionalString(payload.owner),
+            optionalString(payload.role),
+            optionalString(payload.tier),
+            JSON.stringify(payload),
+            event.occurredAt,
+          ],
+        });
+      }
+      if (isPlainObject(payload.agentMetadata)) {
+        const revision = optionalNonNegativeInteger(payload.metadataRevision) ?? 0;
+        await upsertAgentMetadata(tx, agentId, payload.agentMetadata, revision, event.occurredAt);
+      }
+      return;
+    }
+    case "grant.audit": {
+      const actor = optionalString(payload.actor) ?? optionalString(payload.agentId) ?? "daemon";
+      const revision = optionalNonNegativeInteger(payload.revision) ?? 0;
+      const docJson = JSON.stringify(payload.doc ?? payload.grant ?? payload);
+      const changesJson = JSON.stringify(payload.changes ?? payload);
+      await tx.execute({
+        sql: `INSERT INTO mcp_acl_audit (revision, actor, at, doc_json, changes_json)
+              VALUES (?, ?, ?, ?, ?)`,
+        args: [revision, actor, optionalNumber(payload.at) ?? event.occurredAt, docJson, changesJson],
+      });
       return;
     }
     case "runtime.upserted": {

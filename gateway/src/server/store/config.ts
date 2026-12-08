@@ -24,6 +24,9 @@ export const MAX_NODE_TIMER_DELAY_MS = 2_147_483_647;
 const DEFAULT_RETENTION_DAYS = 7;
 const DEFAULT_MAX_ROWS = 100_000;
 const DEFAULT_MAX_MB = 256;
+const DEFAULT_DURABLE_RETENTION_DAYS = 14;
+const DEFAULT_DURABLE_MAX_ROWS = 50_000;
+const DEFAULT_DURABLE_MAX_MB = 64;
 const DEFAULT_PRUNE_INTERVAL_MS = 300_000;
 const DEFAULT_PRUNE_BATCH_SIZE = 500;
 const DEFAULT_PRUNE_BATCH_YIELD_MS = 25;
@@ -109,6 +112,70 @@ export function gatewayProjectionRetentionConfig(
     parsePositiveIntEnv(
       env,
       "NEXUS_GATEWAY_PROJECTION_PRUNE_INTERVAL_MS",
+      DEFAULT_PRUNE_INTERVAL_MS,
+    ),
+  );
+  return {
+    retentionDays,
+    retentionMs,
+    maxRows,
+    maxBytes,
+    pruneIntervalMs,
+    pruneBatchSize: DEFAULT_PRUNE_BATCH_SIZE,
+    pruneBatchYieldMs: DEFAULT_PRUNE_BATCH_YIELD_MS,
+    pruneMaxBatchesPerPass: DEFAULT_PRUNE_MAX_BATCHES_PER_PASS,
+    vacuumBatchPages: DEFAULT_VACUUM_BATCH_PAGES,
+    vacuumMaxBatchesPerPass: DEFAULT_VACUUM_MAX_BATCHES_PER_PASS,
+  };
+}
+
+/**
+ * Resolve bounded retention and incremental space-reclamation parameters for
+ * `durable_events` in the Gateway canonical store (14d / 50k rows / 64 MB).
+ */
+export function gatewayDurableRetentionConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): GatewayProjectionRetentionConfig {
+  const retentionDays = parsePositiveIntEnv(
+    env,
+    "NEXUS_GATEWAY_DURABLE_RETENTION_DAYS",
+    DEFAULT_DURABLE_RETENTION_DAYS,
+  );
+  const derivedRetentionMs = retentionDays * MS_PER_DAY;
+  if (!Number.isSafeInteger(derivedRetentionMs)) {
+    throw new GatewayStoreConfigError(
+      "NEXUS_GATEWAY_DURABLE_RETENTION_DAYS exceeds maximum safe millisecond range",
+    );
+  }
+  const retentionMsOverride = env.NEXUS_GATEWAY_DURABLE_RETENTION_MS?.trim();
+  const retentionMs = retentionMsOverride
+    ? parsePositiveIntEnv(
+        env,
+        "NEXUS_GATEWAY_DURABLE_RETENTION_MS",
+        derivedRetentionMs,
+      )
+    : derivedRetentionMs;
+  const maxRows = parsePositiveIntEnv(
+    env,
+    "NEXUS_GATEWAY_DURABLE_MAX_ROWS",
+    DEFAULT_DURABLE_MAX_ROWS,
+  );
+  const maxMb = parsePositiveIntEnv(
+    env,
+    "NEXUS_GATEWAY_DURABLE_MAX_MB",
+    DEFAULT_DURABLE_MAX_MB,
+  );
+  const maxBytes = maxMb * MIB;
+  if (!Number.isSafeInteger(maxBytes)) {
+    throw new GatewayStoreConfigError(
+      "NEXUS_GATEWAY_DURABLE_MAX_MB exceeds maximum safe byte range",
+    );
+  }
+  const pruneIntervalMs = validateBoundedTimerDelayMs(
+    "NEXUS_GATEWAY_DURABLE_PRUNE_INTERVAL_MS",
+    parsePositiveIntEnv(
+      env,
+      "NEXUS_GATEWAY_DURABLE_PRUNE_INTERVAL_MS",
       DEFAULT_PRUNE_INTERVAL_MS,
     ),
   );

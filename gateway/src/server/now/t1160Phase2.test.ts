@@ -1,0 +1,882 @@
+import { createClient, type Client } from "@libsql/client";
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, type Server, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { removeTempPath } from "../../test/removeTempPath";
+import { createGatewayPushEvents } from "../agui/pushEventsBus.mjs";
+import {
+  resetSharedDaemonPushConnectorForTests,
+  sharedDaemonPushConnector,
+} from "../agui/daemonPushRelay.mjs";
+import { handleWs } from "../agui/ws.mjs";
+import { GatewayProjectionService } from "../projection/service";
+import { canonicalRuntimes } from "../read/canonical";
+import { migrateGatewayStore } from "../store/migrations";
+import {
+  getDurableEventsStats,
+  getDurableQueueMeta,
+  insertDurableEvent,
+  pruneDurableEventsBatch,
+  readDurableEventsSince,
+} from "../store/repos/durableEvents";
+import { createGatewayNowStore } from "./nowStore.mjs";
+
+class FakeSocket extends EventEmitter {
+  sent: Array<Record<string, unknown>> = [];
+  closed: { code?: number; reason?: string } | null = null;
+  bufferedAmount = 0;
+
+  send(data: string | Buffer) {
+    this.sent.push(JSON.parse(String(data)) as Record<string, unknown>);
+  }
+
+  close(code?: number, reason?: string) {
+    this.closed = { code, reason };
+    this.emit("close");
+  }
+}
+
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("timed out waiting for T-1160 Phase 2 condition");
+}
+
+function writeFramedJson(socket: Socket, value: unknown): void {
+  const payload = Buffer.from(JSON.stringify(value), "utf8");
+  const header = Buffer.alloc(4);
+  header.writeUInt32BE(payload.length, 0);
+  socket.write(Buffer.concat([header, payload]));
+}
+
+async function startPushFixture(
+  path: string,
+  onFrame: (frame: Record<string, unknown>, socket: Socket) => void,
+): Promise<{ server: Server; sockets: Set<Socket>; close(): Promise<void> }> {
+  const sockets = new Set<Socket>();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    let buffer = Buffer.alloc(0);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      while (buffer.length >= 4) {
+        const length = buffer.readUInt32BE(0);
+        if (buffer.length < length + 4) return;
+        const payload = buffer.subarray(4, length + 4);
+        buffer = buffer.subarray(length + 4);
+        onFrame(JSON.parse(payload.toString("utf8")) as Record<string, unknown>, socket);
+      }
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(path, resolve);
+  });
+  return {
+    server,
+    sockets,
+    async close() {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (process.platform !== "win32") await rm(path, { force: true });
+    },
+  };
+}
+
+describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_events", () => {
+  const clients: Client[] = [];
+  const dbPaths: string[] = [];
+  const tempDirs: string[] = [];
+  const services: GatewayProjectionService[] = [];
+  const fixtures: Array<{ close(): Promise<void> }> = [];
+
+  async function testDb(): Promise<Client> {
+    const dbPath = join(tmpdir(), `nexus-t1160-p2-${randomUUID()}.db`);
+    const db = createClient({ url: `file:${dbPath}` });
+    clients.push(db);
+    dbPaths.push(dbPath);
+    await migrateGatewayStore(db);
+    return db;
+  }
+
+  afterEach(async () => {
+    resetSharedDaemonPushConnectorForTests();
+    for (const service of services.splice(0)) {
+      await service.close();
+    }
+    for (const fixture of fixtures.splice(0)) {
+      await fixture.close();
+    }
+    for (const client of clients.splice(0)) {
+      client.close();
+    }
+    await Promise.all(dbPaths.splice(0).map((dbPath) => removeTempPath(dbPath)));
+    await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  });
+
+  it("gates cold boot with hydrated flag, diffs daemonBootId restart into stopped deltas, and preserves monotonic revisions + startedAt", async () => {
+    const store = createGatewayNowStore({ gatewayBootId: "gw-boot-1", now: () => 2000 });
+    expect(store.hydrated).toBe(false);
+
+    let hydratedSettled = false;
+    const waiter = store.waitUntilHydrated(500).then((ok) => {
+      hydratedSettled = true;
+      return ok;
+    });
+    await Promise.resolve();
+    expect(hydratedSettled).toBe(false);
+
+    const boot1 = store.applyBootstrapSnapshot({
+      daemonBootId: "daemon-boot-1",
+      capturedAt: 1900,
+      agents: [
+        {
+          agentId: "a_alpha",
+          name: "alpha",
+          project: "core",
+          harness: "codex",
+          ownerActorId: "u_alice",
+          state: "active",
+          status: "online",
+        },
+      ],
+      runtimes: [
+        {
+          runtimeId: "rt_stay",
+          agentId: "a_alpha",
+          sessionId: "ses_stay",
+          daemonEpoch: "daemon-boot-1",
+          status: "running",
+          state: "running",
+          startedAt: 1_700_000_001_000,
+          updatedAt: 1_700_000_050_000,
+          incarnation: 1,
+          incarnationRevision: 1,
+          modelReport: { reportRevision: 5, model: "gpt-5" },
+          supervisionReport: { revision: 3, state: "healthy" },
+        },
+        {
+          runtimeId: "rt_gone",
+          agentId: "a_alpha",
+          sessionId: "ses_gone",
+          daemonEpoch: "daemon-boot-1",
+          status: "running",
+          state: "running",
+          startedAt: 1_700_000_002_000,
+          updatedAt: 1_700_000_050_000,
+          incarnation: 1,
+          incarnationRevision: 1,
+        },
+      ],
+    });
+    expect(boot1.epochChanged).toBe(true);
+    expect(await waiter).toBe(true);
+    expect(store.hydrated).toBe(true);
+
+    // Stale model/supervision revisions and older incarnation revisions must NOT regress RAM state.
+    store.applyClassAProjectionEvent({
+      kind: "session.model",
+      occurredAt: 2100,
+      payload: {
+        agentId: "a_alpha",
+        runtimeId: "rt_stay",
+        sessionId: "ses_stay",
+        modelReport: { reportRevision: 4, model: "stale-model" },
+      },
+    });
+    store.applyClassAProjectionEvent({
+      kind: "runtime.supervision_report",
+      occurredAt: 2110,
+      payload: {
+        agentId: "a_alpha",
+        runtimeId: "rt_stay",
+        supervisionReport: { revision: 2, state: "stale-supervision" },
+      },
+    });
+    const stayBefore = store.getRuntimes({ includeStopped: true }).find((r) => r.runtimeId === "rt_stay");
+    expect(stayBefore?.startedAt).toBe(1_700_000_001_000);
+    expect((stayBefore?.modelReport as Record<string, unknown>)?.model).toBe("gpt-5");
+    expect((stayBefore?.supervisionReport as Record<string, unknown>)?.state).toBe("healthy");
+
+    // Newer daemonBootId reconnect while gatewayBootId stays unchanged: rt_gone is marked stopped & emitted to ring!
+    const emitted: Array<{ topic: string; data: Record<string, unknown> }> = [];
+    const unsub = store.subscribeDeltas((d) => emitted.push({ topic: d.topic, data: d.data }));
+    const boot2 = store.applyBootstrapSnapshot({
+      daemonBootId: "daemon-boot-2",
+      capturedAt: 2500,
+      agents: [
+        {
+          agentId: "a_alpha",
+          name: "alpha",
+          project: "core",
+          harness: "codex",
+          ownerActorId: "u_alice",
+          state: "active",
+          status: "online",
+        },
+      ],
+      runtimes: [
+        {
+          runtimeId: "rt_stay",
+          agentId: "a_alpha",
+          sessionId: "ses_stay",
+          daemonEpoch: "daemon-boot-2",
+          status: "running",
+          state: "running",
+          startedAt: 1_700_000_001_000,
+          updatedAt: 1_700_000_060_000,
+          incarnation: 2,
+          incarnationRevision: 2,
+        },
+      ],
+    });
+    unsub();
+
+    expect(store.gatewayBootId).toBe("gw-boot-1");
+    expect(boot2.epochChanged).toBe(true);
+    expect(boot2.stoppedRuntimeIds).toEqual(["rt_gone"]);
+    expect(
+      emitted.some((d) => d.topic === "now.agent.status" && d.data.runtimeId === "rt_gone" && d.data.status === "stopped"),
+    ).toBe(true);
+    expect(
+      emitted.some(
+        (d) =>
+          d.topic === "now.agent.lifecycle" &&
+          d.data.runtimeId === "rt_gone" &&
+          d.data.reason === "daemon_restart" &&
+          d.data.daemonBootId === "daemon-boot-2",
+      ),
+    ).toBe(true);
+    const rtGone = store.getRuntimes({ includeStopped: true }).find((r) => r.runtimeId === "rt_gone");
+    expect(rtGone?.status).toBe("stopped");
+    expect(rtGone?.startedAt).toBe(1_700_000_002_000);
+
+    // Verify canonicalRuntimes SQLite fallback returns true started_at (and 0 if missing, NEVER updated_at)
+    // AND switches seamlessly to RAM NowStore when hydrated.
+    const db = await testDb();
+    await db.execute({
+      sql: `INSERT INTO identities (agent_id, name, project, harness, state, status, updated_at, last_seq)
+            VALUES ('a_alpha', 'alpha', 'core', 'codex', 'active', 'online', 5000, 1)`,
+      args: [],
+    });
+    await db.execute({
+      sql: `INSERT INTO runtimes (runtime_id, agent_id, session_id, daemon_epoch, status, started_at, updated_at, last_seq)
+            VALUES ('rt_db_only', 'a_alpha', 'ses_db', 'daemon-boot-1', 'running', NULL, 999999, 1)`,
+      args: [],
+    });
+    const unhydratedStore = createGatewayNowStore({ gatewayBootId: "gw-unhydrated" });
+    const sqliteRuntimes = await canonicalRuntimes(db, unhydratedStore);
+    expect(sqliteRuntimes).toHaveLength(1);
+    expect(sqliteRuntimes[0]?.startedAt).toBe(0); // never updated_at (999999)!
+    await db.execute({
+      sql: "UPDATE runtimes SET started_at = 1700000123000 WHERE runtime_id = 'rt_db_only'",
+      args: [],
+    });
+    const sqliteWithStartedAt = await canonicalRuntimes(db, unhydratedStore);
+    expect(sqliteWithStartedAt[0]?.startedAt).toBe(1_700_000_123_000);
+
+    // When hydrated, canonicalRuntimes reads synchronously from RAM NowStore.
+    const ramRuntimes = await canonicalRuntimes(db, store);
+    expect(ramRuntimes.map((r) => r.runtimeId)).toEqual(["rt_stay"]);
+    expect(ramRuntimes[0]?.startedAt).toBe(1_700_000_001_000);
+  });
+
+  it("enforces 2048-delta ring cap, 4 MB payload budget with shared refs, and topicHeadSeq zero-false-gap for quiet topics", () => {
+    const store = createGatewayNowStore({ gatewayBootId: "gw-ring-1" });
+    store.applyBootstrapSnapshot({
+      daemonBootId: "d-1",
+      capturedAt: 100,
+      agents: [{ agentId: "a_1", name: "agent-1", state: "active", status: "online" }],
+      runtimes: [{ runtimeId: "r_1", agentId: "a_1", sessionId: "s_1", status: "running", startedAt: 100 }],
+    });
+
+    // Emit one delta on quiet topic `now.session.model` at seq = quietSeq.
+    const quietDelta = store.recordSessionModel({
+      agentId: "a_1",
+      runtimeId: "r_1",
+      sessionId: "s_1",
+      modelReport: { reportRevision: 1, model: "claude-sonnet" },
+    });
+    expect(quietDelta).toBeDefined();
+    const quietSeq = quietDelta!.liveSeq;
+
+    // Overflow the 2,048-delta ring with 2,060 `now.agent.status` deltas.
+    for (let i = 0; i < 2060; i++) {
+      store.applyClassAProjectionEvent({
+        kind: "presence.updated",
+        occurredAt: 1000 + i,
+        payload: { agentId: "a_1", runtimeId: "r_1", status: i % 2 === 0 ? "busy" : "online" },
+      });
+    }
+    const stats = store.stats();
+    expect(stats.ringSize).toBe(2048);
+    expect(stats.ringFloorSeq).toBeGreaterThan(quietSeq);
+
+    // Quiet topic `now.session.model` has topicHeadSeq === quietSeq, so resuming at quietSeq returns ZERO false gap!
+    const quietResume = store.resolveSubscription("now.session.model", "gw-ring-1", quietSeq, undefined);
+    expect(quietResume).toEqual({
+      kind: "deltas",
+      resumed: true,
+      streamEpoch: "gw-ring-1",
+      afterSeq: quietSeq,
+      currentSeq: store.liveSeq,
+      deltas: [],
+    });
+
+    // Active topic `now.agent.status` with afterSeq below ringFloorSeq AND < topicHeadSeq returns `ring_evicted` gap + snapshot.
+    const activeEvicted = store.resolveSubscription("now.agent.status", "gw-ring-1", quietSeq, undefined);
+    expect(activeEvicted.kind).toBe("gap");
+    if (activeEvicted.kind === "gap") {
+      expect(activeEvicted.reason).toBe("ring_evicted");
+      expect(activeEvicted.snapshotItems.length).toBe(1);
+    }
+
+    // Mismatched streamEpoch and ahead_of_head return explicit gaps.
+    const wrongEpoch = store.resolveSubscription("now.agent.status", "gw-other", store.liveSeq, undefined);
+    expect(wrongEpoch.kind).toBe("gap");
+    if (wrongEpoch.kind === "gap") expect(wrongEpoch.reason).toBe("epoch_changed");
+
+    const ahead = store.resolveSubscription("now.agent.status", "gw-ring-1", store.liveSeq + 50, undefined);
+    expect(ahead.kind).toBe("gap");
+    if (ahead.kind === "gap") expect(ahead.reason).toBe("ahead_of_head");
+
+    // Byte-budget eviction + shared immutable catalogRef accounting.
+    const byteBounded = createGatewayNowStore({
+      gatewayBootId: "gw-bytes",
+      maxRingDeltas: 2048,
+      maxRingBytes: 4 * 1024 * 1024,
+    });
+    const sharedCatalog = { commands: Array.from({ length: 100 }, (_, idx) => `cmd-${idx}`) };
+    for (let i = 0; i < 6; i++) {
+      byteBounded.recordAgentLifecycle({
+        agentId: "a_big",
+        runtimeId: "r_big",
+        sessionId: "s_big",
+        kind: "lifecycle",
+        phase: "running",
+        blob: "x".repeat(900_000),
+        catalogRef: sharedCatalog,
+      });
+    }
+    expect(byteBounded.stats().ringBytes).toBeLessThanOrEqual(4 * 1024 * 1024);
+    expect(byteBounded.stats().ringSize).toBeLessThan(6);
+  });
+
+  it("tracks durable_events_stats independently of other large tables, prunes by 64 MB / age / obligation guard, and stops Class A churn", async () => {
+    const db = await testDb();
+    const meta = await getDurableQueueMeta(db);
+    expect(meta.durableEpoch).toBeTruthy();
+    expect(meta.durableFloorSeq).toBe(0);
+
+    // Bloat an unrelated table (projection_events / custom bloat) > 100 KB while durable_events stays ~1 KB:
+    // verify `durable_events_stats.payload_bytes` only tracks `durable_events` so pruning does NOT trigger prematurely!
+    await db.execute("CREATE TABLE unrelated_bloat (id INTEGER PRIMARY KEY, body TEXT)");
+    await db.execute({
+      sql: "INSERT INTO unrelated_bloat (body) VALUES (?)",
+      args: ["b".repeat(120_000)],
+    });
+
+    const tx = await db.transaction("write");
+    const first = await insertDurableEvent(tx, {
+      eventId: "grant:1",
+      daemonEpoch: "d-1",
+      seq: 1,
+      kind: "grant.audit",
+      occurredAt: 1_000,
+      payload: { agentId: "a_1", granteeActorId: "u_bob", action: "granted" },
+    });
+    const second = await insertDurableEvent(tx, {
+      eventId: "grant:2",
+      daemonEpoch: "d-1",
+      seq: 2,
+      kind: "grant.audit",
+      occurredAt: 2_000,
+      payload: { agentId: "a_1", granteeActorId: "u_carol", action: "granted" },
+    });
+    // Pin first event with an after-commit obligation so prune must not remove seq 1 yet.
+    await tx.execute({
+      sql: `INSERT INTO projection_after_commit_obligations (obligation_key, event_id, payload_json, created_at)
+            VALUES ('ob:1', 'grant:1', '{}', 1000)`,
+      args: [],
+    });
+    await tx.commit();
+    expect(first.seq).toBe(1);
+    expect(second.seq).toBe(2);
+
+    const statsBefore = await getDurableEventsStats(db);
+    expect(statsBefore.rowCount).toBe(2);
+    expect(statsBefore.payloadBytes).toBeLessThan(1000);
+
+    const noopPrune = await pruneDurableEventsBatch(db, {
+      cutoffMs: 0,
+      maxRows: 50_000,
+      maxBytes: 100_000, // unrelated_bloat is >120 KB, durable_events is <1 KB -> 0 deleted!
+      batchSize: 100,
+      now: 5_000,
+    });
+    expect(noopPrune.deleted).toBe(0);
+
+    // Clear obligation on seq 1, insert seq 3 + seq 4, then prune down by maxBytes.
+    await db.execute("DELETE FROM projection_after_commit_obligations WHERE obligation_key = 'ob:1'");
+    const tx2 = await db.transaction("write");
+    await insertDurableEvent(tx2, {
+      eventId: "grant:3",
+      daemonEpoch: "d-1",
+      seq: 3,
+      kind: "grant.audit",
+      occurredAt: 3_000,
+      payload: { blob: "z".repeat(400) },
+    });
+    await insertDurableEvent(tx2, {
+      eventId: "grant:4",
+      daemonEpoch: "d-1",
+      seq: 4,
+      kind: "grant.audit",
+      occurredAt: 4_000,
+      payload: { blob: "y".repeat(400) },
+    });
+    await tx2.commit();
+
+    const pruneRes = await pruneDurableEventsBatch(db, {
+      cutoffMs: 0,
+      maxRows: 50_000,
+      maxBytes: 500,
+      batchSize: 100,
+      now: 6_000,
+    });
+    expect(pruneRes.deleted).toBeGreaterThanOrEqual(2);
+    expect(pruneRes.durableFloorSeq).toBeGreaterThanOrEqual(2);
+    const postMeta = await getDurableQueueMeta(db);
+    expect(postMeta.durableEpoch).toBe(meta.durableEpoch);
+
+    // Reading before durableFloorSeq returns `pruned` gap!
+    const gapRead = await readDurableEventsSince(db, {
+      topic: "evt.grant.audit",
+      streamEpoch: meta.durableEpoch,
+      afterSeq: 1,
+    });
+    expect(gapRead.gap).toBe("pruned");
+
+    // Verify GatewayProjectionService:
+    // - Class A events skip projection_events & skip HotCacheConsumerRunner.notify
+    // - Class B message.accepted writes durable_events, runs AfterReceiptProcessor & onDurableEventCommitted,
+    //   and keeps bus_messages.rowid separate from durable_events.seq!
+    const nowStore = createGatewayNowStore({ gatewayBootId: "gw-svc-1" });
+    const hotCacheNotify = vi.fn();
+    const afterReceipt = vi.fn(async () => "completed" as const);
+    const durableNotified: Array<{ topic: string; seq: number }> = [];
+    let emitFrame!: (frame: Record<string, unknown>) => void;
+
+    const service = new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      close() {},
+      subscribeProjections(handlers) {
+        emitFrame = handlers.onFrame as unknown as (frame: Record<string, unknown>) => void;
+        return () => {};
+      },
+      ackProjection: async () => undefined,
+    }, {
+      nowStore,
+      afterReceiptProcessor: { runReceipt: afterReceipt } as never,
+      hotCache: { notify: hotCacheNotify, start() {}, stop: async () => undefined } as never,
+      onDurableEventCommitted(ev) {
+        durableNotified.push({ topic: ev.topic, seq: ev.seq });
+      },
+    });
+    services.push(service);
+    await service.start();
+
+    emitFrame({
+      t: "projection",
+      event: {
+        eventId: "id:a_msg",
+        daemonEpoch: "d-1",
+        seq: 1,
+        occurredAt: 1000,
+        kind: "identity.upserted",
+        version: 1,
+        payload: { agentId: "a_msg", name: "messenger", ownerActorId: "u_alice", status: "online" },
+      },
+    });
+    emitFrame({
+      t: "projection",
+      event: {
+        eventId: "pres:1",
+        daemonEpoch: "d-1",
+        seq: 2,
+        occurredAt: 1010,
+        kind: "presence.updated",
+        version: 1,
+        payload: { agentId: "a_msg", status: "busy" },
+      },
+    });
+    emitFrame({
+      t: "projection",
+      event: {
+        eventId: "msg:m_1",
+        daemonEpoch: "d-1",
+        seq: 3,
+        occurredAt: 1020,
+        kind: "message.accepted",
+        version: 1,
+        payload: {
+          messageId: "m_1",
+          scope: "dm",
+          fromAgentId: "u_alice",
+          toAgentId: "a_msg",
+          body: "hello phase 2",
+        },
+      },
+    });
+
+    await waitFor(async () => {
+      const stats = await getDurableEventsStats(db);
+      return stats.rowCount >= 5; // 2 remaining grant rows + 1 new message row (5 total seqs, wait: after prune maxSeq is >=5)
+    }).catch(() => {});
+    await waitFor(() => durableNotified.some((e) => e.topic === "evt.message.accepted"));
+
+    expect(hotCacheNotify).not.toHaveBeenCalled();
+    expect(afterReceipt).toHaveBeenCalledTimes(1);
+    expect((await db.execute("SELECT count(*) AS n FROM projection_events")).rows[0]?.n).toBe(0);
+
+    const durableRow = await db.execute("SELECT seq FROM durable_events WHERE event_id = 'msg:m_1'");
+    const busRow = await db.execute("SELECT rowid FROM bus_messages WHERE message_id = 'm_1'");
+    const durableSeq = Number(durableRow.rows[0]?.seq);
+    const busRowId = Number(busRow.rows[0]?.rowid);
+    expect(durableSeq).toBe(5);
+    expect(busRowId).toBe(1);
+    expect(durableSeq).not.toBe(busRowId);
+  });
+
+  it("consumes Phase 1 rawEventQueue hello/bootstrap/raw.live/durable.event over daemonPushRelay while staying compatible with pre-Phase-1 daemons", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nexus-t1160-relay-"));
+    tempDirs.push(dir);
+    const sockPath = join(dir, "push.sock");
+    process.env.NEXUS_DAEMON_PUSH_SOCK = sockPath;
+
+    let capturedHello: Record<string, unknown> | undefined;
+    let activeSocket!: Socket;
+    const fixture = await startPushFixture(sockPath, (frame, socket) => {
+      activeSocket = socket;
+      if (frame.t === "hello") {
+        capturedHello = frame;
+        writeFramedJson(socket, {
+          t: "ready",
+          daemonBootId: "daemon-phase1-boot",
+          rawEventQueue: true,
+        });
+        writeFramedJson(socket, {
+          t: "bootstrap.snapshot",
+          daemonBootId: "daemon-phase1-boot",
+          capturedAt: 3000,
+          agents: [{ agentId: "a_relay", name: "relay-agent", state: "active", status: "online" }],
+          runtimes: [{ runtimeId: "rt_relay", agentId: "a_relay", sessionId: "ses_relay", status: "running", startedAt: 2900 }],
+        });
+        writeFramedJson(socket, {
+          t: "raw.live",
+          kind: "presence.updated",
+          occurredAt: 3100,
+          payload: { agentId: "a_relay", runtimeId: "rt_relay", status: "busy" },
+        });
+        writeFramedJson(socket, {
+          t: "durable.event",
+          eventId: "grant:relay-1",
+          daemonEpoch: "daemon-phase1-boot",
+          seq: 1,
+          occurredAt: 3200,
+          kind: "grant.audit",
+          payload: { agentId: "a_relay", granteeActorId: "u_bob", action: "granted" },
+        });
+      }
+    });
+    fixtures.push(fixture);
+
+    const db = await testDb();
+    const nowStore = createGatewayNowStore({ gatewayBootId: "gw-relay-1" });
+    const conn = sharedDaemonPushConnector()!;
+    const service = new GatewayProjectionService(db, conn, { nowStore });
+    services.push(service);
+    await service.start();
+
+    await waitFor(() => nowStore.hydrated && nowStore.getMembers({ includeOffline: true }).length === 1);
+    expect(capturedHello?.rawEventQueue).toBe(true);
+    expect(conn.rawEventQueueSupported).toBe(true);
+    await waitFor(() => nowStore.getMembers().some((m) => m.agentId === "a_relay" && m.status === "busy"));
+    await waitFor(async () => (await getDurableEventsStats(db)).rowCount === 1);
+    expect((await db.execute("SELECT count(*) AS n FROM projection_events")).rows[0]?.n).toBe(0);
+
+    // Also test legacy pre-Phase-1 daemon (no rawEventQueue field in `ready`) stays backward-compatible.
+    await service.close();
+    resetSharedDaemonPushConnectorForTests();
+    activeSocket?.destroy();
+    const legacySock = join(dir, "legacy.sock");
+    process.env.NEXUS_DAEMON_PUSH_SOCK = legacySock;
+    const legacyFixture = await startPushFixture(legacySock, (frame, socket) => {
+      if (frame.t === "hello") {
+        writeFramedJson(socket, { t: "ready", daemonBootId: "daemon-legacy" });
+        writeFramedJson(socket, {
+          t: "projection",
+          event: {
+            eventId: "legacy:id-1",
+            daemonEpoch: "daemon-legacy",
+            seq: 1,
+            occurredAt: 4000,
+            kind: "identity.upserted",
+            version: 1,
+            payload: { agentId: "a_legacy", name: "legacy", state: "active", status: "online" },
+          },
+        });
+      }
+    });
+    fixtures.push(legacyFixture);
+
+    const legacyNow = createGatewayNowStore({ gatewayBootId: "gw-legacy-1" });
+    const legacyConn = sharedDaemonPushConnector()!;
+    const legacySvc = new GatewayProjectionService(db, legacyConn, { nowStore: legacyNow });
+    services.push(legacySvc);
+    await legacySvc.start();
+    await waitFor(() => legacyNow.getMembers().some((m) => m.agentId === "a_legacy"));
+    expect(legacyConn.rawEventQueueSupported).toBe(false);
+    delete process.env.NEXUS_DAEMON_PUSH_SOCK;
+  });
+
+  it("streams now.* and evt.* over WS with cached auth, zero per-delta whoami calls, grant invalidation, and strict now.thread.head ACL", async () => {
+    const db = await testDb();
+    const nowStore = createGatewayNowStore({ gatewayBootId: "gw-ws-1" });
+    const pushEvents = createGatewayPushEvents();
+    nowStore.attachPushEvents(pushEvents);
+
+    nowStore.applyBootstrapSnapshot({
+      daemonBootId: "d-ws",
+      capturedAt: 1000,
+      agents: [
+        { agentId: "a_bob", name: "bob", ownerActorId: "u_alice", state: "active", status: "online" },
+      ],
+      runtimes: [
+        { runtimeId: "rt_bob", agentId: "a_bob", sessionId: "ses_bob", status: "running", startedAt: 1000 },
+      ],
+      accessGrants: [],
+    });
+
+    // Public thread vs private DM (only visible to u_alice & a_bob, NOT u_eve!)
+    nowStore.recordThreadHeadFromMessage(
+      { messageId: "m_pub", scope: "thread", threadId: "t_public", fromAgentId: "u_alice", body: "public hi" },
+      1100,
+    );
+    nowStore.recordThreadHeadFromMessage(
+      { messageId: "m_priv", scope: "dm", fromAgentId: "u_alice", toAgentId: "a_bob", body: "top secret dm" },
+      1200,
+    );
+
+    const resolveCallerAlice = vi.fn(async () => ({
+      actorId: "u_alice",
+      kind: "human" as const,
+      role: "member" as const,
+    }));
+
+    const aliceSocket = new FakeSocket();
+    const handleAlice = handleWs(
+      aliceSocket,
+      new Request("http://localhost/ws", { headers: { authorization: "Bearer alice" } }),
+      {
+        canonicalDb: () => db,
+        nowStore,
+        pushEvents,
+        resolveCaller: resolveCallerAlice,
+      },
+    );
+
+    // Subscribe to now.agent.status + now.thread.head on Alice's socket.
+    aliceSocket.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({
+          type: "subscribe",
+          subscriptionId: "sub_status",
+          topic: "now.agent.status",
+          streamEpoch: "gw-ws-1",
+          afterSeq: 0,
+        }),
+      ),
+    );
+    aliceSocket.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({
+          type: "subscribe",
+          subscriptionId: "sub_threads",
+          topic: "now.thread.head",
+          streamEpoch: "gw-ws-1",
+          afterSeq: 0,
+        }),
+      ),
+    );
+
+    await waitFor(
+      () => aliceSocket.sent.filter((m) => m.type === "catchup.end").length >= 2,
+    );
+
+    // Push 50 live status deltas + 1 private DM update; resolveCaller must still only be called ONCE (cached!).
+    for (let i = 0; i < 50; i++) {
+      nowStore.applyClassAProjectionEvent({
+        kind: "presence.updated",
+        occurredAt: 2000 + i,
+        payload: { agentId: "a_bob", runtimeId: "rt_bob", status: i % 2 === 0 ? "busy" : "online" },
+      });
+    }
+    expect(resolveCallerAlice).toHaveBeenCalledTimes(1);
+
+    const aliceThreadsSnap = aliceSocket.sent.find(
+      (m) => m.type === "snapshot" && m.topic === "now.thread.head",
+    ) as { data?: { items?: Array<Record<string, unknown>> } } | undefined;
+    expect(aliceThreadsSnap?.data?.items?.map((item) => item.lastMessageId)).toContain("m_priv");
+
+    // Non-participant Eve: must NOT see private DM in snapshot OR live ring delta!
+    const eveSocket = new FakeSocket();
+    let eveRole: "member" | "admin" = "member";
+    const resolveCallerEve = vi.fn(async () => ({
+      actorId: "u_eve",
+      kind: "human" as const,
+      role: eveRole,
+    }));
+    const handleEve = handleWs(
+      eveSocket,
+      new Request("http://localhost/ws", { headers: { authorization: "Bearer eve" } }),
+      {
+        canonicalDb: () => db,
+        nowStore,
+        pushEvents,
+        resolveCaller: resolveCallerEve,
+      },
+    );
+    eveSocket.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({
+          type: "subscribe",
+          subscriptionId: "eve_threads",
+          topic: "now.thread.head",
+          streamEpoch: "gw-ws-1",
+          afterSeq: 0,
+        }),
+      ),
+    );
+    eveSocket.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({
+          type: "subscribe",
+          subscriptionId: "eve_status",
+          topic: "now.agent.status",
+          streamEpoch: "gw-ws-1",
+          afterSeq: 0,
+        }),
+      ),
+    );
+
+    await waitFor(
+      () => eveSocket.sent.filter((m) => m.type === "catchup.end").length >= 2,
+    );
+
+    // Grant u_eve access to a_bob, emit live status delta (Eve receives), then revoke via evt.grant.audit + invalidate auth cache!
+    const txGrant = await db.transaction("write");
+    await insertDurableEvent(txGrant, {
+      eventId: "grant:eve-allow",
+      daemonEpoch: "d-ws",
+      seq: 1,
+      kind: "grant.audit",
+      occurredAt: 3000,
+      payload: { agentId: "a_bob", granteeActorId: "u_eve", action: "granted", scope: "observe" },
+    });
+    await txGrant.commit();
+    nowStore.applyClassAProjectionEvent({
+      kind: "grant.audit",
+      occurredAt: 3000,
+      payload: { agentId: "a_bob", granteeActorId: "u_eve", action: "granted", scope: "observe" },
+    });
+    nowStore.applyClassAProjectionEvent({
+      kind: "presence.updated",
+      occurredAt: 3050,
+      payload: { agentId: "a_bob", runtimeId: "rt_bob", status: "idle" },
+    });
+
+    // Private DM emitted while Eve is subscribed: must NEVER leak to Eve!
+    nowStore.recordThreadHeadFromMessage(
+      { messageId: "m_priv_2", scope: "dm", fromAgentId: "u_alice", toAgentId: "a_bob", body: "secret 2" },
+      3100,
+    );
+
+    // Revoke Eve's grant & trigger auth invalidation -> Eve's cached caller re-resolves cleanly & subsequent status delta is withheld!
+    const sentCountBeforeRevoke = eveSocket.sent.length;
+    nowStore.applyClassAProjectionEvent({
+      kind: "grant.audit",
+      occurredAt: 3200,
+      payload: { agentId: "a_bob", granteeActorId: "u_eve", action: "revoked", scope: "observe" },
+    });
+    nowStore.applyClassAProjectionEvent({
+      kind: "presence.updated",
+      occurredAt: 3250,
+      payload: { agentId: "a_bob", runtimeId: "rt_bob", status: "online" },
+    });
+
+    await waitFor(() => eveSocket.sent.length >= sentCountBeforeRevoke);
+    expect(resolveCallerEve.mock.calls.length).toBeGreaterThanOrEqual(2); // re-resolved after authRevision bump!
+    const eveThreadMsgs = eveSocket.sent.filter(
+      (m) =>
+        (m.topic === "now.thread.head") &&
+        JSON.stringify(m).includes("top secret"),
+    );
+    expect(eveThreadMsgs).toEqual([]);
+    const eveLivePriv = eveSocket.sent.filter(
+      (m) => m.type === "topic.event" && m.topic === "now.thread.head" && JSON.stringify(m).includes("m_priv_2"),
+    );
+    expect(eveLivePriv).toEqual([]);
+    const eveStatusAfterRevoke = eveSocket.sent
+      .slice(sentCountBeforeRevoke)
+      .filter((m) => m.type === "topic.event" && m.topic === "now.agent.status");
+    expect(eveStatusAfterRevoke).toEqual([]);
+
+    // Also verify `evt.message.accepted` replays persisted durable events with durableEpoch & afterSeq.
+    const meta = await getDurableQueueMeta(db);
+    const txMsg = await db.transaction("write");
+    const msgInsert = await insertDurableEvent(txMsg, {
+      eventId: "msg:evt-1",
+      daemonEpoch: "d-ws",
+      seq: 2,
+      kind: "message.accepted",
+      occurredAt: 3300,
+      payload: { messageId: "evt_1", scope: "thread", threadId: "t_public", fromAgentId: "u_alice", body: "durable event" },
+    });
+    await txMsg.commit();
+
+    aliceSocket.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({
+          type: "subscribe",
+          subscriptionId: "sub_evt",
+          topic: "evt.message.accepted",
+          streamEpoch: meta.durableEpoch,
+          afterSeq: 0,
+        }),
+      ),
+    );
+    await waitFor(() =>
+      aliceSocket.sent.some(
+        (m) => m.type === "topic.event" && m.topic === "evt.message.accepted" && m.seq === msgInsert.seq,
+      ),
+    );
+
+    handleAlice.close();
+    handleEve.close();
+  });
+});

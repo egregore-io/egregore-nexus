@@ -16,6 +16,7 @@ import type { HookDecisionsClient } from "@server/hookDecisionsClient.mjs";
 import type { ResolvedDaemonReplyTarget } from "@server/daemon/ipc";
 import type { McpHubClient } from "@server/mcp/hubClient";
 import type { McpAclStore, McpRoleResolver } from "@server/mcp/acl";
+import type { GatewayNowStore } from "@server/now/nowStore.mjs";
 
 /** Credential facet that produced the gateway caller Principal. */
 export type CredentialFacet =
@@ -275,6 +276,8 @@ export interface ApiDeps {
   mcpAcl?: McpAclStore;
   /** Current role of a local agent caller, for `role:` ACL entries; absent = no roles. */
   mcpRoles?: McpRoleResolver;
+  /** Gateway-primary RAM NowStore for live Class A reads & cold-boot hydration gate. */
+  nowStore?: GatewayNowStore;
 }
 
 /** What every handler receives: the request, the deps, and matched path params. */

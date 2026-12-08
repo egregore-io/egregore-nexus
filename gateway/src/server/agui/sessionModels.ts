@@ -1,6 +1,7 @@
 import type { Client } from "@libsql/client";
 import { parseSessionAcpState, projectSessionModels } from "../acp/session";
 import { canonicalAgentSessionTarget, canonicalSessionModelReport } from "../read/canonical";
+import { gatewayNowStore, type GatewayNowStore } from "../now/index";
 import {
   gatewayPushEvents,
   sessionModelContentFingerprint,
@@ -175,8 +176,10 @@ export async function projectAndPublishSessionModelFromAcpState(input: {
   agentId?: string;
   rawState: unknown;
   pushEvents?: GatewayPushEvents;
+  nowStore?: GatewayNowStore;
 }): Promise<boolean> {
   const pushEvents = input.pushEvents ?? gatewayPushEvents;
+  const nowStore = input.nowStore ?? gatewayNowStore;
   if (!input.rawState || typeof input.rawState !== "object" || Array.isArray(input.rawState)) {
     return false;
   }
@@ -195,7 +198,16 @@ export async function projectAndPublishSessionModelFromAcpState(input: {
     (typeof rawBinding?.runtimeId === "string" && rawBinding.runtimeId.trim()) || undefined;
   let db: Client | undefined;
 
-  if (input.canonicalDb) {
+  if (nowStore?.hydrated) {
+    const ramTarget = nowStore.getAgentSessionTarget({
+      sessionId: input.sessionId,
+      ...(agentId ? { agentId, exact: true } : {}),
+    });
+    if (ramTarget?.owner?.agentId) {
+      agentId ??= ramTarget.owner.agentId;
+      runtimeId ??= ramTarget.runtimeId ?? input.sessionId;
+    }
+  } else if (input.canonicalDb) {
     try {
       db = await input.canonicalDb();
       const target = await canonicalAgentSessionTarget(db, {
@@ -231,8 +243,12 @@ export async function projectAndPublishSessionModelFromAcpState(input: {
   }
 
   let storedReport;
-  if (db && parsed.backend === "headed") {
-    storedReport = await canonicalSessionModelReport(db, parsed.binding).catch(() => undefined);
+  if (parsed.backend === "headed") {
+    if (nowStore?.hydrated) {
+      storedReport = nowStore.getSessionModelReport(parsed.binding);
+    } else if (db) {
+      storedReport = await canonicalSessionModelReport(db, parsed.binding).catch(() => undefined);
+    }
   }
   const projected = projectSessionModels(parsed, storedReport);
   return pushEvents.publishSessionModel(

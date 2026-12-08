@@ -55,10 +55,33 @@ export interface DaemonPushProjectionGapFrame {
   };
 }
 
+export interface DaemonPushBootstrapSnapshotFrame {
+  t: "bootstrap.snapshot" | "bootstrapSnapshot" | "BootstrapSnapshot";
+  daemonBootId?: string;
+  daemon_boot_id?: string;
+  capturedAt?: number;
+  captured_at?: number;
+  agents: Array<Record<string, unknown>>;
+  runtimes: Array<Record<string, unknown>>;
+}
+
+export interface DaemonPushDurableEventFrame {
+  t: "durable.event" | "raw.durable";
+  event?: GatewayProjectionEvent;
+  eventId?: string;
+  daemonEpoch?: string;
+  seq?: number;
+  kind?: string;
+  occurredAt?: number;
+  payload?: unknown;
+}
+
 export interface DaemonPushConnection {
   ready: Promise<void>;
   /** Authenticated daemon boot currently backing this connection. */
   readonly daemonBootId?: string;
+  /** Whether the connected daemon negotiated Phase 1 `rawEventQueue` capability. */
+  readonly rawEventQueueSupported?: boolean;
   /** Only independently owned readers may apply socket/parser flow control. */
   pause?(): void;
   resume?(): void;
@@ -69,8 +92,18 @@ export interface DaemonPushConnection {
       onError: (error: unknown) => void;
     },
   ): () => void;
+  subscribeRawLive?(handlers: {
+    onFrame: (frame: Record<string, unknown>) => void;
+    onError?: (error: unknown) => void;
+  }): () => void;
   subscribeProjections?(handlers: {
-    onFrame: (frame: DaemonPushProjectionFrame | DaemonPushProjectionGapFrame) => void;
+    onFrame: (
+      frame:
+        | DaemonPushProjectionFrame
+        | DaemonPushProjectionGapFrame
+        | DaemonPushBootstrapSnapshotFrame
+        | DaemonPushDurableEventFrame,
+    ) => void;
     onError: (error: unknown) => void;
   }): () => void;
   ackProjection?(ack: GatewayProjectionAck): Promise<void>;
@@ -123,6 +156,7 @@ export declare function sharedDaemonPushConnector(): DaemonPushConnection | unde
 /** Caller owns and must close this isolated, manifest-authenticated connection. */
 export declare function createManifestDaemonPushConnection(deps?: {
   readManifest?: (path: string) => Promise<string>;
+  rawEventQueue?: boolean;
 }): DaemonPushConnection | undefined;
 
 export declare function closeSharedDaemonPushConnector(): void;

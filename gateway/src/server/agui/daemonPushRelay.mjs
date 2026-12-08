@@ -151,11 +151,41 @@ export function gatewayStreamEndpointManifestPath(env = process.env) {
   return join(home, "gateway-stream-endpoint.json");
 }
 
+const RAW_LIVE_FRAME_TYPES = new Set([
+  "now.live",
+  "live.signal",
+  "raw.live",
+  "identity.upserted",
+  "runtime.upserted",
+  "runtime.stopped",
+  "presence.changed",
+  "runtime.supervision.changed",
+  "runtime.subagents.changed",
+]);
+
+function isBootstrapSnapshotFrame(frame) {
+  return (
+    frame?.t === "bootstrap.snapshot"
+    || frame?.t === "bootstrapSnapshot"
+    || frame?.t === "BootstrapSnapshot"
+  );
+}
+
+function isProjectionOrDurableFrame(frame) {
+  return (
+    frame?.t === "projection"
+    || frame?.t === "projection.gap"
+    || frame?.t === "durable.event"
+    || frame?.t === "raw.durable"
+    || isBootstrapSnapshotFrame(frame)
+  );
+}
+
 /** A separately owned connection; its subscription cursors never share the live fanout's tail. */
 export function createManifestDaemonPushConnection(deps = {}) {
   const manifestPath = gatewayStreamEndpointManifestPath();
   if (!existsSync(manifestPath)) return undefined;
-  return new DaemonPushConnection(manifestPath, deps.readManifest);
+  return new DaemonPushConnection(manifestPath, deps.readManifest, deps);
 }
 
 class DaemonPushConnection {
@@ -163,6 +193,8 @@ class DaemonPushConnection {
   #buffer = Buffer.alloc(0);
   #connected = false;
   #turnObservationSupported = false;
+  #rawEventQueueRequested = true;
+  #rawEventQueueSupported = false;
   #closed = false;
   #manifest;
   #daemonBootId;
@@ -170,6 +202,7 @@ class DaemonPushConnection {
   #readManifest;
   #subscriptions = new Map();
   #projectionHandlers = new Set();
+  #rawLiveHandlers = new Set();
   #heldProjectionFrames = [];
   #heldProjectionBytes = 0;
   #projectionReplayNeeded = false;
@@ -186,9 +219,10 @@ class DaemonPushConnection {
   #paused = false;
   #consumeControl = () => false;
 
-  constructor(manifestPath, readManifest = (path) => readFile(path, "utf8")) {
+  constructor(manifestPath, readManifest = (path) => readFile(path, "utf8"), deps = {}) {
     this.#manifestPath = manifestPath;
     this.#readManifest = readManifest;
+    this.#rawEventQueueRequested = deps.rawEventQueue !== false;
     this.ready = this.#connect().catch((error) => {
       this.#broadcastError(error);
       this.#scheduleReconnect();
@@ -198,6 +232,10 @@ class DaemonPushConnection {
 
   get daemonBootId() {
     return this.#daemonBootId ?? this.#manifest?.daemonBootId;
+  }
+
+  get rawEventQueueSupported() {
+    return this.#rawEventQueueSupported;
   }
 
   subscribe(subscription, handlers) {
@@ -238,6 +276,11 @@ class DaemonPushConnection {
         }
       }
     };
+  }
+
+  subscribeRawLive(handlers) {
+    this.#rawLiveHandlers.add(handlers);
+    return () => this.#rawLiveHandlers.delete(handlers);
   }
 
   subscribeProjections(handlers) {
@@ -370,6 +413,7 @@ class DaemonPushConnection {
     this.#buffer = Buffer.alloc(0);
     this.#subscriptions.clear();
     this.#projectionHandlers.clear();
+    this.#rawLiveHandlers.clear();
     this.#dropHeldProjections();
     this.#hookProvider = undefined;
     this.#hookReadiness?.resolve();
@@ -415,6 +459,7 @@ class DaemonPushConnection {
   async #openSocket() {
     if (this.#closed) return "closed";
     this.#turnObservationSupported = false;
+    this.#rawEventQueueSupported = false;
     return new Promise((resolve, reject) => {
       const socket = createConnection({ path: this.#manifest.path });
       this.#socket = socket;
@@ -432,6 +477,7 @@ class DaemonPushConnection {
           t: "hello",
           version: 1,
           token: this.#manifest.token,
+          ...(this.#rawEventQueueRequested ? { rawEventQueue: true } : {}),
           // Older daemons reject unknown lane enums in hello. Optional wake lanes are
           // subscribed only after this socket explicitly advertises support in ready.
           subscriptions: [...this.#subscriptions.values()]
@@ -458,6 +504,8 @@ class DaemonPushConnection {
           this.#daemonBootId = frame.daemonBootId;
           const hadTurnObservation = this.#turnObservationSupported;
           this.#turnObservationSupported = frame.turnObservation === true;
+          this.#rawEventQueueSupported =
+            frame.rawEventQueue === true || frame.raw_event_queue === true;
           if (this.#turnObservationSupported && !hadTurnObservation) {
             for (const entry of this.#subscriptions.values()) {
               if (entry.subscription.lane === "turn_observation") {
@@ -508,6 +556,7 @@ class DaemonPushConnection {
         if (renegotiating) this.#renegotiatingSocket = undefined;
         this.#connected = false;
         this.#turnObservationSupported = false;
+        this.#rawEventQueueSupported = false;
         this.#agentHookSocket = undefined; clearTimeout(this.#agentHookTimer);
         this.#agentHook?.onError(new Error("agent_hook_disconnected"));
         this.#socket = undefined;
@@ -607,7 +656,7 @@ class DaemonPushConnection {
       void Promise.resolve(result).then(release, error => { release(); reportError(error); });
       return;
     }
-    if (frame.t === "projection" || frame.t === "projection.gap") {
+    if (isProjectionOrDurableFrame(frame)) {
       if (this.#projectionHandlers.size === 0 || this.#heldProjectionFrames.length > 0
           || this.#projectionReplayNeeded) {
         this.#holdProjectionFrame(frame);
@@ -617,6 +666,10 @@ class DaemonPushConnection {
         return;
       }
       for (const handlers of [...this.#projectionHandlers]) handlers.onFrame(frame);
+      return;
+    }
+    if (RAW_LIVE_FRAME_TYPES.has(frame.t)) {
+      for (const handlers of [...this.#rawLiveHandlers]) handlers.onFrame?.(frame);
       return;
     }
     if (frame.t === "session.model_state") {
@@ -630,6 +683,9 @@ class DaemonPushConnection {
       return;
     }
     if (frame.t !== "agent.update" && frame.t !== "raw" && frame.t !== "developer.event" && frame.t !== "turn.observation" && frame.t !== "queue.state" && frame.t !== "gap") return;
+    if (frame.t === "turn.observation" || frame.t === "queue.state") {
+      for (const handlers of [...this.#rawLiveHandlers]) handlers.onFrame?.(frame);
+    }
     if (!frame.sessionId) return;
     const lane = frame.t === "turn.observation" || frame.t === "queue.state" || (frame.t === "gap" && frame.lane === "turn_observation")
       ? "turn_observation"

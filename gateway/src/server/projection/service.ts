@@ -11,6 +11,7 @@ import {
   type SqliteAutoVacuumMode,
 } from "../store/client";
 import {
+  gatewayDurableRetentionConfig,
   gatewayProjectionRetentionConfig,
   validateBoundedTimerDelayMs,
   type GatewayProjectionRetentionConfig,
@@ -18,6 +19,16 @@ import {
 import { gatewayChangeBus, type GatewayChangeBus } from "../store/changeBus";
 import { canonicalMemberByTarget } from "../read/canonical";
 import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
+import { listProjectedRemoteAgents } from "../peer/store";
+import {
+  gatewayNowStore,
+  isClassAProjectionKind,
+  type GatewayNowStore,
+} from "../now/index";
+import {
+  getDurableEventsStats,
+  pruneDurableEventsBatch,
+} from "../store/repos/durableEvents";
 import {
   getProjectionCursor,
   getProjectionEventsMetrics,
@@ -118,14 +129,52 @@ export interface GatewayProjectionDiagnostics {
 
 export interface GatewayProjectionConnection {
   ready: Promise<void>;
+  readonly rawEventQueueSupported?: boolean;
   subscribeProjections(handlers: {
-    onFrame: (frame: ProjectionFrame) => void;
+    onFrame: (frame: ProjectionFrame | Record<string, unknown>) => void;
     onError: (error: unknown) => void;
+  }): () => void;
+  subscribeRawLive?(handlers: {
+    onFrame: (frame: Record<string, unknown>) => void;
+    onError?: (error: unknown) => void;
   }): () => void;
   ackProjection(ack: { daemonEpoch: string; throughSeq: number }): Promise<unknown> | unknown;
   /** Optional hook to trigger a daemon reconnect/replay from the last acknowledged cursor. */
   resyncProjections?(): void;
   close(): void;
+}
+
+export type DurableEventCommittedListener = (committed: {
+  seq: number;
+  durableEpoch: string;
+  eventId: string;
+  daemonEpoch: string;
+  daemonSeq: number;
+  topic: string;
+  kind: string;
+  occurredAt: number;
+  payload: unknown;
+}) => void;
+
+const durableEventListeners = new Set<DurableEventCommittedListener>();
+
+export function subscribeDurableEventsCommitted(
+  listener: DurableEventCommittedListener,
+): () => void {
+  durableEventListeners.add(listener);
+  return () => durableEventListeners.delete(listener);
+}
+
+export function notifyDurableEventCommitted(
+  committed: Parameters<DurableEventCommittedListener>[0],
+): void {
+  for (const listener of [...durableEventListeners]) {
+    try {
+      listener(committed);
+    } catch {
+      // Isolate subscriber errors.
+    }
+  }
 }
 
 export interface GatewayProjectionServiceOptions {
@@ -165,18 +214,31 @@ export interface GatewayProjectionServiceOptions {
   enableRetention?: boolean;
   /** Retention and incremental vacuum configuration overrides. */
   retention?: Partial<GatewayProjectionRetentionConfig>;
+  /** Retention configuration overrides for `durable_events` (14d / 50k rows / 64 MB). */
+  durableRetention?: Partial<GatewayProjectionRetentionConfig>;
   /** Delay before initial startup retention pass in ms. Default: 5000. */
   startupPruneDelayMs?: number;
   /** Minimum freelist pages required before incremental_vacuum runs. Default: 64. */
   vacuumMinFreelistPages?: number;
+  /** Gateway RAM NowStore for Class A live state and resume ring. */
+  nowStore?: GatewayNowStore;
+  /** Skip writing Class A status churn into `projection_events` (default true). */
+  skipClassAProjectionEventLog?: boolean;
+  /** Optional listener invoked after a Class B durable event commits into `durable_events`. */
+  onDurableEventCommitted?: DurableEventCommittedListener;
 }
 
 /** One projection subscription for the Gateway process, independent of browsers and requests. */
 export class GatewayProjectionService {
   private started?: Promise<void>;
   private unsubscribe?: () => void;
+  private unsubscribeRawLive?: () => void;
+  private unsubscribePeerRoster?: () => void;
   private hotCache?: HotCacheStore;
   private hotCacheConsumer?: HotCacheConsumerRunner;
+  private readonly nowStore?: GatewayNowStore;
+  private readonly durableRetentionConfig: GatewayProjectionRetentionConfig;
+  private readonly onDurableEventCommitted?: DurableEventCommittedListener;
   private pumping?: Promise<void>;
   private retryTimer?: ReturnType<typeof setTimeout>;
   private reconcileTimer?: ReturnType<typeof setInterval>;
@@ -237,12 +299,19 @@ export class GatewayProjectionService {
     );
     this.maxPendingFrames = Math.max(1, options.maxPendingFrames ?? DEFAULT_MAX_PENDING_FRAMES);
     this.hotCache = options.hotCache;
+    this.nowStore = options.nowStore;
+    this.onDurableEventCommitted = options.onDurableEventCommitted;
     this.fetchDurableAgentIds = options.fetchDurableAgentIds;
     this.reconcileIntervalMs = Math.max(0, options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS);
     const defaultRetention = gatewayProjectionRetentionConfig();
     this.retentionConfig = {
       ...defaultRetention,
       ...options.retention,
+    };
+    const defaultDurableRetention = gatewayDurableRetentionConfig();
+    this.durableRetentionConfig = {
+      ...defaultDurableRetention,
+      ...options.durableRetention,
     };
     validateBoundedTimerDelayMs(
       "retention.pruneIntervalMs",
@@ -279,9 +348,13 @@ export class GatewayProjectionService {
     this.consumer = new GatewayProjectionConsumer(db, {
       ack: (ack) => Promise.resolve(connection.ackProjection(ack)),
     }, {
+      skipClassAProjectionEventLog: options.skipClassAProjectionEventLog ?? true,
       afterCommit: async (event, result, context) => {
         if (result !== "applied") {
           if (context.epochChanged) {
+            if (isClassAProjectionKind(event.kind)) {
+              this.nowStore?.applyClassAProjectionEvent(event, context);
+            }
             changeBus.publish("runtime-snapshots");
           }
           return;
@@ -289,6 +362,11 @@ export class GatewayProjectionService {
         try {
           if (event.kind === "message.accepted") await options.afterReceipt?.(event);
         } finally {
+          if (isClassAProjectionKind(event.kind)) {
+            this.nowStore?.applyClassAProjectionEvent(event, context);
+          } else {
+            await this.applyClassBToNowStoreAndNotify(event);
+          }
           // Only runtime/identity state changes or cross-epoch events (which mark prior-epoch
           // runtimes stopped) invalidate runtime-snapshots. Always publish scoped reread wake-ups
           // even if afterReceipt throws so Lens/UI never starves.
@@ -300,7 +378,7 @@ export class GatewayProjectionService {
           if (FLEET_ROSTER_EVENT_KINDS.has(event.kind)) changeBus.publish("fleet-roster");
           if (event.kind === "identity.removed") changeBus.publish("identity-removed");
           for (const key of projectionChangeKeys(event)) changeBus.publish(key);
-          await publishProjectionPushEvents(this.db, event).catch(() => undefined);
+          await publishProjectionPushEvents(this.db, event, this.nowStore).catch(() => undefined);
         }
       },
       now: this.now,
@@ -353,6 +431,20 @@ export class GatewayProjectionService {
     }
     await this.hydrateDurableObligations();
     if (this.closed) return;
+    if (this.nowStore) {
+      this.nowStore.setBootstrapping(true);
+      await this.syncNowStoreSupportTables().catch(() => undefined);
+      this.unsubscribePeerRoster = this.changeBus.subscribe("peer-roster", () => {
+        if (!this.closed) {
+          void listProjectedRemoteAgents(this.db)
+            .then((rows) => {
+              if (!this.closed) this.nowStore?.syncRemoteAgents(rows);
+            })
+            .catch(() => undefined);
+        }
+      });
+    }
+    if (this.closed) return;
     await this.refreshStorageMetrics().catch(() => undefined);
     if (this.closed) return;
     if (this.hotCache && !this.hotCache.isClosed) {
@@ -382,21 +474,50 @@ export class GatewayProjectionService {
       });
       await this.hotCacheConsumer.start();
     }
+    this.unsubscribeRawLive = this.connection.subscribeRawLive?.({
+      onFrame: (rawFrame) => {
+        this.handleRawLiveSignal(rawFrame);
+      },
+    });
     this.unsubscribe = this.connection.subscribeProjections({
       onFrame: (frame) => {
+        if (isBootstrapSnapshotFrame(frame)) {
+          this.nowStore?.applyBootstrapSnapshot(frame);
+          this.changeBus.publish("runtime-snapshots");
+          this.changeBus.publish("fleet-roster");
+          this.changeBus.publish("runtimes");
+          return;
+        }
+        const typedFrame = frame as ProjectionFrame;
+        // Bypass HotCacheConsumerRunner for all Class A live signals so high-frequency status
+        // churn never writes to hotcache SQLite (Section 10 #4).
+        if (typedFrame.t === "projection" && isClassAProjectionKind(typedFrame.event?.kind)) {
+          this.enqueueFrame(typedFrame);
+          return;
+        }
         if (this.hotCache && !this.hotCache.isClosed) {
-          const eventId = frame.t === "projection" ? frame.event?.eventId : undefined;
-          const seq = frame.t === "projection" ? frame.event?.seq : undefined;
+          const eventId =
+            typedFrame.t === "projection" || typedFrame.t === "durable.event" || typedFrame.t === "raw.durable"
+              ? (typedFrame.event?.eventId ?? (typedFrame as { eventId?: string }).eventId)
+              : undefined;
+          const seq =
+            typedFrame.t === "projection" || typedFrame.t === "durable.event" || typedFrame.t === "raw.durable"
+              ? (typedFrame.event?.seq ?? (typedFrame as { seq?: number }).seq)
+              : undefined;
+          const kind =
+            typedFrame.t === "projection" || typedFrame.t === "durable.event" || typedFrame.t === "raw.durable"
+              ? (typedFrame.event?.kind ?? (typedFrame as { kind?: string }).kind ?? "projection")
+              : "projection.gap";
           const rawId = eventId ?? `proj_${seq ?? this.now()}`;
           this.hotCache.append({
             laneKey: PROJECTION_HOTCACHE_LANE,
-            eventKind: frame.t === "projection" ? (frame.event?.kind ?? "projection") : "projection.gap",
+            eventKind: kind,
             invocationId: rawId.replace(/[^A-Za-z0-9._:-]/g, "_").slice(0, 128),
-            payload: frame,
+            payload: typedFrame,
           });
           return;
         }
-        this.enqueueFrame(frame);
+        this.enqueueFrame(typedFrame);
       },
       onError: (error) => {
         const diagnostic = formatErrorForLog(error, {
@@ -408,6 +529,9 @@ export class GatewayProjectionService {
       },
     });
     await this.connection.ready;
+    if (!this.closed && this.nowStore && !this.nowStore.hydrated && !this.connection.rawEventQueueSupported) {
+      await this.hydrateNowStoreFromDbFallback().catch(() => undefined);
+    }
     if (!this.closed && this.startupDrainPending) {
       await this.runStartupDurableDrain();
     }
@@ -474,6 +598,26 @@ export class GatewayProjectionService {
         const preReclaim = await this.runVacuumBatches();
         totalReclaimedPages += preReclaim;
         storage = await readSqliteStorageMetrics(this.db);
+      }
+
+      for (let batch = 0; batch < this.durableRetentionConfig.pruneMaxBatchesPerPass; batch += 1) {
+        if (this.closed) break;
+        const durableCutoffMs = this.now() - this.durableRetentionConfig.retentionMs;
+        const durablePrune = await pruneDurableEventsBatch(this.db, {
+          cutoffMs: durableCutoffMs,
+          maxRows: this.durableRetentionConfig.maxRows,
+          maxBytes: this.durableRetentionConfig.maxBytes,
+          batchSize: this.durableRetentionConfig.pruneBatchSize,
+          now: this.now(),
+        });
+        totalDeleted += durablePrune.deleted;
+        if (!durablePrune.hasMore) break;
+        if (
+          batch + 1 < this.durableRetentionConfig.pruneMaxBatchesPerPass
+          && this.durableRetentionConfig.pruneBatchYieldMs > 0
+        ) {
+          await this.sleepYield(this.durableRetentionConfig.pruneBatchYieldMs);
+        }
       }
 
       for (let batch = 0; batch < config.pruneMaxBatchesPerPass; batch += 1) {
@@ -857,6 +1001,246 @@ export class GatewayProjectionService {
     }
   }
 
+  private async syncNowStoreSupportTables(): Promise<void> {
+    if (!this.nowStore) return;
+    const [remotes, memberRows] = await Promise.all([
+      listProjectedRemoteAgents(this.db).catch(() => []),
+      this.db
+        .execute(
+          `SELECT t.thread_id, t.name, tm.agent_id, i.name AS agent_name
+           FROM thread_members tm
+           JOIN threads t ON t.thread_id = tm.thread_id
+           LEFT JOIN identities i ON i.agent_id = tm.agent_id
+           WHERE tm.left_at IS NULL`,
+        )
+        .catch(() => ({ rows: [] })),
+    ]);
+    this.nowStore.syncRemoteAgents(remotes);
+    const byThread = new Map<string, Set<string>>();
+    for (const row of memberRows.rows) {
+      const tid = String(row.thread_id);
+      const tname = row.name ? String(row.name) : undefined;
+      const aid = String(row.agent_id);
+      const aname = row.agent_name ? String(row.agent_name) : undefined;
+      for (const key of [tid, ...(tname ? [tname] : [])]) {
+        let set = byThread.get(key);
+        if (!set) {
+          set = new Set();
+          byThread.set(key, set);
+        }
+        set.add(aid);
+        if (aname) set.add(aname);
+      }
+    }
+    for (const [key, members] of byThread) {
+      this.nowStore.setThreadMembers(key, members);
+    }
+  }
+
+  private async hydrateNowStoreFromDbFallback(): Promise<void> {
+    if (!this.nowStore || this.nowStore.hydrated) return;
+    const [idRows, rtRows] = await Promise.all([
+      this.db.execute("SELECT agent_id, name, owner, role, tier, metadata_json, updated_at FROM identities"),
+      this.db.execute(
+        `SELECT runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key,
+                status, started_at, updated_at, model_report_revision, model_report_json,
+                supervision_revision, supervision_report_json
+         FROM runtime_descriptors`,
+      ),
+    ]);
+    if (this.nowStore.hydrated || this.closed) return;
+    for (const row of idRows.rows) {
+      let metadata: Record<string, unknown> = {};
+      try {
+        metadata = JSON.parse(String(row.metadata_json)) as Record<string, unknown>;
+      } catch {
+        metadata = {};
+      }
+      this.nowStore.upsertIdentity(
+        {
+          agentId: String(row.agent_id),
+          name: row.name ? String(row.name) : undefined,
+          owner: row.owner ? String(row.owner) : undefined,
+          role: row.role ? String(row.role) : undefined,
+          tier: row.tier ? String(row.tier) : undefined,
+          metadata,
+          accessGrants: metadata.accessGrants,
+        },
+        Number(row.updated_at ?? this.now()),
+        false,
+      );
+    }
+    for (const row of rtRows.rows) {
+      let modelReport: unknown;
+      let supervisionReport: unknown;
+      try {
+        if (row.model_report_json) modelReport = JSON.parse(String(row.model_report_json));
+      } catch {}
+      try {
+        if (row.supervision_report_json) supervisionReport = JSON.parse(String(row.supervision_report_json));
+      } catch {}
+      const status = String(row.status ?? "stopped");
+      this.nowStore.upsertRuntime(
+        {
+          runtimeId: String(row.runtime_id),
+          agentId: String(row.agent_id),
+          sessionId: row.session_id ? String(row.session_id) : undefined,
+          harness: String(row.harness ?? "unknown"),
+          mode: String(row.mode ?? "headless"),
+          backend: row.backend ? String(row.backend) : undefined,
+          cwd: row.cwd ? String(row.cwd) : undefined,
+          nativeResumeKey: row.native_resume_key ? String(row.native_resume_key) : undefined,
+          presence: status,
+          active: status.toLowerCase() !== "stopped" && status.toLowerCase() !== "offline",
+          startedAt: row.started_at !== null && row.started_at !== undefined ? Number(row.started_at) : null,
+          updatedAt: Number(row.updated_at ?? this.now()),
+          ...(modelReport ? { modelReport } : {}),
+          ...(supervisionReport ? { supervisionReport } : {}),
+        },
+        Number(row.updated_at ?? this.now()),
+        false,
+      );
+    }
+    this.nowStore.markHydrated(true);
+  }
+
+  private handleRawLiveSignal(rawFrame: Record<string, unknown>): void {
+    if (this.closed) return;
+    if (!this.nowStore) return;
+    const applied = this.nowStore.recordRawLiveSignal(rawFrame, this.now());
+    if (!applied) return;
+    const kind = typeof rawFrame.kind === "string"
+      ? rawFrame.kind
+      : typeof rawFrame.t === "string"
+        ? rawFrame.t
+        : "";
+    const payload =
+      (rawFrame.payload && typeof rawFrame.payload === "object" && !Array.isArray(rawFrame.payload)
+        ? (rawFrame.payload as Record<string, unknown>)
+        : rawFrame);
+    if (
+      kind === "identity.upserted"
+      || kind === "runtime.upserted"
+      || kind === "runtime.stopped"
+      || kind === "presence.changed"
+      || kind === "runtime.subagents.changed"
+      || kind === "runtime.supervision.changed"
+    ) {
+      this.changeBus.publish("runtime-snapshots");
+      this.changeBus.publish("fleet-roster");
+      this.changeBus.publish("runtimes");
+      if (typeof payload.runtimeId === "string" && payload.runtimeId) {
+        this.changeBus.publish(`runtime:${payload.runtimeId}`);
+      }
+      if (typeof payload.agentId === "string" && payload.agentId) {
+        this.changeBus.publish(`agent-runtimes:${payload.agentId}`);
+      }
+      void publishProjectionPushEvents(
+        this.db,
+        {
+          eventId: `raw:${this.now()}`,
+          daemonEpoch: this.nowStore.daemonBootId ?? "raw",
+          seq: this.nowStore.liveSeq,
+          occurredAt: this.now(),
+          kind: kind as CanonicalProjectionEvent["kind"],
+          version: 1,
+          payload,
+        },
+        this.nowStore,
+      ).catch(() => undefined);
+    }
+  }
+
+  private async applyClassBToNowStoreAndNotify(event: CanonicalProjectionEvent): Promise<void> {
+    const payload =
+      event.payload && typeof event.payload === "object" && !Array.isArray(event.payload)
+        ? (event.payload as Record<string, unknown>)
+        : {};
+    if (this.nowStore) {
+      if (event.kind === "message.accepted") {
+        this.nowStore.recordThreadHeadFromMessage(payload, event.occurredAt);
+      } else if (event.kind === "identity.removed") {
+        const agentId = typeof payload.agentId === "string" ? payload.agentId : "";
+        if (agentId) this.nowStore.removeIdentity(agentId, event.occurredAt, true);
+      } else if (event.kind === "identity.metadata.updated") {
+        const agentId = typeof payload.agentId === "string" ? payload.agentId : "";
+        if (agentId) {
+          this.nowStore.updateIdentityMetadata(
+            agentId,
+            payload.metadata,
+            typeof payload.revision === "number" ? payload.revision : undefined,
+            event.occurredAt,
+            true,
+          );
+        }
+      } else if (event.kind === "identity.lifecycle") {
+        const agentId = typeof payload.agentId === "string" ? payload.agentId : "";
+        const action = typeof payload.action === "string" ? payload.action : "upsert";
+        if (agentId) {
+          if (action === "delete" || action === "removed") {
+            this.nowStore.removeIdentity(agentId, event.occurredAt, true);
+          } else if (action === "metadata" || action === "metadata.updated") {
+            this.nowStore.updateIdentityMetadata(
+              agentId,
+              payload.metadata,
+              typeof payload.revision === "number" ? payload.revision : undefined,
+              event.occurredAt,
+              true,
+            );
+          } else {
+            this.nowStore.upsertIdentity(payload, event.occurredAt, true);
+          }
+        }
+        this.nowStore.bumpAuthRevision("evt.identity.lifecycle");
+      } else if (event.kind === "thread.membership.changed") {
+        const threadId = typeof payload.threadId === "string" ? payload.threadId : "";
+        const threadName = typeof payload.name === "string" ? payload.name : undefined;
+        const members = Array.isArray(payload.members) ? payload.members : [];
+        const keys = members.flatMap((m) => {
+          if (typeof m === "string") return [m];
+          if (m && typeof m === "object") {
+            const rec = m as Record<string, unknown>;
+            return [rec.agentId, rec.name].filter((v): v is string => typeof v === "string" && v.length > 0);
+          }
+          return [];
+        });
+        if (threadId) this.nowStore.setThreadMembers(threadId, keys);
+        if (threadName) this.nowStore.setThreadMembers(threadName, keys);
+      } else if (event.kind === "grant.audit") {
+        const agentId = typeof payload.agentId === "string" ? payload.agentId : "";
+        if (agentId && Array.isArray(payload.accessGrants)) {
+          this.nowStore.upsertIdentity({ agentId, accessGrants: payload.accessGrants }, event.occurredAt, true);
+        }
+        this.nowStore.bumpAuthRevision("evt.grant.audit");
+      }
+    }
+    const rowRes = await this.db
+      .execute({
+        sql: `SELECT de.seq, de.topic, dq.durable_epoch
+              FROM durable_events de
+              JOIN durable_queue_meta dq ON dq.id = 1
+              WHERE de.event_id = ? LIMIT 1`,
+        args: [event.eventId],
+      })
+      .catch(() => ({ rows: [] }));
+    const row = rowRes.rows[0];
+    if (row) {
+      const committed = {
+        seq: Number(row.seq),
+        durableEpoch: String(row.durable_epoch),
+        eventId: event.eventId,
+        daemonEpoch: event.daemonEpoch,
+        daemonSeq: event.seq,
+        topic: String(row.topic),
+        kind: event.kind,
+        occurredAt: event.occurredAt,
+        payload,
+      };
+      this.onDurableEventCommitted?.(committed);
+      notifyDurableEventCommitted(committed);
+    }
+  }
+
   async close(): Promise<void> {
     this.closed = true;
     if (this.retryTimer) {
@@ -880,12 +1264,22 @@ export class GatewayProjectionService {
     }
     this.unsubscribe?.();
     this.unsubscribe = undefined;
+    this.unsubscribeRawLive?.();
+    this.unsubscribeRawLive = undefined;
+    this.unsubscribePeerRoster?.();
+    this.unsubscribePeerRoster = undefined;
     if (this.hotCacheConsumer) {
       await this.hotCacheConsumer.stop().catch(() => undefined);
       this.hotCacheConsumer = undefined;
     }
     await Promise.allSettled([this.pumping, this.reconcileRunning, this.pruneRunning]);
   }
+}
+
+function isBootstrapSnapshotFrame(frame: unknown): boolean {
+  if (!frame || typeof frame !== "object") return false;
+  const t = (frame as { t?: unknown }).t;
+  return t === "bootstrap.snapshot" || t === "bootstrapSnapshot" || t === "BootstrapSnapshot";
 }
 
 function isQueuedExactDuplicate(
@@ -895,7 +1289,7 @@ function isQueuedExactDuplicate(
   if (!event || typeof event !== "object") return false;
   for (const queued of queue) {
     if (
-      queued.t === "projection"
+      (queued.t === "projection" || queued.t === "durable.event" || queued.t === "raw.durable")
       && queued.event?.daemonEpoch === event.daemonEpoch
       && queued.event?.seq === event.seq
       && queued.event?.eventId === event.eventId
@@ -946,6 +1340,7 @@ function addKey(keys: string[], prefix: string, value: unknown): void {
 async function publishProjectionPushEvents(
   db: Client,
   event: CanonicalProjectionEvent,
+  nowStore?: GatewayNowStore,
 ): Promise<void> {
   if (!event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)) return;
   const payload = event.payload as Record<string, unknown>;
@@ -964,6 +1359,11 @@ async function publishProjectionPushEvents(
       typeof payload.startedAt === "number" && Number.isFinite(payload.startedAt) && payload.startedAt > 0
         ? payload.startedAt
         : undefined;
+    if (startedAt === undefined && nowStore?.hydrated) {
+      const rt = nowStore.getAgentRuntimesFor(agentId, { includeStopped: true })?.runtimes
+        .find((r) => r.runtimeId === runtimeId);
+      if (rt && rt.startedAt > 0) startedAt = rt.startedAt;
+    }
     if (startedAt === undefined) {
       const row = (
         await db.execute({
@@ -975,11 +1375,13 @@ async function publishProjectionPushEvents(
       if (Number.isFinite(rawStarted) && rawStarted > 0) startedAt = rawStarted;
     }
     const effectiveStartedAt = startedAt ?? (event.occurredAt > 0 ? event.occurredAt : Date.now());
-    const member = await canonicalMemberByTarget(db, {
-      agentId,
-      sessionId,
-      includeOffline: true,
-    }).catch(() => undefined);
+    const member = nowStore?.hydrated
+      ? nowStore.getMemberByTarget({ agentId, sessionId, includeOffline: true })
+      : await canonicalMemberByTarget(db, {
+          agentId,
+          sessionId,
+          includeOffline: true,
+        }).catch(() => undefined);
     const active = gatewayPushEvents.activeLifecycleCommandFor(agentId);
     gatewayPushEvents.emitAgentLifecycle({
       commandId: active?.commandId ?? null,
@@ -1001,14 +1403,20 @@ async function publishProjectionPushEvents(
   if (event.kind === "runtime.stopped") {
     const runtimeId = typeof payload.runtimeId === "string" ? payload.runtimeId.trim() : "";
     if (!runtimeId) return;
-    const row = (
-      await db.execute({
-        sql: "SELECT agent_id, session_id, started_at, updated_at FROM runtime_descriptors WHERE runtime_id = ? LIMIT 1",
-        args: [runtimeId],
-      })
-    ).rows[0];
+    const ramRuntime = nowStore?.hydrated
+      ? nowStore.getRuntimes({ includeStopped: true }).find((r) => r.runtimeId === runtimeId)
+      : undefined;
+    const row = ramRuntime
+      ? undefined
+      : (
+          await db.execute({
+            sql: "SELECT agent_id, session_id, started_at, updated_at FROM runtime_descriptors WHERE runtime_id = ? LIMIT 1",
+            args: [runtimeId],
+          })
+        ).rows[0];
     const agentId =
       (typeof payload.agentId === "string" && payload.agentId.trim()) ||
+      ramRuntime?.agentId ||
       (typeof row?.agent_id === "string" && row.agent_id.trim()) ||
       gatewayPushEvents.resolveAgentId({ sessionId: runtimeId });
     if (!agentId) return;
@@ -1016,16 +1424,20 @@ async function publishProjectionPushEvents(
       (typeof payload.sessionId === "string" && payload.sessionId.trim()) ||
       (typeof row?.session_id === "string" && row.session_id.trim()) ||
       runtimeId;
-    const rawStarted = Number(row?.started_at ?? row?.updated_at ?? event.occurredAt);
+    const rawStarted = ramRuntime
+      ? (ramRuntime.startedAt > 0 ? ramRuntime.startedAt : event.occurredAt)
+      : Number(row?.started_at ?? row?.updated_at ?? event.occurredAt);
     const effectiveStartedAt =
       Number.isFinite(rawStarted) && rawStarted > 0
         ? rawStarted
         : (event.occurredAt > 0 ? event.occurredAt : Date.now());
-    const member = await canonicalMemberByTarget(db, {
-      agentId,
-      sessionId,
-      includeOffline: true,
-    }).catch(() => undefined);
+    const member = nowStore?.hydrated
+      ? nowStore.getMemberByTarget({ agentId, sessionId, includeOffline: true })
+      : await canonicalMemberByTarget(db, {
+          agentId,
+          sessionId,
+          includeOffline: true,
+        }).catch(() => undefined);
     const active = gatewayPushEvents.activeLifecycleCommandFor(agentId);
     gatewayPushEvents.emitAgentLifecycle({
       commandId: active?.commandId ?? null,
@@ -1124,7 +1536,13 @@ async function startProcessService(
     // A stale socket can fail the first handshake while the shared connector
     // is already retrying. Keep the projection subscribed for the next replay.
     ready: connection.ready.catch(() => undefined),
+    get rawEventQueueSupported() {
+      return connection.rawEventQueueSupported;
+    },
     subscribeProjections: (handlers) => connection.subscribeProjections!(handlers),
+    ...(connection.subscribeRawLive
+      ? { subscribeRawLive: (handlers) => connection.subscribeRawLive!(handlers) }
+      : {}),
     ackProjection: (ack) => connection.ackProjection!(ack),
     resyncProjections: () => connection.resyncProjections?.(),
     close: () => undefined,
@@ -1138,6 +1556,9 @@ async function startProcessService(
       fetchDurableAgentIds: () => fetchDaemonDurableAgentIds(),
       enableRetention: true,
       retention: gatewayProjectionRetentionConfig(),
+      durableRetention: gatewayDurableRetentionConfig(),
+      nowStore: gatewayNowStore,
+      skipClassAProjectionEventLog: true,
       ...options,
       ...(hotCache ? { hotCache } : {}),
     },
