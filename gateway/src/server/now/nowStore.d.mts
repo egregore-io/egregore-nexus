@@ -1,3 +1,4 @@
+import type { RuntimeModelReport } from "@shared/types";
 import type { GatewayCallerIdentity } from "../api/http";
 import type { GatewayPushEvents } from "../agui/pushEventsBus.mjs";
 import type { ProjectedRemoteAgentRow } from "../peer/store";
@@ -84,7 +85,7 @@ export interface GatewayNowStore {
   getAgentShow(id: string, opts?: { includeStopped?: boolean; project?: string; subagentsByRuntimeId?: Record<string, unknown[]> }): AgentShowRow | undefined;
   getAgentSessionTarget(lookup: string | CanonicalAgentSessionLookup): CanonicalAgentSessionTarget | undefined;
   getAccessGrantsByAgentId(agentId: string): AgentAccessGrantRow[];
-  getSessionModelReport(binding: { agentId: string; runtimeId: string; sessionId: string }): { report: unknown } | undefined;
+  getSessionModelReport(binding: { agentId: string; runtimeId: string; sessionId: string }): { report?: RuntimeModelReport; reason?: string } | undefined;
   canObserveSync(caller: GatewayCallerIdentity | undefined, target?: { agentId?: string; sessionId?: string }): boolean;
   canObserveThreadHeadSync(caller: GatewayCallerIdentity | undefined, head: Record<string, unknown>): boolean;
   canObserveTopicPayloadSync(caller: GatewayCallerIdentity | undefined, topic: string, payload: Record<string, unknown>): boolean;

@@ -365,16 +365,16 @@ export async function pruneDurableEventsBatch(
       if (remainingRows > maxRows || remainingPayloadBytes > maxBytes) {
         hasMore = true;
       } else {
-        const nextOldest = await tx.execute(
-          `SELECT 1 FROM durable_events AS de
-           WHERE de.occurred_at < ?
-             AND NOT EXISTS (
-               SELECT 1 FROM projection_after_commit_obligations AS o
-               WHERE o.event_id = de.event_id
-             )
-           LIMIT 1`,
-          [options.cutoffMs],
-        );
+        const nextOldest = await tx.execute({
+          sql: `SELECT 1 FROM durable_events AS de
+                WHERE de.occurred_at < ?
+                  AND NOT EXISTS (
+                    SELECT 1 FROM projection_after_commit_obligations AS o
+                    WHERE o.event_id = de.event_id
+                  )
+                LIMIT 1`,
+          args: [options.cutoffMs],
+        });
         hasMore = nextOldest.rows.length > 0;
       }
     }

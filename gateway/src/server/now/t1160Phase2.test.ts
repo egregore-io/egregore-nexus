@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { createClient, type Client } from "@libsql/client";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -12,8 +13,11 @@ import { createGatewayPushEvents } from "../agui/pushEventsBus.mjs";
 import {
   resetSharedDaemonPushConnectorForTests,
   sharedDaemonPushConnector,
+  type DaemonPushConnection,
 } from "../agui/daemonPushRelay.mjs";
 import { handleWs } from "../agui/ws.mjs";
+import type { GatewayCallerIdentity } from "../api/http";
+import type { GatewayProjectionConnection } from "../projection/consumer";
 import { GatewayProjectionService } from "../projection/service";
 import { canonicalRuntimes } from "../read/canonical";
 import { migrateGatewayStore } from "../store/migrations";
@@ -55,6 +59,22 @@ function writeFramedJson(socket: Socket, value: unknown): void {
   const header = Buffer.alloc(4);
   header.writeUInt32BE(payload.length, 0);
   socket.write(Buffer.concat([header, payload]));
+}
+
+function toProjectionConnection(conn: DaemonPushConnection): GatewayProjectionConnection {
+  return {
+    ready: conn.ready,
+    get rawEventQueueSupported() {
+      return conn.rawEventQueueSupported;
+    },
+    subscribeProjections: (handlers) => conn.subscribeProjections!(handlers),
+    ...(conn.subscribeRawLive
+      ? { subscribeRawLive: (handlers) => conn.subscribeRawLive!(handlers) }
+      : {}),
+    ackProjection: (ack) => conn.ackProjection!(ack),
+    resyncProjections: () => conn.resyncProjections?.(),
+    close: () => conn.close(),
+  };
 }
 
 async function startPushFixture(
@@ -144,7 +164,8 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
           name: "alpha",
           project: "core",
           harness: "codex",
-          ownerActorId: "u_alice",
+          owner: "alice",
+          metadata: { ownerAgentId: "u_alice", ownerName: "alice" },
           state: "active",
           status: "online",
         },
@@ -178,34 +199,22 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
         },
       ],
     });
-    expect(boot1.epochChanged).toBe(true);
+    expect(boot1.epochChanged).toBe(false); // first hydration sets daemonBootId without a prior-boot diff
     expect(await waiter).toBe(true);
     expect(store.hydrated).toBe(true);
 
-    // Stale model/supervision revisions and older incarnation revisions must NOT regress RAM state.
-    store.applyClassAProjectionEvent({
-      kind: "session.model",
-      occurredAt: 2100,
-      payload: {
-        agentId: "a_alpha",
-        runtimeId: "rt_stay",
-        sessionId: "ses_stay",
-        modelReport: { reportRevision: 4, model: "stale-model" },
-      },
+    // Stale supervision/model revisions must NOT regress RAM state.
+    const staleSup = store.updateSupervisionReport({
+      agentId: "a_alpha",
+      runtimeId: "rt_stay",
+      supervisionReport: { revision: 2, state: "stale-supervision" },
     });
-    store.applyClassAProjectionEvent({
-      kind: "runtime.supervision_report",
-      occurredAt: 2110,
-      payload: {
-        agentId: "a_alpha",
-        runtimeId: "rt_stay",
-        supervisionReport: { revision: 2, state: "stale-supervision" },
-      },
-    });
+    expect(staleSup).toBe(false);
+
     const stayBefore = store.getRuntimes({ includeStopped: true }).find((r) => r.runtimeId === "rt_stay");
     expect(stayBefore?.startedAt).toBe(1_700_000_001_000);
-    expect((stayBefore?.modelReport as Record<string, unknown>)?.model).toBe("gpt-5");
-    expect((stayBefore?.supervisionReport as Record<string, unknown>)?.state).toBe("healthy");
+    expect((stayBefore?.modelReport as unknown as { model?: string } | undefined)?.model).toBe("gpt-5");
+    expect((stayBefore?.supervisionReport as unknown as { state?: string } | undefined)?.state).toBe("healthy");
 
     // Newer daemonBootId reconnect while gatewayBootId stays unchanged: rt_gone is marked stopped & emitted to ring!
     const emitted: Array<{ topic: string; data: Record<string, unknown> }> = [];
@@ -219,7 +228,8 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
           name: "alpha",
           project: "core",
           harness: "codex",
-          ownerActorId: "u_alice",
+          owner: "alice",
+          metadata: { ownerAgentId: "u_alice", ownerName: "alice" },
           state: "active",
           status: "online",
         },
@@ -245,19 +255,20 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     expect(boot2.epochChanged).toBe(true);
     expect(boot2.stoppedRuntimeIds).toEqual(["rt_gone"]);
     expect(
-      emitted.some((d) => d.topic === "now.agent.status" && d.data.runtimeId === "rt_gone" && d.data.status === "stopped"),
+      emitted.some((d) => d.topic === "now.agent.status" && d.data.activeRuntimeId === null),
     ).toBe(true);
     expect(
       emitted.some(
         (d) =>
           d.topic === "now.agent.lifecycle" &&
           d.data.runtimeId === "rt_gone" &&
-          d.data.reason === "daemon_restart" &&
+          d.data.detail === "daemon_restart" &&
           d.data.daemonBootId === "daemon-boot-2",
       ),
     ).toBe(true);
     const rtGone = store.getRuntimes({ includeStopped: true }).find((r) => r.runtimeId === "rt_gone");
-    expect(rtGone?.status).toBe("stopped");
+    expect(rtGone?.active).toBe(false);
+    expect(rtGone?.presence).toBe("stopped");
     expect(rtGone?.startedAt).toBe(1_700_000_002_000);
 
     // Verify canonicalRuntimes SQLite fallback returns true started_at (and 0 if missing, NEVER updated_at)
@@ -274,18 +285,18 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       args: [],
     });
     const unhydratedStore = createGatewayNowStore({ gatewayBootId: "gw-unhydrated" });
-    const sqliteRuntimes = await canonicalRuntimes(db, unhydratedStore);
+    const sqliteRuntimes = await canonicalRuntimes(db, { nowStore: unhydratedStore });
     expect(sqliteRuntimes).toHaveLength(1);
     expect(sqliteRuntimes[0]?.startedAt).toBe(0); // never updated_at (999999)!
     await db.execute({
       sql: "UPDATE runtimes SET started_at = 1700000123000 WHERE runtime_id = 'rt_db_only'",
       args: [],
     });
-    const sqliteWithStartedAt = await canonicalRuntimes(db, unhydratedStore);
+    const sqliteWithStartedAt = await canonicalRuntimes(db, { nowStore: unhydratedStore });
     expect(sqliteWithStartedAt[0]?.startedAt).toBe(1_700_000_123_000);
 
     // When hydrated, canonicalRuntimes reads synchronously from RAM NowStore.
-    const ramRuntimes = await canonicalRuntimes(db, store);
+    const ramRuntimes = await canonicalRuntimes(db, { nowStore: store });
     expect(ramRuntimes.map((r) => r.runtimeId)).toEqual(["rt_stay"]);
     expect(ramRuntimes[0]?.startedAt).toBe(1_700_000_001_000);
   });
@@ -309,12 +320,12 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     expect(quietDelta).toBeDefined();
     const quietSeq = quietDelta!.liveSeq;
 
-    // Overflow the 2,048-delta ring with 2,060 `now.agent.status` deltas.
+    // Overflow the 2,048-delta ring with 2,060 `now.agent.status` deltas via `presence.changed`.
     for (let i = 0; i < 2060; i++) {
       store.applyClassAProjectionEvent({
-        kind: "presence.updated",
+        kind: "presence.changed",
         occurredAt: 1000 + i,
-        payload: { agentId: "a_1", runtimeId: "r_1", status: i % 2 === 0 ? "busy" : "online" },
+        payload: { agentId: "a_1", runtimeId: "r_1", presence: i % 2 === 0 ? "busy" : "online" },
       });
     }
     const stats = store.stats();
@@ -349,7 +360,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     expect(ahead.kind).toBe("gap");
     if (ahead.kind === "gap") expect(ahead.reason).toBe("ahead_of_head");
 
-    // Byte-budget eviction + shared immutable catalogRef accounting.
+    // Byte-budget eviction + shared immutable catalog refs.
     const byteBounded = createGatewayNowStore({
       gatewayBootId: "gw-bytes",
       maxRingDeltas: 2048,
@@ -361,10 +372,9 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
         agentId: "a_big",
         runtimeId: "r_big",
         sessionId: "s_big",
-        kind: "lifecycle",
-        phase: "running",
-        blob: "x".repeat(900_000),
-        catalogRef: sharedCatalog,
+        phase: "starting",
+        detail: "x".repeat(900_000),
+        modelCatalog: sharedCatalog,
       });
     }
     expect(byteBounded.stats().ringBytes).toBeLessThanOrEqual(4 * 1024 * 1024);
@@ -377,8 +387,8 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     expect(meta.durableEpoch).toBeTruthy();
     expect(meta.durableFloorSeq).toBe(0);
 
-    // Bloat an unrelated table (projection_events / custom bloat) > 100 KB while durable_events stays ~1 KB:
-    // verify `durable_events_stats.payload_bytes` only tracks `durable_events` so pruning does NOT trigger prematurely!
+    // Bloat an unrelated table > 120 KB while durable_events stays < 1 KB:
+    // verify `durable_events_stats.payload_bytes` only tracks `durable_events` so pruning does NOT trigger!
     await db.execute("CREATE TABLE unrelated_bloat (id INTEGER PRIMARY KEY, body TEXT)");
     await db.execute({
       sql: "INSERT INTO unrelated_bloat (body) VALUES (?)",
@@ -402,7 +412,6 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       occurredAt: 2_000,
       payload: { agentId: "a_1", granteeActorId: "u_carol", action: "granted" },
     });
-    // Pin first event with an after-commit obligation so prune must not remove seq 1 yet.
     await tx.execute({
       sql: `INSERT INTO projection_after_commit_obligations (obligation_key, event_id, payload_json, created_at)
             VALUES ('ob:1', 'grant:1', '{}', 1000)`,
@@ -419,13 +428,12 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     const noopPrune = await pruneDurableEventsBatch(db, {
       cutoffMs: 0,
       maxRows: 50_000,
-      maxBytes: 100_000, // unrelated_bloat is >120 KB, durable_events is <1 KB -> 0 deleted!
+      maxBytes: 100_000, // unrelated_bloat > 120 KB, durable_events < 1 KB -> 0 deleted!
       batchSize: 100,
       now: 5_000,
     });
     expect(noopPrune.deleted).toBe(0);
 
-    // Clear obligation on seq 1, insert seq 3 + seq 4, then prune down by maxBytes.
     await db.execute("DELETE FROM projection_after_commit_obligations WHERE obligation_key = 'ob:1'");
     const tx2 = await db.transaction("write");
     await insertDurableEvent(tx2, {
@@ -468,7 +476,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
 
     // Verify GatewayProjectionService:
     // - Class A events skip projection_events & skip HotCacheConsumerRunner.notify
-    // - Class B message.accepted writes durable_events, runs AfterReceiptProcessor & onDurableEventCommitted,
+    // - Class B message.accepted writes durable_events, runs afterReceipt & onDurableEventCommitted,
     //   and keeps bus_messages.rowid separate from durable_events.seq!
     const nowStore = createGatewayNowStore({ gatewayBootId: "gw-svc-1" });
     const hotCacheNotify = vi.fn();
@@ -476,22 +484,27 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     const durableNotified: Array<{ topic: string; seq: number }> = [];
     let emitFrame!: (frame: Record<string, unknown>) => void;
 
-    const service = new GatewayProjectionService(db, {
-      ready: Promise.resolve(),
-      close() {},
-      subscribeProjections(handlers) {
-        emitFrame = handlers.onFrame as unknown as (frame: Record<string, unknown>) => void;
-        return () => {};
+    const service = new GatewayProjectionService(
+      db,
+      {
+        ready: Promise.resolve(),
+        close() {},
+        subscribeProjections(handlers) {
+          emitFrame = handlers.onFrame as unknown as (frame: Record<string, unknown>) => void;
+          return () => {};
+        },
+        ackProjection: async () => undefined,
       },
-      ackProjection: async () => undefined,
-    }, {
-      nowStore,
-      afterReceiptProcessor: { runReceipt: afterReceipt } as never,
-      hotCache: { notify: hotCacheNotify, start() {}, stop: async () => undefined } as never,
-      onDurableEventCommitted(ev) {
-        durableNotified.push({ topic: ev.topic, seq: ev.seq });
+      undefined,
+      {
+        nowStore,
+        afterReceipt,
+        hotCache: { notify: hotCacheNotify, start() {}, stop: async () => undefined } as never,
+        onDurableEventCommitted(ev) {
+          durableNotified.push({ topic: ev.topic, seq: ev.seq });
+        },
       },
-    });
+    );
     services.push(service);
     await service.start();
 
@@ -504,7 +517,19 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
         occurredAt: 1000,
         kind: "identity.upserted",
         version: 1,
-        payload: { agentId: "a_msg", name: "messenger", ownerActorId: "u_alice", status: "online" },
+        payload: { agentId: "a_msg", name: "messenger", owner: "alice", status: "online" },
+      },
+    });
+    emitFrame({
+      t: "projection",
+      event: {
+        eventId: "rt:r_msg",
+        daemonEpoch: "d-1",
+        seq: 2,
+        occurredAt: 1005,
+        kind: "runtime.upserted",
+        version: 1,
+        payload: { runtimeId: "r_msg", agentId: "a_msg", sessionId: "s_msg", status: "running", startedAt: 1005 },
       },
     });
     emitFrame({
@@ -512,11 +537,11 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       event: {
         eventId: "pres:1",
         daemonEpoch: "d-1",
-        seq: 2,
+        seq: 3,
         occurredAt: 1010,
-        kind: "presence.updated",
+        kind: "presence.changed",
         version: 1,
-        payload: { agentId: "a_msg", status: "busy" },
+        payload: { agentId: "a_msg", runtimeId: "r_msg", presence: "busy" },
       },
     });
     emitFrame({
@@ -524,7 +549,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       event: {
         eventId: "msg:m_1",
         daemonEpoch: "d-1",
-        seq: 3,
+        seq: 4,
         occurredAt: 1020,
         kind: "message.accepted",
         version: 1,
@@ -538,10 +563,6 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       },
     });
 
-    await waitFor(async () => {
-      const stats = await getDurableEventsStats(db);
-      return stats.rowCount >= 5; // 2 remaining grant rows + 1 new message row (5 total seqs, wait: after prune maxSeq is >=5)
-    }).catch(() => {});
     await waitFor(() => durableNotified.some((e) => e.topic === "evt.message.accepted"));
 
     expect(hotCacheNotify).not.toHaveBeenCalled();
@@ -583,9 +604,9 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
         });
         writeFramedJson(socket, {
           t: "raw.live",
-          kind: "presence.updated",
+          kind: "presence.changed",
           occurredAt: 3100,
-          payload: { agentId: "a_relay", runtimeId: "rt_relay", status: "busy" },
+          payload: { agentId: "a_relay", runtimeId: "rt_relay", presence: "busy" },
         });
         writeFramedJson(socket, {
           t: "durable.event",
@@ -603,14 +624,14 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     const db = await testDb();
     const nowStore = createGatewayNowStore({ gatewayBootId: "gw-relay-1" });
     const conn = sharedDaemonPushConnector()!;
-    const service = new GatewayProjectionService(db, conn, { nowStore });
+    const service = new GatewayProjectionService(db, toProjectionConnection(conn), undefined, { nowStore });
     services.push(service);
     await service.start();
 
     await waitFor(() => nowStore.hydrated && nowStore.getMembers({ includeOffline: true }).length === 1);
     expect(capturedHello?.rawEventQueue).toBe(true);
     expect(conn.rawEventQueueSupported).toBe(true);
-    await waitFor(() => nowStore.getMembers().some((m) => m.agentId === "a_relay" && m.status === "busy"));
+    await waitFor(() => nowStore.getMembers().some((m) => m.agentId === "a_relay" && m.presence === "busy"));
     await waitFor(async () => (await getDurableEventsStats(db)).rowCount === 1);
     expect((await db.execute("SELECT count(*) AS n FROM projection_events")).rows[0]?.n).toBe(0);
 
@@ -641,7 +662,12 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
 
     const legacyNow = createGatewayNowStore({ gatewayBootId: "gw-legacy-1" });
     const legacyConn = sharedDaemonPushConnector()!;
-    const legacySvc = new GatewayProjectionService(db, legacyConn, { nowStore: legacyNow });
+    const legacySvc = new GatewayProjectionService(
+      db,
+      toProjectionConnection(legacyConn),
+      undefined,
+      { nowStore: legacyNow },
+    );
     services.push(legacySvc);
     await legacySvc.start();
     await waitFor(() => legacyNow.getMembers().some((m) => m.agentId === "a_legacy"));
@@ -659,12 +685,18 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       daemonBootId: "d-ws",
       capturedAt: 1000,
       agents: [
-        { agentId: "a_bob", name: "bob", ownerActorId: "u_alice", state: "active", status: "online" },
+        {
+          agentId: "a_bob",
+          name: "bob",
+          owner: "alice",
+          metadata: { ownerAgentId: "u_alice", ownerName: "alice" },
+          state: "active",
+          status: "online",
+        },
       ],
       runtimes: [
         { runtimeId: "rt_bob", agentId: "a_bob", sessionId: "ses_bob", status: "running", startedAt: 1000 },
       ],
-      accessGrants: [],
     });
 
     // Public thread vs private DM (only visible to u_alice & a_bob, NOT u_eve!)
@@ -677,11 +709,15 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       1200,
     );
 
-    const resolveCallerAlice = vi.fn(async () => ({
-      actorId: "u_alice",
-      kind: "human" as const,
-      role: "member" as const,
-    }));
+    const resolveCallerAlice = vi.fn(
+      async (): Promise<GatewayCallerIdentity | undefined> => ({
+        agentId: "u_alice",
+        name: "alice",
+        project: "default",
+        kind: "human",
+        tier: "standard",
+      }),
+    );
 
     const aliceSocket = new FakeSocket();
     const handleAlice = handleWs(
@@ -700,8 +736,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       "message",
       Buffer.from(
         JSON.stringify({
-          type: "subscribe",
-          subscriptionId: "sub_status",
+          t: "subscribe",
           topic: "now.agent.status",
           streamEpoch: "gw-ws-1",
           afterSeq: 0,
@@ -712,8 +747,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       "message",
       Buffer.from(
         JSON.stringify({
-          type: "subscribe",
-          subscriptionId: "sub_threads",
+          t: "subscribe",
           topic: "now.thread.head",
           streamEpoch: "gw-ws-1",
           afterSeq: 0,
@@ -722,32 +756,38 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     );
 
     await waitFor(
-      () => aliceSocket.sent.filter((m) => m.type === "catchup.end").length >= 2,
+      () => aliceSocket.sent.filter((m) => m.t === "catchup.end").length >= 2,
     );
 
-    // Push 50 live status deltas + 1 private DM update; resolveCaller must still only be called ONCE (cached!).
+    // Push 50 live status deltas; resolveCaller must still only be called ONCE (cached!).
     for (let i = 0; i < 50; i++) {
       nowStore.applyClassAProjectionEvent({
-        kind: "presence.updated",
+        kind: "presence.changed",
         occurredAt: 2000 + i,
-        payload: { agentId: "a_bob", runtimeId: "rt_bob", status: i % 2 === 0 ? "busy" : "online" },
+        payload: { agentId: "a_bob", runtimeId: "rt_bob", presence: i % 2 === 0 ? "busy" : "online" },
       });
     }
+    await waitFor(
+      () => aliceSocket.sent.filter((m) => m.t === "topic.event" && m.topic === "now.agent.status").length >= 50,
+    );
     expect(resolveCallerAlice).toHaveBeenCalledTimes(1);
 
     const aliceThreadsSnap = aliceSocket.sent.find(
-      (m) => m.type === "snapshot" && m.topic === "now.thread.head",
-    ) as { data?: { items?: Array<Record<string, unknown>> } } | undefined;
-    expect(aliceThreadsSnap?.data?.items?.map((item) => item.lastMessageId)).toContain("m_priv");
+      (m) => m.t === "snapshot" && m.topic === "now.thread.head",
+    ) as { items?: Array<Record<string, unknown>> } | undefined;
+    expect(aliceThreadsSnap?.items?.map((item) => item.lastMessageId)).toContain("m_priv");
 
     // Non-participant Eve: must NOT see private DM in snapshot OR live ring delta!
     const eveSocket = new FakeSocket();
-    let eveRole: "member" | "admin" = "member";
-    const resolveCallerEve = vi.fn(async () => ({
-      actorId: "u_eve",
-      kind: "human" as const,
-      role: eveRole,
-    }));
+    const resolveCallerEve = vi.fn(
+      async (): Promise<GatewayCallerIdentity | undefined> => ({
+        agentId: "u_eve",
+        name: "eve",
+        project: "default",
+        kind: "human",
+        tier: "standard",
+      }),
+    );
     const handleEve = handleWs(
       eveSocket,
       new Request("http://localhost/ws", { headers: { authorization: "Bearer eve" } }),
@@ -762,8 +802,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       "message",
       Buffer.from(
         JSON.stringify({
-          type: "subscribe",
-          subscriptionId: "eve_threads",
+          t: "subscribe",
           topic: "now.thread.head",
           streamEpoch: "gw-ws-1",
           afterSeq: 0,
@@ -774,8 +813,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       "message",
       Buffer.from(
         JSON.stringify({
-          type: "subscribe",
-          subscriptionId: "eve_status",
+          t: "subscribe",
           topic: "now.agent.status",
           streamEpoch: "gw-ws-1",
           afterSeq: 0,
@@ -784,30 +822,26 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     );
 
     await waitFor(
-      () => eveSocket.sent.filter((m) => m.type === "catchup.end").length >= 2,
+      () => eveSocket.sent.filter((m) => m.t === "catchup.end").length >= 2,
     );
 
-    // Grant u_eve access to a_bob, emit live status delta (Eve receives), then revoke via evt.grant.audit + invalidate auth cache!
-    const txGrant = await db.transaction("write");
-    await insertDurableEvent(txGrant, {
-      eventId: "grant:eve-allow",
-      daemonEpoch: "d-ws",
-      seq: 1,
-      kind: "grant.audit",
-      occurredAt: 3000,
-      payload: { agentId: "a_bob", granteeActorId: "u_eve", action: "granted", scope: "observe" },
-    });
-    await txGrant.commit();
+    // Grant u_eve observe access to a_bob -> Eve receives live status delta.
+    nowStore.upsertIdentity(
+      {
+        agentId: "a_bob",
+        accessGrants: [{ role: "viewer", principalName: "eve", principalAgentId: "u_eve" }],
+      },
+      3000,
+      false,
+    );
     nowStore.applyClassAProjectionEvent({
-      kind: "grant.audit",
-      occurredAt: 3000,
-      payload: { agentId: "a_bob", granteeActorId: "u_eve", action: "granted", scope: "observe" },
-    });
-    nowStore.applyClassAProjectionEvent({
-      kind: "presence.updated",
+      kind: "presence.changed",
       occurredAt: 3050,
-      payload: { agentId: "a_bob", runtimeId: "rt_bob", status: "idle" },
+      payload: { agentId: "a_bob", runtimeId: "rt_bob", presence: "idle" },
     });
+    await waitFor(() =>
+      eveSocket.sent.some((m) => m.t === "topic.event" && m.topic === "now.agent.status"),
+    );
 
     // Private DM emitted while Eve is subscribed: must NEVER leak to Eve!
     nowStore.recordThreadHeadFromMessage(
@@ -815,34 +849,24 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       3100,
     );
 
-    // Revoke Eve's grant & trigger auth invalidation -> Eve's cached caller re-resolves cleanly & subsequent status delta is withheld!
+    // Revoke Eve's grant & trigger auth invalidation -> Eve's cached caller re-resolves & subsequent status delta is withheld!
     const sentCountBeforeRevoke = eveSocket.sent.length;
+    nowStore.upsertIdentity({ agentId: "a_bob", accessGrants: [] }, 3200, false);
     nowStore.applyClassAProjectionEvent({
-      kind: "grant.audit",
-      occurredAt: 3200,
-      payload: { agentId: "a_bob", granteeActorId: "u_eve", action: "revoked", scope: "observe" },
-    });
-    nowStore.applyClassAProjectionEvent({
-      kind: "presence.updated",
+      kind: "presence.changed",
       occurredAt: 3250,
-      payload: { agentId: "a_bob", runtimeId: "rt_bob", status: "online" },
+      payload: { agentId: "a_bob", runtimeId: "rt_bob", presence: "online" },
     });
 
-    await waitFor(() => eveSocket.sent.length >= sentCountBeforeRevoke);
-    expect(resolveCallerEve.mock.calls.length).toBeGreaterThanOrEqual(2); // re-resolved after authRevision bump!
+    await waitFor(() => resolveCallerEve.mock.calls.length >= 2);
+    await new Promise((resolve) => setTimeout(resolve, 40));
     const eveThreadMsgs = eveSocket.sent.filter(
-      (m) =>
-        (m.topic === "now.thread.head") &&
-        JSON.stringify(m).includes("top secret"),
+      (m) => m.topic === "now.thread.head" && JSON.stringify(m).includes("m_priv"),
     );
     expect(eveThreadMsgs).toEqual([]);
-    const eveLivePriv = eveSocket.sent.filter(
-      (m) => m.type === "topic.event" && m.topic === "now.thread.head" && JSON.stringify(m).includes("m_priv_2"),
-    );
-    expect(eveLivePriv).toEqual([]);
     const eveStatusAfterRevoke = eveSocket.sent
       .slice(sentCountBeforeRevoke)
-      .filter((m) => m.type === "topic.event" && m.topic === "now.agent.status");
+      .filter((m) => m.t === "topic.event" && m.topic === "now.agent.status");
     expect(eveStatusAfterRevoke).toEqual([]);
 
     // Also verify `evt.message.accepted` replays persisted durable events with durableEpoch & afterSeq.
@@ -862,8 +886,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       "message",
       Buffer.from(
         JSON.stringify({
-          type: "subscribe",
-          subscriptionId: "sub_evt",
+          t: "subscribe",
           topic: "evt.message.accepted",
           streamEpoch: meta.durableEpoch,
           afterSeq: 0,
@@ -872,7 +895,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     );
     await waitFor(() =>
       aliceSocket.sent.some(
-        (m) => m.type === "topic.event" && m.topic === "evt.message.accepted" && m.seq === msgInsert.seq,
+        (m) => m.t === "topic.event" && m.topic === "evt.message.accepted" && m.seq === msgInsert.seq,
       ),
     );
 

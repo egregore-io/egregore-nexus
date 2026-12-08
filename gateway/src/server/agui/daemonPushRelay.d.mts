@@ -63,6 +63,7 @@ export interface DaemonPushBootstrapSnapshotFrame {
   captured_at?: number;
   agents: Array<Record<string, unknown>>;
   runtimes: Array<Record<string, unknown>>;
+  [key: string]: unknown;
 }
 
 export interface DaemonPushDurableEventFrame {
@@ -74,6 +75,7 @@ export interface DaemonPushDurableEventFrame {
   kind?: string;
   occurredAt?: number;
   payload?: unknown;
+  [key: string]: unknown;
 }
 
 export interface DaemonPushConnection {
