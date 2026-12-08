@@ -25,6 +25,8 @@ import { handleConversationPromptPost } from "../httpApi/conversation.prompt";
 import { attachHeadlessGatewayWs } from "../gateway/headless";
 import { canonicalMembers } from "../read/canonical";
 import { projectSessionModels, parseSessionAcpState, QUEUE_MODEL_SWITCH } from "../acp/session";
+import { gatewayChangeBus } from "../store/changeBus";
+import { createGatewayPushEvents } from "./pushEventsBus.mjs";
 import {
   createManifestDaemonPushConnection,
   resetSharedDaemonPushConnectorForTests,
@@ -487,6 +489,103 @@ describe("T-1161 Gateway push events", () => {
             (f.event as Record<string, unknown>)?.topic === "sys.agent.lifecycle",
         ),
       ).toEqual([]);
+    });
+
+    it("fails closed when developerEvents is wired and authorizeObserve denies, and isolates dev vs pushEvent cursors", async () => {
+      const pushEvents = createGatewayPushEvents();
+      let devEmit!: (event: Record<string, unknown>) => boolean | void;
+      const devSubscribe = vi.fn((_topic: string, _afterSeq: number, handlers: {
+        onEvent(event: Record<string, unknown>): boolean | void;
+      }) => {
+        devEmit = handlers.onEvent;
+        return { close: vi.fn() };
+      });
+
+      // (a) Unbound WS with developerEvents wired + denying authorizeObserve MUST fail closed
+      const deniedSocket = new FakeSocket();
+      const deniedControl = handleWs(deniedSocket, new Request("http://localhost/api/agui/ws"), {
+        developerEvents: { subscribe: devSubscribe },
+        pushEvents,
+        authorizeObserve: async () => false,
+      });
+      deniedSocket.emit("message", JSON.stringify({
+        t: "subscribe",
+        topic: "sys.agent.lifecycle",
+        afterSeq: 0,
+      }));
+      await vi.waitFor(() => {
+        expect(deniedSocket.frames().some((f) => f.t === "subscribe.err" && f.topic === "sys.agent.lifecycle")).toBe(true);
+      });
+      expect(deniedSocket.frames().some((f) => f.t === "subscribe.ack")).toBe(false);
+      expect(devSubscribe).not.toHaveBeenCalled();
+
+      // Even if pushEvents emits afterward, denied socket receives zero sys.agent.lifecycle events
+      pushEvents.emitAgentLifecycle({ agentId: "a_secret", sessionId: "s_secret", action: "start", phase: "ready" });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(deniedSocket.frames().filter((f) => f.type === "developer.event")).toEqual([]);
+      deniedControl.close();
+      await deniedControl.closed;
+
+      // (b) Authorized caller with per-event observe gating on developerEvents + high DB seq vs low pushEvents lifecycleSeq
+      const allowedSocket = new FakeSocket();
+      const allowedControl = handleWs(allowedSocket, new Request("http://localhost/api/agui/ws"), {
+        developerEvents: { subscribe: devSubscribe },
+        pushEvents,
+        authorizeObserve: async (_req, target) => {
+          if (!target.agentId && !target.sessionId) return true;
+          return target.agentId === "a_allowed" || target.sessionId === "s_allowed";
+        },
+      });
+      allowedSocket.emit("message", JSON.stringify({
+        t: "subscribe",
+        topic: "sys.agent.lifecycle",
+        afterSeq: 50,
+      }));
+      await vi.waitFor(() => {
+        expect(allowedSocket.frames().some((f) => f.t === "subscribe.ack" && f.topic === "sys.agent.lifecycle")).toBe(true);
+      });
+
+      // Foreign developerEvents row must be gated out; allowed high-seq DB row must deliver
+      devEmit({
+        kind: "agent_lifecycle",
+        topic: "sys.agent.lifecycle",
+        seq: 99,
+        ts: 1000,
+        sessionId: "s_foreign",
+        lifecycle: "started",
+        data: { agentId: "a_foreign" },
+      });
+      devEmit({
+        kind: "agent_lifecycle",
+        topic: "sys.agent.lifecycle",
+        seq: 100,
+        ts: 1001,
+        sessionId: "s_allowed",
+        lifecycle: "started",
+        data: { agentId: "a_allowed" },
+      });
+      await vi.waitFor(() => {
+        const devEvents = allowedSocket.frames().filter((f) => f.type === "developer.event");
+        expect(devEvents).toHaveLength(1);
+        expect((devEvents[0]!.event as Record<string, unknown>).seq).toBe(100);
+      });
+
+      // Subsequent pushEvents agent.lifecycle envelope has low lifecycleSeq (2 < 50 < 100) and MUST NOT be dropped!
+      pushEvents.emitAgentLifecycle({
+        agentId: "a_allowed",
+        sessionId: "s_allowed",
+        action: "start",
+        phase: "ready",
+      });
+      await vi.waitFor(() => {
+        const devEvents = allowedSocket.frames().filter((f) => f.type === "developer.event");
+        expect(
+          devEvents.some((f) => ((f.event as Record<string, unknown>)?.data as Record<string, unknown>)?.phase === "ready"),
+        ).toBe(true);
+      });
+
+      allowedControl.close();
+      await allowedControl.closed;
     });
   });
 
@@ -1242,6 +1341,207 @@ describe("T-1161 Gateway push events", () => {
           ),
         ).toBe(true);
       });
+    });
+
+    it("serializes resync strictly behind in-flight fleet enrichment and survives resolveFleetMember throws", async () => {
+      // (a) Slow in-flight resolveFleetMember followed by resync must emit in-flight event BEFORE resync
+      let releaseFirst!: (value: Record<string, unknown> | undefined) => void;
+      const firstPromise = new Promise<Record<string, unknown> | undefined>((resolve) => {
+        releaseFirst = resolve;
+      });
+      const resolveFleetMember = vi.fn()
+        .mockImplementationOnce(() => firstPromise)
+        .mockImplementationOnce(() => {
+          throw new Error("sync enrichment boom");
+        })
+        .mockResolvedValue({
+          agentId: "a_3",
+          name: "gamma",
+          sessionId: "s_3",
+          presence: "online",
+          kind: "agent",
+        });
+
+      let emitFleet!: (event: Record<string, unknown>) => void;
+      const socket = new FakeSocket();
+      const control = handleWs(socket, new Request("http://localhost/api/agui/ws"), {
+        resolveFleetMember,
+        daemonFleetStatusEvents: {
+          subscribe(_topic, _afterSeq, handlers) {
+            emitFleet = handlers.onEvent;
+            return () => {};
+          },
+        },
+      });
+      socket.emit("message", JSON.stringify({ t: "subscribe", topic: "sys.fleet.status", afterSeq: 10 }));
+      await vi.waitFor(() =>
+        expect(socket.frames().some((f) => f.t === "subscribe.ack" && f.topic === "sys.fleet.status")).toBe(true),
+      );
+
+      // Emit slow event seq=11, then immediate resync seq=1 (daemon reboot boundary), then roster resync
+      emitFleet({
+        kind: "agent_lifecycle",
+        topic: "sys.fleet.status",
+        seq: 11,
+        ts: 3001,
+        agent: "alpha",
+        sessionId: "s_1",
+        lifecycle: "started",
+        data: { agentId: "a_1" },
+      });
+      emitFleet({
+        kind: "agent_lifecycle",
+        topic: "sys.fleet.status",
+        seq: 1,
+        ts: 3002,
+        sessionId: "fleet",
+        lifecycle: "resync",
+        data: { reason: "reconnect", source: "members" },
+      });
+      gatewayChangeBus.publish("peer-roster");
+
+      // Neither resync nor seq=11 may emit before resolveFleetMember settles
+      await new Promise((r) => setTimeout(r, 25));
+      expect(socket.frames().filter((f) => f.type === "developer.event")).toEqual([]);
+
+      releaseFirst({
+        agentId: "a_1",
+        name: "alpha",
+        sessionId: "s_1",
+        presence: "online",
+        kind: "agent",
+      });
+
+      await vi.waitFor(() => {
+        const events = socket.frames()
+          .filter((f) => f.type === "developer.event")
+          .map((f) => f.event as Record<string, unknown>);
+        expect(events).toHaveLength(3);
+        expect(events[0]).toMatchObject({ lifecycle: "started", seq: 11, data: { member: { agentId: "a_1" } } });
+        expect(events[1]).toMatchObject({ lifecycle: "resync", seq: 1, data: { reason: "reconnect" } });
+        expect(events[2]).toMatchObject({ lifecycle: "resync", seq: 1, data: { reason: "peer_roster" } });
+      });
+
+      // (b) Unexpected synchronous throw from resolveFleetMember on seq=2 must NOT poison subsequent seq=3
+      emitFleet({
+        kind: "agent_lifecycle",
+        topic: "sys.fleet.status",
+        seq: 2,
+        ts: 3003,
+        agent: "beta",
+        sessionId: "s_2",
+        lifecycle: "started",
+        data: { agentId: "a_2" },
+      });
+      emitFleet({
+        kind: "agent_lifecycle",
+        topic: "sys.fleet.status",
+        seq: 3,
+        ts: 3004,
+        agent: "gamma",
+        sessionId: "s_3",
+        lifecycle: "started",
+        data: { agentId: "a_3" },
+      });
+
+      await vi.waitFor(() => {
+        const events = socket.frames()
+          .filter((f) => f.type === "developer.event")
+          .map((f) => f.event as Record<string, unknown>);
+        expect(events.some((e) => e.seq === 3 && (e.data as Record<string, unknown>)?.agentId === "a_3")).toBe(true);
+      });
+
+      control.close();
+      await control.closed;
+    });
+  });
+
+  describe("5. post-response session.model refresh uses independent bounded signal", () => {
+    it("does not abort post-mutation backend.state refresh when HTTP request.signal aborts on response finish", async () => {
+      const db = await createTestDb();
+      await seedIdentityAndRuntime(db, {
+        agentId: "a_sig",
+        name: "sig-agent",
+        sessionId: "s_sig",
+        runtimeId: "r_sig",
+        ownerAgentId: "a_owner",
+      });
+      const ownerToken = (await issueBearerToken({
+        actor: {
+          name: "owner",
+          agentId: "a_owner",
+          project: "default",
+          kind: Kind.Agent,
+          tier: Tier.Agent,
+          scopes: ["agent:read", "agent:configure", "message:read"],
+          credentialFacet: "machine",
+        },
+        scopes: ["agent:read", "agent:configure", "message:read"],
+      }, { db, now: Date.now })).accessToken;
+
+      const observedSignals: Array<boolean> = [];
+      let callCount = 0;
+      const harness = await createWsServerHarness(db, {
+        sessionAcp: {
+          state: async (_binding, _caller?: unknown, signal?: AbortSignal) => {
+            callCount += 1;
+            await new Promise((r) => setTimeout(r, 15));
+            observedSignals.push(Boolean(signal?.aborted));
+            if (signal?.aborted) throw new Error("aborted");
+            return {
+              version: 1,
+              binding: { agentId: "a_sig", runtimeId: "r_sig", sessionId: "s_sig" },
+              backend: "headed",
+              revision: 2,
+              initialize: null,
+              session: null,
+              methods: [QUEUE_MODEL_SWITCH],
+              nativeSessionId: "nat_sig",
+              modelCatalog: {
+                source: "claude.cli.initialize",
+                effortAvailability: "available",
+                options: [{ modelId: "opus", name: "Opus", efforts: ["high"], effortAvailability: "available" }],
+              },
+              modelSwitch: {
+                bindingId: "b_sig",
+                requested: { modelId: "opus", observedAt: 500 },
+                sent: null,
+                confirmed: null,
+                rejected: null,
+              },
+              reportedActive: null,
+            };
+          },
+          call: async () => ({
+            modelSwitch: {
+              bindingId: "b_sig",
+              requested: { modelId: "opus", observedAt: 500 },
+              sent: null,
+              confirmed: null,
+              rejected: null,
+            },
+          }),
+        } as never,
+      });
+
+      const controller = new AbortController();
+      const res = await harness.dispatchV1(new Request("http://127.0.0.1/api/v1/sessions/s_sig/acp?agentId=a_sig", {
+        method: "POST",
+        signal: controller.signal,
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: QUEUE_MODEL_SWITCH,
+          params: { sessionId: "s_sig", modelId: "opus" },
+        }),
+      }));
+      controller.abort();
+      expect(res.status).toBe(200);
+      await vi.waitFor(() => {
+        expect(observedSignals).toHaveLength(1);
+      });
+      expect(observedSignals[0]).toBe(false);
     });
   });
 });

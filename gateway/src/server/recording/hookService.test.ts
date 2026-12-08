@@ -127,3 +127,18 @@ it("a real socket burst reports overload without permanently disabling later cal
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("isolates onCommitted observer errors from durable commit success and health classification", async () => {
+  const onCommitted = vi.fn(() => {
+    throw new Error("observer boom");
+  });
+  const state = new HookRecordingHealth(gateway, async () => {}, { onCommitted });
+  state.ready();
+  await expect(state.handle(event)).resolves.toBeUndefined();
+  expect(onCommitted).toHaveBeenCalledWith({
+    agentId: binding.agentId,
+    sessionId: binding.sessionId,
+    seq: 1,
+  });
+  expect(state.status(binding)).toEqual({ binding, state: "active", error: null });
+});

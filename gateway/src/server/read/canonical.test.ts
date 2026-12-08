@@ -11,6 +11,7 @@ import {
   canonicalAgentRuntimesFor,
   canonicalAgentAccessGrantsByAgentId,
   canonicalAgentSessionTarget,
+  canonicalMemberByTarget,
   canonicalMembers,
   canonicalMetadata,
   canonicalNotifications,
@@ -577,6 +578,34 @@ describe("canonical Gateway REST reads", () => {
       beforeId: page1[0]!.messageId,
     });
     expect(page2.map((r) => r.messageId)).toEqual(["m_2", "m_3"]);
+    db.close();
+  });
+
+  it("canonicalMemberByTarget resolves sessionId-only targets across both session_id and runtime_id", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.batch([
+      "INSERT INTO identities VALUES ('a_alpha','alpha',NULL,'agent','agent','{}',1)",
+      "INSERT INTO identities VALUES ('a_beta','beta',NULL,'agent','agent','{}',1)",
+      `INSERT INTO runtime_descriptors
+        (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at)
+        VALUES
+        ('r_alpha','a_alpha','s_alpha','claude','headed','pty',NULL,NULL,'online',10),
+        ('r_beta','a_beta','s_beta','codex','headless','acp',NULL,NULL,'busy',20)`,
+    ], "write");
+
+    await expect(canonicalMemberByTarget(db, { sessionId: "s_alpha" })).resolves.toMatchObject({
+      agentId: "a_alpha",
+      name: "alpha",
+      sessionId: "s_alpha",
+      presence: "online",
+    });
+    await expect(canonicalMemberByTarget(db, { sessionId: "r_beta" })).resolves.toMatchObject({
+      agentId: "a_beta",
+      name: "beta",
+      sessionId: "s_beta",
+      presence: "busy",
+    });
     db.close();
   });
 });
