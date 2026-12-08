@@ -530,6 +530,7 @@ impl<'a> Metadata<'a> {
         }
 
         let txn = self.store.begin_write_txn("hook.metadata.merge").await?;
+        let split_authority = self.store.has_split_authority();
         let result = async {
             let mut rows = txn
                 .query(
@@ -537,22 +538,53 @@ impl<'a> Metadata<'a> {
                     params![id],
                 )
                 .await?;
-            let Some(row) = rows.next().await.map_err(store_err)? else {
-                return Err(NexusError::NotFound(format!("message:{id}")));
-            };
-            let mut metadata = get_opt_text(&row, 0)?
-                .map(|raw| serde_json::from_str::<serde_json::Value>(&raw))
-                .transpose()
-                .map_err(store_msg)?
-                .unwrap_or_else(|| serde_json::json!({}));
-            merge_hook_value(&mut metadata, patch, &mut Vec::new());
-            let raw = serde_json::to_string(&metadata).map_err(store_msg)?;
-            txn.execute(
-                "UPDATE messages SET metadata_json = ?2 WHERE message_id = ?1",
-                params![id, raw],
-            )
-            .await?;
-            Ok(metadata)
+            if let Some(row) = rows.next().await.map_err(store_err)? {
+                let mut metadata = get_opt_text(&row, 0)?
+                    .map(|raw| serde_json::from_str::<serde_json::Value>(&raw))
+                    .transpose()
+                    .map_err(store_msg)?
+                    .unwrap_or_else(|| serde_json::json!({}));
+                drop(rows);
+                merge_hook_value(&mut metadata, patch, &mut Vec::new());
+                let raw = serde_json::to_string(&metadata).map_err(store_msg)?;
+                txn.execute(
+                    "UPDATE messages SET metadata_json = ?2 WHERE message_id = ?1",
+                    params![id, raw],
+                )
+                .await?;
+                return Ok(metadata);
+            }
+            drop(rows);
+
+            if split_authority {
+                let mut settled_rows = txn
+                    .query(
+                        "SELECT metadata_json FROM settled_message_hook_metadata \
+                         WHERE message_id = ?1 LIMIT 1",
+                        params![id],
+                    )
+                    .await?;
+                if let Some(row) = settled_rows.next().await.map_err(store_err)? {
+                    let mut metadata = get_opt_text(&row, 0)?
+                        .map(|raw| serde_json::from_str::<serde_json::Value>(&raw))
+                        .transpose()
+                        .map_err(store_msg)?
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    drop(settled_rows);
+                    merge_hook_value(&mut metadata, patch, &mut Vec::new());
+                    let raw = serde_json::to_string(&metadata).map_err(store_msg)?;
+                    txn.execute(
+                        "UPDATE settled_message_hook_metadata \
+                         SET metadata_json = ?2, merged_at = ?3 \
+                         WHERE message_id = ?1",
+                        params![id, raw, nexus_common::now()],
+                    )
+                    .await?;
+                    return Ok(metadata);
+                }
+            }
+
+            Err(NexusError::NotFound(format!("message:{id}")))
         }
         .await;
         match result {

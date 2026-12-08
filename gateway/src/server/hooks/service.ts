@@ -267,9 +267,20 @@ export class GatewayHookService {
       connection: this.connection,
       engine: this.engine,
       generation: () => this.generation(),
+      activeEvents: () => this.#activeBridgeEvents(),
     });
     this.#closeBridge = next;
     previous?.();
+  }
+
+  #activeBridgeEvents(): string[] {
+    const active = new Set<string>();
+    for (const hook of this.registry.snapshot().hooks) {
+      if (hook.enabled && (hook.event === "before_send" || hook.event === "before_auto_reply")) {
+        active.add(hook.event);
+      }
+    }
+    return [...active].sort();
   }
 }
 

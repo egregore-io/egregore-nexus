@@ -1136,6 +1136,7 @@ async fn t954_before_auto_reply_hook_allow_veto_rewrite_and_bridge() {
         protocol_version: 1,
         generation: "gen-ar".into(),
         events: vec!["before_send".into(), "before_auto_reply".into()],
+        active_events: None,
     });
     let port = GatewayMessageHookPort::new(
         Some(bridge.clone()),
@@ -3350,6 +3351,7 @@ async fn t954_r5_before_auto_reply_required_and_attempted_fail_closed() {
         protocol_version: 1,
         generation: "gen-unsup".into(),
         events: vec!["before_send".into()],
+        active_events: None,
     });
     assert_eq!(
         opt_port
@@ -3375,6 +3377,7 @@ async fn t954_r5_before_auto_reply_required_and_attempted_fail_closed() {
         protocol_version: 1,
         generation: "gen-ar".into(),
         events: vec!["before_send".into(), "before_auto_reply".into()],
+        active_events: None,
     });
     // 4a) TimedOut
     assert_eq!(
@@ -3483,6 +3486,7 @@ async fn t954_r5_before_auto_reply_required_and_attempted_fail_closed() {
         protocol_version: 1,
         generation: "gen-only-bs".into(),
         events: vec!["before_send".into()],
+        active_events: None,
     });
     let hook_port = Arc::new(GatewayMessageHookPort::new(
         Some(bridge2.clone()),
@@ -3520,6 +3524,7 @@ async fn t954_r5_before_auto_reply_required_and_attempted_fail_closed() {
         protocol_version: 1,
         generation: "gen-full".into(),
         events: vec!["before_send".into(), "before_auto_reply".into()],
+        active_events: None,
     });
     let responder = tokio::spawn(async move {
         let mut step = 0;

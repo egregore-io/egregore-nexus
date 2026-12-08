@@ -20,14 +20,17 @@ export interface GatewayHookBridgeOptions {
   connection: GatewayHookConnection;
   engine: HookEngine;
   generation: () => string;
+  activeEvents?: () => string[];
 }
 
 export function registerGatewayHookBridge(options: GatewayHookBridgeOptions): () => void {
+  const activeEvents = options.activeEvents?.();
   return options.connection.registerHooks(
     {
       protocolVersion: 1,
       generation: options.generation(),
       events: ["before_send", "before_auto_reply"],
+      ...(activeEvents !== undefined ? { activeEvents } : {}),
     },
     async (request) => evaluate(options.engine, request),
   );

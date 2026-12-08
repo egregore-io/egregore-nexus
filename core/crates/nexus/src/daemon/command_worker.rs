@@ -358,6 +358,7 @@ fn route_request_for_prompt_attempt_boxed<'a>(
 
 async fn supervise_worker_lanes(state: AppState) {
     let mut control = LaneHandle::spawn(state.clone(), WorkerLane::Control);
+    let mut message_send = LaneHandle::spawn(state.clone(), WorkerLane::MessageSend);
     let mut inbox = LaneHandle::spawn(state.clone(), WorkerLane::InboxConsume);
     let mut harness_prompt = LaneHandle::spawn(state.clone(), WorkerLane::HarnessPrompt);
     let mut harness_steer = LaneHandle::spawn(state.clone(), WorkerLane::HarnessSteer);
@@ -371,6 +372,12 @@ async fn supervise_worker_lanes(state: AppState) {
                 log_lane_exit(WorkerLane::Control, result);
                 if !state.command_worker_is_shutting_down() {
                     control.restart(state.clone());
+                }
+            }
+            result = &mut message_send.handle => {
+                log_lane_exit(WorkerLane::MessageSend, result);
+                if !state.command_worker_is_shutting_down() {
+                    message_send.restart(state.clone());
                 }
             }
             result = &mut inbox.handle => {
@@ -413,6 +420,7 @@ async fn supervise_worker_lanes(state: AppState) {
         if state.command_worker_is_shutting_down() {
             for lane in [
                 &mut control,
+                &mut message_send,
                 &mut inbox,
                 &mut harness_prompt,
                 &mut harness_steer,
@@ -808,6 +816,8 @@ async fn claim_next_for_lane(
                 now(),
                 LEASE_MS,
                 &[
+                    command_kinds::message_post::SEND,
+                    command_kinds::notification::SEND,
                     command_kinds::inbox::CONSUME,
                     command_kinds::inbox::SUBSCRIPTION_NEXT,
                     command_kinds::harness::PROMPT,
@@ -817,6 +827,17 @@ async fn claim_next_for_lane(
                     command_kinds::harness::LAUNCH,
                     command_kinds::harness::REVIVE,
                     command_kinds::harness::SWITCH_MODE,
+                ],
+            )
+            .await?
+        }
+        WorkerLane::MessageSend => {
+            repo.claim_next_matching_kind_set(
+                now(),
+                LEASE_MS,
+                &[
+                    command_kinds::message_post::SEND,
+                    command_kinds::notification::SEND,
                 ],
             )
             .await?
@@ -1166,6 +1187,7 @@ async fn complete_claimed_row(
 enum WorkerLane {
     Any,
     Control,
+    MessageSend,
     InboxConsume,
     HarnessPrompt,
     HarnessSteer,
@@ -1178,6 +1200,10 @@ impl WorkerLane {
     fn owns_kind(self, kind: &str) -> bool {
         match self {
             Self::Any => true,
+            Self::MessageSend => matches!(
+                kind,
+                command_kinds::message_post::SEND | command_kinds::notification::SEND
+            ),
             Self::InboxConsume => matches!(
                 kind,
                 command_kinds::inbox::CONSUME | command_kinds::inbox::SUBSCRIPTION_NEXT
@@ -1193,7 +1219,8 @@ impl WorkerLane {
                     | command_kinds::harness::SWITCH_MODE
             ),
             Self::Control => {
-                !Self::InboxConsume.owns_kind(kind)
+                !Self::MessageSend.owns_kind(kind)
+                    && !Self::InboxConsume.owns_kind(kind)
                     && !Self::HarnessPrompt.owns_kind(kind)
                     && !Self::HarnessSteer.owns_kind(kind)
                     && !Self::HarnessWarm.owns_kind(kind)

@@ -44,6 +44,7 @@ pub const VOLATILE_TRANSPORT_TABLES: &[&str] = &[
     "messages",
     "reply_contexts",
     "sessions",
+    "settled_message_hook_metadata",
     "stream_events",
     "stream_raw",
     "subscriptions",

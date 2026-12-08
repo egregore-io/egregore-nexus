@@ -27,6 +27,16 @@ use crate::daemon::stream_raw_writer::spawn_stream_raw_writer;
 
 use crate::daemon::gateway_hook_bridge::{GatewayHookBridge, GatewayHookBridgeError};
 
+/// Default `before_send` / `before_auto_reply` evaluation deadline in `Optional` mode.
+/// Kept well below the 10 s IPC caller timeout (`DEFAULT_TIMEOUT` / `DEFAULT_IPC_TIMEOUT`)
+/// so a stalled Gateway degrades to passthrough without failing IPC callers.
+pub const DEFAULT_OPTIONAL_HOOK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Default `before_send` / `before_auto_reply` evaluation deadline in `Required` mode.
+/// Kept strictly below the 10 s IPC caller timeout so callers receive a typed
+/// `HOOK_GATEWAY_UNAVAILABLE` error instead of an opaque IPC timeout.
+pub const DEFAULT_REQUIRED_HOOK_TIMEOUT: Duration = Duration::from_secs(8);
+
 /// Concrete daemon adapter for the Gateway-owned `before_send` hook boundary.
 pub struct GatewayMessageHookPort {
     bridge: Option<GatewayHookBridge>,
@@ -35,6 +45,13 @@ pub struct GatewayMessageHookPort {
 }
 
 impl GatewayMessageHookPort {
+    pub fn default_timeout_for(mode: HookGatewayMode) -> Duration {
+        match mode {
+            HookGatewayMode::Optional => DEFAULT_OPTIONAL_HOOK_TIMEOUT,
+            HookGatewayMode::Required => DEFAULT_REQUIRED_HOOK_TIMEOUT,
+        }
+    }
+
     pub fn new(
         bridge: Option<GatewayHookBridge>,
         mode: HookGatewayMode,
@@ -97,6 +114,7 @@ impl MessageHookPort for GatewayMessageHookPort {
                 code: codes::INTERNAL_ERROR,
                 message: "Gateway returned the wrong hook event result".into(),
             }),
+            Err(GatewayHookBridgeError::NoActiveHooks(_)) => Ok(passthrough_hook_result(retained)),
             Err(
                 GatewayHookBridgeError::Unavailable
                 | GatewayHookBridgeError::UnsupportedEvent(_)
@@ -136,6 +154,12 @@ impl AutoReplyHookPort for GatewayMessageHookPort {
                     code: codes::INTERNAL_ERROR,
                     message: "Gateway returned the wrong hook event result".into(),
                 })
+            }
+            // When a connected hook-capable Gateway explicitly advertises zero active hooks for
+            // `before_auto_reply`, short-circuit with zero round-trips in both Optional and
+            // Required modes.
+            Err(GatewayHookBridgeError::NoActiveHooks(_)) => {
+                Ok(passthrough_auto_reply_result(retained))
             }
             // In Optional mode, absence of a connected provider or absence of `before_auto_reply`
             // capability means no auto-reply policy hook is active. In Required mode, both fail

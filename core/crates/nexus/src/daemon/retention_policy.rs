@@ -549,6 +549,23 @@ async fn reap_operational_tables_with_presence(
             delete_sidecar_for_stopped_runtimes(store, "antigravity_runtime_state", cutoff).await?;
     }
 
+    if store.has_split_authority() && table_exists(store, "settled_message_hook_metadata").await? {
+        // Keep merged tombstones for 5 min to absorb idempotent retries after SQLITE_BUSY, and cap
+        // unmerged tombstones at 15 min so standalone daemons without a Gateway stay memory-bounded.
+        let merged_cutoff = ts.saturating_sub(5 * 60 * 1_000);
+        let unmerged_cutoff = ts.saturating_sub(15 * 60 * 1_000);
+        store
+            .conn
+            .execute(
+                "DELETE FROM settled_message_hook_metadata
+                 WHERE (merged_at IS NOT NULL AND merged_at <= ?1)
+                    OR settled_at <= ?2",
+                params![merged_cutoff, unmerged_cutoff],
+            )
+            .await
+            .map_err(sql_err)?;
+    }
+
     sweep.producer_identities = store
         .identity_conn()
         .execute(

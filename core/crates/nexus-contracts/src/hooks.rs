@@ -153,6 +153,11 @@ pub struct GatewayHookCapabilities {
     pub protocol_version: u32,
     pub generation: String,
     pub events: Vec<String>,
+    /// Subset of `events` with at least one enabled hook handler in the active registry generation.
+    /// `None` preserves legacy behavior (evaluate every supported event over the bridge);
+    /// `Some(active)` lets the daemon bypass round-trips for supported events with zero hooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_events: Option<Vec<String>>,
 }
 
 /// Distinct origin conversation that triggered a daemon auto-reply evaluation.

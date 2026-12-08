@@ -437,7 +437,8 @@ class DaemonPushConnection {
             .filter((entry) => entry.subscription.lane !== "turn_observation")
             .map((entry) => entry.subscription),
           ...(helloAgentHook ? { hooks: { protocolVersion: 1, generation: hooks?.generation ?? "agent-hook",
-            events: [...new Set([...(hooks?.events ?? []), "agent.output"])] } }
+            events: [...new Set([...(hooks?.events ?? []), "agent.output"])],
+            ...(hooks?.activeEvents !== undefined ? { activeEvents: hooks.activeEvents } : {}) } }
             : hooks ? { hooks } : {}),
         });
       });

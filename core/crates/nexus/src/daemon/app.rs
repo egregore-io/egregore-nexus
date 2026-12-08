@@ -1253,7 +1253,9 @@ impl AppState {
                 ws.gateway_stream_publisher()
                     .map(|publisher| publisher.hook_bridge()),
                 config.hook_gateway_mode,
-                std::time::Duration::from_secs(31),
+                crate::daemon::services::loop_wiring::GatewayMessageHookPort::default_timeout_for(
+                    config.hook_gateway_mode,
+                ),
             ),
         );
         let bus_svc = Arc::new(Bus::new_with_message_hooks(

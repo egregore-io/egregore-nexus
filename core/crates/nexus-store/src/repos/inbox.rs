@@ -892,6 +892,15 @@ impl<'a> Inbox<'a> {
                 return Ok(false);
             }
             txn.execute(
+                "INSERT OR IGNORE INTO settled_message_hook_metadata \
+                   (message_id, metadata_json, settled_at, merged_at) \
+                 SELECT message_id, COALESCE(metadata_json, '{}'), ?2, NULL \
+                 FROM messages WHERE message_id = ?1 \
+                   AND NOT EXISTS (SELECT 1 FROM in_flight WHERE message_id = ?1)",
+                params![message_id, now()],
+            )
+            .await?;
+            txn.execute(
                 "DELETE FROM messages WHERE message_id = ?1 \
                  AND NOT EXISTS (SELECT 1 FROM in_flight WHERE message_id = ?1)",
                 params![message_id],
@@ -960,6 +969,15 @@ impl<'a> Inbox<'a> {
             if changed == 0 {
                 return Ok(false);
             }
+            txn.execute(
+                "INSERT OR IGNORE INTO settled_message_hook_metadata \
+                   (message_id, metadata_json, settled_at, merged_at) \
+                 SELECT message_id, COALESCE(metadata_json, '{}'), ?2, NULL \
+                 FROM messages WHERE message_id = ?1 \
+                   AND NOT EXISTS (SELECT 1 FROM in_flight WHERE message_id = ?1)",
+                params![message.0.clone(), now()],
+            )
+            .await?;
             txn.execute(
                 "DELETE FROM messages WHERE message_id = ?1 \
                  AND NOT EXISTS (SELECT 1 FROM in_flight WHERE message_id = ?1)",
