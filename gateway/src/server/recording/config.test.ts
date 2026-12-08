@@ -53,7 +53,13 @@ describe("explicit recording ownership", () => {
       await writeFile(target, original, { mode: kind === "mode" || kind === "sidecar" ? 0o644 : 0o600 });
       if (kind === "symlink") await symlink(target, lock);
       if (kind === "hardlink") await link(target, lock);
-      await expect(acquireRecordingRoot(f.root, "http://127.0.0.1:4100", testPython)).rejects.toThrow();
+      await expect(acquireRecordingRoot(f.root, "http://127.0.0.1:4100", testPython)).rejects.toThrow(
+        kind === "corrupt"
+          ? "recording_root_lock_invalid"
+          : kind === "symlink"
+            ? "recording_symlink_refused"
+            : "recording_permissions_invalid",
+      );
       expect(await readFile(target, "utf8")).toBe(original);
       await expect(lstat(join(f.root, ".gateway-recording.json"))).rejects.toMatchObject({ code: "ENOENT" });
       untrustedOwner.path = "";
