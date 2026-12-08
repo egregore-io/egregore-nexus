@@ -8,6 +8,16 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
+from .gap_codec import (
+    GAP_KIND,
+    GAP_REFILL_KIND,
+    decode_gap_record,
+    decode_gap_refill_record,
+    gap_batch_identity,
+    gap_record_identity,
+    gap_refill_batch_identity,
+    gap_refill_record_identity,
+)
 from .history import cursor_decode, cursor_encode
 from .hook_codec import (CHUNK_KIND, KIND, decode_records, multi_batch_identity,
                          recording_identity, source_identity)
@@ -155,6 +165,27 @@ def _query_segment(handle, spec: _SegmentSpec, binding: dict, source: str,
     return rows, result["has_before"], result["has_after"]
 
 
+def _segment_has_hook_rows(spec: _SegmentSpec, source: str, local_snapshot: int) -> bool:
+    if local_snapshot <= 0:
+        return False
+    with _open_segment(spec) as (handle, _):
+        result = native_call(
+            handle.extensions,
+            kind=KIND,
+            index_key=source,
+            direction="after",
+            limit=1,
+            at_revision=local_snapshot,
+        )
+        require(
+            result.get("schema") == "pact.extension.page.v1"
+            and result.get("branch_id") == "main"
+            and type(result.get("rows")) is list,
+            "corrupt_evidence",
+        )
+        return len(result["rows"]) > 0
+
+
 def read_history(root: Path, binding: dict, query: dict) -> dict:
     validate_binding(binding)
     fields(query, {"cursor", "direction", "limit"})
@@ -260,6 +291,7 @@ def read_history(root: Path, binding: dict, query: dict) -> dict:
         last_seg_idx: int | None = None
         first_has_after = False
         last_has_before = False
+        empty_scanned: set[int] = set()
         remaining = limit
         for pos, (idx, spec, local_snap) in enumerate(segments_desc):
             if remaining <= 0:
@@ -279,12 +311,29 @@ def read_history(root: Path, binding: dict, query: dict) -> dict:
                 last_has_before = seg_has_before
                 collected = seg_rows + collected
                 remaining -= len(seg_rows)
+            elif cur is None:
+                empty_scanned.add(idx)
         if collected:
             assert first_seg_idx is not None and last_seg_idx is not None
-            has_before = last_has_before or any(item[0] < last_seg_idx for item in eligible)
-            has_after = first_has_after or any(item[0] > first_seg_idx for item in eligible)
+            has_before = last_has_before or any(
+                item[0] < last_seg_idx
+                and item[0] not in empty_scanned
+                and _segment_has_hook_rows(item[1], source, item[2])
+                for item in eligible
+            )
+            has_after = first_has_after or any(
+                item[0] > first_seg_idx
+                and item[0] not in empty_scanned
+                and _segment_has_hook_rows(item[1], source, item[2])
+                for item in eligible
+            )
         elif cursor_seg_idx is not None:
-            has_after = any(item[0] >= cursor_seg_idx for item in eligible)
+            has_after = any(
+                item[0] >= cursor_seg_idx
+                and item[0] not in empty_scanned
+                and _segment_has_hook_rows(item[1], source, item[2])
+                for item in eligible
+            )
     else:
         segments_asc = list(eligible)
         if cursor_seg_idx is not None:
@@ -293,6 +342,7 @@ def read_history(root: Path, binding: dict, query: dict) -> dict:
         last_seg_idx = None
         first_has_before = False
         last_has_after = False
+        empty_scanned = set()
         remaining = limit
         for idx, spec, local_snap in segments_asc:
             if remaining <= 0:
@@ -312,12 +362,29 @@ def read_history(root: Path, binding: dict, query: dict) -> dict:
                 last_has_after = seg_has_after
                 collected.extend(seg_rows)
                 remaining -= len(seg_rows)
+            elif cur is None:
+                empty_scanned.add(idx)
         if collected:
             assert first_seg_idx is not None and last_seg_idx is not None
-            has_before = first_has_before or any(item[0] < first_seg_idx for item in eligible)
-            has_after = last_has_after or any(item[0] > last_seg_idx for item in eligible)
+            has_before = first_has_before or any(
+                item[0] < first_seg_idx
+                and item[0] not in empty_scanned
+                and _segment_has_hook_rows(item[1], source, item[2])
+                for item in eligible
+            )
+            has_after = last_has_after or any(
+                item[0] > last_seg_idx
+                and item[0] not in empty_scanned
+                and _segment_has_hook_rows(item[1], source, item[2])
+                for item in eligible
+            )
         elif cursor_seg_idx is not None:
-            has_before = any(item[0] <= cursor_seg_idx for item in eligible)
+            has_before = any(
+                item[0] <= cursor_seg_idx
+                and item[0] not in empty_scanned
+                and _segment_has_hook_rows(item[1], source, item[2])
+                for item in eligible
+            )
 
     # Verify strict ascending (revision, ordinal) across segment boundaries.
     prev_pos: tuple[int, int] | None = None
@@ -338,11 +405,15 @@ def read_history(root: Path, binding: dict, query: dict) -> dict:
     return page
 
 
-def _reconstruct_batch_events(handle, receipt: dict, binding: dict, source: str, revision: int) -> list[dict]:
-    """Reconstruct and verify all 1..N events committed in a single native transaction."""
+def _verify_receipt_batch(handle, receipt: dict, binding: dict, source: str, revision: int) -> None:
+    """Reconstruct and verify all rows committed in a hook, gap, or gap_refill transaction."""
     row_ids = receipt["row_ids"]
+    require(len(row_ids) > 0, "receipt_mismatch")
     events: list[dict] = []
+    restored_ids: list[str] = []
     pending_chunk_ids: list[str] = []
+    gap_record: dict | None = None
+    refill_record: dict | None = None
     for ordinal, row_id in enumerate(row_ids):
         row = native_call(handle.extension, row_id, at_revision=revision)
         require(type(row) is dict and type(row.get("revision")) is int and row["revision"] == revision
@@ -353,18 +424,176 @@ def _reconstruct_batch_events(handle, receipt: dict, binding: dict, source: str,
                 "receipt_mismatch")
         kind = row["record"].get("kind")
         if kind == CHUNK_KIND:
+            require(gap_record is None and refill_record is None, "receipt_mismatch")
             pending_chunk_ids.append(row_id)
         elif kind == KIND:
+            require(gap_record is None and refill_record is None, "receipt_mismatch")
             complete = _complete_entry(handle, row, binding, source, revision)
             evidence = complete["record"]["payload"]
             expected_chunks = evidence.get("chunkIds", [])
             require(pending_chunk_ids == expected_chunks, "receipt_mismatch")
             pending_chunk_ids = []
             events.append(complete.get("hook", evidence.get("event")))
+            restored_ids.append(row_id)
+        elif kind == GAP_KIND:
+            require(
+                not pending_chunk_ids
+                and not events
+                and gap_record is None
+                and refill_record is None
+                and ordinal == 0
+                and len(row_ids) == 1,
+                "receipt_mismatch",
+            )
+            gap_record = decode_gap_record(row["record"], binding)
+            require(row_id == gap_record_identity(binding, gap_record["gapId"]), "receipt_mismatch")
+        elif kind == GAP_REFILL_KIND:
+            require(
+                not pending_chunk_ids
+                and gap_record is None
+                and refill_record is None
+                and ordinal == len(row_ids) - 1,
+                "receipt_mismatch",
+            )
+            refill_record = decode_gap_refill_record(row["record"], binding)
+            require(row_id == gap_refill_record_identity(binding, refill_record["gapId"]), "receipt_mismatch")
         else:
             require(False, "receipt_mismatch")
-    require(not pending_chunk_ids and len(events) > 0, "receipt_mismatch")
-    return events
+    require(not pending_chunk_ids, "receipt_mismatch")
+    if gap_record is not None:
+        require(receipt["batch_id"] == gap_batch_identity(binding, gap_record["gapId"]), "receipt_mismatch")
+    elif refill_record is not None:
+        require(
+            restored_ids == refill_record["restoredRecordIds"]
+            and len(events) == refill_record["messageCount"]
+            and receipt["batch_id"] == gap_refill_batch_identity(binding, refill_record["gapId"]),
+            "receipt_mismatch",
+        )
+    else:
+        require(len(events) > 0, "receipt_mismatch")
+        require(receipt["batch_id"] == multi_batch_identity(binding, events), "receipt_mismatch")
+
+
+def _scan_kind_rows(handle, kind: str, source: str, local_revision: int) -> list[dict]:
+    rows_out: list[dict] = []
+    cursor = None
+    while True:
+        page = native_call(
+            handle.extensions,
+            kind=kind,
+            index_key=source,
+            cursor=cursor,
+            direction="after",
+            limit=200,
+            at_revision=local_revision,
+        )
+        require(
+            type(page) is dict
+            and page.get("schema") == "pact.extension.page.v1"
+            and page.get("branch_id") == "main"
+            and type(page.get("rows")) is list,
+            "corrupt_evidence",
+        )
+        rows = page["rows"]
+        if not rows:
+            break
+        for row in rows:
+            require(
+                type(row) is dict
+                and row.get("branch_id") == "main"
+                and type(row.get("revision")) is int
+                and 0 < row["revision"] <= local_revision
+                and type(row.get("record")) is dict
+                and row["record"].get("kind") == kind
+                and row["record"].get("schema") == kind
+                and row["record"].get("index_keys") == [source],
+                "corrupt_evidence",
+            )
+            rows_out.append(row)
+        if not page.get("has_after"):
+            break
+        cursor = page.get("after_cursor")
+        require(cursor is not None, "corrupt_evidence")
+    return rows_out
+
+
+def read_gaps(root: Path, binding: dict) -> dict:
+    """Read all recorded gaps and their open/refilled status across all retained segments."""
+    validate_binding(binding)
+    source = source_identity(binding)
+    result = {
+        "version": 1,
+        "binding": deepcopy(binding),
+        "recordingId": recording_identity(binding),
+        "nativeVersion": None,
+        "gaps": [],
+        "openGapCount": 0,
+        "refilledGapCount": 0,
+    }
+    layout = _load_layout(root, binding)
+    if layout is None:
+        encode_response(result)
+        return result
+    root_identity, specs = layout
+
+    gap_entries: list[tuple[dict, int]] = []
+    seen_gaps: set[str] = set()
+    refill_by_gap: dict[str, tuple[dict, int]] = {}
+    head_revision = 0
+
+    for spec in specs:
+        with _open_segment(spec) as (handle, info):
+            local_rev = info["revision"]
+            head_revision = spec.base_revision + local_rev
+            if local_rev == 0:
+                continue
+            for row in _scan_kind_rows(handle, GAP_KIND, source, local_rev):
+                gap = decode_gap_record(row["record"], binding)
+                require(gap["gapId"] not in seen_gaps, "corrupt_evidence")
+                seen_gaps.add(gap["gapId"])
+                gap_entries.append((gap, spec.base_revision + row["revision"]))
+            for row in _scan_kind_rows(handle, GAP_REFILL_KIND, source, local_rev):
+                refill = decode_gap_refill_record(row["record"], binding)
+                require(refill["gapId"] not in refill_by_gap, "corrupt_evidence")
+                refill_by_gap[refill["gapId"]] = (refill, spec.base_revision + row["revision"])
+
+    gaps_out: list[dict] = []
+    open_count = 0
+    refilled_count = 0
+    for gap, recorded_rev in gap_entries:
+        refill_pair = refill_by_gap.get(gap["gapId"])
+        if refill_pair is None:
+            open_count += 1
+            status = "open"
+            refill_view = None
+        else:
+            refill_doc, refilled_rev = refill_pair
+            require(refilled_rev > recorded_rev, "corrupt_evidence")
+            refilled_count += 1
+            status = "refilled"
+            refill_view = {
+                "harness": refill_doc["harness"],
+                "nativeSessionId": refill_doc["nativeSessionId"],
+                "messageCount": refill_doc["messageCount"],
+                "skippedAlreadyRecorded": refill_doc["skippedAlreadyRecorded"],
+                "restoredRecordIds": list(refill_doc["restoredRecordIds"]),
+                "refilledRevision": refilled_rev,
+            }
+        gaps_out.append({
+            **gap,
+            "recordedRevision": recorded_rev,
+            "status": status,
+            "refill": refill_view,
+        })
+
+    result.update(
+        nativeVersion={"fileIdentity": root_identity, "branchId": "main", "revision": head_revision},
+        gaps=gaps_out,
+        openGapCount=open_count,
+        refilledGapCount=refilled_count,
+    )
+    encode_response(result)
+    return result
 
 
 def read_status(root: Path, binding: dict) -> dict:
@@ -417,8 +646,7 @@ def _populate_receipt_status(result: dict, handle, info: dict, binding: dict, re
             and receipt["version"]["revision"] == revision and receipt["version"]["branch_id"] == "main"
             and receipt["source"] == source and row["transaction_id"] == receipt["transaction_id"]
             and row["ordinal"] == len(receipt["row_ids"]), "receipt_mismatch")
-    events = _reconstruct_batch_events(handle, receipt, binding, source, revision)
-    require(receipt["batch_id"] == multi_batch_identity(binding, events), "receipt_mismatch")
+    _verify_receipt_batch(handle, receipt, binding, source, revision)
     result["receipt"] = wire_receipt(receipt)
     encode_response(result)
     return result

@@ -18,14 +18,19 @@ import sys
 from typing import Any
 
 # Absolute imports also support the SDK's runpy-loaded packaged callback script.
+from nexus_pact_recorder.gap_codec import validate_gap
 from nexus_pact_recorder.hook_codec import PROTOCOL, recording_identity, validate_event
 from nexus_pact_recorder.hook_storage import (
     DEFAULT_MAX_SEGMENT_BYTES, DEFAULT_MAX_SEGMENTS, HookRecorder,
 )
 from nexus_pact_recorder.pipeline_codec import _token, validate_binding
-from nexus_pact_recorder.protocol import checkpoint as validate_checkpoint, require, validate_receipt
+from nexus_pact_recorder.protocol import (
+    RecorderError, checkpoint as validate_checkpoint, identifier, require, validate_receipt,
+)
 
 BATCH_PROTOCOL = "nexus.processing.batch/v1"
+GAP_PROTOCOL = "nexus.recording.gap/v1"
+GAP_REFILL_PROTOCOL = "nexus.recording.gap_refill/v1"
 DEFAULT_MAX_OPEN_LANES = 24
 MIN_CLI_OPEN_LANES = 16
 MAX_CLI_OPEN_LANES = 32
@@ -180,6 +185,85 @@ class HookLaneRecorder:
             raise
         return {"action": "continue", "count": len(hooks)}
 
+    def record_gap(self, binding: dict, gap: dict, *, checkpoint: str | None = None) -> dict:
+        require(not self.closed, "closed")
+        validate_checkpoint(checkpoint)
+        require(type(binding) is dict and set(binding.keys()) == {"agentId", "sessionId"})
+        full_binding = {
+            "gateway": self.gateway,
+            "agentId": binding["agentId"],
+            "sessionId": binding["sessionId"],
+        }
+        validate_binding(full_binding)
+        normalized_gap = validate_gap(gap)
+        key = self._lane_key(full_binding)
+        try:
+            _, writer = self._acquire(full_binding)
+            result = writer.record_gap(normalized_gap, checkpoint=checkpoint)
+            validate_receipt(result["receipt"])
+            require(result["status"] in ("committed", "already_committed"), "receipt_mismatch")
+        except BaseException:
+            self._release_lane(key)
+            raise
+        return {
+            "action": "continue",
+            "status": result["status"],
+            "gapId": normalized_gap["gapId"],
+        }
+
+    def refill_gap(
+        self,
+        binding: dict,
+        gap_id: str,
+        *,
+        harness: str,
+        transcript_path: Path | str | None,
+        native_session_id: str | None = None,
+        checkpoint: str | None = None,
+    ) -> dict:
+        require(not self.closed, "closed")
+        validate_checkpoint(checkpoint)
+        require(type(binding) is dict and set(binding.keys()) == {"agentId", "sessionId"})
+        full_binding = {
+            "gateway": self.gateway,
+            "agentId": binding["agentId"],
+            "sessionId": binding["sessionId"],
+        }
+        validate_binding(full_binding)
+        identifier(gap_id)
+        require(type(harness) is str and len(harness) > 0)
+        if native_session_id is not None:
+            _token(native_session_id)
+        key = self._lane_key(full_binding)
+        if key not in self._lanes:
+            target = self.root / recording_identity(full_binding)
+            if not target.exists() and not target.is_symlink():
+                raise RecorderError("gap_not_found")
+        try:
+            _, writer = self._acquire(full_binding)
+            result = writer.refill_gap(
+                gap_id,
+                harness=harness,
+                transcript_path=transcript_path,
+                native_session_id=native_session_id,
+                checkpoint=checkpoint,
+            )
+            if result["refilled"]:
+                validate_receipt(result["receipt"])
+                require(result["status"] in ("committed", "already_committed"), "receipt_mismatch")
+        except BaseException:
+            self._release_lane(key)
+            raise
+        return {
+            "action": "continue",
+            "status": result["status"],
+            "refilled": result["refilled"],
+            "gapId": result["gapId"],
+            "harness": result["harness"],
+            "messageCount": result["messageCount"],
+            "skippedAlreadyRecorded": result["skippedAlreadyRecorded"],
+        }
+
     def close(self):
         self.closed = True
         self._release_all()
@@ -274,6 +358,81 @@ def _handle_batch(request: dict, generation: str, owner: HookLaneRecorder) -> di
     return response
 
 
+def _handle_gap(request: dict, generation: str, owner: HookLaneRecorder) -> dict:
+    from egregore_nexus.hooks.events import encode_frame, _token as sdk_token
+
+    identity = {key: request.get(key) for key in ("protocol", "requestId", "generation")}
+    required_keys = {"protocol", "requestId", "generation", "binding", "gap"}
+    optional_keys = {"checkpoint"}
+    req_keys = set(request.keys())
+    if not required_keys.issubset(req_keys) or not req_keys.issubset(required_keys | optional_keys):
+        return {**identity, "error": {"code": "invalid_request"}}
+    try:
+        sdk_token(request["requestId"])
+        sdk_token(request["generation"])
+    except (ValueError, TypeError):
+        return {**identity, "error": {"code": "invalid_request"}}
+    if request["generation"] != generation:
+        return {**identity, "error": {"code": "identity_mismatch"}}
+    checkpoint = request.get("checkpoint")
+    try:
+        validate_checkpoint(checkpoint)
+        result = owner.record_gap(request["binding"], request["gap"], checkpoint=checkpoint)
+    except RecorderError as error:
+        return {**identity, "error": {"code": error.code}}
+    except BaseException:
+        return {**identity, "error": {"code": "unavailable"}}
+    response = {**identity, "result": result}
+    try:
+        encode_frame(response)
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return {**identity, "error": {"code": "invalid_result"}}
+    return response
+
+
+def _handle_gap_refill(request: dict, generation: str, owner: HookLaneRecorder) -> dict:
+    from egregore_nexus.hooks.events import encode_frame, _token as sdk_token
+
+    identity = {key: request.get(key) for key in ("protocol", "requestId", "generation")}
+    required_keys = {"protocol", "requestId", "generation", "binding", "gapId", "harness"}
+    optional_keys = {"transcriptPath", "nativeSessionId", "checkpoint"}
+    req_keys = set(request.keys())
+    if not required_keys.issubset(req_keys) or not req_keys.issubset(required_keys | optional_keys):
+        return {**identity, "error": {"code": "invalid_request"}}
+    try:
+        sdk_token(request["requestId"])
+        sdk_token(request["generation"])
+    except (ValueError, TypeError):
+        return {**identity, "error": {"code": "invalid_request"}}
+    if request["generation"] != generation:
+        return {**identity, "error": {"code": "identity_mismatch"}}
+    transcript_path = request.get("transcriptPath")
+    if transcript_path is not None and type(transcript_path) is not str:
+        return {**identity, "error": {"code": "invalid_request"}}
+    native_session_id = request.get("nativeSessionId")
+    checkpoint = request.get("checkpoint")
+    try:
+        validate_checkpoint(checkpoint)
+        result = owner.refill_gap(
+            request["binding"],
+            request["gapId"],
+            harness=request["harness"],
+            transcript_path=transcript_path,
+            native_session_id=native_session_id,
+            checkpoint=checkpoint,
+        )
+    except RecorderError as error:
+        return {**identity, "error": {"code": error.code}}
+    except BaseException:
+        return {**identity, "error": {"code": "unavailable"}}
+    response = {**identity, "result": result}
+    try:
+        encode_frame(response)
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return {**identity, "error": {"code": "invalid_result"}}
+    return response
+
+
 def _serve(generation: str, protocol_fd: int, owner: HookLaneRecorder) -> int:
     from egregore_nexus.hooks.events import MAX_FRAME_BYTES, encode_frame
     from egregore_nexus.hooks.runner import _integer, _pairs
@@ -295,6 +454,10 @@ def _serve(generation: str, protocol_fd: int, owner: HookLaneRecorder) -> int:
                 return 1
             if request.get("protocol") == BATCH_PROTOCOL:
                 response = _handle_batch(request, generation, owner)
+            elif request.get("protocol") == GAP_PROTOCOL:
+                response = _handle_gap(request, generation, owner)
+            elif request.get("protocol") == GAP_REFILL_PROTOCOL:
+                response = _handle_gap_refill(request, generation, owner)
             else:
                 response = _handle_single(request, generation, owner)
             output = encode_frame(response)

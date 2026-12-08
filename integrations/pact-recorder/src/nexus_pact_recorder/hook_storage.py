@@ -10,8 +10,20 @@ from pathlib import Path
 import re
 from typing import Any
 
-from .hook_codec import (KIND, encode_batch_records, multi_batch_identity, recording_identity,
-                         source_identity)
+from .claude_transcript import is_supported_harness, read_claude_finished_messages
+from .gap_codec import (
+    GAP_KIND,
+    GAP_REFILL_KIND,
+    decode_gap_record,
+    encode_gap_record,
+    encode_gap_refill_records,
+    gap_batch_identity,
+    gap_record_identity,
+    gap_refill_batch_identity,
+    validate_gap,
+)
+from .hook_codec import (CHUNK_KIND, KIND, decode_records, encode_batch_records, multi_batch_identity,
+                         recording_identity, source_identity)
 from .native import EvidenceRecorder, load_native, native_call
 from .pipeline import Pipeline, RECEIPT_KIND
 from .pipeline_codec import _token, validate_binding
@@ -52,8 +64,11 @@ def _valid_file_identity(value: Any) -> None:
 
 
 def _is_manifest_record_id(row_id: str) -> bool:
-    # Event manifests are "hook_<64-hex>"; chunk rows append "_<index>".
-    return row_id.startswith("hook_") and "_" not in row_id[5:]
+    # Event, gap, and gap-refill manifests are "hook_<hex>", "gap_<hex>", or "gapr_<hex>"; chunk rows append "_<index>".
+    for prefix in ("hook_", "gap_", "gapr_"):
+        if row_id.startswith(prefix) and "_" not in row_id[len(prefix):]:
+            return True
+    return False
 
 
 def _extract_monotonic_watermark(checkpoint: str | None) -> tuple[str, int] | None:
@@ -877,17 +892,20 @@ class HookRecorder(Pipeline):
             "Evicted tombstone horizon rolled over; unverifiable replay refused without newer watermark or generation.",
         )
 
-    def _commit_single_batch(
+    def _commit_records_batch(
         self,
-        normalized: list[dict],
+        batch_id: str,
         records: list[dict],
         checkpoint: str | None,
         *,
         admission_checkpoint: str | None = None,
     ) -> dict:
         state = self.recorder.status()
-        batch_id = multi_batch_identity(self.binding, normalized)
-        manifest_ids = [row["record_id"] for row in records if row.get("kind") == KIND]
+        manifest_ids = [
+            row["record_id"]
+            for row in records
+            if row.get("kind") in (KIND, GAP_KIND, GAP_REFILL_KIND)
+        ]
 
         # 1. Active segment lookup (exact retry / conflict inside current session.pact).
         receipt = native_call(self.recorder.writer.lookup, self.recorder.source, batch_id)
@@ -903,7 +921,7 @@ class HookRecorder(Pipeline):
                     "proof_horizon_exceeded",
                     "Batch identity falls outside the retained segment proof horizon.",
                 )
-            # 4. Refuse regrouped reuse of an event identity already committed in a sealed segment.
+            # 4. Refuse regrouped reuse of a manifest identity already committed in a sealed segment.
             if any(rid in self._sealed_records for rid in manifest_ids):
                 raise RecorderError(
                     "idempotency_conflict",
@@ -933,6 +951,260 @@ class HookRecorder(Pipeline):
         validate_batch(batch)
         encode_response(batch)
         return self.recorder.append(batch)
+
+    def _commit_single_batch(
+        self,
+        normalized: list[dict],
+        records: list[dict],
+        checkpoint: str | None,
+        *,
+        admission_checkpoint: str | None = None,
+    ) -> dict:
+        batch_id = multi_batch_identity(self.binding, normalized)
+        return self._commit_records_batch(
+            batch_id,
+            records,
+            checkpoint,
+            admission_checkpoint=admission_checkpoint,
+        )
+
+    def _find_gap(self, gap_id: str) -> dict | None:
+        identifier(gap_id)
+        batch_id = gap_batch_identity(self.binding, gap_id)
+        record_id = gap_record_identity(self.binding, gap_id)
+        native = load_native()
+
+        # 1. Active segment lookup.
+        receipt = native_call(self.recorder.writer.lookup, self.recorder.source, batch_id)
+        if receipt is not None:
+            self.recorder._receipt(receipt)
+            rev = receipt["version"]["revision"]
+            handle = native_call(native.open_handle, self.recorder.path, "main")
+            try:
+                row = native_call(handle.extension, record_id, at_revision=rev)
+                require(type(row) is dict and type(row.get("record")) is dict, "corrupt_evidence")
+                return decode_gap_record(row["record"], self.binding)
+            finally:
+                native_call(handle.close)
+
+        # 2. Retained sealed segment lookup.
+        sealed_hit = self._sealed_batches.get(batch_id)
+        if sealed_hit is not None:
+            seg, local_rev = sealed_hit
+            seg_path = self.recorder.directory / "pact" / seg["filename"]
+            check_path(seg_path)
+            handle = native_call(native.open_handle, seg_path, "main")
+            try:
+                info = native_call(handle.info)
+                require(
+                    info.get("source_file_identity") == seg["file_identity"]
+                    and info.get("branch_id") == "main"
+                    and info.get("revision") == seg["revision_count"],
+                    "binding_mismatch",
+                )
+                row = native_call(handle.extension, record_id, at_revision=local_rev)
+                require(type(row) is dict and type(row.get("record")) is dict, "corrupt_evidence")
+                return decode_gap_record(row["record"], self.binding)
+            finally:
+                native_call(handle.close)
+        return None
+
+    def _decode_hook_row(self, handle, row: dict) -> dict:
+        record = row.get("record")
+        require(type(record) is dict and record.get("kind") == KIND, "corrupt_evidence")
+        payload = record.get("payload")
+        require(type(payload) is dict, "corrupt_evidence")
+        chunks = payload.get("chunkIds")
+        records: list[dict] = []
+        if chunks is not None:
+            require(type(chunks) is list and len(chunks) > 0, "corrupt_evidence")
+            for cid in chunks:
+                part = native_call(handle.extension, cid, at_revision=row["revision"])
+                require(type(part) is dict and type(part.get("record")) is dict, "corrupt_evidence")
+                records.append(part["record"])
+        records.append(record)
+        return decode_records(records, self.binding)
+
+    def _existing_message_keys(self, *, exclude_gap_id: str) -> tuple[set[str], set[str]]:
+        """Collect already-recorded messageId/transcriptUuid values across retained + active segments."""
+        state = self.recorder.status()
+        _, _, _, segments, _ = self._load_segments_state()
+        targets: list[tuple[Path, str, int]] = [
+            (self.recorder.directory / "pact" / seg["filename"], seg["file_identity"], seg["revision_count"])
+            for seg in segments
+        ]
+        active_rev = state["version"]["revision"]
+        if active_rev > 0:
+            targets.append((self.recorder.path, self.recorder.binding["file_identity"], active_rev))
+
+        existing_message_ids: set[str] = set()
+        existing_uuids: set[str] = set()
+        native = load_native()
+        for seg_path, expected_file_identity, expected_rev in targets:
+            if expected_rev <= 0:
+                continue
+            check_path(seg_path)
+            handle = native_call(native.open_handle, seg_path, "main")
+            try:
+                info = native_call(handle.info)
+                require(
+                    info.get("source_file_identity") == expected_file_identity
+                    and info.get("branch_id") == "main"
+                    and type(info.get("revision")) is int
+                    and info["revision"] >= expected_rev,
+                    "binding_mismatch",
+                )
+                cursor = None
+                while True:
+                    page = native_call(
+                        handle.extensions,
+                        kind=KIND,
+                        index_key=self.recorder.source,
+                        cursor=cursor,
+                        direction="after",
+                        limit=200,
+                        at_revision=expected_rev,
+                    )
+                    require(
+                        type(page) is dict
+                        and page.get("schema") == "pact.extension.page.v1"
+                        and type(page.get("rows")) is list,
+                        "corrupt_evidence",
+                    )
+                    rows = page["rows"]
+                    if not rows:
+                        break
+                    for row in rows:
+                        ev = self._decode_hook_row(handle, row)
+                        doc = ev.get("document")
+                        data = doc.get("data") if type(doc) is dict else None
+                        if type(data) is not dict:
+                            continue
+                        refill_meta = data.get("refill")
+                        if type(refill_meta) is dict and refill_meta.get("gapId") == exclude_gap_id:
+                            # Skip this gap's own prior refill rows so exact retry proves already_committed.
+                            continue
+                        for key_val in (
+                            data.get("messageId"),
+                            refill_meta.get("messageId") if type(refill_meta) is dict else None,
+                        ):
+                            if type(key_val) is str and key_val:
+                                existing_message_ids.add(key_val)
+                        for uuid_val in (
+                            data.get("transcriptUuid"),
+                            refill_meta.get("transcriptUuid") if type(refill_meta) is dict else None,
+                        ):
+                            if type(uuid_val) is str and uuid_val:
+                                existing_uuids.add(uuid_val)
+                    if not page.get("has_after"):
+                        break
+                    cursor = page.get("after_cursor")
+                    require(cursor is not None, "corrupt_evidence")
+            finally:
+                native_call(handle.close)
+        return existing_message_ids, existing_uuids
+
+    def record_gap(self, gap: dict, *, checkpoint: str | None = None) -> dict:
+        """Record an immutable gap marker into PACT so gaps are never silently hidden."""
+        validate_checkpoint(checkpoint)
+        normalized = validate_gap(gap)
+        record = encode_gap_record(self.binding, normalized, self.generation)
+        batch_id = gap_batch_identity(self.binding, normalized["gapId"])
+        result = self._commit_records_batch(batch_id, [record], checkpoint)
+        return {"status": result["status"], "receipt": result["receipt"], "gap": normalized}
+
+    def refill_gap(
+        self,
+        gap_id: str,
+        *,
+        harness: str,
+        transcript_path: Path | str | None,
+        native_session_id: str | None = None,
+        checkpoint: str | None = None,
+    ) -> dict:
+        """Refill a recorded gap from a readable harness transcript (Claude first)."""
+        identifier(gap_id)
+        require(type(harness) is str and len(harness) > 0)
+        if native_session_id is not None:
+            _token(native_session_id)
+        validate_checkpoint(checkpoint)
+
+        gap = self._find_gap(gap_id)
+        if gap is None:
+            raise RecorderError("gap_not_found")
+
+        if not is_supported_harness(harness):
+            return {
+                "status": "unsupported_harness",
+                "refilled": False,
+                "gapId": gap_id,
+                "harness": harness,
+                "messageCount": 0,
+                "skippedAlreadyRecorded": 0,
+                "receipt": None,
+            }
+
+        if transcript_path is None:
+            return {
+                "status": "transcript_unavailable",
+                "refilled": False,
+                "gapId": gap_id,
+                "harness": harness,
+                "messageCount": 0,
+                "skippedAlreadyRecorded": 0,
+                "receipt": None,
+            }
+
+        extracted = read_claude_finished_messages(
+            transcript_path,
+            from_ms=gap["fromMs"],
+            to_ms=gap["toMs"],
+            native_session_id=native_session_id,
+        )
+        if extracted is None:
+            return {
+                "status": "transcript_unavailable",
+                "refilled": False,
+                "gapId": gap_id,
+                "harness": harness,
+                "messageCount": 0,
+                "skippedAlreadyRecorded": 0,
+                "receipt": None,
+            }
+
+        existing_msg_ids, existing_uuids = self._existing_message_keys(exclude_gap_id=gap_id)
+        to_restore: list[dict] = []
+        skipped = 0
+        for msg in extracted:
+            msg_id = msg.get("messageId")
+            tx_uuid = msg.get("transcriptUuid")
+            if (msg_id is not None and msg_id in existing_msg_ids) or (
+                tx_uuid is not None and tx_uuid in existing_uuids
+            ):
+                skipped += 1
+                continue
+            to_restore.append(msg)
+
+        restored_events, all_records = encode_gap_refill_records(
+            self.binding,
+            gap,
+            harness,
+            to_restore,
+            self.generation,
+            native_session_id=native_session_id,
+            skipped_already_recorded=skipped,
+        )
+        batch_id = gap_refill_batch_identity(self.binding, gap_id)
+        result = self._commit_records_batch(batch_id, all_records, checkpoint)
+        return {
+            "status": result["status"],
+            "refilled": True,
+            "gapId": gap_id,
+            "harness": harness,
+            "messageCount": len(restored_events),
+            "skippedAlreadyRecorded": skipped,
+            "receipt": result["receipt"],
+        }
 
     def record_batch(self, events: list[dict], *, checkpoint: str | None = None) -> dict:
         require(type(events) is list and len(events) > 0)

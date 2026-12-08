@@ -391,6 +391,13 @@ class GapRefillTests(unittest.TestCase):
         self.assertEqual(linked["status"], "transcript_unavailable")
         self.assertFalse(linked["refilled"])
 
+        # Named pipe (FIFO) must fail closed without blocking and leave gap open.
+        fifo_path = self.transcript_dir / "pipe.jsonl"
+        os.mkfifo(fifo_path, 0o600)
+        fifo_res = writer.refill_gap("gap-unsupported", harness="claude", transcript_path=fifo_path)
+        self.assertEqual(fifo_res["status"], "transcript_unavailable")
+        self.assertFalse(fifo_res["refilled"])
+
         gaps = read_gaps(self.root, BINDING)
         self.assertEqual(gaps["openGapCount"], 1)
         self.assertEqual(gaps["refilledGapCount"], 0)
@@ -535,6 +542,16 @@ class GapRefillTests(unittest.TestCase):
         self.assertEqual(gaps["gaps"][0]["status"], "refilled")
         self.assertGreater(gaps["gaps"][0]["refill"]["refilledRevision"], gaps["gaps"][0]["recordedRevision"])
 
+        # History pagination across rotated segments (including gap-containing segments) stays exact.
+        hist_after = read_history(self.root, BINDING, {"cursor": None, "direction": "after", "limit": 10})
+        self.assertEqual(len(hist_after["records"]), 4)
+        self.assertFalse(hist_after["has_before"])
+        self.assertFalse(hist_after["has_after"])
+        hist_before = read_history(self.root, BINDING, {"cursor": None, "direction": "before", "limit": 10})
+        self.assertEqual(len(hist_before["records"]), 4)
+        self.assertFalse(hist_before["has_before"])
+        self.assertFalse(hist_before["has_after"])
+
     def test_hook_runner_and_hook_service_wire_roundtrip_for_gap_and_refill(self):
         from nexus_pact_recorder.hook_runner import GAP_PROTOCOL, GAP_REFILL_PROTOCOL
 
@@ -564,10 +581,33 @@ class GapRefillTests(unittest.TestCase):
             str(repo_root / "integrations/pact-recorder/src"),
             str(repo_root / "sdk/python/src"),
         ])
-        proc = subprocess.Popen(
+        gap_req = {
+            "protocol": GAP_PROTOCOL,
+            "requestId": "req-gap-1",
+            "generation": GENERATION,
+            "binding": {
+                "agentId": BINDING["agentId"],
+                "sessionId": BINDING["sessionId"],
+            },
+            "gap": _gap_spec("gap-wire"),
+        }
+        refill_req = {
+            "protocol": GAP_REFILL_PROTOCOL,
+            "requestId": "req-refill-1",
+            "generation": GENERATION,
+            "binding": {
+                "agentId": BINDING["agentId"],
+                "sessionId": BINDING["sessionId"],
+            },
+            "gapId": "gap-wire",
+            "harness": "claude",
+            "transcriptPath": str(transcript),
+            "nativeSessionId": "claude-wire",
+        }
+        child = subprocess.run(
             [
                 sys.executable,
-                "-I",
+                "-B",
                 "-m",
                 "nexus_pact_recorder.hook_runner",
                 "--root",
@@ -577,57 +617,24 @@ class GapRefillTests(unittest.TestCase):
                 "--generation",
                 GENERATION,
             ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            input="".join(json.dumps(req) + "\n" for req in (gap_req, refill_req)),
+            text=True,
+            capture_output=True,
             env=env,
+            timeout=15,
+            check=False,
         )
-        try:
-            gap_req = {
-                "protocol": GAP_PROTOCOL,
-                "requestId": "req-gap-1",
-                "generation": GENERATION,
-                "binding": {
-                    "agentId": BINDING["agentId"],
-                    "sessionId": BINDING["sessionId"],
-                },
-                "gap": _gap_spec("gap-wire"),
-            }
-            refill_req = {
-                "protocol": GAP_REFILL_PROTOCOL,
-                "requestId": "req-refill-1",
-                "generation": GENERATION,
-                "binding": {
-                    "agentId": BINDING["agentId"],
-                    "sessionId": BINDING["sessionId"],
-                },
-                "gapId": "gap-wire",
-                "harness": "claude",
-                "transcriptPath": str(transcript),
-                "nativeSessionId": "claude-wire",
-            }
-            assert proc.stdin is not None and proc.stdout is not None
-            proc.stdin.write((json.dumps(gap_req) + "\n").encode("utf-8"))
-            proc.stdin.flush()
-            gap_resp = json.loads(proc.stdout.readline().decode("utf-8"))
-            self.assertEqual(gap_resp["requestId"], "req-gap-1")
-            self.assertEqual(gap_resp["result"]["action"], "continue")
-            self.assertEqual(gap_resp["result"]["status"], "committed")
-
-            proc.stdin.write((json.dumps(refill_req) + "\n").encode("utf-8"))
-            proc.stdin.flush()
-            refill_resp = json.loads(proc.stdout.readline().decode("utf-8"))
-            self.assertEqual(refill_resp["requestId"], "req-refill-1")
-            self.assertEqual(refill_resp["result"]["action"], "continue")
-            self.assertTrue(refill_resp["result"]["refilled"])
-            self.assertEqual(refill_resp["result"]["messageCount"], 1)
-
-            proc.stdin.close()
-            self.assertEqual(proc.wait(timeout=10), 0)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
+        self.assertEqual(child.returncode, 0, child.stderr)
+        replies = [json.loads(line) for line in child.stdout.splitlines()]
+        self.assertEqual(len(replies), 2)
+        gap_resp, refill_resp = replies
+        self.assertEqual(gap_resp["requestId"], "req-gap-1")
+        self.assertEqual(gap_resp["result"]["action"], "continue")
+        self.assertEqual(gap_resp["result"]["status"], "committed")
+        self.assertEqual(refill_resp["requestId"], "req-refill-1")
+        self.assertEqual(refill_resp["result"]["action"], "continue")
+        self.assertTrue(refill_resp["result"]["refilled"])
+        self.assertEqual(refill_resp["result"]["messageCount"], 1)
 
         # 2. Query read-only hook_service with op="gaps".
         svc_req = {
@@ -639,7 +646,7 @@ class GapRefillTests(unittest.TestCase):
         svc = subprocess.run(
             [
                 sys.executable,
-                "-I",
+                "-B",
                 "-m",
                 "nexus_pact_recorder.hook_service",
                 "--root",
@@ -659,6 +666,207 @@ class GapRefillTests(unittest.TestCase):
         self.assertEqual(svc_resp["result"]["refilledGapCount"], 1)
         self.assertEqual(svc_resp["result"]["gaps"][0]["status"], "refilled")
         self.assertEqual(svc_resp["result"]["gaps"][0]["refill"]["messageCount"], 1)
+
+    def test_refill_handles_missing_recording_empty_window_chunked_message_and_status_after_gap(self):
+        from nexus_pact_recorder.hook_history import read_gaps
+
+        # Missing recording returns empty gap summary cleanly.
+        empty = read_gaps(self.root, BINDING)
+        self.assertIsNone(empty["nativeVersion"])
+        self.assertEqual(empty["gaps"], [])
+        self.assertEqual(empty["openGapCount"], 0)
+        self.assertEqual(empty["refilledGapCount"], 0)
+
+        empty_transcript = _write_claude_transcript(
+            self.transcript_dir / "empty.jsonl",
+            [
+                {
+                    "type": "user",
+                    "sessionId": "claude-empty",
+                    "uuid": "u-out",
+                    "timestamp": "2025-12-08T07:10:00.000Z",
+                    "message": {"role": "user", "content": "outside window"},
+                }
+            ],
+        )
+        huge_text = "A" * 600_000
+        chunked_transcript = _write_claude_transcript(
+            self.transcript_dir / "chunked.jsonl",
+            [
+                {
+                    "type": "assistant",
+                    "sessionId": "claude-chunked",
+                    "uuid": "a-huge",
+                    "timestamp": "2025-12-08T07:16:25.000Z",
+                    "message": {
+                        "id": "msg_huge",
+                        "role": "assistant",
+                        "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": huge_text}],
+                    },
+                }
+            ],
+        )
+
+        writer = self._open()
+        gap_empty_res = writer.record_gap(_gap_spec("gap-empty"))
+        # read_status right after record_gap verifies GAP_KIND receipt cleanly.
+        status_after_gap = read_status(self.root, BINDING)
+        self.assertEqual(status_after_gap["receipt"]["batch_id"], gap_empty_res["receipt"]["batch_id"])
+
+        # Refill with readable transcript containing 0 messages in window -> 0-message refill manifest.
+        refill_empty = writer.refill_gap(
+            "gap-empty",
+            harness="claude",
+            transcript_path=empty_transcript,
+            native_session_id="claude-empty",
+        )
+        self.assertEqual(refill_empty["status"], "committed")
+        self.assertTrue(refill_empty["refilled"])
+        self.assertEqual(refill_empty["messageCount"], 0)
+        status_after_empty = read_status(self.root, BINDING)
+        self.assertEqual(status_after_empty["receipt"]["batch_id"], refill_empty["receipt"]["batch_id"])
+
+        # Refill with oversized message (> SMALL_RECORD_BYTES -> CHUNK_KIND + KIND + GAP_REFILL_KIND).
+        writer.record_gap(_gap_spec("gap-chunked"))
+        refill_chunked = writer.refill_gap(
+            "gap-chunked",
+            harness="claude",
+            transcript_path=chunked_transcript,
+            native_session_id="claude-chunked",
+        )
+        self.assertEqual(refill_chunked["status"], "committed")
+        self.assertTrue(refill_chunked["refilled"])
+        self.assertEqual(refill_chunked["messageCount"], 1)
+
+        status_after_chunked = read_status(self.root, BINDING)
+        self.assertEqual(status_after_chunked["receipt"]["batch_id"], refill_chunked["receipt"]["batch_id"])
+
+        page = read_history(self.root, BINDING, {"cursor": None, "direction": "after", "limit": 10})
+        self.assertEqual(len(page["records"]), 1)
+        restored_event = page["records"][0]["hook"]
+        self.assertEqual(restored_event["document"]["data"]["text"], huge_text)
+
+        # Retrying refill_gap with a chunked already-recorded message deduplicates properly.
+        writer.record_gap(_gap_spec("gap-chunked-dup"))
+        refill_dup = writer.refill_gap(
+            "gap-chunked-dup",
+            harness="claude",
+            transcript_path=chunked_transcript,
+            native_session_id="claude-chunked",
+        )
+        self.assertEqual(refill_dup["messageCount"], 0)
+        self.assertEqual(refill_dup["skippedAlreadyRecorded"], 1)
+
+    def test_hook_runner_wire_unsupported_harness_and_missing_gap_stay_healthy(self):
+        from nexus_pact_recorder.hook_history import read_gaps
+        from nexus_pact_recorder.hook_runner import GAP_PROTOCOL, GAP_REFILL_PROTOCOL
+
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        env = dict(os.environ)
+        repo_root = Path(__file__).resolve().parents[3]
+        env["PYTHONPATH"] = os.pathsep.join([
+            str(repo_root / "integrations/pact-recorder/src"),
+            str(repo_root / "sdk/python/src"),
+        ])
+        reqs = [
+            {
+                "protocol": GAP_REFILL_PROTOCOL,
+                "requestId": "req-missing-gap",
+                "generation": GENERATION,
+                "binding": {"agentId": BINDING["agentId"], "sessionId": BINDING["sessionId"]},
+                "gapId": "unknown-gap",
+                "harness": "claude",
+                "transcriptPath": str(self.transcript_dir / "x.jsonl"),
+            },
+            {
+                "protocol": GAP_PROTOCOL,
+                "requestId": "req-gap-open",
+                "generation": GENERATION,
+                "binding": {"agentId": BINDING["agentId"], "sessionId": BINDING["sessionId"]},
+                "gap": _gap_spec("gap-codex"),
+            },
+            {
+                "protocol": GAP_REFILL_PROTOCOL,
+                "requestId": "req-codex-refuse",
+                "generation": GENERATION,
+                "binding": {"agentId": BINDING["agentId"], "sessionId": BINDING["sessionId"]},
+                "gapId": "gap-codex",
+                "harness": "codex",
+                "transcriptPath": str(self.transcript_dir / "x.jsonl"),
+            },
+        ]
+        child = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "nexus_pact_recorder.hook_runner",
+                "--root",
+                str(self.root),
+                "--gateway",
+                BINDING["gateway"],
+                "--generation",
+                GENERATION,
+            ],
+            input="".join(json.dumps(req) + "\n" for req in reqs),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(child.returncode, 0, child.stderr)
+        replies = [json.loads(line) for line in child.stdout.splitlines()]
+        self.assertEqual(replies[0]["error"], {"code": "gap_not_found"})
+        self.assertEqual(replies[1]["result"]["status"], "committed")
+        self.assertEqual(replies[2]["result"]["status"], "unsupported_harness")
+        self.assertFalse(replies[2]["result"]["refilled"])
+        gaps = read_gaps(self.root, BINDING)
+        self.assertEqual(gaps["openGapCount"], 1)
+        self.assertEqual(gaps["refilledGapCount"], 0)
+
+        # Missing-lane refill on a brand-new session must return gap_not_found WITHOUT creating any directory.
+        missing_binding = {
+            "gateway": BINDING["gateway"],
+            "agentId": BINDING["agentId"],
+            "sessionId": "session-never-created",
+        }
+        missing_child = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "nexus_pact_recorder.hook_runner",
+                "--root",
+                str(self.root),
+                "--gateway",
+                BINDING["gateway"],
+                "--generation",
+                GENERATION,
+            ],
+            input=json.dumps({
+                "protocol": GAP_REFILL_PROTOCOL,
+                "requestId": "req-never-created",
+                "generation": GENERATION,
+                "binding": {
+                    "agentId": missing_binding["agentId"],
+                    "sessionId": missing_binding["sessionId"],
+                },
+                "gapId": "gap-none",
+                "harness": "claude",
+                "transcriptPath": str(self.transcript_dir / "x.jsonl"),
+            }) + "\n",
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(missing_child.returncode, 0, missing_child.stderr)
+        missing_reply = json.loads(missing_child.stdout.strip())
+        self.assertEqual(missing_reply["error"], {"code": "gap_not_found"})
+        self.assertIsNone(read_gaps(self.root, missing_binding)["nativeVersion"])
 
 
 if __name__ == "__main__":
