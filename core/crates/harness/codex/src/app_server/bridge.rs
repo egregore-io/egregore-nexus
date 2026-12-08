@@ -208,6 +208,13 @@ impl ServerRef {
         matches!(self, Self::Shared { .. })
     }
 
+    fn shared_entry(&self) -> Option<Arc<SharedServerEntry>> {
+        match self {
+            Self::Exclusive(_) => None,
+            Self::Shared { entry, .. } => Some(Arc::clone(entry)),
+        }
+    }
+
     fn socket(&self) -> PathBuf {
         match self {
             Self::Exclusive(server) => server.socket().to_path_buf(),
@@ -517,25 +524,46 @@ fn retire_handle(mut h: Handle) {
     }
 }
 
-/// Native-control authority and the forwarder remain live until the exact captured turn settles.
-/// Failure retains the observable owner with inputs fenced; it is not a successful detach.
+/// Native-control authority and the forwarder remain live until the exact captured turn settles,
+/// unless the shared `codex app-server` OS process itself is kernel-proven dead (in which case no
+/// live native turn can remain and supervision must be able to unbind and auto-recover).
+/// Failure while the shared server is alive or uncertain retains the observable owner with inputs
+/// fenced; it is not a successful detach.
 async fn retire_shared_session(
     handles: Arc<Mutex<HashMap<SessionId, Handle>>>,
     transport: CodexAppServerTransport,
     session: SessionId,
     lifecycle: Arc<Lifecycle>,
+    shared_server: Arc<SharedServerEntry>,
     captured: super::transport::CapturedSharedBinding,
     after_native: Option<Box<dyn FnOnce() -> bool + Send>>,
 ) -> bool {
-    let _start_reservation = match captured
-        .interrupt_and_settle(&transport, &session, Duration::from_secs(7))
-        .await
-    {
-        Ok(guard) => guard,
-        Err(reason) => {
-            tracing::warn!(session_id=%session.0, reason=%reason,
-                "shared Codex session retirement is unconfirmed; retaining fenced observer");
-            return false;
+    let _start_reservation = if shared_server.owned_child_alive() == Some(false) {
+        tracing::info!(
+            session_id = %session.0,
+            "shared Codex app-server process is proven dead; retiring stale session binding"
+        );
+        None
+    } else {
+        match captured
+            .interrupt_and_settle(&transport, &session, Duration::from_secs(7))
+            .await
+        {
+            Ok(guard) => Some(guard),
+            Err(reason) => {
+                if shared_server.owned_child_alive() == Some(false) {
+                    tracing::info!(
+                        session_id = %session.0,
+                        reason = %reason,
+                        "shared Codex app-server process exited during retirement; retiring stale session binding"
+                    );
+                    None
+                } else {
+                    tracing::warn!(session_id=%session.0, reason=%reason,
+                        "shared Codex session retirement is unconfirmed; retaining fenced observer");
+                    return false;
+                }
+            }
         }
     };
     let removed = {
@@ -652,6 +680,14 @@ fn defer_thread_persistence(attempt: BindingAttempt, callback: ThreadDiscovered,
         // retain the existing bounded registration retry, and never cancel a started write.
         callback(attempt.0.session.clone(), thread).await;
     });
+}
+
+/// Outcome of adopting or starting the single daemon-managed shared `codex app-server`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedServerReady {
+    pub socket: PathBuf,
+    pub adopted_existing: bool,
+    pub pid: Option<u32>,
 }
 
 /// Owns app-server lifecycle, rollout discovery, notification forwarding, and inject binding for
@@ -795,6 +831,38 @@ impl CodexBridge {
         }))
     }
 
+    /// Adopt an already-running shared `codex app-server` for `opts.session_dir`, or start one
+    /// before individual Codex agents resume.
+    ///
+    /// Serializes on the exact same `slot.gate` and enforces the exact same `CODEX_HOME`
+    /// auth-boundary isolation as [`spawn_unpublished_revive_with_timeout_base`].
+    pub async fn ensure_shared_server_ready(
+        &self,
+        mut opts: SupervisorOpts,
+        memory_limits: &nexus_common::ScopeMemoryLimits,
+        adopt_only: bool,
+    ) -> Result<Option<SharedServerReady>, CodexRpcError> {
+        if !is_shared_app_server_dir(&opts.session_dir) {
+            return Err(CodexRpcError::Connect(format!(
+                "ensure_shared_server_ready requires shared server dir, got {}",
+                opts.session_dir.display()
+            )));
+        }
+        let home = resolve_opts_codex_home(&opts, None, &[])?;
+        opts.codex_home = Some(home.clone());
+        let Some(server) = self
+            .ensure_shared_server(opts, &home, memory_limits, adopt_only)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(SharedServerReady {
+            socket: server.socket(),
+            adopted_existing: server.adopted_existing(),
+            pid: server.process_ledger().map(|ids| ids.os_pid),
+        }))
+    }
+
     /// Whether `session` is backed by the daemon-managed shared `codex app-server`.
     pub fn is_shared_session(&self, session: &SessionId) -> bool {
         self.handles
@@ -874,10 +942,10 @@ impl CodexBridge {
             return false;
         };
         let handles = self.handles.lock().unwrap();
-        let Some(handle) = handles
-            .get(session)
-            .filter(|handle| handle.server.is_shared())
-        else {
+        let Some(handle) = handles.get(session) else {
+            return false;
+        };
+        let Some(shared_server) = handle.server.shared_entry() else {
             return false;
         };
         let Some(captured) = self.transport.capture_shared_binding(session) else {
@@ -897,6 +965,7 @@ impl CodexBridge {
                 transport,
                 session,
                 lifecycle,
+                shared_server,
                 captured,
                 Some(Box::new(complete)),
             )
@@ -917,10 +986,10 @@ impl CodexBridge {
     {
         let captured = {
             let handles = self.handles.lock().unwrap();
-            let Some(handle) = handles
-                .get(session)
-                .filter(|handle| handle.server.is_shared())
-            else {
+            let Some(handle) = handles.get(session) else {
+                return false;
+            };
+            let Some(shared_server) = handle.server.shared_entry() else {
                 return false;
             };
             let Some(captured) = self.transport.capture_shared_binding(session) else {
@@ -929,7 +998,7 @@ impl CodexBridge {
             if !captured.begin_retirement() {
                 return false;
             }
-            (Arc::clone(&handle.lifecycle), captured)
+            (Arc::clone(&handle.lifecycle), shared_server, captured)
         };
         retire_shared_session(
             Arc::clone(&self.handles),
@@ -937,6 +1006,7 @@ impl CodexBridge {
             session.clone(),
             captured.0,
             captured.1,
+            captured.2,
             Some(Box::new(complete)),
         )
         .await
@@ -975,6 +1045,7 @@ impl CodexBridge {
             Exclusive(Handle),
             Shared {
                 lifecycle: Arc<Lifecycle>,
+                shared_server: Arc<SharedServerEntry>,
                 captured: Option<super::transport::CapturedSharedBinding>,
             },
         }
@@ -988,6 +1059,10 @@ impl CodexBridge {
                 }
                 Some(handle) if handle.server.is_shared() => KillPlan::Shared {
                     lifecycle: Arc::clone(&handle.lifecycle),
+                    shared_server: handle
+                        .server
+                        .shared_entry()
+                        .expect("shared handle checked above"),
                     captured: self.transport.capture_shared_binding(session),
                 },
                 Some(_) => {
@@ -1014,6 +1089,7 @@ impl CodexBridge {
             }
             KillPlan::Shared {
                 lifecycle,
+                shared_server,
                 captured,
             } => {
                 let Some(captured) = captured else {
@@ -1027,6 +1103,7 @@ impl CodexBridge {
                     self.transport.clone(),
                     session.clone(),
                     lifecycle,
+                    shared_server,
                     captured,
                     None,
                 )
@@ -1558,9 +1635,8 @@ impl CodexBridge {
             launch_args,
             memory_limits,
         } = options;
-        let approvals: Arc<dyn ApprovalHandler> = Arc::new(
-            BrokeredApprovals::new(approval_port).with_hook_records(hook_records.clone()),
-        );
+        let approvals: Arc<dyn ApprovalHandler> =
+            Arc::new(BrokeredApprovals::new(approval_port).with_hook_records(hook_records.clone()));
         let child_observer = self.child_observer.lock().unwrap().clone();
         let await_binding = known_thread_id.is_some();
         let shared_mode = is_shared_app_server_dir(&opts.session_dir);
@@ -3227,10 +3303,8 @@ async fn bind_thread(
         cwd = resume_cwd.as_deref().unwrap_or(""),
         "codex bridge: resuming thread for transport bind"
     );
-    let resume_timeout = adaptive_resume_timeout_for_rollout(
-        ADAPTIVE_RESUME_BASE_TIMEOUT,
-        rollout_path.as_deref(),
-    );
+    let resume_timeout =
+        adaptive_resume_timeout_for_rollout(ADAPTIVE_RESUME_BASE_TIMEOUT, rollout_path.as_deref());
     let before_resume = attempt.0.owner.native_revision();
     let outcome = attempt
         .setup(resume_with_config_reconciliation(
@@ -3486,12 +3560,8 @@ fn recommended_revive_timeout_in(
     thread_id: &str,
     resume_codex_homes: &[PathBuf],
 ) -> Duration {
-    let rollout_path = locate_resume_rollout_readonly(
-        session_dir,
-        canonical_home,
-        resume_codex_homes,
-        thread_id,
-    );
+    let rollout_path =
+        locate_resume_rollout_readonly(session_dir, canonical_home, resume_codex_homes, thread_id);
     let rollout_bytes = rollout_path
         .as_deref()
         .and_then(|path| std::fs::metadata(path).ok())
@@ -3596,7 +3666,7 @@ pub fn resolve_resume_codex_home(
     Ok(None)
 }
 
-fn nexus_managed_codex_home(home: &Path) -> bool {
+pub fn nexus_managed_codex_home(home: &Path) -> bool {
     home.file_name().is_some_and(|name| name == "codex-home")
         && home
             .parent()

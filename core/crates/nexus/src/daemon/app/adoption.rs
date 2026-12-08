@@ -2,6 +2,14 @@
 
 use super::*;
 
+pub(super) struct SharedAppServerBootTarget {
+    state_dir: String,
+    harness_token: String,
+    cwd: Option<String>,
+    needs_spawn: bool,
+    defer_spawn: bool,
+}
+
 impl AppState {
     /// Reattach daemon-owned loop/stream observers for active headed PTY runtimes after a daemon
     /// restart. This is adoption only: it does not relaunch a harness or mutate tmux state.
@@ -392,9 +400,11 @@ impl AppState {
                 continue;
             };
             let name = row.name.clone().unwrap_or_else(|| session.0.clone());
-            let cwd = row.cwd.clone().or(runtime.cwd.clone()).unwrap_or_else(|| {
-                default_agent_cwd_for(row.agent_id.as_deref(), &name)
-            });
+            let cwd = row
+                .cwd
+                .clone()
+                .or(runtime.cwd.clone())
+                .unwrap_or_else(|| default_agent_cwd_for(row.agent_id.as_deref(), &name));
             let kind = harness_from_token(row.agent.as_deref());
             let meta = revive_headed::PlanMeta::new(row.clone(), kind, cwd, fb);
             let size = portable_pty::PtySize {
@@ -506,6 +516,445 @@ impl AppState {
                         "failed to publish adopted codex-appserver runtime"
                     );
                 }
+            }
+        }
+    }
+
+    /// Read-only check: returns `true` iff this app-server runtime has BOTH a `LiveVerified`
+    /// `mux-host` viewer AND a matching `Live` upstream app-server socket (not a replaced shared
+    /// server from a previous PID). Never spawns or mutates state.
+    pub(super) async fn is_surviving_app_server_adoptable(&self, row: &SessionRow) -> bool {
+        if revive_route(row.transport.as_deref()) != ReviveRoute::CodexAppServer {
+            return false;
+        }
+        let Some(sup) = &self.pty else {
+            return false;
+        };
+        if !matches!(
+            sup.probe_mux_owner(&row.session_id).await,
+            nexus_mux::MuxOwnerProbe::LiveVerified { .. }
+        ) {
+            return false;
+        }
+        let Ok((upstream_sock, recorded_pid)) =
+            self.codex_upstream_socket_and_pid(&row.session_id).await
+        else {
+            return false;
+        };
+        let (probe_state, live_peer_pid) =
+            nexus_harness_codex::CodexAppServer::probe_socket_state_with_peer_pid(&upstream_sock)
+                .await;
+        if probe_state != nexus_harness_codex::SocketProbeState::Live {
+            return false;
+        }
+        let shared_replaced = nexus_harness_codex::is_shared_app_server_socket(&upstream_sock)
+            && matches!(
+                (recorded_pid, live_peer_pid),
+                (Some(old_pid), Some(new_pid)) if old_pid != new_pid
+            );
+        !shared_replaced
+    }
+
+    /// Fast read-only collection of shared app-server directories that actually need boot-time
+    /// adoption or pre-start. Skips legacy per-session sockets and unresponsive/unverified viewers
+    /// without probing upstream app-server sockets, so `schedule_supervision_workers` can spawn
+    /// per-agent workers immediately whenever no shared-server boot preparation is needed.
+    pub(super) async fn collect_shared_app_server_boot_targets(
+        &self,
+        candidates: &[nexus_store::repos::StartupReviveCandidate],
+    ) -> Vec<SharedAppServerBootTarget> {
+        use nexus_store::repos::{
+            HarnessDesiredState, Sessions, StartupReviveCandidateState as CState,
+        };
+        use std::collections::BTreeMap;
+
+        let Some(sup) = &self.pty else {
+            return Vec::new();
+        };
+        // Keyed by canonical shared server directory.
+        let mut targets: BTreeMap<std::path::PathBuf, SharedAppServerBootTarget> = BTreeMap::new();
+
+        for c in candidates {
+            if self.is_startup_revive_degraded()
+                || self.startup_revive.shutdown.is_cancelled()
+                || self.presence.is_background_offline_fenced()
+            {
+                return Vec::new();
+            }
+            if !matches!(c.state, CState::Pending | CState::Failed)
+                || revive_route(Some(c.transport.as_str())) != ReviveRoute::CodexAppServer
+            {
+                continue;
+            }
+            if c.supervision
+                .as_ref()
+                .is_some_and(|s| s.desired != HarnessDesiredState::Running)
+            {
+                continue;
+            }
+            if !self
+                .is_agent_revive_eligible(&c.agent_id)
+                .await
+                .unwrap_or(false)
+                || self
+                    .is_stopped_checked(&c.runtime_id, &c.agent_id)
+                    .await
+                    .unwrap_or(true)
+                || self
+                    .is_runtime_replaced(&c.agent_id, &c.runtime_id)
+                    .await
+                    .unwrap_or(true)
+            {
+                continue;
+            }
+            let sid = SessionId(c.runtime_id.clone());
+            let Ok(Some(row)) = Sessions::new(&self.store).find_by_session_id(&sid).await else {
+                continue;
+            };
+            if self.is_runtime_alive_for_revive(&row) {
+                continue;
+            }
+            let Ok((sdir, _tid, homes, _fb)) = self.resolve_codex_revive_seed(&row, None).await
+            else {
+                continue;
+            };
+            let (needs_spawn, mut defer_spawn) = match sup.probe_mux_owner(&row.session_id).await {
+                nexus_mux::MuxOwnerProbe::NoOwner { .. } => (true, false),
+                nexus_mux::MuxOwnerProbe::LiveVerified { .. } => {
+                    let Ok((sock, recorded_pid)) =
+                        self.codex_upstream_socket_and_pid(&row.session_id).await
+                    else {
+                        continue;
+                    };
+                    if !nexus_harness_codex::is_shared_app_server_socket(&sock) {
+                        continue;
+                    }
+                    (false, recorded_pid.is_none())
+                }
+                nexus_mux::MuxOwnerProbe::LiveUnverified { .. }
+                | nexus_mux::MuxOwnerProbe::LiveUnresponsive { .. } => continue,
+            };
+            let shared_dir = nexus_harness_codex::CodexAppServer::shared_dir_for_state_dir(
+                std::path::Path::new(&sdir),
+            );
+            // Match `prepare_codex_opts`: the shared app-server always uses the machine
+            // `CODEX_HOME`, while legacy `<state_dir>/codex-sessions/<sid>/codex-home`
+            // rollouts migrate on per-agent resume. If any candidate carries an explicit
+            // non-legacy `codex_home` that disagrees with the machine `CODEX_HOME`, defer
+            // pre-start so boot never locks the shared server onto a conflicting auth boundary.
+            let machine_home =
+                nexus_harness_codex::app_server::resolve_machine_codex_home_from_env(&shared_dir)
+                    .ok();
+            let has_conflicting_explicit_home = homes.iter().any(|home| {
+                !nexus_harness_codex::app_server::nexus_managed_codex_home(home)
+                    && !machine_home.as_deref().is_some_and(|machine| {
+                        nexus_harness_codex::app_server::codex_homes_match(home, machine)
+                    })
+            });
+            if has_conflicting_explicit_home {
+                defer_spawn = true;
+            }
+            let key = nexus_harness_codex::app_server::canonicalize_codex_home_path(&shared_dir);
+            let entry = targets
+                .entry(key)
+                .or_insert_with(|| SharedAppServerBootTarget {
+                    state_dir: sdir,
+                    harness_token: row.agent.clone().unwrap_or_else(|| c.harness.clone()),
+                    cwd: row.cwd.clone(),
+                    needs_spawn: false,
+                    defer_spawn: false,
+                });
+            entry.needs_spawn |= needs_spawn;
+            entry.defer_spawn |= defer_spawn;
+        }
+
+        targets.into_values().collect()
+    }
+
+    /// Adopt an existing shared app-server or start ONE before startup-revive resumes individual
+    /// app-server agents. Runs outside per-agent `revive_attempt_timeout`, is a strict no-op when
+    /// `targets` is empty, and respects MCP Hub token isolation and legacy unrecorded stale-viewer
+    /// safety.
+    pub(super) async fn prepare_shared_app_server_targets(
+        &self,
+        targets: Vec<SharedAppServerBootTarget>,
+    ) {
+        if targets.is_empty()
+            || self.startup_revive.shutdown.is_cancelled()
+            || self.presence.is_background_offline_fenced()
+        {
+            return;
+        }
+        let Some(sup) = &self.pty else {
+            return;
+        };
+        let hub_live = tokio::select! {
+            biased;
+            _ = self.startup_revive.shutdown.cancelled() => return,
+            live = crate::daemon::mcp_hub_client::is_live_hub_reachable_for_cutover(
+                std::path::Path::new(&self.nexus_home),
+            ) => live,
+        };
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(String::from))
+            .unwrap_or_else(|| "nexus".into());
+
+        for target in targets {
+            if self.startup_revive.shutdown.is_cancelled()
+                || self.presence.is_background_offline_fenced()
+            {
+                break;
+            }
+            let adopt_only = hub_live || target.defer_spawn || !target.needs_spawn;
+            let res = tokio::select! {
+                biased;
+                _ = self.startup_revive.shutdown.cancelled() => break,
+                r = sup.ensure_shared_app_server_ready(
+                    &exe,
+                    &target.harness_token,
+                    &target.state_dir,
+                    target.cwd.as_deref(),
+                    adopt_only,
+                ) => r,
+            };
+            match res {
+                Ok(Some(ready)) => {
+                    tracing::info!(
+                        target: "nexus::revive",
+                        socket = %ready.socket.display(),
+                        adopted_existing = ready.adopted_existing,
+                        pid = ?ready.pid,
+                        "shared app-server ready before startup_revive resumes agents"
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        target: "nexus::revive",
+                        state_dir = %target.state_dir,
+                        adopt_only,
+                        error = %error,
+                        "shared app-server boot preparation failed; falling through to per-agent revive"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Dual-adopt a live surviving app-server + `mux-host` viewer BEFORE waiting out a retry
+    /// backoff or enforcing `max_attempts`. Never cold-spawns and never resets launch budgets.
+    pub(super) async fn adopt_surviving_app_server_before_retry(
+        &self,
+        epoch: &str,
+        rid: &str,
+        aid: &str,
+    ) -> bool {
+        use nexus_store::repos::{
+            HarnessDesiredState, Sessions, StartupReviveCandidateState as CState,
+        };
+
+        if self.is_startup_revive_degraded()
+            || self.startup_revive.shutdown.is_cancelled()
+            || self.presence.is_background_offline_fenced()
+        {
+            return false;
+        }
+        let max_att = self.startup_revive.max_attempts.max(1);
+        let Some(_cand) = self.load_cand(epoch, rid).await.filter(|c| {
+            c.agent_id == aid
+                && matches!(c.state, CState::Pending | CState::Failed)
+                && !c
+                    .supervision
+                    .as_ref()
+                    .is_some_and(|s| s.desired != HarnessDesiredState::Running)
+                && (c.state == CState::Failed
+                    || c.attempts >= max_att
+                    || c.supervision.as_ref().is_some_and(|s| {
+                        matches!(
+                            s.report.state,
+                            nexus_contracts::RuntimeSupervisionState::Backoff
+                                | nexus_contracts::RuntimeSupervisionState::Capped
+                        ) || s.report.next_retry_at_ms.is_some()
+                    }))
+        }) else {
+            return false;
+        };
+        let sid = SessionId(rid.to_string());
+        let Ok(Some(row)) = Sessions::new(&self.store).find_by_session_id(&sid).await else {
+            return false;
+        };
+        if row.agent_id.as_deref() != Some(aid)
+            || !row.is_agent()
+            || revive_route(row.transport.as_deref()) != ReviveRoute::CodexAppServer
+            || self.is_runtime_alive_for_revive(&row)
+            || !self.is_surviving_app_server_adoptable(&row).await
+        {
+            return false;
+        }
+
+        let key = crate::daemon::runtime_revive_gate::LifecycleKey::for_runtime(
+            (!aid.is_empty()).then_some(aid),
+            &sid,
+        );
+        let Some(_spawn) = self
+            .runtime_revive_gate
+            .acquire_spawn(&key, &self.startup_revive.shutdown)
+            .await
+        else {
+            return false;
+        };
+        let _permit = tokio::select! {
+            biased;
+            _ = self.startup_revive.shutdown.cancelled() => return false,
+            permit = self.startup_revive.concurrency.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => return false,
+            },
+        };
+        let Some(lease) = self.lock_cand(aid, rid).await else {
+            return false;
+        };
+        if self.startup_revive.shutdown.is_cancelled()
+            || self.presence.is_background_offline_fenced()
+            || !self.is_agent_revive_eligible(aid).await.unwrap_or(false)
+            || self.is_stopped_checked(rid, aid).await.unwrap_or(true)
+            || self.is_runtime_replaced(aid, rid).await.unwrap_or(true)
+        {
+            return false;
+        }
+        let Some(fresh_cand) = self.load_cand(epoch, rid).await.filter(|c| {
+            c.agent_id == aid
+                && matches!(c.state, CState::Pending | CState::Failed)
+                && !c
+                    .supervision
+                    .as_ref()
+                    .is_some_and(|s| s.desired != HarnessDesiredState::Running)
+        }) else {
+            return false;
+        };
+        let generation = fresh_cand.supervision.as_ref().map(|s| s.generation);
+        let expected_state = fresh_cand.state;
+        let expected_attempts = fresh_cand.attempts;
+        if self.is_runtime_alive_for_revive(&row) {
+            self.mark_surviving_adopted_locked(
+                &lease,
+                epoch,
+                rid,
+                aid,
+                expected_state,
+                expected_attempts,
+                generation,
+            )
+            .await;
+            return true;
+        }
+        let revocation_epoch = lease.revocation_epoch();
+        let plan = match self
+            .build_revive_plan_locked_with_key(&lease, &row, None)
+            .await
+        {
+            Ok(revive_headed::RevivePlan::AlreadyLive) => {
+                self.mark_surviving_adopted_locked(
+                    &lease,
+                    epoch,
+                    rid,
+                    aid,
+                    expected_state,
+                    expected_attempts,
+                    generation,
+                )
+                .await;
+                return true;
+            }
+            Ok(plan @ revive_headed::RevivePlan::CodexAppServer(_, _, _, _, _, _, true, _, _)) => {
+                plan
+            }
+            _ => return false,
+        };
+        let to = self.revive_attempt_timeout_for_plan(&plan);
+        let cancel = lease.arm_attempt_cancel();
+        drop(lease);
+
+        let unpublished = match tokio::select! {
+            biased;
+            _ = self.startup_revive.shutdown.cancelled() => return false,
+            _ = cancel.cancelled() => return false,
+            r = tokio::time::timeout(to, self.spawn_unpublished_runtime(plan)) => r,
+        } {
+            Ok(Ok(Some(u))) => u,
+            _ => return false,
+        };
+
+        if cancel.is_cancelled()
+            || self.startup_revive.shutdown.is_cancelled()
+            || self.presence.is_background_offline_fenced()
+        {
+            unpublished.dispose_loser().await;
+            return false;
+        }
+        let Some(lease) = self.lock_cand(aid, rid).await else {
+            unpublished.dispose_loser().await;
+            return false;
+        };
+        if cancel.is_cancelled()
+            || self.startup_revive.shutdown.is_cancelled()
+            || self.presence.is_background_offline_fenced()
+        {
+            drop(lease);
+            unpublished.dispose_loser().await;
+            return false;
+        }
+        match Box::pin(self.bind_published_runtime_locked(
+            &lease,
+            unpublished,
+            revive_headed::PublicationFence::OrdinaryEnsure {
+                revocation_epoch,
+                authority: revive_headed::EnsureAuthority::AutomaticWake,
+            },
+        ))
+        .await
+        {
+            Ok(
+                revive_headed::EnsureOutcome::Adopted | revive_headed::EnsureOutcome::AlreadyLive,
+            ) => {
+                self.mark_surviving_adopted_locked(
+                    &lease,
+                    epoch,
+                    rid,
+                    aid,
+                    expected_state,
+                    expected_attempts,
+                    generation,
+                )
+                .await;
+                true
+            }
+            Ok(revive_headed::EnsureOutcome::Respawned { .. }) => false,
+            Err(revive_headed::BindFailure::Loser(loser, loss)) => {
+                let adopted = matches!(loss, revive_headed::BindLoss::AlreadyLive);
+                if adopted {
+                    self.mark_surviving_adopted_locked(
+                        &lease,
+                        epoch,
+                        rid,
+                        aid,
+                        expected_state,
+                        expected_attempts,
+                        generation,
+                    )
+                    .await;
+                }
+                drop(lease);
+                loser.dispose_loser().await;
+                adopted
+            }
+            Err(revive_headed::BindFailure::Error(loser, _)) => {
+                drop(lease);
+                if let Some(loser) = loser {
+                    loser.dispose_loser().await;
+                }
+                false
             }
         }
     }

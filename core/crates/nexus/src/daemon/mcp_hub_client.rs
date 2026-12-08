@@ -378,7 +378,9 @@ pub async fn issue_launch_token_with_policy(
         harness: params.harness.as_deref(),
         client_key: params.client_key.as_deref(),
     })
-    .map_err(|err| NexusError::Internal(format!("failed serializing token issue request: {err}")))?;
+    .map_err(|err| {
+        NexusError::Internal(format!("failed serializing token issue request: {err}"))
+    })?;
 
     let client: HttpClient = Client::builder(TokioExecutor::new()).build_http();
     let request = Request::builder()
@@ -430,7 +432,10 @@ pub async fn issue_launch_token_with_policy(
             )));
         }
         Ok(Err(BodyReadError::Transport(err))) => {
-            let msg = redact_token(&format!("failed reading MCP hub response: {err}"), &admin_token);
+            let msg = redact_token(
+                &format!("failed reading MCP hub response: {err}"),
+                &admin_token,
+            );
             if required {
                 return Err(NexusError::Internal(msg));
             }
@@ -514,11 +519,45 @@ pub async fn issue_launch_token_with_policy(
     Ok(Some(cfg))
 }
 
+/// Best-effort read-only probe: returns `true` iff a live MCP Hub matching current cutover policy
+/// is configured AND actively listening on its loopback admin endpoint right now. Never mints or
+/// revokes tokens and never fails boot.
+pub async fn is_live_hub_reachable_for_cutover(nexus_home: &Path) -> bool {
+    let Ok(Some(discovery)) = read_and_validate_discovery(nexus_home) else {
+        return false;
+    };
+    let allow_stub = mcp_hub_allow_stub_from_env();
+    let mode_ok = match parse_broker_mode(discovery.broker_mode.as_deref(), "hub.json") {
+        Ok(Some(HubBrokerMode::Live)) => true,
+        Ok(Some(HubBrokerMode::Stub)) => allow_stub,
+        _ => false,
+    };
+    if !mode_ok || discovery.ready != Some(true) {
+        return false;
+    }
+    if read_admin_token(&discovery.admin_token_path).is_err() {
+        return false;
+    }
+    let Some(host_port) = discovery
+        .admin_base_url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|hp| !hp.is_empty())
+    else {
+        return false;
+    };
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::net::TcpStream::connect(host_port),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
 /// Best-effort revocation of MCP Hub tokens during agent teardown; never fails teardown.
-pub async fn revoke_tokens_best_effort(
-    nexus_home: &Path,
-    params: &HubTokenRevokeParams,
-) -> u64 {
+pub async fn revoke_tokens_best_effort(nexus_home: &Path, params: &HubTokenRevokeParams) -> u64 {
     if params.token.is_none()
         && params.session_id.is_none()
         && params.agent_id.is_none()
@@ -730,12 +769,12 @@ async fn hub_admin_json_request<Resp: serde::de::DeserializeOwned>(
     } else {
         Full::new(Bytes::new())
     };
-    let request = builder.body(req_body).map_err(|err| {
-        nexus_contracts::ContractError {
+    let request = builder
+        .body(req_body)
+        .map_err(|err| nexus_contracts::ContractError {
             code: nexus_contracts::codes::INTERNAL_ERROR,
             message: format!("invalid MCP hub request: {err}"),
-        }
-    })?;
+        })?;
 
     let response = match tokio::time::timeout(GRANTS_CONTROL_TIMEOUT, client.request(request)).await
     {
@@ -777,7 +816,10 @@ async fn hub_admin_json_request<Resp: serde::de::DeserializeOwned>(
         Ok(Err(BodyReadError::Transport(err))) => {
             return Err(nexus_contracts::ContractError {
                 code: nexus_contracts::codes::INTERNAL_ERROR,
-                message: redact_token(&format!("failed reading MCP hub response: {err}"), &admin_token),
+                message: redact_token(
+                    &format!("failed reading MCP hub response: {err}"),
+                    &admin_token,
+                ),
             });
         }
         Err(_) => {
