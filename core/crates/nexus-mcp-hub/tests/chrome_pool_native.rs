@@ -148,6 +148,7 @@ async fn pinned_native_contract_keeps_two_callers_pages_and_storage_separate() {
         assert!(tools.iter().any(|tool| tool.id == "new_page"));
         // Native1.2 global UID lookup is not safely caller-fenced by selection alone.
         assert!(!tools.iter().any(|tool| tool.id == "click"));
+        assert!(!tools.iter().any(|tool| tool.id == "resize_page"));
         let pa = provider
             .call_tool(request(
                 &a,

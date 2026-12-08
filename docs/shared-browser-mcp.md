@@ -30,8 +30,12 @@ new-page results contain a pages collection, and ordinary page-less actions use
 the provider's selected page.
 
 The wrapper binds pages to the verified caller's agent/session/incarnation and
-the exact upstream generation. It serializes caller selection and the action,
-refuses unknown or foreign page IDs and owns the isolated-context names. Only
+the exact upstream generation. It enables the pinned provider's native
+`--experimentalPageIdRouting`, verifies numeric routing in its real tool schemas,
+and supplies the owned page ID on every page action, including page-less client
+requests. An autonomously closed page must error instead of falling back to a
+foreign global selection. It also serializes transactions, refuses unknown or
+foreign page IDs and owns the isolated-context names. Only
 the explicitly supported page tools are exposed; unsupported browser-global
 tools remain unavailable. Page-bearing output is reconstructed from the
 validated structured contract so the original text cannot disclose another
@@ -39,7 +43,8 @@ caller's pages. Unsupported result formats refuse rather than pass through.
 
 The initial catalog supports page listing/creation/selection/closing, navigation,
 snapshots/screenshots, script evaluation without element arguments, key presses,
-text waiting, dialogs and resizing. Native1.2 element-UID lookup can search other
+text waiting and dialogs. Window resizing is unavailable until its browser-window
+effects are caller-fenced. Native1.2 element-UID lookup can search other
 pages, so click/fill/hover and other UID tools are hidden. Screenshot element
 UIDs and script element arguments are refused too. Selection alone cannot
 authorize those inputs; they need a separate qualified UID ownership fence.
