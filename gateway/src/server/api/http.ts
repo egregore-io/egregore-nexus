@@ -29,6 +29,8 @@ export type CredentialFacet =
 /** Capability scope carried by a Principal; policy may also layer owner predicates over it. */
 export type PrincipalScope = string;
 
+import type { DeviceResourceSelection } from "@server/devices/crypto";
+
 /** Narrow capability scope granted to a paired owner device (never admin:* or approve). */
 export type DevicePrincipalScope = "read" | "message" | "operate";
 
@@ -38,7 +40,12 @@ export interface DevicePrincipal {
   sessionId: string;
   keyEpoch: number;
   policyRevision: number;
+  grantRevision: number;
   scopes: ReadonlySet<DevicePrincipalScope>;
+  resources: DeviceResourceSelection;
+  operateExpiresAt: number | null;
+  expiresAt?: number;
+  idleTimeoutMs?: number;
 }
 
 /** Gateway caller Principal with durable fields needed for command-ingress writes. */

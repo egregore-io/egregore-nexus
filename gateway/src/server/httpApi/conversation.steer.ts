@@ -122,6 +122,12 @@ export async function handleConversationSteerPost(
   if ("rejection" in resolvedIdentity) return resolvedIdentity.rejection;
   const identity = resolvedIdentity.caller;
   if (!identity) return json({ error: "not logged in" }, 401);
+  if (identity.devicePrincipal) {
+    return json(
+      { error: { code: "direct_harness_input_forbidden", message: "direct harness steer is forbidden for owner devices" } },
+      403,
+    );
+  }
   const scopeDenied = deviceScopeFailureResponse(identity, "operate");
   if (scopeDenied) return scopeDenied;
 

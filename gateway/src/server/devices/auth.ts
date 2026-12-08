@@ -2,14 +2,19 @@ import type { Client } from "@libsql/client";
 import { Kind, Locality, Tier } from "@shared/types";
 
 import type {
+  DevicePrincipal,
   DevicePrincipalScope,
   GatewayCallerIdentity,
   PrincipalScope,
 } from "../api/http";
 import { resolveLocalOperatorName } from "../auth/webAuthMode";
 import { parseCookies } from "../http/cookies";
+import type { DeviceOperateAction } from "./crypto";
 import { sharedDeviceSessionHub, type DeviceSessionHub } from "./sessionHub";
-import { resolveActiveDeviceSession } from "./store";
+import {
+  isDeviceSessionStillActive,
+  resolveActiveDeviceSession,
+} from "./store";
 
 export const DEVICE_SESSION_COOKIE_NAME = "nexus_device_session";
 
@@ -85,10 +90,13 @@ export async function resolveDeviceCallerFromToken(
     project: "default",
     kind: Kind.Human,
     locality: Locality.External,
+    access: "device",
+    principalId: `device:${res.session.deviceId}`,
     tier: Tier.Agent,
     credentialFacet: "device",
     sessionLocality: "remote",
     sessionId: res.session.sessionId,
+    runtimeId: res.session.sessionId,
     scopes: devicePrincipalToGatewayScopes(scopeSet),
     expiresAt: res.session.expiresAt,
     devicePrincipal: {
@@ -96,10 +104,87 @@ export async function resolveDeviceCallerFromToken(
       sessionId: res.session.sessionId,
       keyEpoch: res.session.keyEpoch,
       policyRevision: res.session.policyRevision,
+      grantRevision: res.session.grantRevision,
       scopes: scopeSet,
+      resources: res.session.resources,
+      operateExpiresAt: res.session.operateExpiresAt,
+      expiresAt: res.session.expiresAt,
+      idleTimeoutMs: res.session.idleTimeoutMs,
     },
   };
   return { kind: "caller", caller };
+}
+
+/**
+ * Resource-scoped grant check matching Core `RemoteDeviceResources`:
+ * - Explicit denies ALWAYS win over allows.
+ * - Empty `agentIds` / `threadIds` NEVER mean "all" (deny by default).
+ * - Empty `projectIds` permits the default project; non-empty restricts to listed projects.
+ */
+export function isDeviceResourceAllowed(
+  dp: DevicePrincipal,
+  kind: "agent" | "thread" | "project",
+  id: string,
+): boolean {
+  const clean = id.trim();
+  if (!clean) return false;
+  if (kind === "agent") {
+    if (dp.resources.denyAgentIds.includes(clean)) return false;
+    return dp.resources.agentIds.includes(clean);
+  }
+  if (kind === "thread") {
+    if (dp.resources.denyThreadIds.includes(clean)) return false;
+    return dp.resources.threadIds.includes(clean);
+  }
+  if (dp.resources.projectIds.length === 0) return true;
+  return dp.resources.projectIds.includes(clean);
+}
+
+/**
+ * Check bounded `operate` scope + `<=24h` expiry + explicit action allowlist.
+ */
+export function checkDeviceOperateGrant(
+  dp: DevicePrincipal,
+  requiredAction: DeviceOperateAction | null,
+  now = Date.now(),
+): { ok: true } | { ok: false; code: string; message: string } {
+  if (!dp.scopes.has("operate")) {
+    return {
+      ok: false,
+      code: "scope_not_granted",
+      message: "owner device lacks required scope: operate",
+    };
+  }
+  if (dp.operateExpiresAt === null || dp.operateExpiresAt === undefined) {
+    return {
+      ok: false,
+      code: "operate_expired",
+      message: "device operate grant requires bounded operateExpiresAt",
+    };
+  }
+  if (now > dp.operateExpiresAt) {
+    return {
+      ok: false,
+      code: "operate_expired",
+      message: "device operate grant has expired",
+    };
+  }
+  if (requiredAction !== null) {
+    if (!dp.resources.operateActions.includes(requiredAction)) {
+      return {
+        ok: false,
+        code: "operate_action_not_granted",
+        message: `owner device lacks '${requiredAction}' operate action`,
+      };
+    }
+  } else if (dp.resources.operateActions.length === 0) {
+    return {
+      ok: false,
+      code: "operate_action_not_granted",
+      message: "owner device has no granted operate actions",
+    };
+  }
+  return { ok: true };
 }
 
 export function deviceScopeFailureResponse(
@@ -181,6 +266,18 @@ export function checkDevicePrincipalApiRoute(
         message: "owner device lacks required scope: read",
       };
     }
+    if (
+      path === "/api/v1/history" ||
+      path === "/api/v1/search" ||
+      /^\/api\/v1\/sessions\/[^/]+\/acp-requests$/.test(path) ||
+      /^\/api\/v1\/agent-sessions\/[^/]+\/(history|recording)$/.test(path)
+    ) {
+      return {
+        status: 403,
+        code: "forbidden_for_device_read",
+        message: `${path} is forbidden under owner device read scope`,
+      };
+    }
     const allowedGet =
       path === "/api/v1/whoami" ||
       path === "/api/v1/capabilities" ||
@@ -191,16 +288,14 @@ export function checkDevicePrincipalApiRoute(
       path === "/api/v1/threads" ||
       /^\/api\/v1\/threads\/[^/]+\/(header|history|members)$/.test(path) ||
       /^\/api\/v1\/dms\/[^/]+\/history$/.test(path) ||
-      path === "/api/v1/history" ||
-      path === "/api/v1/search" ||
       path === "/api/v1/topics" ||
       path === "/api/v1/notifications" ||
       path === "/api/v1/projects" ||
       /^\/api\/v1\/messages\/[^/]+$/.test(path) ||
       /^\/api\/v1\/agents\/[^/]+$/.test(path) ||
       /^\/api\/v1\/agents\/[^/]+\/runtimes$/.test(path) ||
-      /^\/api\/v1\/agent-sessions\/[^/]+\/(events|history|presence)$/.test(path) ||
-      /^\/api\/v1\/sessions\/[^/]+\/(config|models|acp-requests|hitl-status|presence)$/.test(path);
+      /^\/api\/v1\/agent-sessions\/[^/]+\/(events|presence)$/.test(path) ||
+      /^\/api\/v1\/sessions\/[^/]+\/(config|models|hitl-status|presence)$/.test(path);
 
     if (!allowedGet) {
       return {
@@ -241,27 +336,65 @@ export function checkDevicePrincipalApiRoute(
   };
 }
 
+export interface BindDeviceSseOptions {
+  hub?: DeviceSessionHub;
+  db?: Client;
+  resourceKind?: "agent" | "thread";
+  resourceId?: string;
+  now?: () => number;
+}
+
 /**
  * Bind an SSE stream Request's AbortSignal to `DeviceSessionHub` for a `devicePrincipal`,
- * so device revocation or `remote_access: false` immediately closes active SSE streams.
+ * so device revocation, `remote_access: false`, expiry, idle timeout, or live grant removal
+ * immediately closes active SSE streams.
+ *
+ * Also closes the held-auth revocation race by re-verifying `isDeviceSessionStillActive`
+ * immediately AFTER `hub.register(...)` before any SSE frame is emitted.
  */
-export function bindDeviceSseStream(
+export async function bindDeviceSseStream(
   request: Request,
   caller: GatewayCallerIdentity | undefined,
-  hub: DeviceSessionHub = sharedDeviceSessionHub,
-): Request {
+  hubOrOptions: DeviceSessionHub | BindDeviceSseOptions = sharedDeviceSessionHub,
+  extraOptions?: Omit<BindDeviceSseOptions, "hub">,
+): Promise<Request> {
   const dp = caller?.devicePrincipal;
   if (!dp) return request;
+
+  const opts: BindDeviceSseOptions =
+    "register" in hubOrOptions
+      ? { hub: hubOrOptions, ...extraOptions }
+      : hubOrOptions;
+  const hub = opts.hub ?? sharedDeviceSessionHub;
   const controller = new AbortController();
-  const unregister = hub.register(
+
+  const reg = hub.register(
     dp.deviceId,
     (_code, reason) => {
       controller.abort(new Error(reason));
     },
-    dp.sessionId,
+    {
+      sessionId: dp.sessionId,
+      expiresAt: dp.expiresAt,
+      idleTimeoutMs: dp.idleTimeoutMs,
+      now: opts.now,
+      onGrantsUpdated: (nextPrincipal) => {
+        if (!nextPrincipal.scopes.has("read")) {
+          controller.abort(new Error("device_grants_changed"));
+          return;
+        }
+        if (
+          opts.resourceKind &&
+          opts.resourceId &&
+          !isDeviceResourceAllowed(nextPrincipal, opts.resourceKind, opts.resourceId)
+        ) {
+          controller.abort(new Error("device_grants_changed"));
+        }
+      },
+    },
   );
   const onParentAbort = () => {
-    unregister();
+    reg();
     controller.abort(request.signal.reason);
   };
   if (request.signal.aborted) {
@@ -270,12 +403,120 @@ export function bindDeviceSseStream(
     request.signal.addEventListener("abort", onParentAbort, { once: true });
     controller.signal.addEventListener("abort", () => {
       request.signal.removeEventListener("abort", onParentAbort);
-      unregister();
+      reg();
     }, { once: true });
   }
+
+  if (opts.db && !controller.signal.aborted) {
+    const check = await isDeviceSessionStillActive(
+      opts.db,
+      dp.sessionId,
+      dp.deviceId,
+      dp.policyRevision,
+      dp.grantRevision,
+      {
+        now: opts.now?.(),
+        idleTimeoutMs: dp.idleTimeoutMs,
+      },
+    ).catch(() => ({ active: false, reason: "device_revoked", principal: undefined }));
+    if (!check.active) {
+      reg();
+      controller.abort(new Error(check.reason ?? "device_revoked"));
+    } else if (
+      check.principal &&
+      opts.resourceKind &&
+      opts.resourceId &&
+      !isDeviceResourceAllowed(check.principal, opts.resourceKind, opts.resourceId)
+    ) {
+      reg();
+      controller.abort(new Error("resource_not_granted"));
+    }
+  }
+
   return new Request(request.url, {
     method: request.method,
     headers: request.headers,
     signal: controller.signal,
+  });
+}
+
+/**
+ * Wrap an SSE Response so aborting `signal` (revocation, remote_access off,
+ * expiry, idle timeout, or live grant removal) immediately closes the client
+ * stream and cancels the underlying SSE producer.
+ */
+export function abortableSseResponse(response: Response, signal: AbortSignal): Response {
+  const source = response.body;
+  if (!source) return response;
+  const reader = source.getReader();
+  let closed = false;
+  let onAbort: (() => void) | undefined;
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const closeStream = () => {
+        if (closed) return;
+        closed = true;
+        if (onAbort) {
+          signal.removeEventListener("abort", onAbort);
+          onAbort = undefined;
+        }
+        void reader.cancel().catch(() => {});
+        try {
+          controller.close();
+        } catch {
+          // Stream may already be closed/errored.
+        }
+      };
+      onAbort = closeStream;
+      if (signal.aborted) {
+        closeStream();
+        return;
+      }
+      signal.addEventListener("abort", closeStream, { once: true });
+    },
+    async pull(controller) {
+      if (closed || signal.aborted) return;
+      try {
+        const next = await reader.read();
+        if (closed) return;
+        if (next.done) {
+          closed = true;
+          if (onAbort) {
+            signal.removeEventListener("abort", onAbort);
+            onAbort = undefined;
+          }
+          controller.close();
+          return;
+        }
+        controller.enqueue(next.value);
+      } catch (err) {
+        if (closed) return;
+        closed = true;
+        if (onAbort) {
+          signal.removeEventListener("abort", onAbort);
+          onAbort = undefined;
+        }
+        try {
+          controller.error(err);
+        } catch {
+          // Ignore already-closed controller.
+        }
+      }
+    },
+    async cancel(reason) {
+      closed = true;
+      if (onAbort) {
+        signal.removeEventListener("abort", onAbort);
+        onAbort = undefined;
+      }
+      await reader.cancel(reason).catch(() => {});
+    },
+  });
+
+  return new Response(stream, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
   });
 }

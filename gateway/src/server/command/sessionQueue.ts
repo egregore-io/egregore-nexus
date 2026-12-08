@@ -17,7 +17,13 @@ import type { DevicePrincipalScope, GatewayCallerIdentity } from "@server/api/ht
 import { parseEntityKind } from "@server/identity/entityKind";
 import { parseCookies } from "@server/http/cookies";
 import { isDirectLoopbackRequest, resolveGatewayCaller } from "@server/auth/requestIdentity";
-import { deviceScopeFailureResponse, extractDeviceTokenFromRequest } from "@server/devices/auth";
+import {
+  checkDeviceOperateGrant,
+  deviceScopeFailureResponse,
+  extractDeviceTokenFromRequest,
+  isDeviceResourceAllowed,
+} from "@server/devices/auth";
+import { toDeviceDaemonIpcCaller } from "@server/devices/coreSync";
 import {
   localOperatorCaller,
   isLocalOperatorWebAuthMode,
@@ -174,6 +180,10 @@ export interface ConversationQueueDeps {
   ) => Promise<QueueMutationWireResponse>;
   /** Test seam for daemon-owned queue snapshots and reconnect transitions. */
   daemonQueueRead?: (input: QueueReadInput) => Promise<QueueReadWireResponse>;
+  /** Test seam for daemon IPC query calls. */
+  daemonQuery?: typeof callDaemonQuery;
+  /** Gateway canonical DB getter for resolving device target resources. */
+  canonicalDb?: () => Client | Promise<Client>;
   /** Injected direct-DB fixture only. Production observation belongs to the daemon adapter. */
   observeTurn?: (sessionId: string) => NonNullable<CommandQueueSnapshot["observation"]>;
   nexusHome?: string;
@@ -191,7 +201,7 @@ export async function authorizedProject(
   request: Request,
   deps: ConversationQueueDeps,
   requiredDeviceScope: DevicePrincipalScope = "operate",
-): Promise<{ project: string; requester: DaemonIpcCaller } | Response> {
+): Promise<{ project: string; requester: DaemonIpcCaller; caller: GatewayCallerIdentity } | Response> {
   const mode = webAuthModeFromEnv(deps.env ?? process.env);
   const deviceCred = extractDeviceTokenFromRequest(request);
   if (deviceCred.hasExplicitDeviceCredential) {
@@ -209,7 +219,7 @@ export async function authorizedProject(
     if (!caller) return json({ error: "not logged in" }, 401);
     const scopeDenied = deviceScopeFailureResponse(caller, requiredDeviceScope);
     if (scopeDenied) return scopeDenied;
-    return { project: caller.project, requester: queueRequester(caller) };
+    return { project: caller.project, requester: queueRequester(caller), caller };
   }
 
   const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
@@ -245,10 +255,13 @@ export async function authorizedProject(
       ? localOperatorCaller()
       : null);
   if (!identity) return json({ error: "not logged in" }, 401);
-  return { project: identity.project, requester: queueRequester(identity) };
+  return { project: identity.project, requester: queueRequester(identity), caller: identity };
 }
 
 function queueRequester(identity: GatewayCallerIdentity): DaemonIpcCaller {
+  if (identity.devicePrincipal) {
+    return toDeviceDaemonIpcCaller(identity);
+  }
   return {
     name: identity.name,
     project: identity.project,
@@ -265,15 +278,45 @@ function queueRequester(identity: GatewayCallerIdentity): DaemonIpcCaller {
   };
 }
 
+async function resolveDeviceQueueTargetAgentId(
+  target: { agentId?: string; name?: string },
+  deps: ConversationQueueDeps,
+): Promise<string | undefined> {
+  if (target.agentId?.trim()) return target.agentId.trim();
+  const name = target.name?.trim();
+  if (!name) return undefined;
+  const dbGetter = deps.canonicalDb ?? deps.getIdentityDb ?? deps.getWriteDb;
+  if (!dbGetter) return undefined;
+  try {
+    const db = await dbGetter();
+    const byId = await db.execute({
+      sql: "SELECT agent_id FROM identities WHERE agent_id = ? OR name = ? LIMIT 1",
+      args: [name, name],
+    });
+    const row = byId.rows[0];
+    if (row && typeof row.agent_id === "string" && row.agent_id.trim()) {
+      return row.agent_id.trim();
+    }
+  } catch {
+    // Fail closed if target agent cannot be resolved.
+  }
+  return undefined;
+}
+
 async function daemonQueueMutation(
   input: QueueMutationInput,
+  requester: DaemonIpcCaller,
   deps: ConversationQueueDeps,
 ): Promise<QueueMutationWireResponse> {
   if (deps.daemonQueueMutation) return deps.daemonQueueMutation(input);
-  return callDaemonQuery<QueueMutationWireResponse>(
+  const queryFn = deps.daemonQuery ?? callDaemonQuery;
+  const ipcCaller = requester.deviceAuthority
+    ? requester
+    : { ...gatewayCaller, project: input.project };
+  return queryFn<QueueMutationWireResponse>(
     "local.sessionQueue.mutate",
     input,
-    { ...gatewayCaller, project: input.project },
+    ipcCaller,
     {
       ...(deps.nexusHome ? { nexusHome: deps.nexusHome } : {}),
     },
@@ -282,13 +325,18 @@ async function daemonQueueMutation(
 
 async function daemonQueueRead(
   input: QueueReadInput,
+  requester: DaemonIpcCaller,
   deps: ConversationQueueDeps,
 ): Promise<QueueReadWireResponse> {
   if (deps.daemonQueueRead) return deps.daemonQueueRead(input);
-  return callDaemonQuery<QueueReadWireResponse>(
+  const queryFn = deps.daemonQuery ?? callDaemonQuery;
+  const ipcCaller = requester.deviceAuthority
+    ? requester
+    : { ...gatewayCaller, project: input.project };
+  return queryFn<QueueReadWireResponse>(
     "local.sessionQueue.read",
     input,
-    { ...gatewayCaller, project: input.project },
+    ipcCaller,
     {
       ...(deps.nexusHome ? { nexusHome: deps.nexusHome } : {}),
     },
@@ -872,17 +920,29 @@ export async function handleConversationQueueGet(
     }
     const target = targetFromUrl(request);
     if (isResponse(target)) return target;
+    if (auth.caller.devicePrincipal) {
+      const agentId = await resolveDeviceQueueTargetAgentId(target, deps);
+      if (!agentId || !isDeviceResourceAllowed(auth.caller.devicePrincipal, "agent", agentId)) {
+        return json({ error: { code: "resource_not_granted", message: "agent resource is not granted to owner device" } }, 403);
+      }
+    }
     try {
       // Lookup is a daemon read, never an enqueue/retry or a viewport scan.
       return json(await daemonQueueRead({
-        ...auth, agentId: target.agentId, expectedSessionId: target.expectedSessionId,
+        project: auth.project, requester: auth.requester, agentId: target.agentId, expectedSessionId: target.expectedSessionId,
         clientMessageId,
-      }, deps));
+      }, auth.requester, deps));
     } catch (error) {
       return daemonQueueErrorResponse(error, Boolean(target.expectedSessionId));
     }
   }
   if (url.searchParams.has("eventsAfter")) {
+    if (auth.caller.devicePrincipal) {
+      return json(
+        { error: { code: "resource_not_granted", message: "global queue stream read is forbidden for owner devices" } },
+        403,
+      );
+    }
     if (url.searchParams.has("expectedSessionId"))
       return json(
         {
@@ -897,7 +957,7 @@ export async function handleConversationQueueGet(
     if (!deps.getWriteDb) {
       try {
         return json(
-          await daemonQueueRead({ ...auth, eventsAfter: afterSeq }, deps),
+          await daemonQueueRead({ project: auth.project, requester: auth.requester, eventsAfter: afterSeq }, auth.requester, deps),
         );
       } catch (error) {
         return badGatewayResponse(error);
@@ -925,18 +985,26 @@ export async function handleConversationQueueGet(
   }
   const target = targetFromUrl(request);
   if (isResponse(target)) return target;
+  if (auth.caller.devicePrincipal) {
+    const agentId = await resolveDeviceQueueTargetAgentId(target, deps);
+    if (!agentId || !isDeviceResourceAllowed(auth.caller.devicePrincipal, "agent", agentId)) {
+      return json({ error: { code: "resource_not_granted", message: "agent resource is not granted to owner device" } }, 403);
+    }
+  }
   if (!deps.getWriteDb) {
     try {
       return json(
         await daemonQueueRead(
           {
-            ...auth,
+            project: auth.project,
+            requester: auth.requester,
         ...(target.name ? { name: target.name } : {}),
         ...(target.agentId ? { agentId: target.agentId } : {}),
     ...(target.expectedSessionId
       ? { expectedSessionId: target.expectedSessionId }
       : {}),
           },
+          auth.requester,
           deps,
         ),
       );
@@ -1011,13 +1079,33 @@ export async function handleConversationQueuePost(
       ? { expectedSessionId: body.expectedSessionId }
       : {}),
   };
-  const auth = await authorizedProject(request, deps, "read");
+  const auth = await authorizedProject(request, deps, "operate");
   if (isResponse(auth)) return auth;
   const now = (deps.now ?? Date.now)();
+  if (auth.caller.devicePrincipal) {
+    if (body.action !== CommandQueueAction.Cancel) {
+      return json(
+        { error: { code: "operate_action_not_granted", message: "owner device queue mutation only permits cancel" } },
+        403,
+      );
+    }
+    const opCheck = checkDeviceOperateGrant(auth.caller.devicePrincipal, "stop", now);
+    if (!opCheck.ok) {
+      return json({ error: { code: opCheck.code, message: opCheck.message } }, 403);
+    }
+    const targetAgentId = await resolveDeviceQueueTargetAgentId(target, deps);
+    if (!targetAgentId || !isDeviceResourceAllowed(auth.caller.devicePrincipal, "agent", targetAgentId)) {
+      return json(
+        { error: { code: "resource_not_granted", message: "agent resource is not granted to owner device" } },
+        403,
+      );
+    }
+  }
   if (!deps.getWriteDb) {
     try {
       const result = await daemonQueueMutation(
         { project: auth.project, now, request: body },
+        auth.requester,
         deps,
       );
       const resultError =

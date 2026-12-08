@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
@@ -13,6 +14,8 @@ import WebSocket from "ws";
 
 import { makeDispatch } from "../../routes/api/v1/$";
 import { handleWs, attachAguiWsUpgrade } from "../agui/ws.mjs";
+import type { DaemonIpcCaller } from "../daemon/ipc";
+import { handleConversationQueueGet, handleConversationQueuePost } from "../command/sessionQueue";
 import { handleConversationInterruptPost } from "../httpApi/conversation.interrupt";
 import { handleConversationPromptPost } from "../httpApi/conversation.prompt";
 import { handleConversationSteerPost } from "../httpApi/conversation.steer";
@@ -72,11 +75,18 @@ async function seedTestAgent(db: Client) {
     [
       `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
        VALUES ('a_trisha', 'trisha', 'earl', 'agent', 'agent', '{"ownerSessionId":"local-operator"}', 100)`,
+      `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
+       VALUES ('a_other', 'other', 'earl', 'agent', 'agent', '{"ownerSessionId":"local-operator"}', 100)`,
       `INSERT INTO runtime_descriptors
          (runtime_id, agent_id, session_id, harness, mode, status, updated_at)
        VALUES ('r_trisha', 'a_trisha', 's_trisha', 'codex', 'headless', 'online', 100)`,
+      `INSERT INTO runtime_descriptors
+         (runtime_id, agent_id, session_id, harness, mode, status, updated_at)
+       VALUES ('r_other', 'a_other', 's_other', 'codex', 'headless', 'online', 100)`,
       `INSERT INTO threads (thread_id, name, created_at, updated_at)
        VALUES ('t_design', 'design', 100, 100)`,
+      `INSERT INTO threads (thread_id, name, created_at, updated_at)
+       VALUES ('t_private', 'private-sec', 100, 100)`,
     ],
     "write",
   );
@@ -99,6 +109,7 @@ async function setupNode() {
   const hub = new DeviceSessionHub();
   const submittedCommands: Array<{ kind: string; params: unknown }> = [];
   const sentMessages: Array<{ to: unknown; body: string }> = [];
+  const sentCallers: unknown[] = [];
 
   const dispatch = makeDispatch({
     db: async () => db,
@@ -110,14 +121,16 @@ async function setupNode() {
     remoteAddress: "127.0.0.1",
     requireLocalSocket: true,
     commands: {
-      submit: async <T>(kind: string, params: unknown) => {
+      submit: async <T>(kind: string, params: unknown, caller?: unknown) => {
         submittedCommands.push({ kind, params });
+        sentCallers.push(caller);
         return { ok: true } as T;
       },
     },
     messagePost: {
-      send: async (req) => {
+      send: async (req, caller) => {
         sentMessages.push({ to: req.to, body: req.body });
+        sentCallers.push(caller);
         return { messageId: "m_dev_1", fanout: 1 };
       },
     },
@@ -127,12 +140,14 @@ async function setupNode() {
     nexusHome: folder,
     daemonBootId: async () => "boot_t957_test",
     timeoutMs: 0,
-    daemonCommand: async (command: string, params: unknown) => {
+    daemonCommand: async (command: string, params: unknown, caller: DaemonIpcCaller) => {
       submittedCommands.push({ kind: command, params });
+      sentCallers.push(caller);
       return { accepted: true, delivered: true, sessionId: "s_trisha", mode: "interrupt_and_send" };
     },
-    daemonEnqueue: async (command: string, params: unknown) => {
+    daemonEnqueue: async (command: string, params: unknown, caller: DaemonIpcCaller) => {
       submittedCommands.push({ kind: command, params });
+      sentCallers.push(caller);
       return {
         commandId: `cmd_${submittedCommands.length}`,
         status: "pending",
@@ -144,7 +159,7 @@ async function setupNode() {
     },
   };
 
-  const pairAndVerify = async (label = "Earl Phone") => {
+  const pairAndVerify = async (label = "Earl Desktop") => {
     const key = generateEd25519Key();
     const issueRes = await dispatch(
       new Request("http://127.0.0.1/api/v1/devices/enrollments", {
@@ -165,7 +180,7 @@ async function setupNode() {
         body: JSON.stringify({
           pairingCode: issued.pairingCode,
           label,
-          deviceKind: "phone",
+          deviceKind: "desktop",
           authKind: "ed25519",
           publicKeySpkiB64: key.spkiB64,
           proofSignatureB64: key.sign(
@@ -219,8 +234,8 @@ async function setupNode() {
         }),
       }),
     );
-    const { token } = (await verifyRes.json()) as { token: string };
-    return { deviceId: device.deviceId, token, key };
+    const verified = (await verifyRes.json()) as { token: string; sessionId: string };
+    return { deviceId: device.deviceId, sessionId: verified.sessionId, token: verified.token, key };
   };
 
   return {
@@ -228,10 +243,15 @@ async function setupNode() {
     db,
     signing,
     hub,
+    getClock: () => clock,
+    setClock: (t: number) => {
+      clock = t;
+    },
     dispatch,
     commandIngress,
     submittedCommands,
     sentMessages,
+    sentCallers,
     pairAndVerify,
   };
 }
@@ -297,9 +317,9 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
       }),
     );
 
-    const { deviceId, token } = await env.pairAndVerify();
+    const { deviceId, sessionId, token } = await env.pairAndVerify();
 
-    // 1. Default scope is ["read"] ONLY.
+    // 1. Default scope is ["read"] ONLY with empty resources (deny-by-default).
     const whoamiRes = await env.dispatch(
       new Request("https://node.remote.egregorelabs.io/api/v1/whoami", {
         headers: { authorization: `Bearer ${token}` },
@@ -307,8 +327,53 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
     );
     expect(whoamiRes.status).toBe(200);
     expect(await whoamiRes.json()).toMatchObject({
-      devicePrincipal: { deviceId, scopes: ["read"] },
+      devicePrincipal: {
+        deviceId,
+        sessionId,
+        grantRevision: 1,
+        scopes: ["read"],
+        resources: {
+          agentIds: [],
+          threadIds: [],
+          projectIds: [],
+          operateActions: [],
+          denyAgentIds: [],
+          denyThreadIds: [],
+        },
+        operateExpiresAt: null,
+      },
     });
+
+    const membersEmptyRes = await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/members", {
+        headers: { authorization: `Bearer ${token}` },
+      }),
+    );
+    expect(membersEmptyRes.status).toBe(200);
+    expect(await membersEmptyRes.json()).toEqual([]);
+
+    const ungrantedAgentRes = await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/agents/a_trisha", {
+        headers: { authorization: `Bearer ${token}` },
+      }),
+    );
+    expect(ungrantedAgentRes.status).toBe(403);
+    expect(await ungrantedAgentRes.json()).toMatchObject({ error: { code: "resource_not_granted" } });
+
+    // Grant read with resource selection for a_trisha and t_design.
+    await env.dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scopes: ["read"],
+          resources: {
+            agentIds: ["a_trisha"],
+            threadIds: ["t_design"],
+          },
+        }),
+      }),
+    );
 
     const membersRes = await env.dispatch(
       new Request("https://node.remote.egregorelabs.io/api/v1/members", {
@@ -316,6 +381,8 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
       }),
     );
     expect(membersRes.status).toBe(200);
+    const visibleMembers = (await membersRes.json()) as Array<{ agentId: string }>;
+    expect(visibleMembers.map((m) => m.agentId)).toEqual(["a_trisha"]);
 
     const runtimesRes = await env.dispatch(
       new Request("https://node.remote.egregorelabs.io/api/v1/runtimes", {
@@ -323,6 +390,25 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
       }),
     );
     expect(runtimesRes.status).toBe(200);
+    const visibleRuntimes = (await runtimesRes.json()) as { runtimes: Array<{ agentId: string }> };
+    expect(visibleRuntimes.runtimes.map((r) => r.agentId)).toEqual(["a_trisha"]);
+
+    // R4: Forbidden under default Read (/history, /search, /recording, /agent-sessions/:id/history, raw acp-requests).
+    for (const forbiddenReadPath of [
+      "/api/v1/history",
+      "/api/v1/search?q=secret",
+      "/api/v1/sessions/s_trisha/acp-requests",
+      "/api/v1/agent-sessions/s_trisha/history?agentId=a_trisha&expectedSessionId=s_trisha",
+      "/api/v1/agent-sessions/s_trisha/recording?agentId=a_trisha&expectedSessionId=s_trisha",
+    ]) {
+      const r = await env.dispatch(
+        new Request(`https://node.remote.egregorelabs.io${forbiddenReadPath}`, {
+          headers: { authorization: `Bearer ${token}` },
+        }),
+      );
+      expect(r.status).toBe(403);
+      expect(await r.json()).toMatchObject({ error: { code: "forbidden_for_device_read" } });
+    }
 
     // Read-only device CANNOT send DMs, prompt, interrupt, steer, or respond to permission requests.
     const dmDenied = await env.dispatch(
@@ -413,12 +499,20 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
     expect(JSON.parse(readSocket.sent[2]!)).toMatchObject({ t: "interrupt.err", status: 403 });
     readWsHandle.close(1000, "done");
 
-    // 2. Grant ["read", "message"]: enables DM & prompt, still refuses interrupt/steer & acp-requests/respond.
+    // 2. Grant ["read", "message"] scoped to a_trisha + t_design:
+    //    enables DM to trisha & post to design, blocks ungranted a_other / t_private,
+    //    and ALWAYS rejects direct harness prompt/steer (403 direct_harness_input_forbidden)!
     await env.dispatch(
       new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/grants`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ scopes: ["read", "message"] }),
+        body: JSON.stringify({
+          scopes: ["read", "message"],
+          resources: {
+            agentIds: ["a_trisha"],
+            threadIds: ["t_design"],
+          },
+        }),
       }),
     );
 
@@ -432,7 +526,17 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
     expect(dmAllowed.status).toBe(201);
     expect(env.sentMessages).toHaveLength(1);
 
-    const promptAllowed = await handleConversationPromptPost(
+    const dmUngranted = await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ to: { verb: "dm", name: "other" }, body: "nope" }),
+      }),
+    );
+    expect(dmUngranted.status).toBe(403);
+    expect(await dmUngranted.json()).toMatchObject({ error: { code: "resource_not_granted" } });
+
+    const promptForbidden = await handleConversationPromptPost(
       new Request("https://node.remote.egregorelabs.io/api/conversation/prompt", {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -440,7 +544,8 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
       }),
       { getWriteDb: async () => env.db, canonicalDb: () => env.db, commandIngress: env.commandIngress },
     );
-    expect(promptAllowed.status).toBe(201);
+    expect(promptForbidden.status).toBe(403);
+    expect(await promptForbidden.json()).toMatchObject({ error: { code: "direct_harness_input_forbidden" } });
 
     const interruptStillDenied = await handleConversationInterruptPost(
       new Request("https://node.remote.egregorelabs.io/api/conversation/interrupt", {
@@ -452,12 +557,22 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
     );
     expect(interruptStillDenied.status).toBe(403);
 
-    // 3. Grant ["read", "message", "operate"]: enables interrupt & steer, STILL refuses acp-requests/respond (f8bf4ab2).
+    // 3. Grant ["read", "message", "operate"] with operateActions: ["stop"]:
+    //    enables interrupt for a_trisha, STILL blocks steer/prompt (403 direct_harness_input_forbidden)
+    //    AND STILL refuses acp-requests/respond (403 remote_permission_approval_disabled)!
     await env.dispatch(
       new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/grants`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ scopes: ["read", "message", "operate"] }),
+        body: JSON.stringify({
+          scopes: ["read", "message", "operate"],
+          resources: {
+            agentIds: ["a_trisha"],
+            threadIds: ["t_design"],
+            operateActions: ["stop"],
+          },
+          operateTtlMs: 60_000,
+        }),
       }),
     );
 
@@ -471,7 +586,7 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
     );
     expect(interruptAllowed.status).toBe(201);
 
-    const steerAllowed = await handleConversationSteerPost(
+    const steerForbidden = await handleConversationSteerPost(
       new Request("https://node.remote.egregorelabs.io/api/conversation/steer", {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -479,7 +594,8 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
       }),
       { getWriteDb: async () => env.db, canonicalDb: () => env.db, commandIngress: env.commandIngress },
     );
-    expect(steerAllowed.status).toBe(201);
+    expect(steerForbidden.status).toBe(403);
+    expect(await steerForbidden.json()).toMatchObject({ error: { code: "direct_harness_input_forbidden" } });
 
     const acpStillDisabled = await env.dispatch(
       new Request("https://node.remote.egregorelabs.io/api/v1/sessions/s_trisha/acp-requests/req_1/respond", {
@@ -717,5 +833,444 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
     expect(linksAfterOff[0]?.status).toBe("connected");
     const peerLinksAfterOff = await peerManager.listLinks();
     expect(peerLinksAfterOff[0]?.status).toBe("connected");
+  });
+
+  it("R2-GW: forwards typed deviceAuthority on POST /api/v1/messages and sessionQueue without local-operator/admin impersonation", async () => {
+    const env = await setupNode();
+    await env.dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true, carrierMode: "direct" }),
+      }),
+    );
+    const { deviceId, sessionId, token } = await env.pairAndVerify("R2 Desktop");
+    await env.dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scopes: ["read", "message", "operate"],
+          resources: {
+            agentIds: ["a_trisha"],
+            threadIds: ["t_design"],
+            operateActions: ["stop"],
+          },
+          operateTtlMs: 60_000,
+        }),
+      }),
+    );
+
+    const observedIpcCallers: DaemonIpcCaller[] = [];
+    const r2Dispatch = makeDispatch({
+      db: async () => env.db,
+      canonicalDb: () => env.db,
+      authMode: "local-operator",
+      now: env.getClock,
+      nodeSigningIdentity: () => env.signing,
+      deviceSessionHub: env.hub,
+      remoteAddress: "127.0.0.1",
+      requireLocalSocket: true,
+      commandIngress: {
+        ...env.commandIngress,
+        daemonCommand: async (kind, params, caller) => {
+          observedIpcCallers.push(caller);
+          if (kind === "message.post.send") {
+            return { messageId: "m_r2_1", fanout: 1 };
+          }
+          return { kind, params };
+        },
+      },
+    });
+
+    const msgRes = await r2Dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ to: { verb: "dm", name: "trisha" }, body: "hello via R2" }),
+      }),
+    );
+    expect(msgRes.status).toBe(201);
+    expect(observedIpcCallers).toHaveLength(1);
+    expect(observedIpcCallers[0]).toMatchObject({
+      kind: "human",
+      locality: "external",
+      access: "device",
+      tier: "agent",
+      principalId: `device:${deviceId}`,
+      sessionId,
+      runtimeId: sessionId,
+      deviceAuthority: {
+        deviceId,
+        sessionId,
+        keyEpoch: env.signing.keyEpoch,
+        policyRevision: 1,
+        grantRevision: 2,
+      },
+    });
+    expect(observedIpcCallers[0]?.clientKey).toBeUndefined();
+    expect(observedIpcCallers[0]?.agentId).toBeUndefined();
+
+    // sessionQueue MUST pass typed deviceAuthority caller (never local-operator/admin) and require operate+stop+agentId.
+    const queueIpcCallers: DaemonIpcCaller[] = [];
+    const fakeDaemonQuery = vi.fn(async (_method: string, _params: unknown, caller: DaemonIpcCaller) => {
+      queueIpcCallers.push(caller);
+      return { status: 200, body: { ok: true } };
+    }) as never;
+
+    const cancelOk = await handleConversationQueuePost(
+      new Request("https://node.remote.egregorelabs.io/api/conversation/prompt", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          action: "cancel",
+          agentId: "a_trisha",
+          commandId: "cmd_1",
+          expectedRevision: 1,
+          clientMutationId: "cm_r2_1",
+        }),
+      }),
+      {
+        getIdentityDb: async () => env.db,
+        canonicalDb: () => env.db,
+        now: env.getClock,
+        daemonQuery: fakeDaemonQuery,
+      },
+    );
+    expect(cancelOk.status).toBe(200);
+    expect(queueIpcCallers).toHaveLength(1);
+    expect(queueIpcCallers[0]).toMatchObject({
+      tier: "agent",
+      locality: "external",
+      access: "device",
+      deviceAuthority: {
+        deviceId,
+        sessionId,
+        grantRevision: 2,
+      },
+    });
+    expect(queueIpcCallers[0]?.sessionId).not.toBe("local-operator");
+
+    // Non-cancel queue mutation (edit/redirect_now) is rejected 403 operate_action_not_granted.
+    const editDenied = await handleConversationQueuePost(
+      new Request("https://node.remote.egregorelabs.io/api/conversation/prompt", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          action: "edit",
+          agentId: "a_trisha",
+          commandId: "cmd_1",
+          expectedRevision: 1,
+          text: "edited",
+          clientMutationId: "cm_r2_2",
+        }),
+      }),
+      {
+        getIdentityDb: async () => env.db,
+        canonicalDb: () => env.db,
+        now: env.getClock,
+        daemonQuery: fakeDaemonQuery,
+      },
+    );
+    expect(editDenied.status).toBe(403);
+    expect(await editDenied.json()).toMatchObject({ error: { code: "operate_action_not_granted" } });
+
+    // Queue read on eventsAfter is rejected 403 resource_not_granted; scoped queue read uses deviceAuthority caller.
+    const globalQueueDenied = await handleConversationQueueGet(
+      new Request("https://node.remote.egregorelabs.io/api/conversation/prompt?eventsAfter=0", {
+        headers: { authorization: `Bearer ${token}` },
+      }),
+      { getIdentityDb: async () => env.db, canonicalDb: () => env.db, now: env.getClock, daemonQuery: fakeDaemonQuery },
+    );
+    expect(globalQueueDenied.status).toBe(403);
+  });
+
+  it("R3: live grant revocation/narrowing, expiry/idle timers, and held-auth revocation race close WS/SSE with zero gap", async () => {
+    const env = await setupNode();
+    await env.dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true, carrierMode: "direct" }),
+      }),
+    );
+    const { deviceId, token } = await env.pairAndVerify("R3 Desktop");
+    await env.dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scopes: ["read"],
+          resources: { agentIds: ["a_trisha", "a_other"] },
+        }),
+      }),
+    );
+
+    // 1. Live WS runtime subscription + SSE stream for a_trisha: removing a_trisha from grants immediately prunes/aborts!
+    const ws = new FakeWsSocket();
+    const unsubTrisha = vi.fn();
+    const unsubOther = vi.fn();
+    const wsHandle = handleWs(
+      ws as never,
+      new Request("https://node.remote.egregorelabs.io/api/agui/ws", {
+        headers: { authorization: `Bearer ${token}` },
+      }),
+      {
+        deviceDb: () => env.db,
+        deviceSessionHub: env.hub,
+        now: env.getClock,
+        runtimeSnapshots: {
+          subscribe: (_req: unknown, _subId: unknown, agentId: string) => ({
+            close: agentId === "a_trisha" ? unsubTrisha : unsubOther,
+          }),
+        } as never,
+      },
+    );
+    cleanups.push(() => wsHandle.close(1000, "done"));
+
+    ws.emit("message", JSON.stringify({ t: "runtime.subscribe", subscriptionId: "sub_trisha", agentId: "a_trisha" }));
+    ws.emit("message", JSON.stringify({ t: "runtime.subscribe", subscriptionId: "sub_other", agentId: "a_other" }));
+    await vi.waitFor(() => expect(env.hub.activeCount(deviceId)).toBe(1));
+
+    const sseRes = await observeScoped(
+      new Request("https://node.remote.egregorelabs.io/api/agui/observe?dm=trisha", {
+        headers: { authorization: `Bearer ${token}` },
+      }),
+      { canonicalDb: () => env.db, getWriteDb: async () => env.db, deviceSessionHub: env.hub, now: env.getClock },
+    );
+    expect(sseRes.status).toBe(200);
+    const sseReader = sseRes.body!.getReader();
+    cleanups.push(() => sseReader.cancel());
+    const sseReady = await sseReader.read();
+    expect(sseReady.done).toBe(false);
+    await vi.waitFor(() => expect(env.hub.activeCount(deviceId)).toBe(2));
+
+    // Narrow grants: remove a_trisha (keep a_other and read).
+    await env.dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scopes: ["read"],
+          resources: { agentIds: ["a_other"] },
+        }),
+      }),
+    );
+    await vi.waitFor(() => expect(unsubTrisha).toHaveBeenCalledTimes(1));
+    expect(unsubOther).not.toHaveBeenCalled();
+    expect(ws.sent.some((m) => m.includes("device_grants_changed") && m.includes("sub_trisha"))).toBe(true);
+    expect(ws.closed).toBeNull();
+    // SSE bound to dm=trisha aborts immediately!
+    const sseEnded = await sseReader.read();
+    expect(sseEnded.done).toBe(true);
+
+    // Removing "read" scope immediately closes the open WS with 4403 device_grants_changed.
+    await env.dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scopes: [],
+          resources: { agentIds: ["a_other"] },
+        }),
+      }),
+    );
+    await wsHandle.closed;
+    expect(ws.closed).toEqual({ code: 4403, reason: "device_grants_changed" });
+    expect(env.hub.activeCount(deviceId)).toBe(0);
+
+    // 2. Hub idle timeout / expiry timer closes WS with 4403.
+    await env.dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ scopes: ["read"], resources: { agentIds: ["a_trisha"] } }),
+      }),
+    );
+    const timerWs = new FakeWsSocket();
+    const timerClosed = vi.fn();
+    const reg = env.hub.register(
+      deviceId,
+      (code, reason) => {
+        timerClosed(code, reason);
+        timerWs.close(code, reason);
+      },
+      { sessionId: "dvs_timer", idleTimeoutMs: 25, now: env.getClock },
+    );
+    cleanups.push(() => reg());
+    await vi.waitFor(() => expect(timerClosed).toHaveBeenCalledWith(4403, "device_session_idle_timeout"));
+
+    // 3. Held-auth revocation race: pause deviceDb check, revoke device while auth is held -> closes 4403 with zero hub handles left!
+    let releaseSecondDbRead!: () => void;
+    const secondReadGate = new Promise<void>((resolve) => {
+      releaseSecondDbRead = resolve;
+    });
+    let dbCalls = 0;
+    const raceWs = new FakeWsSocket();
+    const raceHandle = handleWs(
+      raceWs as never,
+      new Request("https://node.remote.egregorelabs.io/api/agui/ws", {
+        headers: { authorization: `Bearer ${token}` },
+      }),
+      {
+        deviceDb: async () => {
+          dbCalls += 1;
+          if (dbCalls === 2) {
+            await secondReadGate;
+          }
+          return env.db;
+        },
+        deviceSessionHub: env.hub,
+        now: env.getClock,
+      },
+    );
+    await vi.waitFor(() => expect(dbCalls).toBe(2));
+    // Revoke device while auth is paused right after hub.register (before 2nd DB check completes).
+    await env.dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/revoke`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ reason: "race_revoked" }),
+      }),
+    );
+    releaseSecondDbRead();
+    await raceHandle.closed;
+    expect(raceWs.closed).toEqual({ code: 4403, reason: "device_revoked" });
+    expect(env.hub.activeCount(deviceId)).toBe(0);
+  });
+
+  it("R4: enforces deny-wins over allow, WS direct_harness_input_forbidden, granular operate actions, and >24h operate TTL refusal", async () => {
+    const env = await setupNode();
+    await env.dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true, carrierMode: "direct" }),
+      }),
+    );
+    const { deviceId, token } = await env.pairAndVerify("R4 Desktop");
+
+    // >24h operateTtlMs MUST be rejected (400 invalid_operate_ttl).
+    const badTtlRes = await env.dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scopes: ["read", "operate"],
+          resources: { agentIds: ["a_trisha"], operateActions: ["stop"] },
+          operateTtlMs: 25 * 60 * 60 * 1000,
+        }),
+      }),
+    );
+    expect(badTtlRes.status).toBe(400);
+    expect(await badTtlRes.json()).toMatchObject({ error: { code: "invalid_operate_ttl" } });
+
+    // Deny ALWAYS wins over allow, and operateActions: ["resume"] does NOT permit "stop" (interrupt).
+    await env.dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scopes: ["read", "message", "operate"],
+          resources: {
+            agentIds: ["a_trisha", "a_other"],
+            denyAgentIds: ["a_trisha"],
+            threadIds: ["t_design"],
+            denyThreadIds: ["t_design"],
+            operateActions: ["resume"],
+          },
+          operateTtlMs: 1_000,
+        }),
+      }),
+    );
+
+    const deniedAgentRead = await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/agents/a_trisha", {
+        headers: { authorization: `Bearer ${token}` },
+      }),
+    );
+    expect(deniedAgentRead.status).toBe(403);
+    expect(await deniedAgentRead.json()).toMatchObject({ error: { code: "resource_not_granted" } });
+
+    const deniedThreadPost = await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ to: { verb: "post", thread: "design" }, body: "blocked by deny" }),
+      }),
+    );
+    expect(deniedThreadPost.status).toBe(403);
+    expect(await deniedThreadPost.json()).toMatchObject({ error: { code: "resource_not_granted" } });
+
+    // Operate action mismatch: resume is granted, stop (interrupt) is NOT.
+    const stopDenied = await handleConversationInterruptPost(
+      new Request("https://node.remote.egregorelabs.io/api/conversation/interrupt", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ name: "other", agentId: "a_other", expectedSessionId: "s_other", clientMessageId: "stop_m1" }),
+      }),
+      { getWriteDb: async () => env.db, canonicalDb: () => env.db, commandIngress: env.commandIngress, now: env.getClock },
+    );
+    expect(stopDenied.status).toBe(403);
+    expect(await stopDenied.json()).toMatchObject({ error: { code: "operate_action_not_granted" } });
+
+    // Grant stop on a_trisha with short 1s TTL, then expire clock -> operate_expired!
+    await env.dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scopes: ["read", "message", "operate"],
+          resources: {
+            agentIds: ["a_trisha"],
+            operateActions: ["stop"],
+          },
+          operateTtlMs: 1_000,
+        }),
+      }),
+    );
+    env.setClock(env.getClock() + 2_000);
+    const expiredOp = await handleConversationInterruptPost(
+      new Request("https://node.remote.egregorelabs.io/api/conversation/interrupt", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ name: "trisha", agentId: "a_trisha", expectedSessionId: "s_trisha", clientMessageId: "stop_exp" }),
+      }),
+      { getWriteDb: async () => env.db, canonicalDb: () => env.db, commandIngress: env.commandIngress, now: env.getClock },
+    );
+    expect(expiredOp.status).toBe(403);
+    expect(await expiredOp.json()).toMatchObject({ error: { code: "operate_expired" } });
+
+    // WS session input, WS steer, and WS harness slash command MUST all return direct_harness_input_forbidden.
+    const ws = new FakeWsSocket();
+    const wsHandle = handleWs(
+      ws as never,
+      new Request("https://node.remote.egregorelabs.io/api/agui/ws?session=trisha&agentId=a_trisha", {
+        headers: { authorization: `Bearer ${token}` },
+      }),
+      {
+        deviceDb: () => env.db,
+        deviceSessionHub: env.hub,
+        now: env.getClock,
+        resolveHarness: async () => "claude",
+        observe: async () =>
+          new Response("event: ready\ndata: {}\n\n", {
+            status: 200,
+            headers: {
+              "content-type": "text/event-stream",
+              "x-nexus-agent-id": "a_trisha",
+              "x-nexus-agent-name": "trisha",
+              "x-nexus-session-id": "s_trisha",
+              "x-nexus-runtime-id": "r_trisha",
+            },
+          }),
+      },
+    );
+    cleanups.push(() => wsHandle.close(1000, "done"));
+
+    ws.emit("message", JSON.stringify({ t: "input", text: "direct prompt", clientMessageId: "m_ws_1" }));
+    ws.emit("message", JSON.stringify({ t: "steer", text: "direct steer", clientMessageId: "m_ws_2" }));
+    ws.emit("message", JSON.stringify({ t: "command", name: "clear", agentId: "a_trisha", expectedSessionId: "s_trisha", clientCommandId: "c_ws_3" }));
+    await vi.waitFor(() => expect(ws.sent.filter((s) => s.includes("direct_harness_input_forbidden")).length).toBe(3));
   });
 });

@@ -596,6 +596,9 @@ const DEVICE_ACCESS_SCHEMA: InStatement[] = [
     credential_id TEXT,
     key_epoch INTEGER NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('active','revoked')),
+    grant_revision INTEGER NOT NULL DEFAULT 1,
+    resources_json TEXT NOT NULL DEFAULT '{}',
+    operate_expires_at INTEGER,
     created_at INTEGER NOT NULL,
     approved_at INTEGER NOT NULL,
     last_seen_at INTEGER,
@@ -644,7 +647,8 @@ const DEVICE_ACCESS_SCHEMA: InStatement[] = [
     expires_at INTEGER NOT NULL,
     revoked_at INTEGER,
     created_at INTEGER NOT NULL,
-    last_seen_at INTEGER
+    last_seen_at INTEGER,
+    last_activity_at INTEGER
   )`,
   `CREATE INDEX IF NOT EXISTS idx_device_sessions_device
     ON device_sessions(device_id, revoked_at)`,
@@ -682,6 +686,9 @@ const DEVICE_ACCESS_COLUMNS: ReadonlyArray<readonly [string, ReadonlyArray<reado
     ["credential_id", "TEXT", false, false],
     ["key_epoch", "INTEGER", true, false],
     ["status", "TEXT", true, false],
+    ["grant_revision", "INTEGER", true, false],
+    ["resources_json", "TEXT", true, false],
+    ["operate_expires_at", "INTEGER", false, false],
     ["created_at", "INTEGER", true, false],
     ["approved_at", "INTEGER", true, false],
     ["last_seen_at", "INTEGER", false, false],
@@ -728,6 +735,7 @@ const DEVICE_ACCESS_COLUMNS: ReadonlyArray<readonly [string, ReadonlyArray<reado
     ["revoked_at", "INTEGER", false, false],
     ["created_at", "INTEGER", true, false],
     ["last_seen_at", "INTEGER", false, false],
+    ["last_activity_at", "INTEGER", false, false],
   ]],
   ["access_audit", [
     ["id", "INTEGER", false, true],
@@ -1829,6 +1837,26 @@ async function ensureMcpAclTables(db: Client): Promise<void> {
 async function ensureDeviceAccessTables(db: Client): Promise<void> {
   for (const statement of DEVICE_ACCESS_SCHEMA) {
     await db.execute(statement);
+  }
+  if (!(await columnExists(db, "owner_devices", "grant_revision"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN grant_revision INTEGER NOT NULL DEFAULT 1",
+    );
+  }
+  if (!(await columnExists(db, "owner_devices", "resources_json"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN resources_json TEXT NOT NULL DEFAULT '{}'",
+    );
+  }
+  if (!(await columnExists(db, "owner_devices", "operate_expires_at"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN operate_expires_at INTEGER",
+    );
+  }
+  if (!(await columnExists(db, "device_sessions", "last_activity_at"))) {
+    await db.execute(
+      "ALTER TABLE device_sessions ADD COLUMN last_activity_at INTEGER",
+    );
   }
   for (const [table, expected] of DEVICE_ACCESS_COLUMNS) {
     const info = await db.execute(`PRAGMA table_info(${table})`);

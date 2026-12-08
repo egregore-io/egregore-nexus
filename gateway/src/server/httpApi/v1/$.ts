@@ -148,7 +148,18 @@ import {
   isDeviceAuthRoute,
   isRemoteAccessSettingsRoute,
 } from "@server/devices/routes";
-import { bindDeviceSseStream, checkDevicePrincipalApiRoute } from "@server/devices/auth";
+import {
+  abortableSseResponse,
+  bindDeviceSseStream,
+  checkDeviceOperateGrant,
+  checkDevicePrincipalApiRoute,
+  isDeviceResourceAllowed,
+} from "@server/devices/auth";
+import {
+  createDaemonDeviceAuthoritySync,
+  toDeviceDaemonIpcCaller,
+  type DeviceAuthoritySync,
+} from "@server/devices/coreSync";
 import { sharedDeviceSessionHub, type DeviceSessionHub } from "@server/devices/sessionHub";
 import type { RemoteAccessPolicyState } from "@server/devices/store";
 import type { NodeSigningIdentity } from "@server/peer/nodeIdentity";
@@ -343,6 +354,8 @@ export interface DispatchDeps {
   allowedWebAuthnOrigins?: (request: Request, policy: RemoteAccessPolicyState) => readonly string[];
   /** Optional live remote-device WS/SSE teardown registry. */
   deviceSessionHub?: DeviceSessionHub;
+  /** Optional Core device-authority IPC sync client (defaulted in realDispatchDeps). */
+  syncDeviceAuthority?: DeviceAuthoritySync;
 }
 
 // ── lazy real webconsole DB (mirrors the lazy read-DB pattern) ────────────────
@@ -377,11 +390,34 @@ const realDispatchDeps: DispatchDeps = {
     params: unknown = {},
     caller?: GatewayCallerIdentity,
   ): Promise<T> => {
-    const ipcCaller = caller?.clientKey
-      ? await daemonQueryCaller(caller)
-      : undefined;
-    return callDaemonQuery<T>(method, params, ipcCaller ? { caller: ipcCaller } : {});
+    const ipcCaller = caller?.devicePrincipal
+      ? toDeviceDaemonIpcCaller(caller)
+      : caller?.clientKey
+        ? await daemonQueryCaller(caller)
+        : caller && isLocalOperatorCaller(caller)
+          ? {
+              name: caller.name || "operator",
+              project: caller.project || "default",
+              sessionId: "local-operator",
+              runtimeId: "local-operator",
+              kind: "human" as const,
+              locality: "local" as const,
+              tier: "admin" as const,
+            }
+          : !caller
+            ? {
+                name: "Nexus Gateway",
+                project: "default",
+                sessionId: "local-operator",
+                runtimeId: "local-operator",
+                kind: "human" as const,
+                locality: "local" as const,
+                tier: "admin" as const,
+              }
+            : await daemonQueryCaller(caller);
+    return callDaemonQuery<T>(method, params, { caller: ipcCaller });
   },
+  syncDeviceAuthority: createDaemonDeviceAuthoritySync(),
   db: () => getWriteDbLazy(),
   canonicalDb: () => getGatewayStore(),
   sourceRegistry: createDaemonSourceRegistry(),
@@ -499,6 +535,7 @@ export function makeDispatch(deps: DispatchDeps) {
         remoteAccessEnabled: deps.remoteAccessEnabled,
         allowedWebAuthnOrigins: deps.allowedWebAuthnOrigins,
         deviceSessionHub: deps.deviceSessionHub,
+        syncDeviceAuthority: deps.syncDeviceAuthority,
         isLocalAdmin: (req, caller) => isLocalLinkAdminRequest(req, caller, deps),
       });
       if (deviceRoute) return deviceRoute;
@@ -931,6 +968,36 @@ export function makeDispatch(deps: DispatchDeps) {
         if (rawObservedRuntimeId !== peerAuth.target.runtimeId) {
           return json({ error: { code: "runtime_mismatch", message: "active home runtime changed" } }, 409);
         }
+      } else if (apiReq.caller.devicePrincipal) {
+        const dp = apiReq.caller.devicePrincipal;
+        if (!isDeviceResourceAllowed(dp, "agent", agentId)) {
+          return json({ error: { code: "resource_not_granted", message: "agent resource is not granted to owner device" } }, 403);
+        }
+        if (write) {
+          const rawMethod = recordBody(apiReq)?.method;
+          const rpcMethod = typeof rawMethod === "string" ? rawMethod.trim() : "";
+          const allowedAcpMethods = new Set([
+            "session/cancel",
+            "session/set_config_option",
+            "session/set_mode",
+            "session/set_model",
+            QUEUE_MODEL_SWITCH,
+          ]);
+          if (!allowedAcpMethods.has(rpcMethod)) {
+            return json(
+              { error: { code: "device_command_not_allowed", message: `ACP method '${rpcMethod}' is not allowed for owner devices` } },
+              403,
+            );
+          }
+          const opCheck = checkDeviceOperateGrant(
+            dp,
+            rpcMethod === "session/cancel" ? "stop" : null,
+            (deps.now ?? Date.now)(),
+          );
+          if (!opCheck.ok) {
+            return json({ error: { code: opCheck.code, message: opCheck.message } }, 403);
+          }
+        }
       } else {
         const grants = await canonicalAgentAccessGrantsByAgentId(canonicalDb, agentId).catch(() => []);
         const permitted = grants.filter(grant => grant.principalProject === apiReq.caller!.project && (!write || grant.role === "co_owner"));
@@ -1148,6 +1215,21 @@ export function makeDispatch(deps: DispatchDeps) {
             }
           }
         }
+      } else if (apiReq.caller.devicePrincipal) {
+        const dp = apiReq.caller.devicePrincipal;
+        if (!isDeviceResourceAllowed(dp, "agent", target.owner.agentId)) {
+          return json({
+            error: { code: "resource_not_granted", message: "agent resource is not granted to owner device" },
+          }, 403);
+        }
+        if (sessionEvents[2] === "events") {
+          const requestedView = (query.get("view") ?? "agui").trim();
+          if (requestedView !== "agui" && requestedView !== "nexus") {
+            return json({
+              error: { code: "forbidden_for_device_read", message: "raw terminal stream is forbidden for owner devices" },
+            }, 403);
+          }
+        }
       } else {
         let grants: AgentAccessGrantRow[] = [];
         if (!canObserveAgentSession(target.owner, apiReq.caller)) {
@@ -1187,18 +1269,34 @@ export function makeDispatch(deps: DispatchDeps) {
           return boundJson({ error: { code, message: "recording read unavailable" } }, status);
         }
       }
-      if (expected === undefined)
+      if (expected === undefined && !apiReq.caller.devicePrincipal)
       void commands.submit(
         COMMAND_KINDS.harnessWarm,
         { name: target.owner.name, agentId: target.owner.agentId },
         apiReq.caller,
       ).catch(() => {});
-      const boundRequest = bindDeviceSseStream(
+      const boundRequest = await bindDeviceSseStream(
         request,
         apiReq.caller,
         deps.deviceSessionHub ?? sharedDeviceSessionHub,
+        {
+          db: canonicalDb,
+          resourceKind: "agent",
+          resourceId: target.owner.agentId,
+          now: deps.now,
+        },
       );
-      return withAgentSessionBinding(handleSessionEvents(boundRequest, target.sessionId, deps.sessionEvents), target, observedRuntimeId);
+      if (boundRequest.signal.aborted && !request.signal.aborted) {
+        return json({ error: { code: "device_revoked", message: "device session is no longer active" } }, 403);
+      }
+      const sessionEventsRes = withAgentSessionBinding(
+        handleSessionEvents(boundRequest, target.sessionId, deps.sessionEvents),
+        target,
+        observedRuntimeId,
+      );
+      return apiReq.caller.devicePrincipal
+        ? abortableSseResponse(sessionEventsRes, boundRequest.signal)
+        : sessionEventsRes;
     }
 
     if (peerAuth) {
@@ -1217,11 +1315,21 @@ export function makeDispatch(deps: DispatchDeps) {
       if (!apiReq.caller) {
         return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
       }
-      const boundRequest = bindDeviceSseStream(
+      const memberDb = deps.canonicalDb
+        ? await Promise.resolve().then(() => deps.canonicalDb!())
+        : await deps.db();
+      const boundRequest = await bindDeviceSseStream(
         request,
         apiReq.caller,
         deps.deviceSessionHub ?? sharedDeviceSessionHub,
+        {
+          db: memberDb,
+          now: deps.now,
+        },
       );
+      if (boundRequest.signal.aborted && !request.signal.aborted) {
+        return json({ error: { code: "device_revoked", message: "device session is no longer active" } }, 403);
+      }
       return handleMemberEvents(boundRequest, {
         changeBus: deps.changeBus,
         heartbeatIntervalMs: deps.memberEventsHeartbeatMs,

@@ -5,7 +5,9 @@ import type { ApiRequest, GatewayCallerIdentity } from "../api/http";
 import { bearerFromAuthorization, hasForwardedProxyHeaders } from "../auth/requestIdentity";
 import { parseCookies } from "../http/cookies";
 import { loadOrCreateNodeSigningIdentity, type NodeSigningIdentity } from "../peer/nodeIdentity";
+import type { DeviceAuthoritySync } from "./coreSync";
 import {
+  ALLOWED_DEVICE_OPERATE_ACTIONS,
   DEVICE_AUTH_KINDS,
   DEVICE_KINDS,
   type WebAuthnAssertionInput,
@@ -51,9 +53,22 @@ const refuseEnrollmentSchema = z
   })
   .strict();
 
+const deviceResourcesSchema = z
+  .object({
+    agentIds: z.array(z.string()).optional(),
+    threadIds: z.array(z.string()).optional(),
+    projectIds: z.array(z.string()).optional(),
+    operateActions: z.array(z.enum(ALLOWED_DEVICE_OPERATE_ACTIONS)).optional(),
+    denyAgentIds: z.array(z.string()).optional(),
+    denyThreadIds: z.array(z.string()).optional(),
+  })
+  .strict();
+
 const updateGrantsSchema = z
   .object({
     scopes: z.array(z.string()),
+    resources: deviceResourcesSchema.optional(),
+    operateTtlMs: z.number().finite().optional(),
   })
   .strict();
 
@@ -127,6 +142,7 @@ export interface DeviceRoutesDeps {
     policy: RemoteAccessPolicyState,
   ) => readonly string[];
   deviceSessionHub?: DeviceSessionHub;
+  syncDeviceAuthority?: DeviceAuthoritySync;
   isLocalAdmin: (request: Request, caller: GatewayCallerIdentity | undefined) => boolean;
 }
 
@@ -257,6 +273,7 @@ async function dispatchRemoteAccessSettings(
       relayUrl: body.relayUrl,
       actorId,
       now,
+      sync: deps.syncDeviceAuthority,
     });
     if (!updated.enabled) {
       hub.closeAllRemoteDevices("remote_access_disabled");
@@ -345,6 +362,7 @@ async function dispatchLocalDeviceAdmin(
       keyEpoch: signing.keyEpoch,
       actorId,
       now,
+      sync: deps.syncDeviceAuthority,
     });
     return json({ ok: true, ...result });
   }
@@ -369,8 +387,22 @@ async function dispatchLocalDeviceAdmin(
     const result = await updateDeviceGrants(db, {
       deviceId,
       scopes: body.scopes,
+      resources: body.resources,
+      operateTtlMs: body.operateTtlMs,
       actorId,
       now,
+      sync: deps.syncDeviceAuthority,
+    });
+    const policy = await readRemoteAccessPolicy(db);
+    hub.notifyGrantsUpdated(deviceId, {
+      deviceId,
+      sessionId: "",
+      keyEpoch: signing.keyEpoch,
+      policyRevision: policy.policyRevision,
+      grantRevision: result.grantRevision,
+      scopes: new Set(result.scopes),
+      resources: result.resources,
+      operateExpiresAt: result.operateExpiresAt,
     });
     return json({ ok: true, ...result });
   }
@@ -384,6 +416,7 @@ async function dispatchLocalDeviceAdmin(
       reason: body.reason,
       actorId,
       now,
+      sync: deps.syncDeviceAuthority,
     });
     hub.closeDevice(deviceId, "device_revoked");
     return json({ ok: true, ...result });

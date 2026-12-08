@@ -11,7 +11,11 @@ import {
 import { GatewayError } from "@server/api/http";
 import { getConversationStore } from "@server/conversation/store";
 import { resolveGatewayCaller } from "@server/auth/requestIdentity";
-import { deviceScopeFailureResponse } from "@server/devices/auth";
+import {
+  checkDeviceOperateGrant,
+  deviceScopeFailureResponse,
+  isDeviceResourceAllowed,
+} from "@server/devices/auth";
 import { Tier, type InterruptResponse } from "@shared/types";
 import {
   exactSessionError,
@@ -134,6 +138,35 @@ export async function handleConversationInterruptPost(
     if ("rejection" in resolvedIdentity) return resolvedIdentity.rejection;
     identity = resolvedIdentity.caller ?? null;
     if (!identity) return json({ error: "not logged in" }, 401);
+    if (identity.devicePrincipal) {
+      const opCheck = checkDeviceOperateGrant(
+        identity.devicePrincipal,
+        "stop",
+        (deps.now ?? Date.now)(),
+      );
+      if (!opCheck.ok) {
+        return json({ error: { code: opCheck.code, message: opCheck.message } }, 403);
+      }
+      let targetAgentId = body.agentId?.trim();
+      const lookupDb = await Promise.resolve()
+        .then(() => (deps.canonicalDb ?? getGatewayStore)())
+        .catch(() => undefined)
+        ?? (await getWriteDb().catch(() => undefined));
+      if (!targetAgentId && lookupDb) {
+        const res = await lookupDb.execute({
+          sql: "SELECT agent_id FROM identities WHERE agent_id = ? OR name = ? LIMIT 1",
+          args: [targetName, targetName],
+        }).catch(() => null);
+        const found = res?.rows[0]?.agent_id;
+        if (typeof found === "string" && found.trim()) targetAgentId = found.trim();
+      }
+      if (!targetAgentId || !isDeviceResourceAllowed(identity.devicePrincipal, "agent", targetAgentId)) {
+        return json(
+          { error: { code: "resource_not_granted", message: "agent resource is not granted to owner device" } },
+          403,
+        );
+      }
+    }
     const scopeDenied = deviceScopeFailureResponse(identity, "operate");
     if (scopeDenied) return scopeDenied;
 

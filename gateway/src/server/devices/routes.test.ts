@@ -16,7 +16,10 @@ import {
   canonicalEnrollmentProofPayload,
   sha256Buffer,
 } from "./crypto";
+import type { DeviceAuthoritySync } from "./coreSync";
 import { DeviceSessionHub } from "./sessionHub";
+import { emptyDeviceResources } from "./crypto";
+
 import { updateRemoteAccessPolicy } from "./store";
 
 const tempDirs: string[] = [];
@@ -175,8 +178,8 @@ describe("Device Web-UI auth & enrollment status routes", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           pairingCode: e1.pairingCode,
-          label: "Browser Tab 1",
-          deviceKind: "browser",
+          label: "Desktop 1",
+          deviceKind: "desktop",
           authKind: "ed25519",
           publicKeySpkiB64: key1.spkiB64,
           proofSignatureB64: key1.sign(
@@ -279,7 +282,7 @@ describe("Device Web-UI auth & enrollment status routes", () => {
         body: JSON.stringify({
           pairingCode: e2.pairingCode,
           label: "Refused Device",
-          deviceKind: "browser",
+          deviceKind: "desktop",
           authKind: "ed25519",
           publicKeySpkiB64: key2.spkiB64,
           proofSignatureB64: key2.sign(
@@ -337,7 +340,7 @@ describe("Device Web-UI auth & enrollment status routes", () => {
         body: JSON.stringify({
           pairingCode: e3.pairingCode,
           label: "Expired Device",
-          deviceKind: "browser",
+          deviceKind: "desktop",
           authKind: "ed25519",
           publicKeySpkiB64: key3.spkiB64,
           proofSignatureB64: key3.sign(
@@ -396,8 +399,8 @@ describe("Device Web-UI auth & enrollment status routes", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           pairingCode: e.pairingCode,
-          label: "Proxy Browser",
-          deviceKind: "browser",
+          label: "Proxy Desktop",
+          deviceKind: "desktop",
           authKind: "ed25519",
           publicKeySpkiB64: key.spkiB64,
           proofSignatureB64: key.sign(
@@ -499,5 +502,198 @@ describe("Device Web-UI auth & enrollment status routes", () => {
     );
     expect(verifyHttpRes.status).toBe(200);
     expect(verifyHttpRes.headers.get("set-cookie") ?? "").not.toMatch(/;\s*Secure\b/i);
+  });
+
+  it("syncs policy and device grants/revocations to Core via syncDeviceAuthority and fails closed if daemon sync fails", async () => {
+    const folder = await mkdtemp(join(tmpdir(), "nexus-device-sync-"));
+    tempDirs.push(folder);
+    const db = createClient({ url: pathToFileURL(join(folder, "gateway.db")).href });
+    openDbs.push(db);
+    await migrateGatewayStore(db);
+
+    let clock = 1_700_000_000_000;
+    const signing = loadOrCreateNodeSigningIdentity({
+      nexusHome: folder,
+      readMachineId: () => `device-sync-machine-${folder}`,
+      now: () => clock,
+    });
+    const hub = new DeviceSessionHub();
+    const policyCalls: unknown[] = [];
+    const deviceCalls: unknown[] = [];
+    let failSync = false;
+
+    const syncDeviceAuthority: DeviceAuthoritySync = {
+      async syncPolicy(params) {
+        if (failSync) throw new Error("daemon offline");
+        policyCalls.push(params);
+      },
+      async syncDevice(params) {
+        if (failSync) throw new Error("daemon offline");
+        deviceCalls.push(params);
+      },
+    };
+
+    const dispatch = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => db,
+      authMode: "local-operator",
+      now: () => clock,
+      nodeSigningIdentity: () => signing,
+      allowedWebAuthnOrigins: () => ["https://node.remote.egregorelabs.io"],
+      deviceSessionHub: hub,
+      syncDeviceAuthority,
+      remoteAddress: "127.0.0.1",
+      requireLocalSocket: true,
+    });
+
+    const raOn = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true, carrierMode: "direct" }),
+      }),
+    );
+    expect(raOn.status).toBe(200);
+    expect(policyCalls).toHaveLength(1);
+    expect(policyCalls[0]).toEqual({
+      enabled: true,
+      policyRevision: 1,
+      updatedAt: clock,
+    });
+
+    const issue = await dispatch(
+      new Request("http://127.0.0.1/api/v1/devices/enrollments", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+    );
+    const e = (await issue.json()) as {
+      enrollmentId: string;
+      pairingCode: string;
+      confirmationCode: string;
+    };
+    const key = generateEd25519Key();
+    await dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/device-auth/enroll/claim", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          pairingCode: e.pairingCode,
+          label: "Synced Desktop",
+          deviceKind: "desktop",
+          authKind: "ed25519",
+          publicKeySpkiB64: key.spkiB64,
+          proofSignatureB64: key.sign(
+            canonicalEnrollmentProofPayload({
+              nodeId: signing.nodeId,
+              enrollmentCode: e.pairingCode,
+              publicKeyFingerprint: key.fingerprint,
+            }),
+          ),
+        }),
+      }),
+    );
+
+    const approve = await dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/enrollments/${e.enrollmentId}/approve`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ confirmationCode: e.confirmationCode }),
+      }),
+    );
+    expect(approve.status).toBe(200);
+    const { device } = (await approve.json()) as { device: { deviceId: string } };
+    expect(deviceCalls).toHaveLength(1);
+    expect(deviceCalls[0]).toEqual({
+      deviceId: device.deviceId,
+      label: "Synced Desktop",
+      status: "active",
+      keyEpoch: signing.keyEpoch,
+      grantRevision: 1,
+      scopes: ["read"],
+      resources: emptyDeviceResources(),
+      operateExpiresAt: null,
+      updatedAt: clock,
+    });
+
+    clock += 1000;
+    const grantsRes = await dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${device.deviceId}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scopes: ["read", "message", "operate"],
+          resources: {
+            agentIds: ["a_trisha"],
+            threadIds: ["t_design"],
+            operateActions: ["stop"],
+          },
+          operateTtlMs: 60_000,
+        }),
+      }),
+    );
+    expect(grantsRes.status).toBe(200);
+    expect(deviceCalls).toHaveLength(2);
+    expect(deviceCalls[1]).toEqual({
+      deviceId: device.deviceId,
+      label: "Synced Desktop",
+      status: "active",
+      keyEpoch: signing.keyEpoch,
+      grantRevision: 2,
+      scopes: ["read", "message", "operate"],
+      resources: {
+        agentIds: ["a_trisha"],
+        threadIds: ["t_design"],
+        projectIds: [],
+        operateActions: ["stop"],
+        denyAgentIds: [],
+        denyThreadIds: [],
+      },
+      operateExpiresAt: clock + 60_000,
+      updatedAt: clock,
+    });
+
+    // Fail-closed: if daemon sync fails, gateway returns 503 and rolls back local DB!
+    failSync = true;
+    const failedDisable = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: false }),
+      }),
+    );
+    expect(failedDisable.status).toBe(503);
+    expect(await failedDisable.json()).toMatchObject({
+      error: { code: "device_authority_sync_failed" },
+    });
+    const policyAfterRollback = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access"),
+    );
+    expect(await policyAfterRollback.json()).toMatchObject({ enabled: true, policyRevision: 1 });
+
+    // Restore sync and revoke -> syncs both revoked device and policy revision bump.
+    failSync = false;
+    clock += 1000;
+    const revokeRes = await dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${device.deviceId}/revoke`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ reason: "lost" }),
+      }),
+    );
+    expect(revokeRes.status).toBe(200);
+    expect(deviceCalls).toHaveLength(3);
+    expect(deviceCalls[2]).toMatchObject({
+      deviceId: device.deviceId,
+      status: "revoked",
+      grantRevision: 3,
+    });
+    expect(policyCalls).toHaveLength(2);
+    expect(policyCalls[1]).toEqual({
+      enabled: true,
+      policyRevision: 2,
+      updatedAt: clock,
+    });
   });
 });

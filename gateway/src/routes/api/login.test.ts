@@ -608,8 +608,8 @@ describe("GET /api/login — session check", () => {
       });
       await claimDeviceEnrollment(canonicalDb, {
         pairingCode: issued.pairingCode,
-        label: "Remote Chrome",
-        deviceKind: "browser",
+        label: "Remote Desktop",
+        deviceKind: "desktop",
         authKind: "ed25519",
         publicKeySpkiB64,
         nodeId,
@@ -675,7 +675,7 @@ describe("GET /api/login — session check", () => {
       );
       expect(activeRes.status).toBe(200);
       expect(await activeRes.json()).toEqual({
-        name: "Remote Chrome",
+        name: "Remote Desktop",
         project: "default",
         principalType: "device",
         directLoopback: false,
@@ -684,7 +684,17 @@ describe("GET /api/login — session check", () => {
           sessionId: session.sessionId,
           keyEpoch,
           policyRevision: session.policyRevision,
+          grantRevision: 1,
           scopes: ["read"],
+          resources: {
+            agentIds: [],
+            threadIds: [],
+            projectIds: [],
+            operateActions: [],
+            denyAgentIds: [],
+            denyThreadIds: [],
+          },
+          operateExpiresAt: null,
         },
       });
 

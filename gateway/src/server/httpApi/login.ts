@@ -290,7 +290,10 @@ export function makeGetLoginHandler(deps: GetLoginHandlerDeps) {
           sessionId: resolved.session.sessionId,
           keyEpoch: resolved.session.keyEpoch,
           policyRevision: resolved.session.policyRevision,
+          grantRevision: resolved.session.grantRevision,
           scopes: resolved.session.scopes,
+          resources: resolved.session.resources,
+          operateExpiresAt: resolved.session.operateExpiresAt,
         },
       });
     }

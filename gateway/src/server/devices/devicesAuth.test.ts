@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -26,8 +27,11 @@ import {
 } from "./crypto";
 import { DeviceSessionHub } from "./sessionHub";
 import {
+  DEFAULT_DEVICE_IDLE_TIMEOUT_MS,
+  DEFAULT_DEVICE_SESSION_TTL_MS,
   listAccessAudit,
   readRemoteAccessPolicy,
+  resolveActiveDeviceSession,
   updateRemoteAccessPolicy,
 } from "./store";
 
@@ -180,7 +184,7 @@ async function pairEd25519Device(
       body: JSON.stringify({
         pairingCode: issued.pairingCode,
         label,
-        deviceKind: "phone",
+        deviceKind: "desktop",
         authKind: "ed25519",
         publicKeySpkiB64: key.spkiB64,
         proofSignatureB64: key.sign(popPayload),
@@ -247,7 +251,7 @@ describe("T-956 owner devices pairing, crypto auth, anti-escalation, and persist
         body: JSON.stringify({
           pairingCode: issued.pairingCode,
           label: "Bad PoP",
-          deviceKind: "phone",
+          deviceKind: "desktop",
           authKind: "ed25519",
           publicKeySpkiB64: key.spkiB64,
           proofSignatureB64: wrongKey.sign(popPayload),
@@ -263,8 +267,8 @@ describe("T-956 owner devices pairing, crypto auth, anti-escalation, and persist
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           pairingCode: issued.pairingCode,
-          label: "Earl Phone",
-          deviceKind: "phone",
+          label: "Earl Desktop",
+          deviceKind: "desktop",
           authKind: "ed25519",
           publicKeySpkiB64: key.spkiB64,
           proofSignatureB64: key.sign(popPayload),
@@ -284,7 +288,7 @@ describe("T-956 owner devices pairing, crypto auth, anti-escalation, and persist
         body: JSON.stringify({
           pairingCode: issued.pairingCode,
           label: "Replay",
-          deviceKind: "phone",
+          deviceKind: "desktop",
           authKind: "ed25519",
           publicKeySpkiB64: key.spkiB64,
           proofSignatureB64: key.sign(popPayload),
@@ -353,7 +357,7 @@ describe("T-956 owner devices pairing, crypto auth, anti-escalation, and persist
         body: JSON.stringify({
           pairingCode: issued2.pairingCode,
           label: "Late",
-          deviceKind: "phone",
+          deviceKind: "desktop",
           authKind: "ed25519",
           publicKeySpkiB64: key.spkiB64,
           proofSignatureB64: key.sign(
@@ -616,6 +620,48 @@ describe("T-956 owner devices pairing, crypto auth, anti-escalation, and persist
       }),
     ).toEqual({ ok: false, reason: "user_presence_required" });
 
+    // R1: UP=1, UV=0 MUST be rejected unconditionally.
+    expect(
+      verifyWebAuthnAssertion({
+        publicKeySpkiB64: webAuthnDev.spkiB64,
+        expectedChallengeB64: "chg_1",
+        allowedOrigins: [env.origin],
+        assertion: webAuthnDev.buildAssertion({
+          challengeB64: "chg_1",
+          origin: env.origin,
+          flags: 0x01, // UP only, UV=0
+        }),
+      }),
+    ).toEqual({ ok: false, reason: "user_verification_required" });
+
+    // R1: Backup Eligible (BE=1 -> 0x08) MUST be rejected.
+    expect(
+      verifyWebAuthnAssertion({
+        publicKeySpkiB64: webAuthnDev.spkiB64,
+        expectedChallengeB64: "chg_1",
+        allowedOrigins: [env.origin],
+        assertion: webAuthnDev.buildAssertion({
+          challengeB64: "chg_1",
+          origin: env.origin,
+          flags: 0x05 | 0x08,
+        }),
+      }),
+    ).toEqual({ ok: false, reason: "backup_eligible_credential_rejected" });
+
+    // R1: Backed Up (BS=1 -> 0x10) MUST be rejected.
+    expect(
+      verifyWebAuthnAssertion({
+        publicKeySpkiB64: webAuthnDev.spkiB64,
+        expectedChallengeB64: "chg_1",
+        allowedOrigins: [env.origin],
+        assertion: webAuthnDev.buildAssertion({
+          challengeB64: "chg_1",
+          origin: env.origin,
+          flags: 0x05 | 0x10,
+        }),
+      }),
+    ).toEqual({ ok: false, reason: "backed_up_credential_rejected" });
+
     // Full challenge -> verify round-trip over HTTP.
     const chRes = await env.dispatch(
       new Request(`${env.origin}/api/v1/device-auth/challenge`, {
@@ -667,6 +713,231 @@ describe("T-956 owner devices pairing, crypto auth, anti-escalation, and persist
     const verified = (await goodVerify.json()) as { token: string; scopes: string[] };
     expect(verified.token).toMatch(/^nx_dev_/);
     expect(verified.scopes).toEqual(["read"]);
+
+    // R1 HTTP enforcement: browser/phone + ed25519 rejected, webauthn_es256 without assertion rejected, UV=0/BE=1/BS=1 rejected at claim & verify.
+    const edKey = generateEd25519Device();
+    for (const kind of ["browser", "phone"] as const) {
+      const iRes = await env.dispatch(
+        new Request("http://127.0.0.1/api/v1/devices/enrollments", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({}),
+        }),
+      );
+      const iss = (await iRes.json()) as { pairingCode: string };
+      const deniedEd = await env.dispatch(
+        new Request(`${env.origin}/api/v1/device-auth/enroll/claim`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            pairingCode: iss.pairingCode,
+            label: `Bad ${kind}`,
+            deviceKind: kind,
+            authKind: "ed25519",
+            publicKeySpkiB64: edKey.spkiB64,
+            proofSignatureB64: edKey.sign(
+              canonicalEnrollmentProofPayload({
+                nodeId: env.signing.nodeId,
+                enrollmentCode: iss.pairingCode,
+                publicKeyFingerprint: edKey.fingerprint,
+              }),
+            ),
+          }),
+        }),
+      );
+      expect(deniedEd.status).toBe(400);
+      expect(await deniedEd.json()).toMatchObject({ error: { code: "browser_webauthn_required" } });
+    }
+
+    const i3Res = await env.dispatch(
+      new Request("http://127.0.0.1/api/v1/devices/enrollments", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+    );
+    const iss3 = (await i3Res.json()) as { pairingCode: string };
+    const pop3 = canonicalEnrollmentProofPayload({
+      nodeId: env.signing.nodeId,
+      enrollmentCode: iss3.pairingCode,
+      publicKeyFingerprint: webAuthnDev.fingerprint,
+    });
+    const rawFallbackRes = await env.dispatch(
+      new Request(`${env.origin}/api/v1/device-auth/enroll/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          pairingCode: iss3.pairingCode,
+          label: "Raw Sig Fallback",
+          deviceKind: "browser",
+          authKind: "webauthn_es256",
+          publicKeySpkiB64: webAuthnDev.spkiB64,
+          proofSignatureB64: webAuthnDev.signRaw(pop3),
+        }),
+      }),
+    );
+    expect(rawFallbackRes.status).toBe(401);
+    expect(await rawFallbackRes.json()).toMatchObject({ error: { code: "missing_webauthn_assertion" } });
+
+    for (const [flags, code] of [
+      [0x01, "user_verification_required"],
+      [0x05 | 0x08, "backup_eligible_credential_rejected"],
+      [0x05 | 0x10, "backed_up_credential_rejected"],
+    ] as const) {
+      const claimFlagRes = await env.dispatch(
+        new Request(`${env.origin}/api/v1/device-auth/enroll/claim`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            pairingCode: iss3.pairingCode,
+            label: `Flag ${code}`,
+            deviceKind: "browser",
+            authKind: "webauthn_es256",
+            publicKeySpkiB64: webAuthnDev.spkiB64,
+            proofAssertion: {
+              ...webAuthnDev.buildAssertion({
+                challengeB64: sha256Base64Url(pop3),
+                origin: env.origin,
+                type: "webauthn.create",
+                flags,
+              }),
+              type: "webauthn.create",
+            },
+          }),
+        }),
+      );
+      expect(claimFlagRes.status).toBe(401);
+      expect(await claimFlagRes.json()).toMatchObject({ error: { code } });
+
+      const chFlagRes = await env.dispatch(
+        new Request(`${env.origin}/api/v1/device-auth/challenge`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ deviceId: approved.device.deviceId }),
+        }),
+      );
+      const chFlag = (await chFlagRes.json()) as { challengeId: string; challengeB64: string; keyEpoch: number };
+      const verifyFlagRes = await env.dispatch(
+        new Request(`${env.origin}/api/v1/device-auth/verify`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            deviceId: approved.device.deviceId,
+            challengeId: chFlag.challengeId,
+            keyEpoch: chFlag.keyEpoch,
+            assertion: webAuthnDev.buildAssertion({
+              challengeB64: chFlag.challengeB64,
+              origin: env.origin,
+              flags,
+            }),
+          }),
+        }),
+      );
+      expect(verifyFlagRes.status).toBe(401);
+      expect(await verifyFlagRes.json()).toMatchObject({ error: { code } });
+    }
+  });
+
+  it("enforces 15m idle timeout (sliding on active use) and 8h max session TTL", async () => {
+    const env = await createTestEnv();
+    await updateRemoteAccessPolicy(env.db, {
+      enabled: true,
+      carrierMode: "direct",
+      now: env.getClock(),
+    });
+    const dev = await pairEd25519Device(env, "Idle TTL Desktop");
+
+    const chRes = await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/device-auth/challenge", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ deviceId: dev.device.deviceId }),
+      }),
+    );
+    const ch = (await chRes.json()) as { challengeId: string; challengeB64: string; nodeId: string; keyEpoch: number };
+    const verifyRes = await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/device-auth/verify", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          deviceId: dev.device.deviceId,
+          challengeId: ch.challengeId,
+          keyEpoch: ch.keyEpoch,
+          signatureB64: dev.key.sign(
+            canonicalDeviceAuthPayload({
+              nodeId: ch.nodeId,
+              deviceId: dev.device.deviceId,
+              keyEpoch: ch.keyEpoch,
+              challengeB64: ch.challengeB64,
+            }),
+          ),
+        }),
+      }),
+    );
+    const { token } = (await verifyRes.json()) as { token: string };
+
+    // Active use at +10m refreshes last_activity_at.
+    const t0 = env.getClock();
+    env.setClock(t0 + 10 * 60_000);
+    expect((await resolveActiveDeviceSession(env.db, { token, now: env.getClock() })).ok).toBe(true);
+
+    // At +20m (10m since last activity, < 15m), still active.
+    env.setClock(t0 + 20 * 60_000);
+    expect((await resolveActiveDeviceSession(env.db, { token, now: env.getClock() })).ok).toBe(true);
+
+    // Idle for 15m (+35m total) -> rejected with device_session_idle_timeout.
+    env.setClock(t0 + 20 * 60_000 + DEFAULT_DEVICE_IDLE_TIMEOUT_MS);
+    const idleRes = await resolveActiveDeviceSession(env.db, { token, now: env.getClock() });
+    expect(idleRes).toEqual({ ok: false, reason: "device_session_idle_timeout" });
+
+    // Fresh session kept alive every 10m still hits hard 8h max TTL.
+    env.setClock(t0 + 40 * 60_000);
+    const ch2Res = await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/device-auth/challenge", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ deviceId: dev.device.deviceId }),
+      }),
+    );
+    const ch2 = (await ch2Res.json()) as { challengeId: string; challengeB64: string; nodeId: string; keyEpoch: number };
+    const v2Res = await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/device-auth/verify", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          deviceId: dev.device.deviceId,
+          challengeId: ch2.challengeId,
+          keyEpoch: ch2.keyEpoch,
+          signatureB64: dev.key.sign(
+            canonicalDeviceAuthPayload({
+              nodeId: ch2.nodeId,
+              deviceId: dev.device.deviceId,
+              keyEpoch: ch2.keyEpoch,
+              challengeB64: ch2.challengeB64,
+            }),
+          ),
+        }),
+      }),
+    );
+    const { token: t2 } = (await v2Res.json()) as { token: string };
+    const t2Start = env.getClock();
+    // Touch every 10m (< 15m idle) up to 7h55m -> stays active.
+    for (
+      let elapsed = 10 * 60_000;
+      elapsed < DEFAULT_DEVICE_SESSION_TTL_MS - 5 * 60_000;
+      elapsed += 10 * 60_000
+    ) {
+      env.setClock(t2Start + elapsed);
+      expect((await resolveActiveDeviceSession(env.db, { token: t2, now: env.getClock() })).ok).toBe(true);
+    }
+    env.setClock(t2Start + DEFAULT_DEVICE_SESSION_TTL_MS - 5 * 60_000);
+    expect((await resolveActiveDeviceSession(env.db, { token: t2, now: env.getClock() })).ok).toBe(true);
+    // At 8h -> hard TTL expires even though idle was only 5m.
+    env.setClock(t2Start + DEFAULT_DEVICE_SESSION_TTL_MS);
+    expect(await resolveActiveDeviceSession(env.db, { token: t2, now: env.getClock() })).toEqual({
+      ok: false,
+      reason: "device_session_expired",
+    });
   });
 
   it("refuses self-escalation, rejects approve/admin:* scopes, and enforces local-only admin anti-spoofing", async () => {

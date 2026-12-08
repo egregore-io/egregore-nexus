@@ -103,9 +103,15 @@ async function submitModelSwitch(
     { requireIdentity: true, rejectInvalidExplicit: true },
   );
   if ("rejection" in identity) return identity.rejection;
-  const caller = identity.caller!;
-  const scopeDenied = deviceScopeFailureResponse(caller, "operate");
-  if (scopeDenied) return scopeDenied;
+    const caller = identity.caller!;
+    if (caller.devicePrincipal) {
+      return json(
+        { error: { code: "direct_harness_input_forbidden", message: "direct harness prompt is forbidden for owner devices" } },
+        403,
+      );
+    }
+    const scopeDenied = deviceScopeFailureResponse(caller, "operate");
+    if (scopeDenied) return scopeDenied;
 
   let { agentId, expectedSessionId: sessionId } = target;
   try {
@@ -255,6 +261,12 @@ export async function handleConversationPromptPost(
 
     if (!identity) {
       return json({ error: "not logged in" }, 401);
+    }
+    if (identity.devicePrincipal) {
+      return json(
+        { error: { code: "direct_harness_input_forbidden", message: "direct harness prompt is forbidden for owner devices" } },
+        403,
+      );
     }
     const scopeDenied = deviceScopeFailureResponse(identity, "message");
     if (scopeDenied) return scopeDenied;

@@ -15,6 +15,15 @@ export type DaemonCallerKind = "agent" | "human" | "app" | "notification";
 export type DaemonCallerLocality = "local" | "external" | "trusted";
 export type DaemonCallerTier = "agent" | "admin";
 
+export interface DeviceCallerAuthority {
+  deviceId: string;
+  sessionId: string;
+  keyEpoch: number;
+  policyRevision: number;
+  grantRevision: number;
+  operationId?: string;
+}
+
 export interface DaemonIpcCaller {
   name?: string;
   project: string;
@@ -27,6 +36,7 @@ export interface DaemonIpcCaller {
   access?: string;
   principalId?: string;
   tier: DaemonCallerTier;
+  deviceAuthority?: DeviceCallerAuthority;
 }
 
 export type DaemonIpcCall =
@@ -200,8 +210,30 @@ export async function resolveDaemonReplyTarget(
 }
 
 function toDaemonIpcCaller(caller: GatewayCallerIdentity): DaemonIpcCaller {
-  const name = caller.name.trim();
   const project = caller.project.trim() || "default";
+  if (caller.devicePrincipal) {
+    const dp = caller.devicePrincipal;
+    const name = caller.name.trim() || dp.deviceId;
+    return {
+      name,
+      project,
+      sessionId: dp.sessionId,
+      runtimeId: dp.sessionId,
+      kind: "human",
+      locality: "external",
+      access: "device",
+      principalId: `device:${dp.deviceId}`,
+      tier: "agent",
+      deviceAuthority: {
+        deviceId: dp.deviceId,
+        sessionId: dp.sessionId,
+        keyEpoch: dp.keyEpoch,
+        policyRevision: dp.policyRevision,
+        grantRevision: dp.grantRevision,
+      },
+    };
+  }
+  const name = caller.name.trim();
   const sessionId = nonEmptyString(caller.sessionId);
   const runtimeId = nonEmptyString(caller.runtimeId);
   const agentId = nonEmptyString(caller.agentId);

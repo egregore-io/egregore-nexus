@@ -2,16 +2,7 @@ export interface PlainNodeDaemonQueryOptions {
   nexusHome?: string;
   requestId?: string;
   timeoutMs?: number;
-  caller?: {
-    name?: string;
-    project: string;
-    sessionId?: string;
-    agentId?: string;
-    runtimeId?: string;
-    clientKey?: string;
-    kind: "agent" | "human" | "app" | "notification";
-    tier: "agent" | "admin";
-  };
+  caller?: import("./ipc").DaemonIpcCaller;
 }
 
 export function callDaemonQuery<T = unknown>(

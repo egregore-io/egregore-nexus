@@ -35,9 +35,11 @@ import {
 } from "@server/agui/streamStoreRelay";
 import { resolveGatewayCaller } from "@server/auth/requestIdentity";
 import {
+  abortableSseResponse,
   bindDeviceSseStream,
   deviceScopeFailureResponse,
   extractDeviceTokenFromRequest,
+  isDeviceResourceAllowed,
 } from "@server/devices/auth";
 import { sharedDeviceSessionHub, type DeviceSessionHub } from "@server/devices/sessionHub";
 import type { GatewayCallerIdentity } from "@server/api/http";
@@ -262,11 +264,7 @@ export async function observeScoped(
       { status: 403, headers: { "content-type": "application/json" } },
     );
   }
-  const boundRequest = bindDeviceSseStream(
-    request,
-    identity,
-    deps.deviceSessionHub ?? sharedDeviceSessionHub,
-  );
+  const hub = deps.deviceSessionHub ?? sharedDeviceSessionHub;
 
   // --- ?session=<name>: dedicated agent-session endpoint (Lane B only, added T8). ---
   // Read BEFORE ?dm= so the new dedicated path takes priority over the shared one.
@@ -438,9 +436,35 @@ export async function observeScoped(
         headers: { "content-type": "application/json" },
       });
     }
+    const resolvedAgentId = owner?.agentId ?? canonicalAgentId;
+    if (identity.devicePrincipal) {
+      if (!resolvedAgentId || !isDeviceResourceAllowed(identity.devicePrincipal, "agent", resolvedAgentId)) {
+        return new Response(
+          JSON.stringify({ error: { code: "resource_not_granted", message: "agent resource is not granted to owner device" } }),
+          { status: 403, headers: { "content-type": "application/json" } },
+        );
+      }
+    }
+    const streamDb = canonicalReadDb ?? (await (deps.getWriteDb ?? getWriteDbLazy)().catch(() => undefined));
+    const boundRequest = await bindDeviceSseStream(
+      request,
+      identity,
+      hub,
+      {
+        ...(streamDb ? { db: streamDb } : {}),
+        ...(resolvedAgentId ? { resourceKind: "agent" as const, resourceId: resolvedAgentId } : {}),
+        now: deps.now,
+      },
+    );
+    if (boundRequest.signal.aborted && !request.signal.aborted) {
+      return new Response(
+        JSON.stringify({ error: { code: "device_revoked", message: "device session is no longer active" } }),
+        { status: 403, headers: { "content-type": "application/json" } },
+      );
+    }
 
     // Eager spawn: bring the agent's ACP session live as the pane opens. Fire-and-forget.
-    if (expectedSessionId === undefined)
+    if (expectedSessionId === undefined && !identity.devicePrincipal)
       warmSession(
         canonicalName,
         canonicalAgentId,
@@ -481,14 +505,20 @@ export async function observeScoped(
               sessionId,
             ).catch(() => canonicalTarget?.runtimeId)
           : canonicalTarget?.runtimeId;
-      return canonicalTarget
+      const boundResponse = canonicalTarget
         ? withAgentSessionBinding(response, canonicalTarget, resolvedRuntimeId)
         : response;
+      return identity.devicePrincipal
+        ? abortableSseResponse(boundResponse, boundRequest.signal)
+        : boundResponse;
     }
     if (url.searchParams.get("lane") === "raw") {
       const rawAfterId = Number(url.searchParams.get("afterId") ?? "");
       const afterId = Number.isFinite(rawAfterId) && rawAfterId > 0 ? Math.floor(rawAfterId) : 0;
-      return sseResponse(observeRawStream(sessionId, { afterId }));
+      const rawRes = sseResponse(observeRawStream(sessionId, { afterId }));
+      return identity.devicePrincipal
+        ? abortableSseResponse(rawRes, boundRequest.signal)
+        : rawRes;
     }
 
     // `afterId` is a reconnect hint: any positive value means the client already
@@ -523,11 +553,14 @@ export async function observeScoped(
           afterCursor: fallbackAfterCursor,
         });
 
-    return handleAgentSession(boundRequest, {
+    const sessionRes = handleAgentSession(boundRequest, {
       sessionName: canonicalName,
       initialEvents: snapshot.events,
       createRelay,
     });
+    return identity.devicePrincipal
+      ? abortableSseResponse(sessionRes, boundRequest.signal)
+      : sessionRes;
   }
 
   // ?dm=<name>: Message Post observe — rendered as committed message.created events
@@ -536,8 +569,78 @@ export async function observeScoped(
   // special-case: the DM pane now subscribes to the bus, not a direct ACP session.
   // Pass the watcher's own name so their committed posts render as `role:"user"`
   // (reconciled with the optimistic echo) rather than a duplicate "agent" bubble.
-  return handleObserve(
+  let busResourceKind: "agent" | "thread" | undefined;
+  let busResourceId: string | undefined;
+  const streamDb = deps.canonicalDb
+    ? await Promise.resolve().then(() => deps.canonicalDb!()).catch(() => undefined)
+    : await (deps.getWriteDb ?? getWriteDbLazy)().catch(() => undefined);
+  if (identity.devicePrincipal) {
+    const dmTarget = url.searchParams.get("dm")?.trim();
+    const threadTarget = url.searchParams.get("thread")?.trim();
+    if (dmTarget) {
+      let agentId: string | undefined;
+      if (streamDb) {
+        const res = await streamDb.execute({
+          sql: "SELECT agent_id FROM identities WHERE agent_id = ? OR name = ? LIMIT 1",
+          args: [dmTarget, dmTarget],
+        }).catch(() => null);
+        const found = res?.rows[0]?.agent_id;
+        if (typeof found === "string" && found.trim()) agentId = found.trim();
+      }
+      if (!agentId || !isDeviceResourceAllowed(identity.devicePrincipal, "agent", agentId)) {
+        return new Response(
+          JSON.stringify({ error: { code: "resource_not_granted", message: "agent resource is not granted to owner device" } }),
+          { status: 403, headers: { "content-type": "application/json" } },
+        );
+      }
+      busResourceKind = "agent";
+      busResourceId = agentId;
+    } else if (threadTarget) {
+      let threadId: string | undefined;
+      if (streamDb) {
+        const res = await streamDb.execute({
+          sql: "SELECT thread_id FROM threads WHERE (thread_id = ? OR name = ?) AND archived_at IS NULL LIMIT 1",
+          args: [threadTarget, threadTarget],
+        }).catch(() => null);
+        const found = res?.rows[0]?.thread_id;
+        if (typeof found === "string" && found.trim()) threadId = found.trim();
+      }
+      if (!threadId || !isDeviceResourceAllowed(identity.devicePrincipal, "thread", threadId)) {
+        return new Response(
+          JSON.stringify({ error: { code: "resource_not_granted", message: "thread resource is not granted to owner device" } }),
+          { status: 403, headers: { "content-type": "application/json" } },
+        );
+      }
+      busResourceKind = "thread";
+      busResourceId = threadId;
+    } else {
+      return new Response(
+        JSON.stringify({ error: { code: "resource_not_granted", message: "unscoped topic observe is forbidden for owner devices" } }),
+        { status: 403, headers: { "content-type": "application/json" } },
+      );
+    }
+  }
+  const boundRequest = await bindDeviceSseStream(
+    request,
+    identity,
+    hub,
+    {
+      ...(streamDb ? { db: streamDb } : {}),
+      ...(busResourceKind && busResourceId ? { resourceKind: busResourceKind, resourceId: busResourceId } : {}),
+      now: deps.now,
+    },
+  );
+  if (boundRequest.signal.aborted && !request.signal.aborted) {
+    return new Response(
+      JSON.stringify({ error: { code: "device_revoked", message: "device session is no longer active" } }),
+      { status: 403, headers: { "content-type": "application/json" } },
+    );
+  }
+  const busRes = handleObserve(
     boundRequest,
     { selfName: identity.name, project: identity.project },
   ); // dm/thread/topic
+  return identity.devicePrincipal
+    ? abortableSseResponse(busRes, boundRequest.signal)
+    : busRes;
 }

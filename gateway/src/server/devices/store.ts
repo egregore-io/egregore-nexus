@@ -1,17 +1,23 @@
 import { randomBytes, randomInt, randomUUID } from "node:crypto";
 import type { Client, InStatement, Row } from "@libsql/client";
 
+import type { DevicePrincipal } from "../api/http";
+import type { DeviceAuthoritySync } from "./coreSync";
 import {
   ALLOWED_DEVICE_SCOPES,
   DEVICE_AUTH_KINDS,
   DEVICE_KINDS,
+  DeviceCryptoError,
+  emptyDeviceResources,
   normalizeAndValidateDevicePublicKey,
+  normalizeDeviceResources,
   sha256Hex,
   timingSafeEqualString,
   verifyDeviceAuthProof,
   verifyEnrollmentProof,
   type DeviceAuthKind,
   type DeviceKind,
+  type DeviceResourceSelection,
   type DeviceScope,
   type WebAuthnAssertionInput,
 } from "./crypto";
@@ -21,6 +27,8 @@ export const MIN_ENROLLMENT_TTL_MS = 30_000;
 export const MAX_ENROLLMENT_TTL_MS = 30 * 60_000;
 export const DEFAULT_CHALLENGE_TTL_MS = 2 * 60_000;
 export const DEFAULT_DEVICE_SESSION_TTL_MS = 8 * 60 * 60_000;
+export const DEFAULT_DEVICE_IDLE_TIMEOUT_MS = 15 * 60_000;
+export const MAX_OPERATE_GRANT_TTL_MS = 24 * 60 * 60_000;
 
 export class DeviceStoreError extends Error {
   readonly status: number;
@@ -43,8 +51,11 @@ export interface OwnerDeviceRecord {
   publicKeyFingerprint: string;
   credentialId: string | null;
   keyEpoch: number;
+  grantRevision: number;
   status: "active" | "revoked";
   scopes: DeviceScope[];
+  resources: DeviceResourceSelection;
+  operateExpiresAt: number | null;
   createdAt: number;
   approvedAt: number;
   lastSeenAt: number | null;
@@ -97,8 +108,42 @@ export interface ResolvedDeviceSession {
   authKind: DeviceAuthKind;
   keyEpoch: number;
   policyRevision: number;
+  grantRevision: number;
   expiresAt: number;
+  idleTimeoutMs: number;
   scopes: DeviceScope[];
+  resources: DeviceResourceSelection;
+  operateExpiresAt: number | null;
+}
+
+export type DevicePrincipalContext = DevicePrincipal;
+
+const SPECIFIC_WEBAUTHN_FAILURE_CODES = new Set([
+  "missing_webauthn_assertion",
+  "backup_eligible_credential_rejected",
+  "backed_up_credential_rejected",
+  "user_verification_required",
+  "user_presence_required",
+]);
+
+function parseResourcesJson(raw: unknown): DeviceResourceSelection {
+  if (typeof raw !== "string" || !raw.trim() || raw.trim() === "{}") {
+    return emptyDeviceResources();
+  }
+  try {
+    return normalizeDeviceResources(JSON.parse(raw));
+  } catch {
+    return emptyDeviceResources();
+  }
+}
+
+function wrapSyncError(error: unknown): DeviceStoreError {
+  if (error instanceof DeviceStoreError) return error;
+  return new DeviceStoreError(
+    503,
+    "device_authority_sync_failed",
+    error instanceof Error ? error.message : "daemon device authority sync failed",
+  );
 }
 
 export function validateRequestedDeviceScopes(raw: unknown): DeviceScope[] {
@@ -162,6 +207,7 @@ export async function updateRemoteAccessPolicy(
     relayUrl?: string | null;
     actorId?: string;
     now?: number;
+    sync?: DeviceAuthoritySync;
   },
 ): Promise<RemoteAccessPolicyState> {
   const now = params.now ?? Date.now();
@@ -226,6 +272,18 @@ export async function updateRemoteAccessPolicy(
       outcome: "ok",
       reason: `carrier=${nextCarrier};rev=${nextRevision}`,
     });
+
+    if (params.sync) {
+      try {
+        await params.sync.syncPolicy({
+          enabled: params.enabled,
+          policyRevision: nextRevision,
+          updatedAt: now,
+        });
+      } catch (error) {
+        throw wrapSyncError(error);
+      }
+    }
 
     await tx.commit();
     committed = true;
@@ -430,6 +488,20 @@ export async function claimDeviceEnrollment(
   if (!DEVICE_AUTH_KINDS.includes(params.authKind)) {
     throw new DeviceStoreError(400, "invalid_auth_kind", "invalid authKind");
   }
+  if ((params.deviceKind === "browser" || params.deviceKind === "phone") && params.authKind === "ed25519") {
+    await recordAccessAudit(db, {
+      occurredAt: now,
+      eventType: "enrollment.claim_denied",
+      actorKind: "remote_device_candidate",
+      outcome: "denied",
+      reason: "browser_webauthn_required",
+    });
+    throw new DeviceStoreError(
+      400,
+      "browser_webauthn_required",
+      `${params.deviceKind} devices require hardware-backed WebAuthn (webauthn_es256); ed25519 is only allowed for desktop devices`,
+    );
+  }
   const pairingCode = params.pairingCode.trim();
   if (!pairingCode) {
     throw new DeviceStoreError(400, "invalid_pairing_code", "pairingCode is required");
@@ -524,7 +596,10 @@ export async function claimDeviceEnrollment(
       outcome: "denied",
       reason: pop.reason,
     });
-    throw new DeviceStoreError(401, "invalid_proof_of_possession", `proof of possession failed: ${pop.reason}`);
+    const code = SPECIFIC_WEBAUTHN_FAILURE_CODES.has(pop.reason)
+      ? pop.reason
+      : "invalid_proof_of_possession";
+    throw new DeviceStoreError(401, code, `proof of possession failed: ${pop.reason}`);
   }
 
   const tx = await db.transaction("write");
@@ -585,6 +660,7 @@ export async function approveDeviceEnrollment(
     keyEpoch: number;
     actorId?: string;
     now?: number;
+    sync?: DeviceAuthoritySync;
   },
 ): Promise<{ device: OwnerDeviceRecord; grants: DeviceScope[] }> {
   const now = params.now ?? Date.now();
@@ -662,11 +738,12 @@ export async function approveDeviceEnrollment(
       throw new DeviceStoreError(409, "enrollment_not_claimed", "enrollment state changed concurrently");
     }
 
+    const initialResources = emptyDeviceResources();
     await tx.execute({
       sql: `INSERT INTO owner_devices
               (device_id, label, device_kind, auth_kind, public_key_spki_b64, credential_id,
-               key_epoch, status, created_at, approved_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+               key_epoch, status, grant_revision, resources_json, operate_expires_at, created_at, approved_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, NULL, ?, ?)`,
       args: [
         deviceId,
         label,
@@ -675,12 +752,13 @@ export async function approveDeviceEnrollment(
         publicKeySpkiB64,
         credentialId,
         params.keyEpoch,
+        JSON.stringify(initialResources),
         now,
         now,
       ],
     });
 
-    // Newly approved owner devices strictly default to ["read"] ONLY.
+    // Newly approved owner devices strictly default to ["read"] ONLY with empty resources (deny-by-default).
     await tx.execute({
       sql: `INSERT INTO device_grants (device_id, scope, granted_at, updated_at)
             VALUES (?, 'read', ?, ?)`,
@@ -698,6 +776,24 @@ export async function approveDeviceEnrollment(
       reason: params.enrollmentId,
     });
 
+    if (params.sync) {
+      try {
+        await params.sync.syncDevice({
+          deviceId,
+          label,
+          status: "active",
+          keyEpoch: params.keyEpoch,
+          grantRevision: 1,
+          scopes: ["read"],
+          resources: initialResources,
+          operateExpiresAt: null,
+          updatedAt: now,
+        });
+      } catch (error) {
+        throw wrapSyncError(error);
+      }
+    }
+
     await tx.commit();
     committed = true;
     createdDevice = {
@@ -709,8 +805,11 @@ export async function approveDeviceEnrollment(
       publicKeyFingerprint: fingerprint,
       credentialId,
       keyEpoch: params.keyEpoch,
+      grantRevision: 1,
       status: "active",
       scopes: ["read"],
+      resources: initialResources,
+      operateExpiresAt: null,
       createdAt: now,
       approvedAt: now,
       lastSeenAt: null,
@@ -862,26 +961,80 @@ export async function updateDeviceGrants(
   params: {
     deviceId: string;
     scopes: unknown;
+    resources?: unknown;
+    operateTtlMs?: number;
     actorId?: string;
     now?: number;
+    sync?: DeviceAuthoritySync;
   },
-): Promise<{ deviceId: string; scopes: DeviceScope[] }> {
+): Promise<{
+  deviceId: string;
+  scopes: DeviceScope[];
+  grantRevision: number;
+  resources: DeviceResourceSelection;
+  operateExpiresAt: number | null;
+}> {
   const scopes = validateRequestedDeviceScopes(params.scopes);
   const now = params.now ?? Date.now();
+  let explicitResources: DeviceResourceSelection | undefined;
+  if (params.resources !== undefined) {
+    try {
+      explicitResources = normalizeDeviceResources(params.resources);
+    } catch (error) {
+      if (error instanceof DeviceCryptoError) {
+        throw new DeviceStoreError(400, error.code, error.message);
+      }
+      throw new DeviceStoreError(400, "invalid_device_resources", "invalid device resources");
+    }
+  }
+
+  let operateExpiresAt: number | null = null;
+  if (scopes.includes("operate")) {
+    const ttl = params.operateTtlMs ?? MAX_OPERATE_GRANT_TTL_MS;
+    if (!Number.isFinite(ttl) || ttl <= 0 || ttl > MAX_OPERATE_GRANT_TTL_MS) {
+      throw new DeviceStoreError(
+        400,
+        "invalid_operate_ttl",
+        `operateTtlMs must be between 1ms and ${MAX_OPERATE_GRANT_TTL_MS}ms (24h)`,
+      );
+    }
+    operateExpiresAt = now + Math.floor(ttl);
+  }
 
   const tx = await db.transaction("write");
   let committed = false;
+  let nextGrantRevision = 1;
+  let nextResources = emptyDeviceResources();
   try {
     const existing = await tx.execute({
-      sql: "SELECT status FROM owner_devices WHERE device_id = ? LIMIT 1",
+      sql: "SELECT label, status, key_epoch, grant_revision, resources_json FROM owner_devices WHERE device_id = ? LIMIT 1",
       args: [params.deviceId],
     });
     if (existing.rows.length === 0) {
       throw new DeviceStoreError(404, "device_not_found", "device not found");
     }
-    if (String(existing.rows[0]!.status) !== "active") {
+    const devRow = existing.rows[0]!;
+    if (String(devRow.status) !== "active") {
       throw new DeviceStoreError(409, "device_revoked", "cannot update grants on a revoked device");
     }
+    const label = String(devRow.label);
+    const keyEpoch = Number(devRow.key_epoch);
+    nextGrantRevision = Number(devRow.grant_revision ?? 1) + 1;
+    nextResources = explicitResources ?? parseResourcesJson(devRow.resources_json);
+
+    await tx.execute({
+      sql: `UPDATE owner_devices
+            SET grant_revision = ?,
+                resources_json = ?,
+                operate_expires_at = ?
+            WHERE device_id = ?`,
+      args: [
+        nextGrantRevision,
+        JSON.stringify(nextResources),
+        operateExpiresAt,
+        params.deviceId,
+      ],
+    });
 
     const currentRows = await tx.execute({
       sql: "SELECT scope FROM device_grants WHERE device_id = ?",
@@ -920,14 +1073,40 @@ export async function updateDeviceGrants(
       deviceId: params.deviceId,
       targetScope: scopes.join(",") || "none",
       outcome: "ok",
+      reason: `grant_rev=${nextGrantRevision}`,
     });
+
+    if (params.sync) {
+      try {
+        await params.sync.syncDevice({
+          deviceId: params.deviceId,
+          label,
+          status: "active",
+          keyEpoch,
+          grantRevision: nextGrantRevision,
+          scopes,
+          resources: nextResources,
+          operateExpiresAt,
+          updatedAt: now,
+        });
+      } catch (error) {
+        throw wrapSyncError(error);
+      }
+    }
+
     await tx.commit();
     committed = true;
   } finally {
     if (!committed) await tx.rollback().catch(() => undefined);
   }
 
-  return { deviceId: params.deviceId, scopes };
+  return {
+    deviceId: params.deviceId,
+    scopes,
+    grantRevision: nextGrantRevision,
+    resources: nextResources,
+    operateExpiresAt,
+  };
 }
 
 export async function revokeDevice(
@@ -937,30 +1116,46 @@ export async function revokeDevice(
     reason?: string;
     actorId?: string;
     now?: number;
+    sync?: DeviceAuthoritySync;
   },
-): Promise<{ deviceId: string; status: "revoked"; revokedSessions: number; policyRevision: number }> {
+): Promise<{
+  deviceId: string;
+  status: "revoked";
+  revokedSessions: number;
+  policyRevision: number;
+  grantRevision: number;
+}> {
   const now = params.now ?? Date.now();
   const reason = params.reason?.trim() || "operator_revoked";
   const tx = await db.transaction("write");
   let committed = false;
   let revokedSessions = 0;
   let policyRevision = 1;
+  let nextGrantRevision = 1;
   try {
     const existing = await tx.execute({
-      sql: "SELECT status FROM owner_devices WHERE device_id = ? LIMIT 1",
+      sql: "SELECT label, status, key_epoch, grant_revision, resources_json, operate_expires_at FROM owner_devices WHERE device_id = ? LIMIT 1",
       args: [params.deviceId],
     });
     if (existing.rows.length === 0) {
       throw new DeviceStoreError(404, "device_not_found", "device not found");
     }
+    const devRow = existing.rows[0]!;
+    const label = String(devRow.label);
+    const keyEpoch = Number(devRow.key_epoch);
+    nextGrantRevision = Number(devRow.grant_revision ?? 1) + 1;
+    const resources = parseResourcesJson(devRow.resources_json);
+    const operateExpiresAt =
+      typeof devRow.operate_expires_at === "number" ? devRow.operate_expires_at : null;
 
     await tx.execute({
       sql: `UPDATE owner_devices
             SET status = 'revoked',
+                grant_revision = ?,
                 revoked_at = COALESCE(revoked_at, ?),
                 revoked_reason = COALESCE(?, revoked_reason)
             WHERE device_id = ?`,
-      args: [now, reason, params.deviceId],
+      args: [nextGrantRevision, now, reason, params.deviceId],
     });
 
     const sessionRes = await tx.execute({
@@ -972,6 +1167,13 @@ export async function revokeDevice(
     revokedSessions = sessionRes.rowsAffected;
 
     policyRevision = await bumpPolicyRevisionInTx(tx, now);
+    const policy = await readRemoteAccessPolicy(tx);
+
+    const grantRows = await tx.execute({
+      sql: "SELECT scope FROM device_grants WHERE device_id = ?",
+      args: [params.deviceId],
+    });
+    const scopes = validateRequestedDeviceScopes(grantRows.rows.map((r) => String(r.scope)));
 
     await recordAccessAudit(tx, {
       occurredAt: now,
@@ -982,6 +1184,30 @@ export async function revokeDevice(
       outcome: "ok",
       reason,
     });
+
+    if (params.sync) {
+      try {
+        await params.sync.syncDevice({
+          deviceId: params.deviceId,
+          label,
+          status: "revoked",
+          keyEpoch,
+          grantRevision: nextGrantRevision,
+          scopes,
+          resources,
+          operateExpiresAt,
+          updatedAt: now,
+        });
+        await params.sync.syncPolicy({
+          enabled: policy.enabled,
+          policyRevision,
+          updatedAt: now,
+        });
+      } catch (error) {
+        throw wrapSyncError(error);
+      }
+    }
+
     await tx.commit();
     committed = true;
   } finally {
@@ -993,6 +1219,7 @@ export async function revokeDevice(
     status: "revoked",
     revokedSessions,
     policyRevision,
+    grantRevision: nextGrantRevision,
   };
 }
 
@@ -1116,8 +1343,11 @@ export async function verifyDeviceAuthChallenge(
   deviceId: string;
   keyEpoch: number;
   policyRevision: number;
+  grantRevision: number;
   expiresAt: number;
   scopes: DeviceScope[];
+  resources: DeviceResourceSelection;
+  operateExpiresAt: number | null;
 }> {
   const now = params.now ?? Date.now();
   const chgRes = await db.execute({
@@ -1174,7 +1404,8 @@ export async function verifyDeviceAuthChallenge(
   }
 
   const devRes = await db.execute({
-    sql: `SELECT device_id, auth_kind, public_key_spki_b64, key_epoch, status
+    sql: `SELECT device_id, auth_kind, public_key_spki_b64, key_epoch, status,
+                 grant_revision, resources_json, operate_expires_at
           FROM owner_devices
           WHERE device_id = ?
           LIMIT 1`,
@@ -1226,13 +1457,24 @@ export async function verifyDeviceAuthChallenge(
       outcome: "denied",
       reason: proof.reason,
     });
-    throw new DeviceStoreError(401, "invalid_signature", `device verification failed: ${proof.reason}`);
+    const code = SPECIFIC_WEBAUTHN_FAILURE_CODES.has(proof.reason)
+      ? proof.reason
+      : "invalid_signature";
+    throw new DeviceStoreError(401, code, `device verification failed: ${proof.reason}`);
   }
 
   const token = params.genToken?.() ?? `nx_dev_${randomBytes(32).toString("base64url")}`;
   const tokenHash = sha256Hex(token);
   const sessionId = `dvs_${randomUUID()}`;
-  const expiresAt = now + (params.sessionTtlMs ?? DEFAULT_DEVICE_SESSION_TTL_MS);
+  const effectiveTtl = Math.min(
+    params.sessionTtlMs ?? DEFAULT_DEVICE_SESSION_TTL_MS,
+    DEFAULT_DEVICE_SESSION_TTL_MS,
+  );
+  const expiresAt = now + Math.max(1, Math.floor(effectiveTtl));
+  const grantRevision = Number(dev.grant_revision ?? 1);
+  const resources = parseResourcesJson(dev.resources_json);
+  const operateExpiresAt =
+    typeof dev.operate_expires_at === "number" ? dev.operate_expires_at : null;
 
   const tx = await db.transaction("write");
   let committed = false;
@@ -1257,8 +1499,8 @@ export async function verifyDeviceAuthChallenge(
 
     await tx.execute({
       sql: `INSERT INTO device_sessions
-              (session_id, token_hash, device_id, key_epoch, policy_revision, expires_at, created_at, last_seen_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              (session_id, token_hash, device_id, key_epoch, policy_revision, expires_at, created_at, last_seen_at, last_activity_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       args: [
         sessionId,
         tokenHash,
@@ -1266,6 +1508,7 @@ export async function verifyDeviceAuthChallenge(
         params.keyEpoch,
         policyRevision,
         expiresAt,
+        now,
         now,
         now,
       ],
@@ -1303,24 +1546,29 @@ export async function verifyDeviceAuthChallenge(
     deviceId: params.deviceId,
     keyEpoch: params.keyEpoch,
     policyRevision,
+    grantRevision,
     expiresAt,
     scopes,
+    resources,
+    operateExpiresAt,
   };
 }
 
 export type ResolveDeviceSessionResult =
   | { ok: true; session: ResolvedDeviceSession }
-  | { ok: false; reason: "remote_access_disabled" | "invalid_session" };
+  | { ok: false; reason: "remote_access_disabled" | "invalid_session" | "device_session_idle_timeout" | "device_session_expired" };
 
 export async function resolveActiveDeviceSession(
   db: Client,
   params: {
     token: string;
     now?: number;
+    idleTimeoutMs?: number;
     enforceRemoteAccessEnabled?: boolean;
   },
 ): Promise<ResolveDeviceSessionResult> {
   const now = params.now ?? Date.now();
+  const idleTimeoutMs = params.idleTimeoutMs ?? DEFAULT_DEVICE_IDLE_TIMEOUT_MS;
   const policy = await readRemoteAccessPolicy(db);
   if (params.enforceRemoteAccessEnabled !== false && !policy.enabled) {
     return { ok: false, reason: "remote_access_disabled" };
@@ -1334,8 +1582,9 @@ export async function resolveActiveDeviceSession(
   const tokenHash = sha256Hex(token);
   const res = await db.execute({
     sql: `SELECT s.session_id, s.device_id, s.key_epoch AS session_key_epoch,
-                 s.policy_revision, s.expires_at, s.revoked_at,
-                 d.label, d.device_kind, d.auth_kind, d.key_epoch AS device_key_epoch, d.status
+                 s.policy_revision, s.expires_at, s.revoked_at, s.created_at, s.last_seen_at, s.last_activity_at,
+                 d.label, d.device_kind, d.auth_kind, d.key_epoch AS device_key_epoch, d.status,
+                 d.grant_revision, d.resources_json, d.operate_expires_at
           FROM device_sessions s
           JOIN owner_devices d ON d.device_id = s.device_id
           WHERE s.token_hash = ?
@@ -1347,13 +1596,22 @@ export async function resolveActiveDeviceSession(
     return { ok: false, reason: "invalid_session" };
   }
   if (
-    row.revoked_at !== null && row.revoked_at !== undefined ||
-    Number(row.expires_at) <= now ||
+    (row.revoked_at !== null && row.revoked_at !== undefined) ||
     String(row.status) !== "active" ||
     Number(row.session_key_epoch) !== Number(row.device_key_epoch) ||
     Number(row.policy_revision) !== policy.policyRevision
   ) {
     return { ok: false, reason: "invalid_session" };
+  }
+  if (Number(row.expires_at) <= now) {
+    return { ok: false, reason: "device_session_expired" };
+  }
+  const lastActivity =
+    row.last_activity_at !== null && row.last_activity_at !== undefined
+      ? Number(row.last_activity_at)
+      : Number(row.last_seen_at ?? row.created_at ?? 0);
+  if (now - lastActivity >= idleTimeoutMs) {
+    return { ok: false, reason: "device_session_idle_timeout" };
   }
 
   const deviceId = String(row.device_id);
@@ -1363,11 +1621,15 @@ export async function resolveActiveDeviceSession(
     args: [deviceId],
   });
   const scopes = validateRequestedDeviceScopes(grantRows.rows.map((r) => String(r.scope)));
+  const grantRevision = Number(row.grant_revision ?? 1);
+  const resources = parseResourcesJson(row.resources_json);
+  const operateExpiresAt =
+    typeof row.operate_expires_at === "number" ? row.operate_expires_at : null;
 
   await Promise.all([
     db.execute({
-      sql: "UPDATE device_sessions SET last_seen_at = ? WHERE session_id = ?",
-      args: [now, sessionId],
+      sql: "UPDATE device_sessions SET last_seen_at = ?, last_activity_at = ? WHERE session_id = ?",
+      args: [now, now, sessionId],
     }).catch(() => undefined),
     db.execute({
       sql: "UPDATE owner_devices SET last_seen_at = ? WHERE device_id = ?",
@@ -1385,10 +1647,108 @@ export async function resolveActiveDeviceSession(
       authKind: String(row.auth_kind) as DeviceAuthKind,
       keyEpoch: Number(row.session_key_epoch),
       policyRevision: Number(row.policy_revision),
+      grantRevision,
       expiresAt: Number(row.expires_at),
+      idleTimeoutMs,
       scopes,
+      resources,
+      operateExpiresAt,
     },
   };
+}
+
+export const verifyDeviceSessionToken = resolveActiveDeviceSession;
+
+/**
+ * Re-verify an already-resolved device session directly against durable DB state,
+ * closing the held-auth revocation race window immediately after `DeviceSessionHub.register`.
+ */
+export async function isDeviceSessionStillActive(
+  db: Pick<Client, "execute">,
+  sessionId: string,
+  deviceId: string,
+  expectedPolicyRevision?: number,
+  expectedGrantRevision?: number,
+  options: { now?: number; idleTimeoutMs?: number } = {},
+): Promise<{ active: boolean; reason?: string; principal?: DevicePrincipalContext }> {
+  const now = options.now ?? Date.now();
+  const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_DEVICE_IDLE_TIMEOUT_MS;
+  const policy = await readRemoteAccessPolicy(db);
+  if (!policy.enabled) {
+    return { active: false, reason: "remote_access_disabled" };
+  }
+  if (
+    expectedPolicyRevision !== undefined &&
+    policy.policyRevision !== expectedPolicyRevision
+  ) {
+    return { active: false, reason: "policy_revision_mismatch" };
+  }
+
+  const res = await db.execute({
+    sql: `SELECT s.session_id, s.device_id, s.key_epoch AS session_key_epoch,
+                 s.policy_revision, s.expires_at, s.revoked_at, s.created_at, s.last_seen_at, s.last_activity_at,
+                 d.key_epoch AS device_key_epoch, d.status, d.grant_revision, d.resources_json, d.operate_expires_at
+          FROM device_sessions s
+          JOIN owner_devices d ON d.device_id = s.device_id
+          WHERE s.session_id = ? AND s.device_id = ?
+          LIMIT 1`,
+    args: [sessionId, deviceId],
+  });
+  const row = res.rows[0];
+  if (!row) {
+    return { active: false, reason: "device_revoked" };
+  }
+  if (
+    (row.revoked_at !== null && row.revoked_at !== undefined) ||
+    String(row.status) !== "active"
+  ) {
+    return { active: false, reason: "device_revoked" };
+  }
+  if (Number(row.session_key_epoch) !== Number(row.device_key_epoch)) {
+    return { active: false, reason: "key_epoch_mismatch" };
+  }
+  if (Number(row.policy_revision) !== policy.policyRevision) {
+    return { active: false, reason: "policy_revision_mismatch" };
+  }
+  const expiresAt = Number(row.expires_at);
+  if (expiresAt <= now) {
+    return { active: false, reason: "device_session_expired" };
+  }
+  const lastActivity =
+    row.last_activity_at !== null && row.last_activity_at !== undefined
+      ? Number(row.last_activity_at)
+      : Number(row.last_seen_at ?? row.created_at ?? 0);
+  if (now - lastActivity >= idleTimeoutMs) {
+    return { active: false, reason: "device_session_idle_timeout" };
+  }
+
+  const grantRevision = Number(row.grant_revision ?? 1);
+  if (
+    expectedGrantRevision !== undefined &&
+    grantRevision !== expectedGrantRevision
+  ) {
+    return { active: false, reason: "device_grants_changed" };
+  }
+
+  const grantRows = await db.execute({
+    sql: "SELECT scope FROM device_grants WHERE device_id = ?",
+    args: [deviceId],
+  });
+  const scopes = validateRequestedDeviceScopes(grantRows.rows.map((r) => String(r.scope)));
+  const principal: DevicePrincipalContext = {
+    deviceId,
+    sessionId,
+    keyEpoch: Number(row.session_key_epoch),
+    policyRevision: policy.policyRevision,
+    grantRevision,
+    scopes: new Set(scopes),
+    resources: parseResourcesJson(row.resources_json),
+    operateExpiresAt:
+      typeof row.operate_expires_at === "number" ? row.operate_expires_at : null,
+    expiresAt,
+    idleTimeoutMs,
+  };
+  return { active: true, principal };
 }
 
 export async function logoutDeviceSession(
@@ -1427,7 +1787,8 @@ export async function listOwnerDevices(db: Pick<Client, "execute">): Promise<Own
   const [devRes, grantRes] = await Promise.all([
     db.execute(
       `SELECT device_id, label, device_kind, auth_kind, public_key_spki_b64, credential_id,
-              key_epoch, status, created_at, approved_at, last_seen_at, revoked_at, revoked_reason
+              key_epoch, status, grant_revision, resources_json, operate_expires_at,
+              created_at, approved_at, last_seen_at, revoked_at, revoked_reason
        FROM owner_devices
        ORDER BY created_at DESC, device_id ASC`,
     ),
@@ -1462,8 +1823,12 @@ export async function listOwnerDevices(db: Pick<Client, "execute">): Promise<Own
       publicKeyFingerprint: fingerprint,
       credentialId: typeof row.credential_id === "string" ? row.credential_id : null,
       keyEpoch: Number(row.key_epoch),
+      grantRevision: Number(row.grant_revision ?? 1),
       status: String(row.status) as "active" | "revoked",
       scopes: ALLOWED_DEVICE_SCOPES.filter((s) => rawScopes.includes(s)),
+      resources: parseResourcesJson(row.resources_json),
+      operateExpiresAt:
+        typeof row.operate_expires_at === "number" ? row.operate_expires_at : null,
       createdAt: Number(row.created_at),
       approvedAt: Number(row.approved_at),
       lastSeenAt: typeof row.last_seen_at === "number" ? row.last_seen_at : null,

@@ -15,6 +15,77 @@ export type DeviceAuthKind = (typeof DEVICE_AUTH_KINDS)[number];
 export const ALLOWED_DEVICE_SCOPES = ["read", "message", "operate"] as const;
 export type DeviceScope = (typeof ALLOWED_DEVICE_SCOPES)[number];
 
+export const ALLOWED_DEVICE_OPERATE_ACTIONS = ["stop", "resume", "launch"] as const;
+export type DeviceOperateAction = (typeof ALLOWED_DEVICE_OPERATE_ACTIONS)[number];
+
+/**
+ * Typed resource & action grants matching Core `RemoteDeviceResources`.
+ * Empty `agentIds` / `threadIds` NEVER mean "all"; denies ALWAYS win over allows.
+ */
+export interface DeviceResourceSelection {
+  agentIds: string[];
+  threadIds: string[];
+  projectIds: string[];
+  operateActions: DeviceOperateAction[];
+  denyAgentIds: string[];
+  denyThreadIds: string[];
+}
+
+export function emptyDeviceResources(): DeviceResourceSelection {
+  return {
+    agentIds: [],
+    threadIds: [],
+    projectIds: [],
+    operateActions: [],
+    denyAgentIds: [],
+    denyThreadIds: [],
+  };
+}
+
+function uniqueStringList(raw: unknown, field: string): string[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new DeviceCryptoError(`${field} must be an array of strings`, "invalid_device_resources");
+  }
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry !== "string") {
+      throw new DeviceCryptoError(`${field} entries must be strings`, "invalid_device_resources");
+    }
+    const clean = entry.trim();
+    if (!clean) continue;
+    seen.add(clean);
+  }
+  return [...seen];
+}
+
+export function normalizeDeviceResources(raw: unknown): DeviceResourceSelection {
+  if (raw === undefined || raw === null) return emptyDeviceResources();
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new DeviceCryptoError("resources must be an object", "invalid_device_resources");
+  }
+  const rec = raw as Record<string, unknown>;
+  const rawActions = uniqueStringList(rec.operateActions, "resources.operateActions");
+  const operateActions: DeviceOperateAction[] = [];
+  for (const action of rawActions) {
+    if (!ALLOWED_DEVICE_OPERATE_ACTIONS.includes(action as DeviceOperateAction)) {
+      throw new DeviceCryptoError(
+        `unsupported operate action: ${action} (allowed: ${ALLOWED_DEVICE_OPERATE_ACTIONS.join(", ")})`,
+        "invalid_operate_action",
+      );
+    }
+    operateActions.push(action as DeviceOperateAction);
+  }
+  return {
+    agentIds: uniqueStringList(rec.agentIds, "resources.agentIds"),
+    threadIds: uniqueStringList(rec.threadIds, "resources.threadIds"),
+    projectIds: uniqueStringList(rec.projectIds, "resources.projectIds"),
+    operateActions,
+    denyAgentIds: uniqueStringList(rec.denyAgentIds, "resources.denyAgentIds"),
+    denyThreadIds: uniqueStringList(rec.denyThreadIds, "resources.denyThreadIds"),
+  };
+}
+
 export interface WebAuthnAssertionInput {
   authenticatorDataB64: string;
   clientDataJSONB64: string;
@@ -183,7 +254,7 @@ export function verifyEs256Signature(
 /**
  * Verify a WebAuthn ES256 (ECDSA P-256 SHA-256) assertion using `node:crypto`:
  * checks `clientDataJSON.type`, exact `challenge`, strict `origin` allowlist,
- * `authenticatorData` RP ID hash + UP flag (and optional UV flag), and ECDSA signature
+ * `authenticatorData` RP ID hash, UP=1, UV=1, BE=0, BS=0 flags, and ECDSA signature
  * over `authenticatorData || sha256(clientDataJSON)`.
  */
 export function verifyWebAuthnAssertion(params: {
@@ -192,7 +263,6 @@ export function verifyWebAuthnAssertion(params: {
   allowedOrigins: readonly string[];
   expectedType?: "webauthn.get" | "webauthn.create";
   expectedRpId?: string;
-  requireUserVerification?: boolean;
   assertion: WebAuthnAssertionInput;
 }): WebAuthnVerificationResult | WebAuthnVerificationFailure {
   let keyObject: KeyObject;
@@ -264,9 +334,17 @@ export function verifyWebAuthnAssertion(params: {
   if ((flags & 0x01) === 0) {
     return { ok: false, reason: "user_presence_required" };
   }
-  // Bit 2 (0x04) = User Verified (UV) when required.
-  if (params.requireUserVerification && (flags & 0x04) === 0) {
+  // Bit 2 (0x04) = User Verified (UV) is UNCONDITIONALLY REQUIRED.
+  if ((flags & 0x04) === 0) {
     return { ok: false, reason: "user_verification_required" };
+  }
+  // Bit 3 (0x08) = Backup Eligibility (BE) MUST be 0 (hardware-bound / non-exportable).
+  if ((flags & 0x08) !== 0) {
+    return { ok: false, reason: "backup_eligible_credential_rejected" };
+  }
+  // Bit 4 (0x10) = Backup State (BS) MUST be 0 (never backed up / cloud-synced).
+  if ((flags & 0x10) !== 0) {
+    return { ok: false, reason: "backed_up_credential_rejected" };
   }
 
   const signCount = authData.readUInt32BE(33);
@@ -329,26 +407,20 @@ export function verifyEnrollmentProof(params: {
       : { ok: false, reason: "invalid_proof_signature" };
   }
 
-  if (params.proofAssertion) {
-    const assertionType =
-      params.proofAssertion.type === "webauthn.create" ? "webauthn.create" : "webauthn.get";
-    const expectedChallengeB64 = sha256Base64Url(payload);
-    const verified = verifyWebAuthnAssertion({
-      publicKeySpkiB64: params.publicKeySpkiB64,
-      expectedChallengeB64,
-      allowedOrigins: params.allowedOrigins,
-      expectedType: assertionType,
-      assertion: params.proofAssertion,
-    });
-    return verified.ok ? { ok: true } : { ok: false, reason: verified.reason };
+  if (!params.proofAssertion) {
+    return { ok: false, reason: "missing_webauthn_assertion" };
   }
-
-  if (!params.proofSignatureB64) {
-    return { ok: false, reason: "missing_proof_signature" };
-  }
-  return verifyEs256Signature(params.publicKeySpkiB64, payload, params.proofSignatureB64)
-    ? { ok: true }
-    : { ok: false, reason: "invalid_proof_signature" };
+  const assertionType =
+    params.proofAssertion.type === "webauthn.create" ? "webauthn.create" : "webauthn.get";
+  const expectedChallengeB64 = sha256Base64Url(payload);
+  const verified = verifyWebAuthnAssertion({
+    publicKeySpkiB64: params.publicKeySpkiB64,
+    expectedChallengeB64,
+    allowedOrigins: params.allowedOrigins,
+    expectedType: assertionType,
+    assertion: params.proofAssertion,
+  });
+  return verified.ok ? { ok: true } : { ok: false, reason: verified.reason };
 }
 
 export function verifyDeviceAuthProof(params: {
