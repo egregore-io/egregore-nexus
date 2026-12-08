@@ -130,6 +130,28 @@ pub struct SharedChromeProvider {
     fenced: AtomicBool,
 }
 
+fn public_error(error: HubError) -> HubError {
+    // Native JSON-RPC diagnostics can contain page URLs/body text. Preserve only typed state,
+    // never arbitrary upstream error payloads or caller/context identifiers.
+    match error {
+        HubError::Timeout(ms) => HubError::Timeout(ms),
+        HubError::PermissionDenied(_) => HubError::PermissionDenied("Chrome call denied".into()),
+        HubError::SessionForbidden(_) => {
+            HubError::SessionForbidden("Chrome session is closed".into())
+        }
+        HubError::InvalidArguments(_) => {
+            HubError::InvalidArguments("unsupported Chrome arguments".into())
+        }
+        HubError::UnknownTool(_) => HubError::UnknownTool("unsupported Chrome tool".into()),
+        HubError::ProviderOffline(_) => {
+            HubError::ProviderOffline("Chrome generation is unavailable".into())
+        }
+        _ => {
+            HubError::Upstream("Chrome operation failed or returned an unsupported response".into())
+        }
+    }
+}
+
 fn unsupported() -> HubError {
     HubError::Upstream("unsupported Chrome structured response".into())
 }
@@ -629,13 +651,19 @@ impl McpProvider for SharedChromeProvider {
         if remaining < 100 {
             return Err(HubError::Timeout(self.timeout_ms));
         }
-        let mut tx = self.inner.transaction(remaining).await?;
-        Self::catalog(&mut state, &mut tx).await?;
+        let mut tx = self
+            .inner
+            .transaction(remaining)
+            .await
+            .map_err(public_error)?;
+        Self::catalog(&mut state, &mut tx)
+            .await
+            .map_err(public_error)?;
         self.started.store(true, Ordering::Release);
         Ok(state.catalog.clone())
     }
     async fn call_tool(&self, req: ToolCallRequest) -> Result<ToolCallOutcome, HubError> {
-        self.execute(req).await
+        self.execute(req).await.map_err(public_error)
     }
     async fn close_caller_session(&self, agent_id: &str, session_id: &str) {
         // Fence queued calls before waiting for the provider transaction. Closed sessions stay
