@@ -5,9 +5,13 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { removeTempPath } from "../../test/removeTempPath";
+import { createGatewayStore } from "../store/client";
 import { migrateGatewayStore } from "../store/migrations";
+import { ThreadClient } from "../store/threadClient";
 import { GatewayStoreConfigError, MAX_NODE_TIMER_DELAY_MS } from "../store/config";
 import { getProjectionEventsRowCount, pruneProjectionEventsBatch } from "../store/repos/events";
+import { AfterReceiptProcessor } from "../hooks/afterReceipt";
+import { applyCanonicalProjection } from "./apply";
 import type { ProjectionFrame } from "./consumer";
 import { GatewayProjectionService } from "./service";
 
@@ -2224,5 +2228,178 @@ describe("Gateway projection service", () => {
           retention: { pruneIntervalMs: MAX_NODE_TIMER_DELAY_MS + 1 },
         }),
     ).toThrow(GatewayStoreConfigError);
+  });
+
+  it("T-1153: executes full retention pass with incremental_vacuum and wal_checkpoint via ThreadClient without SQLITE_LOCKED", async () => {
+    const dbPath = join(tmpdir(), `nexus-gateway-t1153-ret-${randomUUID()}.db`);
+    paths.push(dbPath);
+    const db = await createGatewayStore({ url: `file:${dbPath}` }, (config) => new ThreadClient(config));
+    const nowMs = 10_000_000;
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: () => () => undefined,
+      ackProjection: vi.fn(async () => undefined),
+      close: vi.fn(),
+    }, undefined, {
+      now: () => nowMs,
+      enableRetention: true,
+      startupPruneDelayMs: 60_000,
+      vacuumMinFreelistPages: 64,
+      retention: {
+        retentionDays: 1,
+        retentionMs: 1_000,
+        maxRows: 50,
+        maxBytes: 256 * 1024 * 1024,
+        pruneIntervalMs: 60_000,
+        pruneBatchSize: 200,
+        pruneBatchYieldMs: 0,
+        pruneMaxBatchesPerPass: 10,
+        vacuumBatchPages: 256,
+        vacuumMaxBatchesPerPass: 16,
+      },
+    }));
+
+    try {
+      const tx = await db.transaction("write");
+      for (let seq = 1; seq <= 300; seq += 1) {
+        await tx.execute({
+          sql: `INSERT INTO projection_events
+                (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
+                VALUES (?, 'boot-1', ?, 'message.accepted', ?, ?)`,
+          args: [`ev-${seq}`, seq, 1_000 + seq, "p".repeat(4000)],
+        });
+      }
+      await tx.execute({
+        sql: `INSERT INTO projection_events
+              (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
+              VALUES ('head-301', 'boot-1', 301, 'message.accepted', ?, '{}')`,
+        args: [nowMs - 10],
+      });
+      await tx.execute(
+        `INSERT INTO projection_cursors (source, daemon_epoch, through_seq, updated_at)
+         VALUES ('daemon', 'boot-1', 301, 9999999)`,
+      );
+      await tx.commit();
+
+      await service.start();
+      await service.runRetentionPass();
+
+      const storageStatus = service.storageStatus();
+      expect(storageStatus.storage.autoVacuum).toBe("incremental");
+      expect(storageStatus.retention.lastPruneError).toBeNull();
+      expect(storageStatus.retention.lastPrunedAt).toBe(nowMs);
+      expect(storageStatus.retention.prunedRowsTotal).toBe(300);
+      expect(storageStatus.retention.reclaimedPagesTotal).toBeGreaterThanOrEqual(64);
+      expect((await db.execute("SELECT event_id FROM projection_events")).rows).toEqual([
+        { event_id: "head-301" },
+      ]);
+    } finally {
+      await service.close();
+      await db.closeAndJoin();
+    }
+  });
+
+  it("T-1153: settles live and pre-existing failed scope=notification obligations without degrading projection or hooks", async () => {
+    const dbPath = join(tmpdir(), `nexus-gateway-t1153-notif-${randomUUID()}.db`);
+    paths.push(dbPath);
+    const db = await createGatewayStore({ url: `file:${dbPath}` }, (config) => new ThreadClient(config));
+    const execute = vi.fn();
+    const mergeDaemon = vi.fn();
+    const processor = new AfterReceiptProcessor(db, {
+      execute,
+      mergeDaemon,
+      now: () => 1_700_000_000_000,
+    });
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, undefined, {
+      afterReceipt: (event) => processor.accept(event),
+      now: () => 1_700_000_000_000,
+    }));
+
+    try {
+      await applyCanonicalProjection(
+        db,
+        {
+          eventId: "message:m_notif_failed",
+          daemonEpoch: "boot-1",
+          seq: 1,
+          occurredAt: 100,
+          kind: "message.accepted",
+          version: 1,
+          payload: {
+            messageId: "m_notif_failed",
+            scope: "notification",
+            fromName: "github",
+            body: "build green",
+            createdAt: 100,
+          },
+        },
+        { recordAfterCommitObligation: true },
+      );
+      await db.execute(
+        `UPDATE projection_after_commit_obligations
+         SET state = 'failed', attempts = 31, last_error = 'projection_error'
+         WHERE event_id = 'message:m_notif_failed'`,
+      );
+
+      await service.start();
+      await processor.retryPending();
+
+      expect(service.status().status).toBe("ok");
+      expect(service.status().lastError).toBeNull();
+      expect(processor.status()).toMatchObject({
+        status: "ok",
+        lastError: null,
+        pendingCount: 0,
+      });
+      expect((await db.execute("SELECT * FROM projection_after_commit_obligations")).rows).toHaveLength(0);
+      expect((await db.execute("SELECT * FROM hook_receipt_completion")).rows).toHaveLength(0);
+
+      onFrame?.({
+        t: "projection",
+        event: {
+          eventId: "message:m_notif_live",
+          daemonEpoch: "boot-1",
+          seq: 2,
+          occurredAt: 200,
+          kind: "message.accepted",
+          version: 1,
+          payload: {
+            messageId: "m_notif_live",
+            scope: "notification",
+            fromName: "github",
+            body: "deploy done",
+            createdAt: 200,
+          },
+        },
+      });
+      await waitFor(() => acked.includes(2));
+
+      expect(service.status().status).toBe("ok");
+      expect(processor.status()).toMatchObject({
+        status: "ok",
+        lastError: null,
+        pendingCount: 0,
+      });
+      expect((await db.execute("SELECT * FROM projection_after_commit_obligations")).rows).toHaveLength(0);
+      expect((await db.execute("SELECT * FROM hook_receipt_completion")).rows).toHaveLength(0);
+      expect(execute).not.toHaveBeenCalled();
+      expect(mergeDaemon).not.toHaveBeenCalled();
+    } finally {
+      await service.close();
+      await processor.close();
+      await db.closeAndJoin();
+    }
   });
 });
