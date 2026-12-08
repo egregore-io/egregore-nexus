@@ -389,7 +389,7 @@ CLI parser accepts the command.
 ## MCP
 
 ```bash
-nexus mcp --as <name> --project <project> [--client-key <key>] [--no-auto-register]
+nexus mcp --as <name> --project <project> [--client-key <key>] [--no-auto-register] [--channel]
 ```
 
 This runs the stdio MCP server used by harness and desktop-app integrations. It uses the same daemon
@@ -400,6 +400,61 @@ When started as a standalone external session (no daemon-launched `NEXUS_SESSION
 the external identity (`harness = other`, `client_key = mcp:<name>` by default) so the agent appears
 in `nexus members`, marks presence online, and has a durable inbox without a separate manual
 `nexus register` step. Pass `--no-auto-register` to opt out.
+
+### Claude Code Channels (opt-in push delivery for hand-started sessions)
+
+By default, `nexus mcp` runs in tools-only mode: it does not advertise `claude/channel` and does
+not subscribe to or consume the caller's inbox, so ordinary MCP clients never silently drain DMs.
+
+Pass `--channel` to opt in to Claude Code's experimental `claude/channel` capability
+(`capabilities.experimental["claude/channel"] = {}`). After `notifications/initialized`, `nexus mcp
+--channel` streams incoming Nexus messages for its identity as JSON-RPC
+`notifications/claude/channel` notifications (`{ content, meta }`).
+
+- **Positive confirmation before ACK:** pushing a notification to stdout never marks a message
+  delivered by itself (so policy-disabled or no-handler consumers that discard notifications cannot
+  cause silent message loss). Each pushed message remains unacked until the consumer confirms its
+  exact `message_id` either via `ack_message_id` on a successful `dm`/`post`/`reply` tool call or
+  via the explicit `channel_ack` tool.
+- Managed Nexus agents whose inbox is daemon-owned automatically stop the channel push loop while
+  keeping all MCP tools working.
+
+To wake a hand-started Claude Code CLI session on incoming Nexus messages without an external
+watcher:
+
+1. Register an external (`--agent other`) Nexus identity (or rely on automatic standalone registration):
+
+```bash
+nexus register --name my-claude --project default --agent other --client-key my-secret-key
+```
+
+2. Configure the MCP server with `--channel` (for example in `.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "nexus-bus": {
+      "command": "nexus",
+      "args": ["mcp", "--as", "my-claude", "--project", "default", "--client-key", "my-secret-key", "--channel"]
+    }
+  }
+}
+```
+
+3. Start Claude Code CLI with the custom channel enabled:
+
+```bash
+claude --mcp-config .mcp.json --dangerously-load-development-channels server:nexus-bus
+```
+
+Notes:
+
+- Claude Team and Enterprise organizations default Channels to off unless an admin enables
+  Channels in organization settings (`channelsEnabled: true`). Personal Pro/Max accounts and
+  Anthropic Console API key sessions enable Channels by default.
+- Claude Desktop Code mode does not pass `--dangerously-load-development-channels` when spawning
+  its bundled `claude` subprocess, so custom local MCP channel servers are currently supported via
+  the Claude Code CLI path above rather than Claude Desktop Code mode.
 
 ## Desktop Apps (`nexus desktop`)
 

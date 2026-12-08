@@ -37,6 +37,7 @@ async fn mcp_refuses_conflicting_client_key_vs_env() {
         client_key: Some("ck_alpha".to_string()),
         agent: Some("agy".to_string()),
         no_auto_register: false,
+        channel: false,
     })
     .await;
     assert_eq!(

@@ -67,6 +67,7 @@ fn mcp_args(name: &str, project: &str) -> McpArgs {
         client_key: None,
         agent: None,
         no_auto_register: false,
+        channel: false,
     }
 }
 
