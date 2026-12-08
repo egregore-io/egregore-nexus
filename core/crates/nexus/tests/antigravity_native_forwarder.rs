@@ -2620,3 +2620,39 @@ async fn umi_fu1_unindexed_agy_transcript_responses_carry_incarnation_scoped_mon
     assert!(m2_seq > m1_seq, "subsequent unindexed passes must advance seq");
     assert_eq!(text_ids[2], "agy_msg:bg:s9");
 }
+
+#[tokio::test]
+async fn t141_agy_dropped_registration_with_observed_hook_after_transcript_acceptance_still_absorbs_hook(
+) {
+    let completion = Arc::new(AntigravityTurnCompletion::new(
+        Some("conv-drop-race".into()),
+        None,
+    ));
+    let accepted_flag = Arc::new(AtomicBool::new(false));
+    let reg = completion.register_accepted_input(
+        "same prompt observed before drop",
+        Arc::new(FlagObserver(accepted_flag.clone())),
+    );
+    let pre = parse_hook_record(
+        &json!({
+            "event": "PreInvocation",
+            "payload": {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-drop-race",
+                "invocationNum": 0,
+                "lastUserInput": "same prompt observed before drop"
+            }
+        }),
+        100,
+    );
+    completion.observe_hooks(std::slice::from_ref(&pre), Some(100), true);
+    completion.credit_transcript_user_inputs(&["same prompt observed before drop".into()]);
+    completion.accept_drained_inputs().await;
+    assert!(reg.was_accepted());
+    drop(reg);
+    assert!(
+        completion.accept_native_user_input(&pre).await,
+        "dropped registration after transcript acceptance must still absorb its observed PreInvocation hook"
+    );
+    assert!(!completion.accept_native_user_input(&pre).await);
+}

@@ -2396,3 +2396,101 @@ fn hook_receive_time_is_parsed_from_the_wrapper() {
     record.as_object_mut().unwrap().remove("at");
     assert_eq!(parse_transcript_value(&record).unwrap().hook_at_ms, None);
 }
+
+#[tokio::test]
+async fn t141_queued_prompt_after_session_start_compact_waits_for_boundary_flush() {
+    // Live T-141 Gap 4 repro (cc-460fb94bf2fd9908):
+    // 1. PreCompact opens the episode.
+    // 2. Claude finishes compacting, fires SessionStart(source="compact") and a queued
+    //    UserPromptSubmit into hooks.jsonl BEFORE flushing compact_boundary to the transcript.
+    // 3. The next pass reads compact_boundary from the transcript (with timestamp < UserPromptSubmit).
+    // The queued UserPromptSubmit must NOT prematurely clear the episode as failed; once
+    // compact_boundary flushes, the episode must settle as `ended` with its token/duration metrics.
+    let (fixture, store) = ForwarderFixture::new().await;
+    let start_at: u64 = 1_796_726_498_104;
+    let session_start_at: u64 = 1_796_726_603_179;
+    let boundary_ts = "2026-12-08T10:43:23.201Z";
+    let prompt_at: u64 = 1_796_726_603_272;
+
+    append_record(
+        &fixture.paths.hook_log_path,
+        &json!({
+            "event": "PreCompact",
+            "at": start_at,
+            "payload": {
+                "hook_event_name": "PreCompact",
+                "session_id": NATIVE_SESSION,
+                "transcript_path": fixture.transcript,
+                "trigger": "manual",
+            }
+        }),
+    );
+    let pass1 = fixture.pass(&store, start_at + 10).await;
+    assert_eq!(pass1.len(), 1);
+    assert_eq!(pass1[0].data["phase"], "started");
+    let op_id = pass1[0].data["operationId"].as_str().unwrap().to_string();
+
+    // Pass 2: SessionStart(source="compact") + UserPromptSubmit arrive in hooks.jsonl while
+    // Claude has not yet flushed compact_boundary to the transcript.
+    append_record(
+        &fixture.paths.hook_log_path,
+        &json!({
+            "event": "SessionStart",
+            "at": session_start_at,
+            "payload": {
+                "hook_event_name": "SessionStart",
+                "session_id": NATIVE_SESSION,
+                "transcript_path": fixture.transcript,
+                "source": "compact",
+            }
+        }),
+    );
+    append_record(
+        &fixture.paths.hook_log_path,
+        &json!({
+            "event": "UserPromptSubmit",
+            "at": prompt_at,
+            "payload": {
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": NATIVE_SESSION,
+                "transcript_path": fixture.transcript,
+                "prompt_id": "437325bb-add4-4dcb-801d-5177aeaefee2",
+                "prompt": "queued prompt right after compaction",
+            }
+        }),
+    );
+    let pass2 = fixture.pass(&store, prompt_at + 3).await;
+    assert!(
+        pass2.is_empty(),
+        "UserPromptSubmit right after SessionStart(source=compact) must wait for compact_boundary instead of emitting cleared: {pass2:?}"
+    );
+
+    // Pass 3: 29ms later, Claude flushes compact_boundary into the transcript.
+    append_record(
+        &fixture.transcript,
+        &json!({
+            "parentUuid": null,
+            "logicalParentUuid": "p1",
+            "isSidechain": false,
+            "type": "system",
+            "subtype": "compact_boundary",
+            "content": "Conversation compacted",
+            "uuid": "b25c6472-915f-4962-a87a-9ac6c8c1e87f",
+            "timestamp": boundary_ts,
+            "sessionId": NATIVE_SESSION,
+            "compactMetadata": {
+                "trigger": "manual",
+                "preTokens": 432449,
+                "postTokens": 26916,
+                "durationMs": 105058,
+            }
+        }),
+    );
+    let pass3 = fixture.pass(&store, prompt_at + 50).await;
+    assert_eq!(pass3.len(), 1, "expected single ended compaction event: {pass3:?}");
+    assert_eq!(pass3[0].data["operationId"], op_id);
+    assert_eq!(pass3[0].data["phase"], "ended");
+    assert_eq!(pass3[0].data["preTokens"], 432449);
+    assert_eq!(pass3[0].data["postTokens"], 26916);
+    assert_eq!(pass3[0].data["durationMs"], 105058);
+}
