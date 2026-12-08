@@ -198,6 +198,7 @@ pub(crate) enum PlanRejection {
     MissingNativeSessionId(ContractError),
     AmbiguousBackendProvenance(String),
     LiveMuxOwnerMissingUpstream(String),
+    LiveMuxOwnerUnresponsive(String),
     LiveMuxOwnerUnverified(String),
     Ineligible(ContractError),
 }
@@ -209,6 +210,7 @@ impl PlanRejection {
             Self::MissingNativeSessionId(_) => "missing_native_session_id",
             Self::AmbiguousBackendProvenance(_) => "ambiguous_backend_provenance",
             Self::LiveMuxOwnerMissingUpstream(_) => "mux_owner_missing_upstream",
+            Self::LiveMuxOwnerUnresponsive(_) => "mux_owner_unresponsive",
             Self::LiveMuxOwnerUnverified(_) => "mux_owner_unverified",
             Self::Ineligible(_) => "ineligible",
         }
@@ -219,12 +221,52 @@ impl PlanRejection {
             Self::MissingNativeSessionId(e) | Self::Ineligible(e) => e,
             Self::AmbiguousBackendProvenance(message)
             | Self::LiveMuxOwnerMissingUpstream(message)
+            | Self::LiveMuxOwnerUnresponsive(message)
             | Self::LiveMuxOwnerUnverified(message) => ContractError {
                 code: -32004,
                 message,
             },
         }
     }
+}
+
+fn format_unresponsive_mux_owner(
+    sid: &SessionId,
+    socket_path: &str,
+    manifest: &nexus_mux::MuxManifest,
+    peer_pid: Option<u32>,
+    reason: &str,
+) -> String {
+    let child_pid = manifest
+        .child_pid
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "<none>".to_owned());
+    let scope_unit = manifest.scope_unit.as_deref().unwrap_or("<none>");
+    let peer_pid = peer_pid
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "<unknown>".to_owned());
+    format!(
+        "canonical mux socket for session {} has unresponsive live owner (socket_path={}, pid={}, child_pid={}, scope_unit={}, peer_pid={}): {}",
+        sid, socket_path, manifest.pid, child_pid, scope_unit, peer_pid, reason
+    )
+}
+
+fn format_unverified_mux_owner(
+    sid: &SessionId,
+    socket_path: &str,
+    manifest: Option<&nexus_mux::MuxManifest>,
+    reason: &str,
+) -> String {
+    let pid_detail = manifest
+        .map(|m| m.pid.to_string())
+        .unwrap_or_else(|| "<unknown>".to_owned());
+    let scope_detail = manifest
+        .and_then(|m| m.scope_unit.as_deref())
+        .unwrap_or("<none>");
+    format!(
+        "canonical mux socket for session {} has unverified live owner (socket_path={}, pid={}, scope_unit={}): {}",
+        sid, socket_path, pid_detail, scope_detail, reason
+    )
 }
 
 #[derive(Debug)]
@@ -1200,19 +1242,35 @@ impl AppState {
                             }
                         }
                     }
+                    nexus_mux::MuxOwnerProbe::LiveUnresponsive {
+                        socket_path,
+                        manifest,
+                        peer_pid,
+                        reason,
+                    } => {
+                        return Err(PlanRejection::LiveMuxOwnerUnresponsive(
+                            format_unresponsive_mux_owner(
+                                sid,
+                                &socket_path,
+                                &manifest,
+                                peer_pid,
+                                &reason,
+                            ),
+                        ));
+                    }
                     nexus_mux::MuxOwnerProbe::LiveUnverified {
                         socket_path,
                         manifest,
                         reason,
                     } => {
-                        let pid_detail = manifest
-                            .as_ref()
-                            .map(|m| m.pid.to_string())
-                            .unwrap_or_else(|| "<unknown>".to_owned());
-                        return Err(PlanRejection::LiveMuxOwnerUnverified(format!(
-                            "canonical mux socket for session {} has unverified live owner (socket_path={}, pid={}): {}",
-                            sid, socket_path, pid_detail, reason
-                        )));
+                        return Err(PlanRejection::LiveMuxOwnerUnverified(
+                            format_unverified_mux_owner(
+                                sid,
+                                &socket_path,
+                                manifest.as_ref(),
+                                &reason,
+                            ),
+                        ));
                     }
                     nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
                         if stale_manifest {
@@ -1360,19 +1418,35 @@ impl AppState {
                             manifest.protocol_version
                         )));
                     }
+                    nexus_mux::MuxOwnerProbe::LiveUnresponsive {
+                        socket_path,
+                        manifest,
+                        peer_pid,
+                        reason,
+                    } => {
+                        return Err(PlanRejection::LiveMuxOwnerUnresponsive(
+                            format_unresponsive_mux_owner(
+                                sid,
+                                &socket_path,
+                                &manifest,
+                                peer_pid,
+                                &reason,
+                            ),
+                        ));
+                    }
                     nexus_mux::MuxOwnerProbe::LiveUnverified {
                         socket_path,
                         manifest,
                         reason,
                     } => {
-                        let pid_detail = manifest
-                            .as_ref()
-                            .map(|m| m.pid.to_string())
-                            .unwrap_or_else(|| "<unknown>".to_owned());
-                        return Err(PlanRejection::LiveMuxOwnerUnverified(format!(
-                            "canonical mux socket for session {} has unverified live owner (socket_path={}, pid={}): {}",
-                            sid, socket_path, pid_detail, reason
-                        )));
+                        return Err(PlanRejection::LiveMuxOwnerUnverified(
+                            format_unverified_mux_owner(
+                                sid,
+                                &socket_path,
+                                manifest.as_ref(),
+                                &reason,
+                            ),
+                        ));
                     }
                     nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
                         if stale_manifest {
@@ -1432,6 +1506,22 @@ impl AppState {
                     nexus_mux::MuxOwnerProbe::LiveVerified { .. } => {
                         return Ok(RevivePlan::AdoptMux(meta(cwd, None)));
                     }
+                    nexus_mux::MuxOwnerProbe::LiveUnresponsive {
+                        socket_path,
+                        manifest,
+                        peer_pid,
+                        reason,
+                    } => {
+                        return Err(PlanRejection::LiveMuxOwnerUnresponsive(
+                            format_unresponsive_mux_owner(
+                                sid,
+                                &socket_path,
+                                &manifest,
+                                peer_pid,
+                                &reason,
+                            ),
+                        ));
+                    }
                     nexus_mux::MuxOwnerProbe::LiveUnverified {
                         socket_path,
                         manifest,
@@ -1440,14 +1530,14 @@ impl AppState {
                         if manifest.as_ref().is_some_and(|m| m.session_id != sid.0) {
                             return Err(PlanRejection::AmbiguousBackendProvenance(reason));
                         }
-                        let pid_detail = manifest
-                            .as_ref()
-                            .map(|m| m.pid.to_string())
-                            .unwrap_or_else(|| "<unknown>".to_owned());
-                        return Err(PlanRejection::LiveMuxOwnerUnverified(format!(
-                            "canonical mux socket for session {} has unverified live owner (socket_path={}, pid={}): {}",
-                            sid, socket_path, pid_detail, reason
-                        )));
+                        return Err(PlanRejection::LiveMuxOwnerUnverified(
+                            format_unverified_mux_owner(
+                                sid,
+                                &socket_path,
+                                manifest.as_ref(),
+                                &reason,
+                            ),
+                        ));
                     }
                     nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
                         if stale_manifest {

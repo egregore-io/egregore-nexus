@@ -58,6 +58,25 @@ impl AppState {
                 if supervisor.transport().is_harness_alive(&session) != Some(true) {
                     match supervisor.probe_mux_owner(&session).await {
                         nexus_mux::MuxOwnerProbe::LiveVerified { .. } => {}
+                        nexus_mux::MuxOwnerProbe::LiveUnresponsive {
+                            socket_path,
+                            manifest,
+                            peer_pid,
+                            reason,
+                        } => {
+                            tracing::warn!(
+                                target: "nexus::revive",
+                                session = %session,
+                                pid = manifest.pid,
+                                child_pid = ?manifest.child_pid,
+                                scope_unit = ?manifest.scope_unit,
+                                peer_pid = ?peer_pid,
+                                socket_path = %socket_path,
+                                reason = %reason,
+                                "mux owner is alive but unresponsive; skipping PTY boot adoption"
+                            );
+                            continue;
+                        }
                         nexus_mux::MuxOwnerProbe::LiveUnverified { .. } => continue,
                         nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
                             if stale_manifest {
@@ -307,6 +326,25 @@ impl AppState {
 
             match supervisor.probe_mux_owner(&session).await {
                 nexus_mux::MuxOwnerProbe::LiveVerified { .. } => {}
+                nexus_mux::MuxOwnerProbe::LiveUnresponsive {
+                    socket_path,
+                    manifest,
+                    peer_pid,
+                    reason,
+                } => {
+                    tracing::warn!(
+                        target: "nexus::revive",
+                        session = %session,
+                        pid = manifest.pid,
+                        child_pid = ?manifest.child_pid,
+                        scope_unit = ?manifest.scope_unit,
+                        peer_pid = ?peer_pid,
+                        socket_path = %socket_path,
+                        reason = %reason,
+                        "mux owner is alive but unresponsive; skipping Codex boot adoption"
+                    );
+                    continue;
+                }
                 nexus_mux::MuxOwnerProbe::LiveUnverified { .. } => continue,
                 nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
                     if stale_manifest {

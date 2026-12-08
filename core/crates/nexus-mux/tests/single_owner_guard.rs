@@ -613,17 +613,224 @@ mod unix_single_owner_guard_tests {
                 probe_canonical_owner(tmp.path(), &sid_stalled, Duration::from_millis(100)).await;
             assert!(t2.elapsed() < Duration::from_millis(400));
             match timed_out {
-                MuxOwnerProbe::LiveUnverified {
-                    manifest, reason, ..
+                MuxOwnerProbe::LiveUnresponsive {
+                    manifest,
+                    peer_pid,
+                    reason,
+                    ..
                 } => {
-                    assert!(manifest.is_none());
+                    assert_eq!(manifest.session_id, sid_stalled);
+                    assert_eq!(manifest.pid, std::process::id());
+                    assert_eq!(peer_pid, Some(std::process::id()));
                     assert!(
                         reason.contains("timed out"),
                         "expected outer timeout reason, got {reason}"
                     );
                 }
-                other => panic!("expected LiveUnverified on stalled probe timeout, got {other:?}"),
+                other => {
+                    panic!("expected LiveUnresponsive on stalled same-PID probe timeout, got {other:?}")
+                }
             }
         });
+    }
+
+    #[tokio::test]
+    async fn t1155_hung_same_owner_timeout_preserves_manifest_without_forgetting_owner_identity() {
+        let tmp = TempDir::new().unwrap();
+        let sid = format!("s_t1155_hung_owner_{}", std::process::id());
+        let canonical_sock = mux_socket_path(tmp.path(), &sid);
+        let mut stalled_listener = MuxListener::bind(&canonical_sock).expect("bind canonical sock");
+
+        let expected = MuxManifest {
+            session_id: sid.clone(),
+            pid: std::process::id(),
+            child_pid: Some(4242),
+            scope_unit: Some("nexus-mux-t1155-repro.scope".to_owned()),
+            socket_path: canonical_sock.clone(),
+            token: "tok-t1155-hung".to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            cols: DEFAULT_COLS,
+            rows: DEFAULT_ROWS,
+            created_at_ms: 1,
+        };
+        let mpath = write_manifest(tmp.path(), &expected).unwrap();
+        let before_bytes = std::fs::read(&mpath).unwrap();
+
+        let _acceptor = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok(stream) = stalled_listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let probe = probe_canonical_owner(tmp.path(), &sid, Duration::from_millis(120)).await;
+        assert_eq!(
+            std::fs::read(&mpath).unwrap(),
+            before_bytes,
+            "probe must never mutate or delete the manifest on timeout"
+        );
+        assert_eq!(probe.state_name(), "live_unresponsive");
+        assert_eq!(probe.manifest(), Some(&expected));
+        match probe {
+            MuxOwnerProbe::LiveUnresponsive {
+                socket_path,
+                manifest,
+                peer_pid,
+                reason,
+            } => {
+                assert_eq!(socket_path, canonical_sock);
+                assert_eq!(manifest, expected);
+                assert_eq!(peer_pid, Some(std::process::id()));
+                assert!(
+                    reason.contains("timed out"),
+                    "expected timeout reason, got {reason}"
+                );
+            }
+            other => panic!("expected LiveUnresponsive for hung same-PID owner, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn t1155_foreign_stalled_listener_fails_closed_as_live_unverified() {
+        let tmp = TempDir::new().unwrap();
+        let sid = format!("s_t1155_foreign_owner_{}", std::process::id());
+        let canonical_sock = mux_socket_path(tmp.path(), &sid);
+        let mut stalled_listener = MuxListener::bind(&canonical_sock).expect("bind canonical sock");
+        let _acceptor = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok(stream) = stalled_listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        // Case 1: manifest claims a different live PID (parent PID) while current process owns socket.
+        let other_live_pid = unsafe { libc::getppid() as u32 };
+        assert_ne!(other_live_pid, std::process::id());
+        let foreign_live_manifest = MuxManifest {
+            session_id: sid.clone(),
+            pid: other_live_pid,
+            child_pid: Some(4242),
+            scope_unit: Some("nexus-mux-foreign-live.scope".to_owned()),
+            socket_path: canonical_sock.clone(),
+            token: "tok-foreign".to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            cols: DEFAULT_COLS,
+            rows: DEFAULT_ROWS,
+            created_at_ms: 1,
+        };
+        let mpath = write_manifest(tmp.path(), &foreign_live_manifest).unwrap();
+        let probe = probe_canonical_owner(tmp.path(), &sid, Duration::from_millis(120)).await;
+        assert_eq!(probe.state_name(), "live_unverified");
+        match probe {
+            MuxOwnerProbe::LiveUnverified {
+                manifest, reason, ..
+            } => {
+                assert_eq!(manifest.as_ref(), Some(&foreign_live_manifest));
+                assert!(
+                    reason.contains("foreign listener"),
+                    "expected foreign listener witness, got: {reason}"
+                );
+            }
+            other => panic!("foreign live PID must stay LiveUnverified, got {other:?}"),
+        }
+
+        // Case 2: manifest claims a dead/reaped PID while current process owns socket.
+        let mut dead_child = std::process::Command::new("/bin/true").spawn().unwrap();
+        let dead_pid = dead_child.id();
+        let _ = dead_child.wait();
+        let dead_manifest = MuxManifest {
+            pid: dead_pid,
+            ..foreign_live_manifest
+        };
+        write_manifest(tmp.path(), &dead_manifest).unwrap();
+        let before_bytes = std::fs::read(&mpath).unwrap();
+        let probe_dead = probe_canonical_owner(tmp.path(), &sid, Duration::from_millis(120)).await;
+        assert_eq!(probe_dead.state_name(), "live_unverified");
+        assert_eq!(std::fs::read(&mpath).unwrap(), before_bytes);
+        match probe_dead {
+            MuxOwnerProbe::LiveUnverified { manifest, .. } => {
+                assert_eq!(manifest.as_ref(), Some(&dead_manifest));
+            }
+            other => panic!("dead manifest PID must stay LiveUnverified, got {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn t1155_sigstopped_child_listener_reports_live_unresponsive_with_peer_pid() {
+        use std::io::{BufRead as _, BufReader};
+        use std::process::{Command, Stdio};
+
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let pid = self.0.id() as libc::pid_t;
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                let _ = self.0.wait();
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let sid = format!("s_t1155_sigstop_{}", std::process::id());
+        let canonical_sock = mux_socket_path(tmp.path(), &sid);
+
+        // Spawn a real child process that binds+listens on canonical_sock without calling accept(),
+        // then freeze it with SIGSTOP to simulate a 100% PSI-stalled mux-host under MemoryHigh.
+        let py_script = "import socket, sys, time\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.bind(sys.argv[1])\ns.listen(16)\nprint('READY', flush=True)\ntime.sleep(60)\n";
+        let mut child = Command::new("python3")
+            .args(["-c", py_script, &canonical_sock])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn python3 Unix listener helper");
+        let child_pid = child.id();
+        let stdout = child.stdout.take().unwrap();
+        let _guard = ChildGuard(child);
+
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "READY", "listener child failed to bind");
+
+        // Freeze the listener process with SIGSTOP so it cannot accept() or reply to Auth.
+        let rc = unsafe { libc::kill(child_pid as libc::pid_t, libc::SIGSTOP) };
+        assert_eq!(rc, 0, "SIGSTOP listener child");
+
+        let expected = MuxManifest {
+            session_id: sid.clone(),
+            pid: child_pid,
+            child_pid: Some(9001),
+            scope_unit: Some("nexus-mux-sigstop-test.scope".to_owned()),
+            socket_path: canonical_sock.clone(),
+            token: "tok-sigstop".to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            cols: DEFAULT_COLS,
+            rows: DEFAULT_ROWS,
+            created_at_ms: 1,
+        };
+        let mpath = write_manifest(tmp.path(), &expected).unwrap();
+        let before_bytes = std::fs::read(&mpath).unwrap();
+
+        let probe = probe_canonical_owner(tmp.path(), &sid, Duration::from_millis(150)).await;
+        assert_eq!(std::fs::read(&mpath).unwrap(), before_bytes);
+        match probe {
+            MuxOwnerProbe::LiveUnresponsive {
+                socket_path,
+                manifest,
+                peer_pid,
+                reason,
+            } => {
+                assert_eq!(socket_path, canonical_sock);
+                assert_eq!(manifest, expected);
+                assert_eq!(peer_pid, Some(child_pid));
+                assert!(
+                    reason.contains("timed out"),
+                    "expected timeout reason, got {reason}"
+                );
+            }
+            other => panic!("expected LiveUnresponsive for SIGSTOPped owner, got {other:?}"),
+        }
     }
 }

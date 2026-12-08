@@ -8178,6 +8178,18 @@ impl PtySupervisor {
                 }
                 return Ok(());
             }
+            nexus_mux::MuxOwnerProbe::LiveUnresponsive {
+                socket_path,
+                manifest,
+                reason,
+                ..
+            } => {
+                let scope_detail = manifest.scope_unit.as_deref().unwrap_or("<none>");
+                return Err(format!(
+                    "cannot stop stale v2 mux viewer for session {}: live owner is unresponsive (pid={}, scope_unit={}, socket_path={}): {reason}",
+                    session, manifest.pid, scope_detail, socket_path
+                ));
+            }
             nexus_mux::MuxOwnerProbe::LiveUnverified { reason, .. } => {
                 return Err(format!(
                     "cannot stop stale v2 mux viewer for session {}: ownership unverified ({reason})",
@@ -8395,6 +8407,18 @@ impl PtySupervisor {
                 "stale v2 mux-host viewer for session {} (pid={}) did not release socket {}",
                 session, manifest.pid, manifest.socket_path
             )),
+            nexus_mux::MuxOwnerProbe::LiveUnresponsive {
+                socket_path,
+                manifest,
+                reason,
+                ..
+            } => {
+                let scope_detail = manifest.scope_unit.as_deref().unwrap_or("<none>");
+                Err(format!(
+                    "stale v2 mux-host viewer for session {} left unresponsive live socket {} (pid={}, scope_unit={}): {}",
+                    session, socket_path, manifest.pid, scope_detail, reason
+                ))
+            }
             nexus_mux::MuxOwnerProbe::LiveUnverified {
                 socket_path,
                 reason,
@@ -8414,6 +8438,18 @@ impl PtySupervisor {
     ) -> Result<bool, String> {
         match self.probe_mux_owner(session).await {
             nexus_mux::MuxOwnerProbe::LiveVerified { .. } => Ok(true),
+            nexus_mux::MuxOwnerProbe::LiveUnresponsive {
+                socket_path,
+                manifest,
+                reason,
+                ..
+            } => {
+                let scope_detail = manifest.scope_unit.as_deref().unwrap_or("<none>");
+                Err(format!(
+                    "mux owner is alive but unresponsive (pid={}, scope_unit={}, socket_path={}): {}",
+                    manifest.pid, scope_detail, socket_path, reason
+                ))
+            }
             nexus_mux::MuxOwnerProbe::LiveUnverified {
                 manifest: Some(m), ..
             } if m.session_id != session.0 => Err(format!(
