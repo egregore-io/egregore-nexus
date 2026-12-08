@@ -4,6 +4,20 @@
 
 ### Fixed
 
+- Restore headed Antigravity (`agy`) MCP Hub `nexus-bus` tool loading (`T-1135`):
+  - Launch-local `agy` plugins now connect to Nexus MCP Hub via stdio `nexus mcp-proxy --url <hub_url>`
+    reading `NEXUS_MCP_TOKEN` from the inherited process environment (zero bearer tokens on disk or in
+    `argv`), instead of HTTP `${NEXUS_MCP_TOKEN}` headers that `agy` does not expand.
+  - Per-session launch-local `agy` plugin folders now use a compact deterministic kebab-case name
+    `nx-<8hex>` (with `"version": "1.0.0"` in `plugin.json`) so tool names `mcp_nx-<8hex>_nexus-bus_<tool>`
+    fit within `agy`'s 64-character tool-name limit. Stale legacy `nexus-bridge-<session>` directories
+    are cleaned safely on launch/resume, and existing operator `deny`/`ask` permission rules targeting
+    `nexus-bridge-*` or `nexus-bridge-<session>_nexus-bus` are preserved as launch-local aliases for
+    `nx-<8hex>_nexus-bus` without mutating global or custom settings files.
+  - `nexus-mcp-hub` now returns `202 Accepted` with an empty body for authenticated JSON-RPC
+    notifications (such as `agy`'s `notifications/roots/list_changed`), and `nexus mcp-proxy`
+    suppresses unsolicited responses to notifications on stdout.
+
 - Keep headed Claude model and effort changes queued while the current turn is open or
   its native boundary is unverified. A blocked composer after verified idle reports that
   nothing was sent, rather than claiming Claude rejected the model.

@@ -624,6 +624,7 @@ pub fn session_settings_with_mcp_hub_permissions_and_owned_root(
     if let Some(sid) = sid {
         let deny_rules = extract_permission_rules(&perms, "deny");
         let ask_rules = extract_permission_rules(&perms, "ask");
+        migrate_legacy_session_mcp_policy_rules(&mut perms, &deny_rules, &ask_rules, sid, mcp_hub);
         insert_session_mcp_allow_rule(&mut perms, &deny_rules, &ask_rules, sid, mcp_hub);
     }
     if let Some(hub) = mcp_hub {
@@ -748,6 +749,13 @@ pub fn session_settings_with_custom_mcp_hub_and_owned_root(
                     if let Some(sid) = sid {
                         let deny_rules = extract_permission_rules(perms, "deny");
                         let ask_rules = extract_permission_rules(perms, "ask");
+                        migrate_legacy_session_mcp_policy_rules(
+                            perms,
+                            &deny_rules,
+                            &ask_rules,
+                            sid,
+                            mcp_hub,
+                        );
                         insert_session_mcp_allow_rule(perms, &deny_rules, &ask_rules, sid, mcp_hub);
                     }
                     if let Some(hub) = mcp_hub {
@@ -771,10 +779,27 @@ pub fn session_settings_with_custom_mcp_hub_and_owned_root(
             }
             if let Some(sid) = sid {
                 match user_perms_load {
-                    UserPermissionsLoad::UnsafeFailClosed => {}
+                    UserPermissionsLoad::UnsafeFailClosed => {
+                        let deny_rules = extract_permission_rules(&custom_perms, "deny");
+                        let ask_rules = extract_permission_rules(&custom_perms, "ask");
+                        migrate_legacy_session_mcp_policy_rules(
+                            &mut custom_perms,
+                            &deny_rules,
+                            &ask_rules,
+                            sid,
+                            mcp_hub,
+                        );
+                    }
                     UserPermissionsLoad::Empty => {
                         let deny_rules = extract_permission_rules(&custom_perms, "deny");
                         let ask_rules = extract_permission_rules(&custom_perms, "ask");
+                        migrate_legacy_session_mcp_policy_rules(
+                            &mut custom_perms,
+                            &deny_rules,
+                            &ask_rules,
+                            sid,
+                            mcp_hub,
+                        );
                         insert_session_mcp_allow_rule(
                             &mut custom_perms,
                             &deny_rules,
@@ -788,6 +813,13 @@ pub fn session_settings_with_custom_mcp_hub_and_owned_root(
                         deny_rules.extend(extract_permission_rules(&user_perms, "deny"));
                         let mut ask_rules = extract_permission_rules(&custom_perms, "ask");
                         ask_rules.extend(extract_permission_rules(&user_perms, "ask"));
+                        migrate_legacy_session_mcp_policy_rules(
+                            &mut custom_perms,
+                            &deny_rules,
+                            &ask_rules,
+                            sid,
+                            mcp_hub,
+                        );
                         insert_session_mcp_allow_rule(
                             &mut custom_perms,
                             &deny_rules,
@@ -827,6 +859,118 @@ fn extract_permission_rules(perms: &serde_json::Map<String, Value>, key: &str) -
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Preserve effective operator `deny` and `ask` rules written against the legacy
+/// `nexus-bridge-<session>_nexus-bus` server name (or `nexus-bridge-*` globs) by appending
+/// launch-local aliases targeting the compact `nx-<8hex>_nexus-bus` server name.
+///
+/// Global and custom settings files on disk are never mutated, already-matching wildcards
+/// (`*`, `mcp`, `mcp(*/*)`, `mcp(*_nexus-bus/*)`) are not duplicated, and rules targeting
+/// unrelated servers or other sessions are left untouched.
+fn migrate_legacy_session_mcp_policy_rules(
+    perms: &mut serde_json::Map<String, Value>,
+    deny_rules: &[String],
+    ask_rules: &[String],
+    sid: &str,
+    mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
+) {
+    let Some(legacy_plugin) = legacy_plugin_name_for_session(Some(&SessionId(sid.to_string())))
+    else {
+        return;
+    };
+    let legacy_server = format!("{legacy_plugin}_{}", nexus_common::MCP_HUB_ENTRY_NAME);
+    let new_server = if mcp_hub.is_some() {
+        mcp_hub_server_name_for_session(sid)
+    } else {
+        mcp_server_name_for_session(sid)
+    };
+    if legacy_server == new_server {
+        return;
+    }
+
+    for (key, rules) in [("deny", deny_rules), ("ask", ask_rules)] {
+        let mut migrated = Vec::new();
+        for rule in rules {
+            for alias in translate_legacy_mcp_rule(rule, &legacy_server, &new_server) {
+                if !migrated.contains(&alias) {
+                    migrated.push(alias);
+                }
+            }
+        }
+        if migrated.is_empty() {
+            continue;
+        }
+        let mut list = perms
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut changed = false;
+        for alias in migrated {
+            if !list.iter().any(|v| v.as_str() == Some(alias.as_str())) {
+                list.push(Value::String(alias));
+                changed = true;
+            }
+        }
+        if changed {
+            perms.insert(key.to_string(), Value::Array(list));
+        }
+    }
+}
+
+fn translate_legacy_mcp_rule(rule: &str, legacy_server: &str, new_server: &str) -> Vec<String> {
+    let trimmed = rule.trim();
+    if trimmed.is_empty() || matches!(trimmed, "*" | "mcp") {
+        return Vec::new();
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("mcp(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let inner = inner.trim();
+        if inner.is_empty() {
+            return Vec::new();
+        }
+        return match inner.split_once('/') {
+            Some((server_pat, tool_pat)) => {
+                let server_pat = server_pat.trim();
+                let tool_pat = tool_pat.trim();
+                if !tool_pat.is_empty()
+                    && glob_match(server_pat, legacy_server)
+                    && !glob_match(server_pat, new_server)
+                {
+                    vec![format!("mcp({new_server}/{tool_pat})")]
+                } else {
+                    Vec::new()
+                }
+            }
+            None => {
+                if glob_match(inner, legacy_server) && !glob_match(inner, new_server) {
+                    vec![format!("mcp({new_server}/*)")]
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+    }
+    if trimmed.contains('*') {
+        let legacy_wildcard = format!("mcp({legacy_server}/*)");
+        let new_wildcard = format!("mcp({new_server}/*)");
+        if glob_match(trimmed, &legacy_wildcard) && !glob_match(trimmed, &new_wildcard) {
+            return vec![new_wildcard];
+        }
+        let mut translated = Vec::new();
+        for tool in NEXUS_BUS_ALLOWED_TOOLS {
+            let legacy_tool = format!("mcp({legacy_server}/{tool})");
+            let new_tool = format!("mcp({new_server}/{tool})");
+            if glob_match(trimmed, &legacy_tool) && !glob_match(trimmed, &new_tool) {
+                translated.push(new_tool);
+            }
+        }
+        return translated;
+    }
+    Vec::new()
 }
 
 fn insert_session_mcp_allow_rule(
