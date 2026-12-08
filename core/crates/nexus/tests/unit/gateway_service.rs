@@ -209,6 +209,169 @@ fn launchd_definition_restart_unloads_cached_arguments_before_bootstrap() {
     assert_eq!(calls, ["print", "bootout"]);
 }
 
+#[test]
+fn t1116_launchd_restart_waits_for_async_bootout_unload_and_retries_transient_bootstrap() {
+    let mut calls = Vec::new();
+    let mut sleeps = 0usize;
+    let mut post_bootout_prints = 0usize;
+    let mut bootstrap_attempts = 0usize;
+    let mut booted_out = false;
+
+    nexus::gateway_service::launchd_restart_with_sleep(
+        "gui/501",
+        "io.egregore.nexus.gateway",
+        "/tmp/repaired.plist",
+        &mut |args| {
+            calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+            match args[0] {
+                "print" if !booted_out => Ok(()),
+                "bootout" => {
+                    booted_out = true;
+                    Ok(())
+                }
+                "print" => {
+                    post_bootout_prints += 1;
+                    if post_bootout_prints <= 3 {
+                        Ok(())
+                    } else {
+                        Err((Some(113), "Could not find service".into()))
+                    }
+                }
+                "bootstrap" => {
+                    bootstrap_attempts += 1;
+                    match bootstrap_attempts {
+                        1 => Err((Some(5), "Bootstrap failed: 5: Input/output error".into())),
+                        2 => Err((Some(113), "Bootstrap failed: 113".into())),
+                        _ => Ok(()),
+                    }
+                }
+                other => panic!("must never call {other} during teardown race"),
+            }
+        },
+        &mut |_| sleeps += 1,
+    )
+    .unwrap();
+
+    assert_eq!(post_bootout_prints, 4);
+    assert_eq!(bootstrap_attempts, 3);
+    assert_eq!(sleeps, 5);
+    assert!(calls.iter().all(|call| call[0] != "kickstart"));
+}
+
+#[test]
+fn t1116_launchd_restart_times_out_boundedly_if_service_never_unloads() {
+    let mut booted_out = false;
+    let mut bootstrap_called = false;
+    let mut sleeps = 0usize;
+
+    let error = nexus::gateway_service::launchd_restart_with_sleep(
+        "gui/501",
+        "io.egregore.nexus.gateway",
+        "/tmp/repaired.plist",
+        &mut |args| match args[0] {
+            "print" => Ok(()),
+            "bootout" => {
+                booted_out = true;
+                Ok(())
+            }
+            "bootstrap" => {
+                bootstrap_called = true;
+                Ok(())
+            }
+            other => panic!("unexpected command: {other}"),
+        },
+        &mut |_| sleeps += 1,
+    )
+    .unwrap_err();
+
+    assert!(booted_out);
+    assert!(!bootstrap_called);
+    assert!(sleeps > 0);
+    assert!(error.contains("timed out waiting for launchd service"));
+}
+
+#[test]
+fn t1116_launchd_start_falls_back_to_bootstrap_when_kickstart_races_113_and_does_not_retry_fatal_errors() {
+    let mut calls = Vec::new();
+    let mut bootstrap_attempts = 0usize;
+    let mut sleeps = 0usize;
+
+    nexus::gateway_service::launchd_start_with_sleep(
+        "gui/501",
+        "io.egregore.nexus.daemon",
+        "/tmp/daemon.plist",
+        true,
+        &mut |args| {
+            calls.push(args[0].to_owned());
+            match args[0] {
+                "print" => Ok(()),
+                "kickstart" => Err((Some(113), "service vanished before kickstart".into())),
+                "bootstrap" => {
+                    bootstrap_attempts += 1;
+                    if bootstrap_attempts == 1 {
+                        Err((Some(5), "Bootstrap failed: 5: Input/output error".into()))
+                    } else {
+                        Ok(())
+                    }
+                }
+                other => panic!("unexpected command: {other}"),
+            }
+        },
+        &mut |_| sleeps += 1,
+    )
+    .unwrap();
+
+    assert_eq!(calls, ["print", "kickstart", "bootstrap", "bootstrap"]);
+    assert_eq!(sleeps, 1);
+
+    // Non-transient bootstrap exit code (e.g. 1) fails immediately with 0 retries.
+    let mut fatal_sleeps = 0usize;
+    let mut fatal_attempts = 0usize;
+    let err = nexus::gateway_service::launchd_start_with_sleep(
+        "gui/501",
+        "io.egregore.nexus.daemon",
+        "/tmp/daemon.plist",
+        false,
+        &mut |args| match args[0] {
+            "print" => Err((Some(113), "absent".into())),
+            "bootstrap" => {
+                fatal_attempts += 1;
+                Err((Some(1), "malformed plist".into()))
+            }
+            other => panic!("unexpected command: {other}"),
+        },
+        &mut |_| fatal_sleeps += 1,
+    )
+    .unwrap_err();
+    assert_eq!(err, "malformed plist");
+    assert_eq!(fatal_attempts, 1);
+    assert_eq!(fatal_sleeps, 0);
+}
+
+#[test]
+fn t1116_launchd_restart_handles_bootout_113_race() {
+    let mut calls = Vec::new();
+    let mut sleeps = 0usize;
+    nexus::gateway_service::launchd_restart_with_sleep(
+        "gui/501",
+        "io.egregore.nexus.gateway",
+        "/tmp/repaired.plist",
+        &mut |args| {
+            calls.push(args[0].to_owned());
+            match args[0] {
+                "print" => Ok(()),
+                "bootout" => Err((Some(113), "already unloaded".into())),
+                "bootstrap" => Ok(()),
+                other => panic!("unexpected command: {other}"),
+            }
+        },
+        &mut |_| sleeps += 1,
+    )
+    .unwrap();
+    assert_eq!(calls, ["print", "bootout", "bootstrap"]);
+    assert_eq!(sleeps, 0);
+}
+
 #[derive(Default)]
 struct FakeBackend {
     calls: Vec<&'static str>,

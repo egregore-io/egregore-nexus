@@ -1035,14 +1035,7 @@ impl Supervisor for LaunchdSupervisor {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let _ = CommandSpec::new_owned(
-            "launchctl",
-            vec![
-                "bootout".into(),
-                format!("gui/{}/{LAUNCHD_LABEL}", current_uid_label()),
-            ],
-        )
-        .run_capture();
+        let _ = self.stop_with(crate::gateway_service::launchd_command);
         fs::write(
             &path,
             launchd_service_plist(&self.binary, &self.paths.home, &self.paths.log_file),

@@ -196,14 +196,15 @@ fn write_and_start(spec: &Spec) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        fs::write(definition_path(), launchd_plist(spec)).map_err(|e| e.to_string())?;
-        return run(
-            "launchctl",
-            &[
-                "bootstrap",
-                &format!("gui/{}", unsafe { libc::geteuid() }),
-                &definition_path().display().to_string(),
-            ],
+        let plist = definition_path();
+        fs::write(&plist, launchd_plist(spec)).map_err(|e| e.to_string())?;
+        let domain = format!("gui/{}", unsafe { libc::geteuid() });
+        return gateway_service::launchd_start_with(
+            &domain,
+            LABEL,
+            &plist.display().to_string(),
+            false,
+            gateway_service::launchd_command,
         );
     }
     #[cfg(target_os = "windows")]
