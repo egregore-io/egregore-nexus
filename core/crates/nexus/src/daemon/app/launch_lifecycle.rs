@@ -555,21 +555,41 @@ impl AppState {
             return;
         }
         let inbox = nexus_store::repos::Inbox::new(&self.store);
-        let dead_letter_result = match created_before {
-            Some(cutoff) => {
-                inbox
-                    .dead_letter_undeliverable_for_dead_recipients_before(cutoff)
-                    .await
-            }
-            None => inbox.dead_letter_undeliverable_for_dead_recipients().await,
-        };
+        let dead_letter_result = inbox
+            .dead_letter_undeliverable_for_dead_recipients_before_with_rows(created_before)
+            .await;
         match dead_letter_result {
-            Ok(0) => {}
-            Ok(failed) => tracing::warn!(
-                target: "nexus::revive",
-                failed,
-                "respawn_pending_agents: preserved dead-recipient backlog as target_dead"
-            ),
+            Ok(rows) if rows.is_empty() => {}
+            Ok(rows) => {
+                let failed = rows.len();
+                let mut by_recipient: std::collections::BTreeMap<
+                    String,
+                    Vec<nexus_contracts::MessageId>,
+                > = std::collections::BTreeMap::new();
+                let mut in_flight_ids = Vec::with_capacity(failed);
+                for row in rows {
+                    in_flight_ids.push(row.in_flight_id);
+                    if let Some(session) = row.recipient_session {
+                        by_recipient.entry(session.0).or_default().push(row.message_id);
+                    }
+                }
+                for (session_id, msg_ids) in by_recipient {
+                    self.notify_local_senders_for_settled_messages(
+                        &SessionId(session_id),
+                        &msg_ids,
+                        nexus_store::repos::inbox::TARGET_DEAD_ERROR_CODE,
+                        "target no longer has a delivery runtime",
+                    )
+                    .await;
+                }
+                self.project_delivery_settlements_for_ids(&in_flight_ids)
+                    .await;
+                tracing::warn!(
+                    target: "nexus::revive",
+                    failed,
+                    "respawn_pending_agents: preserved dead-recipient backlog as target_dead"
+                );
+            }
             Err(e) => tracing::warn!(
                 target: "nexus::revive",
                 error = %e,
@@ -823,16 +843,24 @@ impl AppState {
                 {
                     return;
                 }
-                if let Ok(changed) = inbox
-                    .mark_recipient_pending_error(
+                let reason = format!("explicit retry could not revive target: {}", error.message);
+                if let Ok(settled_messages) = inbox
+                    .mark_recipient_pending_error_returning_messages(
                         &session,
                         TARGET_UNREACHABLE_ERROR_CODE,
-                        &format!("explicit retry could not revive target: {}", error.message),
+                        &reason,
                         Some("{\"source\":\"explicit_dlq_requeue\"}"),
                     )
                     .await
                 {
-                    if changed > 0 {
+                    if !settled_messages.is_empty() {
+                        self.notify_local_senders_for_settled_messages(
+                            &session,
+                            &settled_messages,
+                            TARGET_UNREACHABLE_ERROR_CODE,
+                            &reason,
+                        )
+                        .await;
                         self.project_delivery_settlements_for_recipient(&session)
                             .await;
                     }

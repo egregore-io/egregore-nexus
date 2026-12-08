@@ -1,5 +1,9 @@
 import type { Client, Transaction } from "@libsql/client";
-import { enqueuePeerDeliveryFailure, wakePeerDeliveryFailures } from "../peer/deliveryFailure";
+import {
+  enqueuePeerDeliveryFailure,
+  reconcilePendingDeliveryFailureForMessage,
+  wakePeerDeliveryFailures,
+} from "../peer/deliveryFailure";
 import { parseRuntimeModelReport, readStoredModelReport } from "./modelReport";
 import { parseRuntimeSupervisionChange, parseRuntimeSupervisionReport, readStoredSupervisionReport } from "./supervisionReport";
 
@@ -56,6 +60,7 @@ export async function applyCanonicalProjection(
     throw new Error(`unsupported projection version ${event.version}`);
   }
   const recordAfterCommitObligation = options?.recordAfterCommitObligation ?? false;
+  let wakeDeliveryFailures = false;
   const result = await applyProjectionEvent(
     db,
     "daemon",
@@ -77,7 +82,9 @@ export async function applyCanonicalProjection(
         ) {
           return;
         }
-        await materialize(tx, event, recordAfterCommitObligation);
+        await materialize(tx, event, recordAfterCommitObligation, () => {
+          wakeDeliveryFailures = true;
+        });
       },
       {
         ...options,
@@ -88,7 +95,9 @@ export async function applyCanonicalProjection(
       },
     );
   if (result === "applied" && event.kind === "message.accepted") notifyTransportOutbox();
-  if (result === "applied" && event.kind === "delivery.settled") wakePeerDeliveryFailures();
+  if (result === "applied" && (event.kind === "delivery.settled" || wakeDeliveryFailures)) {
+    wakePeerDeliveryFailures();
+  }
   return result;
 }
 
@@ -160,6 +169,7 @@ async function materialize(
   tx: Transaction,
   event: CanonicalProjectionEvent,
   recordAfterCommitObligation: boolean,
+  onPeerFailureEnqueued?: () => void,
 ): Promise<void> {
   const payload = objectPayload(event.payload);
   switch (event.kind) {
@@ -437,6 +447,9 @@ async function materialize(
       if (inserted.rowsAffected > 0) {
         const messageId = requiredString(payload, "messageId");
         const createdAt = optionalNumber(payload.createdAt) ?? event.occurredAt;
+        if (await reconcilePendingDeliveryFailureForMessage(tx, messageId, createdAt)) {
+          onPeerFailureEnqueued?.();
+        }
         await enqueueObligationsForMessage(tx, {
           messageId,
           kind: requiredString(payload, "scope"),

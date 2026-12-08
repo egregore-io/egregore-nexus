@@ -648,4 +648,109 @@ describe("committed peer DM receiver failure", () => {
       errorCode: "receiver_delivery_failed",
     });
   });
+
+  it("ignores delivery_outcome_unknown during message.accepted reconciliation and never loops on Kind::Notification at attempt=0", async () => {
+    const receiver = await fixture("receiver");
+    // 1. Pre-existing unknown outcome must NOT enqueue a failure report when message.accepted arrives.
+    await applyCanonicalProjection(receiver.db, {
+      version: 1,
+      daemonEpoch: "receiver-epoch",
+      seq: 1,
+      eventId: "delivery:if_unknown:0:unknown",
+      occurredAt: 10,
+      kind: "delivery.settled",
+      payload: {
+        inFlightId: "if_unknown",
+        messageId: "m-unknown-race",
+        recipientAgentId: "a-receiver",
+        recipientSessionId: "s-receiver",
+        attempt: 0,
+        state: "unknown",
+        errorCode: "delivery_outcome_unknown",
+        errorReason: "outcome uncertain",
+        failedAt: 10,
+      },
+    });
+    await applyCanonicalProjection(receiver.db, {
+      version: 1,
+      daemonEpoch: "receiver-epoch",
+      seq: 2,
+      eventId: "message:m-unknown-race",
+      occurredAt: 11,
+      kind: "message.accepted",
+      payload: {
+        messageId: "m-unknown-race",
+        fromName: "sender@origin",
+        toName: "receiver",
+        toAgentId: "a-receiver",
+        scope: "dm",
+        body: "unknown outcome payload",
+        provenance: { from: "sender@origin", kind: "agent", locality: "trusted" },
+        project: "default",
+        createdAt: 11,
+        metadata: {
+          peer: {
+            originLinkId: receiver.link.linkId,
+            originNodeId: receiver.link.remoteNodeId,
+            originLinkGeneration: receiver.link.generation,
+            originGeneration: 1,
+            deliveryId: "dm-unknown-race",
+          },
+        },
+        mention: [],
+      },
+    });
+
+    // 2. Anti-loop: a failed Kind::Notification DM at attempt=0 MUST NOT enqueue a peer failure report.
+    await applyCanonicalProjection(receiver.db, {
+      version: 1,
+      daemonEpoch: "receiver-epoch",
+      seq: 3,
+      eventId: "message:m-notif-loop",
+      occurredAt: 12,
+      kind: "message.accepted",
+      payload: {
+        messageId: "m-notif-loop",
+        fromName: "nexus",
+        toName: "receiver",
+        toAgentId: "a-receiver",
+        scope: "dm",
+        body: "Delivery failed notice",
+        provenance: { from: "nexus", kind: "notification", locality: "trusted" },
+        project: "default",
+        createdAt: 12,
+        metadata: {
+          peer: {
+            originLinkId: receiver.link.linkId,
+            originNodeId: receiver.link.remoteNodeId,
+            originLinkGeneration: receiver.link.generation,
+            originGeneration: 1,
+            deliveryId: "dm-notif-loop",
+          },
+        },
+        mention: [],
+      },
+    });
+    await applyCanonicalProjection(receiver.db, {
+      version: 1,
+      daemonEpoch: "receiver-epoch",
+      seq: 4,
+      eventId: "delivery:if_notif:0:error",
+      occurredAt: 13,
+      kind: "delivery.settled",
+      payload: {
+        inFlightId: "if_notif",
+        messageId: "m-notif-loop",
+        recipientAgentId: "a-receiver",
+        recipientSessionId: "s-receiver",
+        attempt: 0,
+        state: "error",
+        errorCode: "target_dead",
+        errorReason: "target dead",
+        failedAt: 13,
+      },
+    });
+
+    expect((await receiver.db.execute("SELECT * FROM peer_delivery_failures")).rows).toHaveLength(0);
+  });
 });

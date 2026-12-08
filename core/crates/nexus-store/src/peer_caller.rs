@@ -140,7 +140,7 @@ pub fn parse_peer_delivery_failure_request(
         || !body
             .get("attempt")
             .and_then(serde_json::Value::as_u64)
-            .is_some_and(|n| n > 0 && n <= 1_000_000)
+            .is_some_and(|n| n <= 1_000_000)
         || body.get("errorCode").and_then(serde_json::Value::as_str)
             != Some("receiver_delivery_failed")
     {
