@@ -66,6 +66,7 @@ fn mcp_args(name: &str, project: &str) -> McpArgs {
         project: project.to_string(),
         client_key: None,
         agent: None,
+        no_auto_register: false,
     }
 }
 

@@ -27,12 +27,12 @@ use std::time::Duration;
 
 use clap::Args;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use nexus_common::now;
 use nexus_contracts::{
     codes, ContractError, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, HarnessId, Kind,
-    RegisterRequest, Tier, DAEMON_IPC_PROTOCOL_VERSION,
+    RegisterRequest, RegisterResponse, Tier, DAEMON_IPC_PROTOCOL_VERSION,
 };
 use nexus_store::Store;
 
@@ -54,7 +54,13 @@ pub struct McpArgs {
     /// Harness label for a resumed agent identity (`claude`, `codex`, `opencode`, `hermes`, `pi`, `other`).
     #[arg(long, value_name = "AGENT")]
     pub agent: Option<String>,
+    /// Disable automatic external session registration when connecting as a standalone MCP server.
+    #[arg(long = "no-auto-register")]
+    pub no_auto_register: bool,
 }
+
+/// Instructions delivered in MCP `initialize` for desktop/external sessions.
+pub(crate) const DESKTOP_MCP_INSTRUCTIONS: &str = "You are connected to the Nexus bus via the nexus-bus MCP server. Use `dm`, `reply`, `post`, `members`, `threads`, and `read` to communicate. If your desktop app does not push incoming Nexus messages automatically, check `inbox` or run `nexus desktop bridge --mode watch` as a watcher fallback.";
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -75,6 +81,7 @@ pub(crate) async fn resolve_legacy_mcp_identity_in_daemon(
         project: request.project,
         client_key: None,
         agent: request.agent,
+        no_auto_register: false,
     };
     mcp_identity_for_store_with_claude_session(&args, store, request.claude_session_id.as_deref())
         .await
@@ -234,12 +241,71 @@ pub fn validate_mcp_client_key_env(
     Ok(())
 }
 
+/// Decide whether `nexus mcp` should auto-register an external (`harness = other`) session on
+/// startup.
+///
+/// Daemon-launched harnesses set `NEXUS_SESSION_ID` / `NEXUS_RUNTIME_CREDENTIAL` or pass a
+/// daemon-issued `--client-key` matching `NEXUS_CLIENT_KEY` (and typically a concrete harness
+/// label). Those identities are owned by the daemon and must NEVER be re-registered as external
+/// sessions. Standalone desktop-app MCP servers (Claude Desktop, Codex Desktop, OpenCode Desktop,
+/// hand-started CLIs) lack daemon-launch env and auto-register cleanly on connect.
+pub fn should_auto_register_mcp(
+    args: &McpArgs,
+    env_session_id: Option<&str>,
+    env_runtime_credential: Option<&str>,
+    env_client_key: Option<&str>,
+) -> bool {
+    if args.no_auto_register {
+        return false;
+    }
+    let non_empty = |v: Option<&str>| v.map(str::trim).is_some_and(|s| !s.is_empty());
+    if non_empty(env_session_id) || non_empty(env_runtime_credential) {
+        return false;
+    }
+    if let (Some(env_key), Some(arg_key)) = (
+        env_client_key.map(str::trim).filter(|s| !s.is_empty()),
+        args.client_key.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        if env_key == arg_key {
+            return false;
+        }
+    }
+    if let Some(agent) = args.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !agent.eq_ignore_ascii_case("other") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Auto-register (or idempotently refresh) a standalone external MCP session with the Nexus
+/// daemon so the desktop agent immediately has an identity, online presence, and durable inbox.
+pub async fn ensure_external_mcp_registered(
+    client: &StoreClient,
+    identity: &RegisterRequest,
+) -> Result<RegisterResponse, ContractError> {
+    let mut req = identity.clone();
+    req.harness = HarnessId::new("other").expect("builtin harness id is valid");
+    req.kind = Some(Kind::Agent);
+    req.runtime_credential = None;
+    if req.cwd.is_none() {
+        req.cwd = std::env::current_dir()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_string));
+    }
+    client
+        .command(nexus_store::command_kinds::identity::REGISTER, &req)
+        .await
+}
+
 /// Run the MCP stdio server.
 ///
-/// Reads Content-Length framed JSON-RPC requests from stdin, dispatches them,
-/// and writes Content-Length framed JSON-RPC responses to stdout.
+/// Reads Content-Length or newline-delimited JSON-RPC requests from stdin, dispatches them,
+/// and writes JSON-RPC responses to stdout.
 pub async fn run_mcp(args: McpArgs) -> ExitCode {
     let env_client_key = std::env::var("NEXUS_CLIENT_KEY").ok();
+    let env_session_id = std::env::var("NEXUS_SESSION_ID").ok();
+    let env_runtime_credential = std::env::var("NEXUS_RUNTIME_CREDENTIAL").ok();
     if let Err(message) =
         validate_mcp_client_key_env(args.client_key.as_deref(), env_client_key.as_deref())
     {
@@ -247,6 +313,13 @@ pub async fn run_mcp(args: McpArgs) -> ExitCode {
         return ExitCode::from(64);
     }
     let identity = resolve_mcp_identity(&args).await;
+    let auto_register_identity = should_auto_register_mcp(
+        &args,
+        env_session_id.as_deref(),
+        env_runtime_credential.as_deref(),
+        env_client_key.as_deref(),
+    )
+    .then(|| identity.clone());
     let store_client = match StoreClient::from_config_with_identity(identity.clone()).await {
         Ok(client) => Some(client),
         Err(err) => {
@@ -263,8 +336,43 @@ pub async fn run_mcp(args: McpArgs) -> ExitCode {
     };
 
     let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    let mut reader = BufReader::new(stdin);
+    let stdout = tokio::io::stdout();
+    let reader = BufReader::new(stdin);
+    run_mcp_io(
+        reader,
+        stdout,
+        read_client,
+        store_client,
+        auto_register_identity,
+    )
+    .await
+}
+
+/// Core MCP stdio server loop, generic over reader/writer so unit and integration tests can
+/// drive auto-registration and JSON-RPC requests in-memory.
+#[doc(hidden)]
+pub async fn run_mcp_io<R, W>(
+    mut reader: R,
+    mut stdout: W,
+    read_client: Option<ReadClient>,
+    store_client: Option<StoreClient>,
+    auto_register_identity: Option<RegisterRequest>,
+) -> ExitCode
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    if let (Some(client), Some(identity)) = (store_client.as_ref(), auto_register_identity.as_ref())
+    {
+        if let Err(err) = ensure_external_mcp_registered(client, identity).await {
+            tracing::warn!(
+                code = err.code,
+                message = %err.message,
+                "best-effort external MCP auto-registration failed; continuing"
+            );
+        }
+    }
+
     let mcp_run_scope = new_mcp_run_scope();
 
     loop {
@@ -346,7 +454,8 @@ pub async fn run_mcp(args: McpArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Handle `initialize` — return protocol version, server info, and tool capabilities.
+/// Handle `initialize` — return protocol version, server info, tool capabilities, and desktop
+/// bus instructions.
 fn handle_initialize(id: &Value) -> Value {
     json_rpc_result(
         id.clone(),
@@ -358,7 +467,8 @@ fn handle_initialize(id: &Value) -> Value {
             },
             "capabilities": {
                 "tools": {}
-            }
+            },
+            "instructions": DESKTOP_MCP_INSTRUCTIONS
         }),
     )
 }
