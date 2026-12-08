@@ -568,11 +568,6 @@ export class HookRecordingHealth {
         lane.error = null;
         if (this.fault === fault) this.fault = undefined;
       }
-      this.onCommitted({
-        agentId: binding.agentId,
-        sessionId: binding.sessionId,
-        seq,
-      });
     } catch (error) {
       const classified = classifyWriterError(error);
       this.logFailure(classified.reason, classified.disposition, meta);
@@ -617,6 +612,15 @@ export class HookRecordingHealth {
       }
       if (error && typeof error === "object") this.reportedErrors.add(error);
       throw error;
+    }
+    try {
+      this.onCommitted({
+        agentId: binding.agentId,
+        sessionId: binding.sessionId,
+        seq,
+      });
+    } catch {
+      // Post-commit observer errors must never fail the commit or look like writer storage faults.
     }
   }
 }

@@ -930,7 +930,7 @@ export function makeDispatch(deps: DispatchDeps) {
         if (write && rpc.method !== "session/cancel") {
           void (async () => {
             try {
-              const rawState = await backend.state(binding, apiReq.caller!, request.signal);
+              const rawState = await backend.state(binding, apiReq.caller!, AbortSignal.timeout(5000));
               const stateObj =
                 rawState && typeof rawState === "object" && !Array.isArray(rawState)
                   ? { ...(rawState as Record<string, unknown>) }

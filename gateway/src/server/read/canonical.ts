@@ -140,7 +140,7 @@ export async function canonicalMemberByTarget(
           ORDER BY CASE WHEN lower(COALESCE(r.status, 'stopped')) = 'stopped' THEN 1 ELSE 0 END ASC,
             r.updated_at DESC
           LIMIT 1`,
-    args: [agentId ?? sessionId!],
+    args: agentId ? [agentId] : [sessionId!, sessionId!],
   });
   const row = result.rows[0];
   if (row) {

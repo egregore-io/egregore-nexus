@@ -196,6 +196,10 @@ export function createGatewayPushEvents() {
     return lifecycleRing.filter((entry) => entry.seq > afterSeq);
   }
 
+  function latestLifecycleSeq() {
+    return lifecycleSeq;
+  }
+
   function subscribeAgentLifecycle(listener) {
     lifecycleListeners.add(listener);
     return () => lifecycleListeners.delete(listener);
@@ -343,6 +347,7 @@ export function createGatewayPushEvents() {
     resolveAgentId,
     activeLifecycleCommandFor,
     emitAgentLifecycle,
+    latestLifecycleSeq,
     replayAgentLifecycleSince,
     subscribeAgentLifecycle,
     publishTranscriptUpdated,

@@ -82,6 +82,7 @@ export interface GatewayPushEvents {
     member?: Record<string, unknown> | null;
     ts?: string;
   }): AgentLifecycleFrame | undefined;
+  latestLifecycleSeq(): number;
   replayAgentLifecycleSince(afterSeq: number): Array<Record<string, unknown>>;
   subscribeAgentLifecycle(
     listener: (frame: AgentLifecycleFrame, envelope: Record<string, unknown>) => void,

@@ -66,7 +66,7 @@ export function handleWs(socket, request, deps = {}) {
   const commandQueue = new SessionCommandQueue(socket, request, deps, sessionLane, abort.signal);
   const pushEvents = deps.pushEvents ?? gatewayPushEvents;
   const acpRequests = new SessionAcpRequests(socket, deps.hookDecisions, deps.peerLinkManager);
-  const subscriptions = new DeveloperEventSubscriptions(socket, request, deps, sessionLane.expectedNode, pushEvents);
+  const subscriptions = new DeveloperEventSubscriptions(socket, request, deps, sessionLane.expectedNode, pushEvents, sessionLane);
   const runtimeSubscriptions = new RuntimeSnapshotSubscriptions(socket, request, deps.runtimeSnapshots, deps, pushEvents);
   const sessionModelDedupe = new Map();
   let boundSessionInfo;
@@ -2372,13 +2372,15 @@ class DeveloperEventSubscriptions {
   #closed = false;
   #deps;
   #pushEvents;
+  #sessionLane;
 
-  constructor(socket, request, deps, remoteNode, pushEvents = gatewayPushEvents) {
+  constructor(socket, request, deps, remoteNode, pushEvents = gatewayPushEvents, sessionLane = undefined) {
     this.#socket = socket;
     this.#request = request;
     this.#sessionName = sessionNameFromRequest(request);
     this.#deps = deps;
     this.#pushEvents = pushEvents;
+    this.#sessionLane = sessionLane;
     this.#source = deps.developerEvents;
     this.#daemonToolCallSource = Object.prototype.hasOwnProperty.call(deps, "daemonToolCallEvents")
       ? deps.daemonToolCallEvents
@@ -2601,13 +2603,36 @@ class DeveloperEventSubscriptions {
     };
     this.#topics.set(topic, state);
     sendJson(this.#socket, { t: "subscribe.ack", topic, afterSeq });
+    let fleetPending = Promise.resolve();
+    let fleetQueueDepth = 0;
+    const enqueueFleet = (task) => {
+      fleetQueueDepth += 1;
+      fleetPending = fleetPending.then(async () => {
+        try {
+          if (!state.active || this.#closed) return;
+          await task();
+        } catch {
+          // Isolate enrichment/send errors so fleetPending never poisons subsequent events.
+        } finally {
+          fleetQueueDepth -= 1;
+        }
+      });
+    };
     const sendRosterResync = (reason) => {
       if (!state.active || this.#closed) return;
-      // Invalidation only: retain the daemon cursor, never invent a fleet position.
-      this.#sendEvent(state, {
-        kind: "agent_lifecycle", topic, lifecycle: "resync", sessionId: FLEET_SESSION_KEY,
-        seq: state.cursor, ts: Date.now(), data: { reason, source: "members" },
-      });
+      const emitRosterResync = () => {
+        if (!state.active || this.#closed) return;
+        // Invalidation only: retain the daemon cursor, never invent a fleet position.
+        this.#sendEvent(state, {
+          kind: "agent_lifecycle", topic, lifecycle: "resync", sessionId: FLEET_SESSION_KEY,
+          seq: state.cursor, ts: Date.now(), data: { reason, source: "members" },
+        });
+      };
+      if (fleetQueueDepth > 0) {
+        enqueueFleet(emitRosterResync);
+      } else {
+        emitRosterResync();
+      }
     };
     const unsubscribeIdentityRemoved = gatewayChangeBus.subscribe("identity-removed", () => {
       sendRosterResync("identity_removed");
@@ -2615,7 +2640,6 @@ class DeveloperEventSubscriptions {
     const unsubscribePeerRoster = gatewayChangeBus.subscribe("peer-roster", () => {
       sendRosterResync("peer_roster");
     });
-    let fleetPending = Promise.resolve();
     const unsubscribeDaemon = this.#daemonFleetSource.subscribe(topic, afterSeq, {
       onEvent: (event) => {
         if (!state.active || this.#closed) return;
@@ -2624,13 +2648,21 @@ class DeveloperEventSubscriptions {
         // Fleet seqs are daemon-boot scoped. The ordered resync boundary is deliberately allowed
         // to move an ahead-of-boot cursor backwards; otherwise every event in the new boot would
         // be suppressed forever by a cursor retained from the old one.
-        if (!isResync && seq <= state.cursor) return;
+        if (!isResync && fleetQueueDepth === 0 && seq <= state.cursor) return;
         if (isResync || typeof this.#deps.resolveFleetMember !== "function") {
-          this.#sendEvent(state, event);
+          const emitDirect = () => {
+            if (!state.active || this.#closed) return;
+            if (!isResync && seq <= state.cursor) return;
+            this.#sendEvent(state, event);
+          };
+          if (fleetQueueDepth > 0) {
+            enqueueFleet(emitDirect);
+          } else {
+            emitDirect();
+          }
           return;
         }
-        fleetPending = fleetPending.then(async () => {
-          if (!state.active || this.#closed) return;
+        enqueueFleet(async () => {
           const enriched = await this.#enrichFleetStatusEvent(event);
           if (!state.active || this.#closed) return;
           if (seq <= state.cursor) return;
@@ -2737,73 +2769,141 @@ class DeveloperEventSubscriptions {
     return false;
   }
 
-  async #subscribeAgentLifecycle(topic, afterSeq) {
-    let devSubscription;
-    let devHandled = false;
-    if (this.#source && typeof this.#source.subscribe === "function") {
-      this.#stopTopic(topic, false);
-      const state = { topic, cursor: afterSeq, active: true, ephemeral: false };
-      this.#topics.set(topic, state);
-      try {
-        devSubscription = this.#source.subscribe(topic, afterSeq, {
-          onEvent: (event) => {
-            if (!state.active || this.#closed) return false;
-            const seq = Number(event?.seq ?? 0);
-            if (!Number.isInteger(seq) || seq <= state.cursor) return true;
-            return this.#sendEvent(state, event);
-          },
-          onError: () => {},
-        });
-        devHandled = true;
-      } catch {
-        this.#stopTopic(topic, false);
-      }
+  async #isLifecycleEventAuthorized(event) {
+    const data = event?.data && typeof event.data === "object" && !Array.isArray(event.data)
+      ? event.data
+      : undefined;
+    const agentId = stringField(data?.agentId) ?? stringField(event?.agentId);
+    const sessionId = stringField(event?.sessionId) ?? stringField(data?.sessionId);
+    if (this.#boundTarget) {
+      if (agentId && agentId !== this.#boundTarget.agentId) return false;
+      if (sessionId && sessionId !== this.#boundTarget.expectedSessionId) return false;
+      return Boolean(agentId || sessionId);
     }
+    if (!agentId && !sessionId) {
+      return this.#authorizeObserveGate({});
+    }
+    return this.#authorizeObserveGate(agentId ? { agentId } : { sessionId });
+  }
 
-    if (!devHandled && !this.#boundTarget && typeof this.#deps.authorizeObserve === "function") {
+  async #subscribeAgentLifecycle(topic, afterSeq) {
+    const isSessionLanePending = Boolean(this.#sessionLane?.isSessionLane && !this.#boundTarget);
+    if (!isSessionLanePending) {
       const callerAllowed = await this.#authorizeObserveGate({});
-      if (this.#closed) {
-        devSubscription?.close?.();
-        return;
-      }
+      if (this.#closed) return;
       if (!callerAllowed) {
-        devSubscription?.close?.();
         sendJson(this.#socket, { t: "subscribe.err", topic, error: "agent lifecycle access required" });
         return;
       }
     }
 
-    if (!devHandled) {
-      this.#stopTopic(topic, false);
-    }
-    const state = this.#topics.get(topic) ?? { topic, cursor: afterSeq, active: true, ephemeral: true };
-    state.active = true;
+    const pushSeqBeforeSubscribe = this.#pushEvents.latestLifecycleSeq?.() ?? 0;
+    this.#stopTopic(topic, false);
+    const hasDevSource = Boolean(this.#source && typeof this.#source.subscribe === "function");
+    const state = {
+      topic,
+      cursor: afterSeq,
+      pushCursor: hasDevSource ? 0 : afterSeq,
+      active: true,
+      ephemeral: !hasDevSource,
+      daemonUnsubscribe: undefined,
+    };
     this.#topics.set(topic, state);
+    const devCursorState = {
+      get cursor() { return state.cursor; },
+      set cursor(value) { state.cursor = value; },
+    };
+    const pushCursorState = {
+      get cursor() { return state.pushCursor; },
+      set cursor(value) { state.pushCursor = value; },
+    };
+    const isBoundEventAuthorized = (event) => {
+      if (!this.#boundTarget) return false;
+      const data = event?.data && typeof event.data === "object" && !Array.isArray(event.data)
+        ? event.data
+        : undefined;
+      const agentId = stringField(data?.agentId) ?? stringField(event?.agentId);
+      const sessionId = stringField(event?.sessionId) ?? stringField(data?.sessionId);
+      if (agentId && agentId !== this.#boundTarget.agentId) return false;
+      if (sessionId && sessionId !== this.#boundTarget.expectedSessionId) return false;
+      return Boolean(agentId || sessionId);
+    };
+
+    let devSubscription;
+    let devHandled = false;
+    let devPending = Promise.resolve();
+    let devQueueDepth = 0;
+    if (hasDevSource) {
+      try {
+        devSubscription = this.#source.subscribe(topic, afterSeq, {
+          onEvent: (event) => {
+            if (!state.active || this.#closed) return false;
+            if (devQueueDepth === 0 && this.#boundTarget) {
+              const seq = Number(event?.seq ?? 0);
+              if (!Number.isInteger(seq) || seq <= state.cursor) return true;
+              if (!isBoundEventAuthorized(event)) return true;
+              return this.#sendEvent(devCursorState, event);
+            }
+            devQueueDepth += 1;
+            devPending = devPending.then(async () => {
+              try {
+                if (!state.active || this.#closed) return;
+                if (this.#sessionLane?.isSessionLane && !this.#boundTarget) {
+                  const lane = await this.#sessionLane.waitReady();
+                  if (lane?.error || !state.active || this.#closed || !this.#boundTarget) return;
+                }
+                const seq = Number(event?.seq ?? 0);
+                if (!Number.isInteger(seq) || seq <= state.cursor) return;
+                if (!(await this.#isLifecycleEventAuthorized(event))) return;
+                if (!state.active || this.#closed || seq <= state.cursor) return;
+                this.#sendEvent(devCursorState, event);
+              } finally {
+                devQueueDepth -= 1;
+              }
+            }).catch(() => {});
+            return true;
+          },
+          onError: () => {},
+        });
+        devHandled = true;
+      } catch {
+        devHandled = false;
+        state.ephemeral = true;
+        state.pushCursor = afterSeq;
+      }
+    }
+
     sendJson(this.#socket, { t: "subscribe.ack", topic, afterSeq });
 
-    const deliverEnvelope = async (lifecycleFrame, envelope) => {
-      if (!state.active || this.#closed) return;
-      if (this.#boundTarget && lifecycleFrame.agentId !== this.#boundTarget.agentId) return;
-      if (!this.#boundTarget && typeof this.#deps.authorizeObserve === "function") {
-        if (!(await this.#authorizeObserveGate({ agentId: lifecycleFrame.agentId }))) return;
-      }
-      if (!state.active || this.#closed) return;
-      const seq = Number(envelope?.seq ?? 0);
-      if (!Number.isInteger(seq) || seq <= state.cursor) return;
-      this.#sendEvent(state, envelope);
+    let pushPending = Promise.resolve();
+    const deliverEnvelope = (lifecycleFrame, envelope) => {
+      pushPending = pushPending.then(async () => {
+        if (!state.active || this.#closed) return;
+        if (this.#sessionLane?.isSessionLane && !this.#boundTarget) {
+          const lane = await this.#sessionLane.waitReady();
+          if (lane?.error || !state.active || this.#closed || !this.#boundTarget) return;
+        }
+        if (this.#boundTarget && lifecycleFrame.agentId !== this.#boundTarget.agentId) return;
+        if (!this.#boundTarget && !(await this.#authorizeObserveGate({ agentId: lifecycleFrame.agentId }))) return;
+        if (!state.active || this.#closed) return;
+        const seq = Number(envelope?.seq ?? 0);
+        if (!Number.isInteger(seq) || seq <= state.pushCursor) return;
+        this.#sendEvent(pushCursorState, envelope);
+      }).catch(() => {});
     };
 
     const offLifecycle = this.#pushEvents.subscribeAgentLifecycle((lifecycleFrame, envelope) => {
-      void deliverEnvelope(lifecycleFrame, envelope);
+      deliverEnvelope(lifecycleFrame, envelope);
     });
     state.daemonUnsubscribe = () => {
       devSubscription?.close?.();
       offLifecycle();
     };
-    for (const envelope of this.#pushEvents.replayAgentLifecycleSince(afterSeq)) {
+    const pushReplayAfter = devHandled && afterSeq > 0 ? pushSeqBeforeSubscribe : afterSeq;
+    for (const envelope of this.#pushEvents.replayAgentLifecycleSince(pushReplayAfter)) {
       if (!state.active || this.#closed) break;
       const lifecycleFrame = envelope?.data;
-      if (lifecycleFrame) void deliverEnvelope(lifecycleFrame, envelope);
+      if (lifecycleFrame) deliverEnvelope(lifecycleFrame, envelope);
     }
   }
 
@@ -2957,6 +3057,10 @@ class SessionLaneBinding {
 
   get nodeError() {
     return this.#nodeError;
+  }
+
+  waitReady() {
+    return this.#ready;
   }
 
   bindResponse(response) {

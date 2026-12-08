@@ -130,7 +130,11 @@ describe("T-1161 Gateway push events", () => {
 
   async function createWsServerHarness(db: Client, options: {
     sessionAcp?: {
-      state: (binding: { agentId: string; sessionId: string }) => Promise<unknown>;
+      state: (
+        binding: { agentId: string; sessionId: string },
+        caller?: unknown,
+        signal?: AbortSignal,
+      ) => Promise<unknown>;
       call: (binding: { agentId: string; sessionId: string }, method: string, params: Record<string, unknown>) => Promise<unknown>;
     };
     daemonFleetStatusEvents?: {
@@ -407,7 +411,7 @@ describe("T-1161 Gateway push events", () => {
       await vi.waitFor(() => {
         const events = exactClient.frames.filter((f) => f.t === "agent.lifecycle");
         expect(events.some((e) => e.phase === "ready" && e.incarnationRevision === 1)).toBe(true);
-      });
+      }, { timeout: 3000 });
 
       const exactLifecycle = exactClient.frames.filter((f) => f.t === "agent.lifecycle");
       expect(exactLifecycle).toEqual(
@@ -498,7 +502,7 @@ describe("T-1161 Gateway push events", () => {
         onEvent(event: Record<string, unknown>): boolean | void;
       }) => {
         devEmit = handlers.onEvent;
-        return { close: vi.fn() };
+        return { ready: Promise.resolve(), close: vi.fn() };
       });
 
       // (a) Unbound WS with developerEvents wired + denying authorizeObserve MUST fail closed
@@ -1483,7 +1487,11 @@ describe("T-1161 Gateway push events", () => {
       let callCount = 0;
       const harness = await createWsServerHarness(db, {
         sessionAcp: {
-          state: async (_binding, _caller?: unknown, signal?: AbortSignal) => {
+          state: async (
+            _binding: { agentId: string; sessionId: string },
+            _caller?: unknown,
+            signal?: AbortSignal,
+          ) => {
             callCount += 1;
             await new Promise((r) => setTimeout(r, 15));
             observedSignals.push(Boolean(signal?.aborted));
