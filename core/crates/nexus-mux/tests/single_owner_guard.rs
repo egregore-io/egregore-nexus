@@ -626,4 +626,53 @@ mod unix_single_owner_guard_tests {
             }
         });
     }
+
+    #[tokio::test]
+    async fn t1155_hung_same_owner_timeout_preserves_manifest_without_forgetting_owner_identity() {
+        let tmp = TempDir::new().unwrap();
+        let sid = format!("s_t1155_hung_owner_{}", std::process::id());
+        let canonical_sock = mux_socket_path(tmp.path(), &sid);
+        let mut stalled_listener = MuxListener::bind(&canonical_sock).expect("bind canonical sock");
+
+        let expected = MuxManifest {
+            session_id: sid.clone(),
+            pid: std::process::id(),
+            child_pid: Some(4242),
+            scope_unit: Some("nexus-mux-t1155-repro.scope".to_owned()),
+            socket_path: canonical_sock.clone(),
+            token: "tok-t1155-hung".to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            cols: DEFAULT_COLS,
+            rows: DEFAULT_ROWS,
+            created_at_ms: 1,
+        };
+        let mpath = write_manifest(tmp.path(), &expected).unwrap();
+        let before_bytes = std::fs::read(&mpath).unwrap();
+
+        let _acceptor = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok(stream) = stalled_listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let probe = probe_canonical_owner(tmp.path(), &sid, Duration::from_millis(120)).await;
+        assert_eq!(
+            std::fs::read(&mpath).unwrap(),
+            before_bytes,
+            "probe must never mutate or delete the manifest on timeout"
+        );
+        match probe {
+            MuxOwnerProbe::LiveUnverified {
+                manifest, reason, ..
+            } => {
+                assert_eq!(
+                    manifest.as_ref(),
+                    Some(&expected),
+                    "T-1155 RED repro: timeout must never discard parsed manifest (reason={reason})"
+                );
+            }
+            other => panic!("unexpected probe result for hung same-PID owner: {other:?}"),
+        }
+    }
 }
