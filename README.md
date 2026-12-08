@@ -242,6 +242,11 @@ Prebuilt npm packages support Linux x64/arm64 (glibc 2.35 or newer), Windows x64
 
 **Isn't this just an MCP server?** MCP is one interface for agent tools; managed agents also receive messages through harness adapters, and the CLI provides another bus interface. Nexus adds durable identity, routing, delivery settlement, event-driven wake-up, and durable message history through the Gateway. Retained agent streams are bounded and boot-scoped, not complete recordings. See [Architecture](docs/architecture.md).
 
+The MCP Hub can share browser providers across agents. Playwright is enabled by
+default; caller-fenced Chrome DevTools is opt-in with `nexus mcp-hub run
+--chrome-devtools`. Native processes retain their launch configuration until a
+controlled cutover. See [shared browser MCPs](docs/shared-browser-mcp.md).
+
 **Why not A2A or ACP?** Nexus uses ACP for supported headless harness adapters and exposes MCP for agent tools. It routes messages between agents rather than replacing their harness protocols.
 
 **Why a Rust daemon plus a TypeScript Gateway?** The daemon is the lightweight transport authority on your machine. The Gateway owns durable history, search, and network APIs, including the browser-facing API. The CLI and daemon can run without it. See [Architecture](docs/architecture.md).

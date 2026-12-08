@@ -437,6 +437,7 @@ async fn expired_404_vs_foreign_403_and_persistent_token_restart_recovery() {
         state_dir: Some(dir.path().to_path_buf()),
         admin_token: Some("admin-secret".into()),
         playwright: None,
+        chrome_devtools: None,
     };
 
     // Hub #1: issue tokens via HTTP control plane and initialize session sid_a1.
