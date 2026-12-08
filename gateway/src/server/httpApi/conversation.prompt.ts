@@ -254,7 +254,7 @@ export async function handleConversationPromptPost(
         db: getWriteDb,
         canonicalDb: deps.canonicalDb,
       },
-      { rejectInvalidExplicit: false, requireIdentity: true },
+      { rejectInvalidExplicit: false, requireIdentity: false },
     );
     if ("rejection" in resolvedIdentity) return resolvedIdentity.rejection;
     identity = resolvedIdentity.caller ?? null;

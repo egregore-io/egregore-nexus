@@ -398,7 +398,7 @@ describe("LoginPage component", () => {
 
   it("U2: single-flight approval polling executes exact 1 challenge/verify & 1 transition even when signInRegisteredDevice spans multiple 1.5s poll intervals", async () => {
     installWebAuthnBrowserMock();
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
 
     let statusPolls = 0;
     let challengeCalls = 0;
@@ -477,26 +477,24 @@ describe("LoginPage component", () => {
       />,
     );
 
-    const flushAsync = async (ms = 10) => {
+    const advanceInterval = async (ms: number) => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(ms);
       });
     };
 
     fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
-    await flushAsync();
-    expect(screen.getByTestId("device-confirmation-code")).toHaveTextContent("888-222");
+    expect(await screen.findByTestId("device-confirmation-code")).toHaveTextContent("888-222");
 
     // First 1.5s interval -> approved -> enters signInRegisteredDevice and holds on verifyGate.
-    await flushAsync(1500);
-    await flushAsync();
+    await advanceInterval(1500);
+    await waitFor(() => expect(verifyCalls).toBe(1));
     expect(statusPolls).toBe(1);
     expect(challengeCalls).toBe(1);
-    expect(verifyCalls).toBe(1);
     expect(onSuccess).not.toHaveBeenCalled();
 
     // Advance 6+ seconds (4+ extra 1.5s intervals) while verifyGate is STILL held -> ZERO extra polls/challenges/verifies!
-    await flushAsync(6500);
+    await advanceInterval(6500);
     expect(statusPolls).toBe(1);
     expect(challengeCalls).toBe(1);
     expect(verifyCalls).toBe(1);
@@ -504,15 +502,14 @@ describe("LoginPage component", () => {
 
     // Resolve verifyGate -> exact 1 transition!
     releaseVerify();
-    await flushAsync();
-    expect(onSuccess).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1));
   });
 
   it("U2: refusal and expiry stop polling cleanly, and cancel or unmount while signInRegisteredDevice is held fires zero stale transitions", async () => {
     installWebAuthnBrowserMock();
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
 
-    const flushAsync = async (ms = 10) => {
+    const advanceInterval = async (ms: number) => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(ms);
       });
@@ -602,12 +599,11 @@ describe("LoginPage component", () => {
       />,
     );
     fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
-    await flushAsync();
-    await flushAsync(1500);
-    await flushAsync();
-    expect(screen.getByText(/Pairing request was refused on the host/i)).toBeInTheDocument();
+    await screen.findByTestId("device-confirmation-code");
+    await advanceInterval(1500);
+    expect(await screen.findByText(/Pairing request was refused on the host/i)).toBeInTheDocument();
     const pollsAfterRefuse = statusPolls;
-    await flushAsync(5000);
+    await advanceInterval(5000);
     expect(statusPolls).toBe(pollsAfterRefuse);
     expect(onSuccessRefused).not.toHaveBeenCalled();
     view1.unmount();
@@ -624,12 +620,11 @@ describe("LoginPage component", () => {
       />,
     );
     fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
-    await flushAsync();
-    await flushAsync(1500);
-    await flushAsync();
-    expect(screen.getByText(/Pairing code expired before approval/i)).toBeInTheDocument();
+    await screen.findByTestId("device-confirmation-code");
+    await advanceInterval(1500);
+    expect(await screen.findByText(/Pairing code expired before approval/i)).toBeInTheDocument();
     const pollsAfterExpire = statusPolls;
-    await flushAsync(5000);
+    await advanceInterval(5000);
     expect(statusPolls).toBe(pollsAfterExpire);
     view2.unmount();
 
@@ -646,13 +641,14 @@ describe("LoginPage component", () => {
       />,
     );
     fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
-    await flushAsync();
-    await flushAsync(1500);
-    await flushAsync();
-    expect(verifyCalls).toBe(1);
+    await screen.findByTestId("device-confirmation-code");
+    await advanceInterval(1500);
+    await waitFor(() => expect(verifyCalls).toBe(1));
     fireEvent.click(screen.getByRole("button", { name: "Cancel pairing" }));
     releaseVerify();
-    await flushAsync();
+    await act(async () => {
+      await Promise.resolve();
+    });
     expect(onSuccessCancel).not.toHaveBeenCalled();
     view3.unmount();
 
@@ -670,13 +666,14 @@ describe("LoginPage component", () => {
       />,
     );
     fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
-    await flushAsync();
-    await flushAsync(1500);
-    await flushAsync();
-    expect(verifyCalls).toBe(2);
+    await screen.findByTestId("device-confirmation-code");
+    await advanceInterval(1500);
+    await waitFor(() => expect(verifyCalls).toBe(2));
     view4.unmount();
     releaseVerify();
-    await flushAsync();
+    await act(async () => {
+      await Promise.resolve();
+    });
     expect(onSuccessUnmount).not.toHaveBeenCalled();
   });
 });

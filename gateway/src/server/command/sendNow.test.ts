@@ -10,7 +10,7 @@ import { handleConversationSendNowPost } from "@server/command/sendNow";
 const LOCAL = { env: { NEXUS_WEB_AUTH_MODE: "local" } as NodeJS.ProcessEnv };
 
 function req(body: unknown, method = "POST", cookie?: string): Request {
-  return new Request("http://gateway/api/conversation/send_now", {
+  return new Request("http://127.0.0.1/api/conversation/send_now", {
     method,
     headers: {
       "content-type": "application/json",
