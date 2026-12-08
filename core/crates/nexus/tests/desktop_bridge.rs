@@ -222,6 +222,7 @@ fn mcp_auto_register_policy_never_hijacks_managed_agent() {
         client_key: None,
         agent: None,
         no_auto_register: false,
+        channel: false,
     };
     assert!(should_auto_register_mcp(&standalone, None, None, None));
 
@@ -252,6 +253,7 @@ fn mcp_auto_register_policy_never_hijacks_managed_agent() {
         client_key: Some("ck_daemon_1".into()),
         agent: None,
         no_auto_register: false,
+        channel: false,
     };
     assert!(!should_auto_register_mcp(
         &keyed,
@@ -269,6 +271,7 @@ fn mcp_auto_register_policy_never_hijacks_managed_agent() {
         client_key: None,
         agent: Some("codex".into()),
         no_auto_register: false,
+        channel: false,
     };
     assert!(!should_auto_register_mcp(&managed_harness, None, None, None));
 }
@@ -285,6 +288,7 @@ impl CloneMcpArgs for McpArgs {
             client_key: self.client_key.clone(),
             agent: self.agent.clone(),
             no_auto_register: self.no_auto_register,
+            channel: self.channel,
         }
     }
 }
