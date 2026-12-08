@@ -539,3 +539,123 @@ fn t937_old_root_replay_cannot_reanchor_after_a_newer_native_input() {
         );
     }
 }
+
+fn t1130_bridge_paths(dir: &Path) -> ClaudeNativeBridgePaths {
+    ClaudeNativeBridgePaths {
+        bridge_dir: dir.to_path_buf(),
+        settings_path: dir.join("settings.json"),
+        hook_log_path: dir.join("hooks.jsonl"),
+        message_delta_log_path: dir.join("message_display.jsonl"),
+        identity_path: dir.join("identity.env"),
+        statusline_path: dir.join("statusline.json"),
+    }
+}
+
+fn t1130_append_session_start(hooks_path: &Path, sid: &str, transcript: &Path) -> ClaudeHookRecord {
+    use std::io::Write;
+    let payload = json!({
+        "event": "SessionStart",
+        "at": 1796695280838_u64,
+        "payload": {
+            "session_id": sid,
+            "transcript_path": transcript.to_string_lossy(),
+            "source": "resume"
+        }
+    });
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(hooks_path)
+        .unwrap();
+    writeln!(file, "{payload}").unwrap();
+    drop(file);
+    let end_offset = std::fs::metadata(hooks_path).unwrap().len();
+    nexus_harness_claude::native::transcript::parse_hook_record(&payload, end_offset)
+}
+
+#[test]
+fn t1130_deferred_attach_binds_same_id_session_start_seen_before_online() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = t1130_bridge_paths(dir.path());
+    let transcript = dir.path().join("seed-session.jsonl");
+    std::fs::write(&transcript, "").unwrap();
+    // Pre-existing historical hook record before cold respawn.
+    let _old = t1130_append_session_start(&paths.hook_log_path, "seed-session", &transcript);
+
+    let owner = ClaudeTurnCompletion::for_resume(
+        Some("seed-session".into()),
+        Some(paths.hook_log_path.clone()),
+    );
+    // Simulate cold-boot defer_online window: fresh SessionStart arrives and forwarder advances
+    // state.offset past it BEFORE model reporting is attached.
+    let fresh = t1130_append_session_start(&paths.hook_log_path, "seed-session", &transcript);
+    let file_len = std::fs::metadata(&paths.hook_log_path).unwrap().len();
+    owner.observe_hooks(&[fresh], Some(file_len), true);
+
+    let captured = owner.capture_model_source(&paths, None).unwrap();
+    match captured {
+        ClaudeModelSource::Ready(source) => {
+            assert_eq!(source.root(), "seed-session");
+        }
+        ClaudeModelSource::Pending { .. } => {
+            panic!("T-1130: deferred attach must bind same-ID SessionStart observed before Online");
+        }
+    }
+}
+
+#[test]
+fn t1130_deferred_attach_binds_rotated_id_session_start_seen_before_online() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = t1130_bridge_paths(dir.path());
+    let old_transcript = dir.path().join("old-session.jsonl");
+    let new_transcript = dir.path().join("rotated-session.jsonl");
+    std::fs::write(&old_transcript, "").unwrap();
+    std::fs::write(&new_transcript, "").unwrap();
+    let _old = t1130_append_session_start(&paths.hook_log_path, "old-session", &old_transcript);
+
+    let owner = ClaudeTurnCompletion::for_resume(
+        Some("old-session".into()),
+        Some(paths.hook_log_path.clone()),
+    );
+    let fresh = t1130_append_session_start(&paths.hook_log_path, "rotated-session", &new_transcript);
+    let file_len = std::fs::metadata(&paths.hook_log_path).unwrap().len();
+    owner.observe_hooks(&[fresh], Some(file_len), true);
+
+    let captured = owner
+        .capture_model_source(&paths, Some(("old-session", old_transcript.as_path())))
+        .unwrap();
+    match captured {
+        ClaudeModelSource::Ready(source) => {
+            assert_eq!(source.root(), "rotated-session");
+        }
+        ClaudeModelSource::Pending { .. } => {
+            panic!("T-1130: deferred attach must bind rotated SessionStart observed before Online");
+        }
+    }
+}
+
+#[test]
+fn t1130_deferred_attach_fails_closed_on_conflicting_session_starts_before_online() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = t1130_bridge_paths(dir.path());
+    let t_a = dir.path().join("sid-a.jsonl");
+    let t_b = dir.path().join("sid-b.jsonl");
+    std::fs::write(&t_a, "").unwrap();
+    std::fs::write(&t_b, "").unwrap();
+    std::fs::write(&paths.hook_log_path, "").unwrap();
+
+    let owner = ClaudeTurnCompletion::for_resume(
+        Some("sid-seed".into()),
+        Some(paths.hook_log_path.clone()),
+    );
+    let r1 = t1130_append_session_start(&paths.hook_log_path, "sid-a", &t_a);
+    let r2 = t1130_append_session_start(&paths.hook_log_path, "sid-b", &t_b);
+    let file_len = std::fs::metadata(&paths.hook_log_path).unwrap().len();
+    owner.observe_hooks(&[r1, r2], Some(file_len), true);
+
+    let err = owner.capture_model_source(&paths, None);
+    assert!(
+        err.is_err(),
+        "T-1130: conflicting fresh SessionStart IDs before deferred attach must still fail closed"
+    );
+}

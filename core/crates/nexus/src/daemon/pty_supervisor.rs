@@ -7292,6 +7292,18 @@ impl PtySupervisor {
             .cloned()
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_claude_turn_completion_for_test(
+        &self,
+        session: SessionId,
+        owner: Arc<ClaudeTurnCompletion>,
+    ) {
+        self.claude_completions
+            .lock()
+            .unwrap()
+            .insert(session, owner);
+    }
+
     pub(crate) fn claude_turn_completion(&self, session: &SessionId) -> Arc<ClaudeTurnCompletion> {
         self.claude_completions
             .lock()
