@@ -81,7 +81,7 @@ async function checkedPath(path: string, directory: boolean, privateLeaf: boolea
   }
 }
 
-function checkedPage(raw: unknown, binding: RecordingBinding, query: HistoryQuery): unknown {
+function checkedPage(raw: unknown, binding: RecordingBinding, query: HistoryQuery, mode: "direct" | "hook"): unknown {
   const code = "recording_protocol_invalid";
   object(raw, ["version", "binding", "recordingId", "nativeVersion", "records", "before", "after", "has_before", "has_after"], code);
   const bound = checkedBinding(raw.binding, binding.gateway, code);
@@ -92,11 +92,15 @@ function checkedPage(raw: unknown, binding: RecordingBinding, query: HistoryQuer
     require(raw.records.length === 0 && raw.before === null && raw.after === null && !raw.has_before && !raw.has_after, code);
   } else {
     object(raw.nativeVersion, ["fileIdentity", "branchId", "revision"], code);
-    require(token(raw.nativeVersion.fileIdentity) && raw.nativeVersion.branchId === "main"
+    const branchId = raw.nativeVersion.branchId;
+    const validBranch = mode === "hook"
+      ? token(branchId) && Buffer.byteLength(branchId) <= 128 && !/[\\/]/.test(branchId) && branchId !== "." && branchId !== ".."
+      : branchId === "main";
+    require(token(raw.nativeVersion.fileIdentity) && validBranch
       && Number.isSafeInteger(raw.nativeVersion.revision) && Number(raw.nativeVersion.revision) >= 0, code);
     let previous: [number, number] | undefined;
     for (const entry of raw.records) {
-      require(entry && typeof entry === "object" && !Array.isArray(entry) && entry.branch_id === "main"
+      require(entry && typeof entry === "object" && !Array.isArray(entry) && entry.branch_id === branchId
         && Number.isSafeInteger(entry.revision) && entry.revision > 0 && entry.revision <= Number(raw.nativeVersion.revision)
         && Number.isSafeInteger(entry.ordinal) && entry.ordinal >= 0 && entry.ordinal < 16384
         && entry.record && typeof entry.record === "object" && !Array.isArray(entry.record), code);
@@ -213,7 +217,7 @@ export async function createDirectRecordingReader(config: RecordingConfig, desti
         const cancel = () => { void worker.terminate(); };
         signal?.addEventListener("abort", cancel, { once: true });
         try {
-          const result = checkedPage(await worker.request("history", { binding, ...(mode === "direct" ? { destination: target } : {}), query }), binding, query);
+          const result = checkedPage(await worker.request("history", { binding, ...(mode === "direct" ? { destination: target } : {}), query }), binding, query, mode);
           await worker.close(); available(signal);
           return result;
         } catch (error) {

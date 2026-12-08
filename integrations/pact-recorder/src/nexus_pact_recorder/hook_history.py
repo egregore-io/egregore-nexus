@@ -9,15 +9,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .history import cursor_decode, cursor_encode
-from .hook_codec import (CHUNK_KIND, KIND, decode_records, multi_batch_identity,
-                         recording_identity, source_identity)
-from .hook_storage import (HookEvidenceRecorder, SEGMENTS_FILENAME, validate_segments_manifest)
+from .hook_codec import (CHUNK_KIND, KIND, agent_recording_identity, decode_records,
+                         multi_batch_identity, recording_identity, source_identity)
+from .hook_storage import (AGENT_PACT_FILENAME, HookEvidenceRecorder, SEGMENTS_FILENAME,
+                           validate_agent_manifest, validate_segments_manifest)
 from .native import load_native, native_call
 from .pipeline import RECEIPT_KIND
 from .pipeline_codec import validate_binding
 from .pipeline_service import wire_receipt
-from .protocol import (checkpoint as validate_checkpoint, encode_response, fields, identifier,
-                       require, validate_receipt)
+from .protocol import (RecorderError, checkpoint as validate_checkpoint, encode_response, fields,
+                       identifier, require, validate_receipt)
 from .storage import MAX_JOURNAL_BYTES, check_ancestors, check_path, read_json
 
 
@@ -27,6 +28,38 @@ class _SegmentSpec:
     file_identity: str
     base_revision: int
     revision_count: int | None  # None for active segment until opened
+    branch_id: str = "main"
+
+
+def _load_agent_layout(root: Path, binding: dict) -> tuple[str, _SegmentSpec, bool] | None:
+    validate_binding(binding)
+    require(root.is_absolute() and ".." not in root.parts, "unsafe_path")
+    source = source_identity(binding)
+    agent_rec_id = agent_recording_identity(binding["gateway"], binding["agentId"])
+    directory = root / agent_rec_id
+    if not directory.exists() and not directory.is_symlink():
+        return None
+    check_ancestors(directory)
+    for path in (root, directory, directory / "pact"):
+        check_path(path, directory=True)
+    agent_pact = directory / "pact" / AGENT_PACT_FILENAME
+    check_path(agent_pact)
+    manifest = read_json(directory / "manifest.json", limit=16_384)
+    validate_agent_manifest(manifest, directory, agent_rec_id, binding["gateway"], binding["agentId"])
+    session_branches = manifest.get("session_branches") or {}
+    explicit_branch = source in session_branches
+    branch_id = session_branches.get(source, manifest["branch_id"])
+    return (
+        manifest["file_identity"],
+        _SegmentSpec(
+            path=agent_pact,
+            file_identity=manifest["file_identity"],
+            base_revision=0,
+            revision_count=None,
+            branch_id=branch_id,
+        ),
+        explicit_branch,
+    )
 
 
 def _load_layout(root: Path, binding: dict) -> tuple[str, list[_SegmentSpec]] | None:
@@ -51,7 +84,7 @@ def _load_layout(root: Path, binding: dict) -> tuple[str, list[_SegmentSpec]] | 
     if not segments_path.exists() and not segments_path.is_symlink():
         return manifest["file_identity"], [
             _SegmentSpec(path=active_path, file_identity=manifest["file_identity"],
-                         base_revision=0, revision_count=None)
+                         base_revision=0, revision_count=None, branch_id="main")
         ]
 
     segs = read_json(segments_path, limit=MAX_JOURNAL_BYTES)
@@ -62,6 +95,7 @@ def _load_layout(root: Path, binding: dict) -> tuple[str, list[_SegmentSpec]] | 
             file_identity=entry["file_identity"],
             base_revision=entry["base_revision"],
             revision_count=entry["revision_count"],
+            branch_id="main",
         )
         for entry in segs["segments"]
     ]
@@ -71,6 +105,7 @@ def _load_layout(root: Path, binding: dict) -> tuple[str, list[_SegmentSpec]] | 
             file_identity=manifest["file_identity"],
             base_revision=segs["active_base_revision"],
             revision_count=None,
+            branch_id="main",
         )
     )
     return segs["root_file_identity"], specs
@@ -79,10 +114,11 @@ def _load_layout(root: Path, binding: dict) -> tuple[str, list[_SegmentSpec]] | 
 @contextmanager
 def _open_segment(spec: _SegmentSpec):
     native = load_native()
-    handle = native_call(native.open_handle, spec.path, "main")
+    handle = native_call(native.open_handle, spec.path, spec.branch_id)
     try:
         info = native_call(handle.info)
-        require(info.get("source_file_identity") == spec.file_identity and info.get("branch_id") == "main"
+        require(info.get("source_file_identity") == spec.file_identity
+                and info.get("branch_id") == spec.branch_id
                 and type(info.get("revision")) is int and 0 <= info["revision"] < 2**53, "binding_mismatch")
         if spec.revision_count is not None:
             require(info["revision"] == spec.revision_count, "binding_mismatch")
@@ -91,8 +127,8 @@ def _open_segment(spec: _SegmentSpec):
         native_call(handle.close)
 
 
-def _complete_entry(handle, row: dict, binding: dict, source: str, revision: int) -> dict:
-    require(type(row) is dict and row.get("branch_id") == "main" and type(row.get("revision")) is int
+def _complete_entry(handle, row: dict, binding: dict, source: str, revision: int, *, branch_id: str = "main") -> dict:
+    require(type(row) is dict and row.get("branch_id") == branch_id and type(row.get("revision")) is int
             and 0 < row["revision"] <= revision and type(row.get("ordinal")) is int
             and 0 <= row["ordinal"] < 16384, "corrupt_evidence")
     identifier(row.get("transaction_id"))
@@ -110,7 +146,7 @@ def _complete_entry(handle, row: dict, binding: dict, source: str, revision: int
         for offset, identity in enumerate(chunks):
             identifier(identity)
             part = native_call(handle.extension, identity, at_revision=row["revision"])
-            require(type(part) is dict and part.get("branch_id") == "main"
+            require(type(part) is dict and part.get("branch_id") == branch_id
                     and type(part.get("revision")) is int and part["revision"] == row["revision"]
                     and type(part.get("ordinal")) is int and part["ordinal"] == start_ordinal + offset
                     and part.get("transaction_id") == row["transaction_id"] and type(part.get("record")) is dict
@@ -141,11 +177,11 @@ def _query_segment(handle, spec: _SegmentSpec, binding: dict, source: str,
                    local_snapshot: int) -> tuple[list[dict], bool, bool]:
     result = native_call(handle.extensions, kind=KIND, index_key=source, cursor=local_cursor,
                          direction=direction, limit=limit, at_revision=local_snapshot)
-    require(result.get("schema") == "pact.extension.page.v1" and result.get("branch_id") == "main"
+    require(result.get("schema") == "pact.extension.page.v1" and result.get("branch_id") == spec.branch_id
             and type(result.get("rows")) is list and len(result["rows"]) <= limit, "corrupt_evidence")
     rows, previous = [], None
     for row in result["rows"]:
-        complete = _complete_entry(handle, row, binding, source, local_snapshot)
+        complete = _complete_entry(handle, row, binding, source, local_snapshot, branch_id=spec.branch_id)
         position = (complete["revision"], complete["ordinal"])
         require(previous is None or previous < position, "corrupt_evidence")
         previous = position
@@ -153,6 +189,37 @@ def _query_segment(handle, spec: _SegmentSpec, binding: dict, source: str,
     for key in ("has_before", "has_after"):
         require(type(result.get(key)) is bool, "corrupt_evidence")
     return rows, result["has_before"], result["has_after"]
+
+
+def _read_single_spec_history(spec: _SegmentSpec, binding: dict, source: str, query: dict, page: dict) -> dict:
+    with _open_segment(spec) as (handle, info):
+        identity, revision = info["source_file_identity"], info["revision"]
+        cursor = None
+        if query["cursor"] is not None:
+            cursor, snapshot = cursor_decode(query["cursor"], source, identity)
+            require(snapshot <= revision, "invalid_cursor")
+            revision = snapshot
+            anchor = native_call(handle.extension, cursor["record_id"], at_revision=revision)
+            require(type(anchor) is dict and type(anchor.get("revision")) is int
+                    and type(anchor.get("ordinal")) is int
+                    and anchor["revision"] == cursor["revision"]
+                    and anchor["ordinal"] == cursor["ordinal"], "invalid_cursor")
+            _complete_entry(handle, anchor, binding, source, revision, branch_id=spec.branch_id)
+        rows, has_before, has_after = _query_segment(
+            handle, spec, binding, source,
+            local_cursor=cursor, direction=query["direction"], limit=query["limit"],
+            local_snapshot=revision,
+        )
+        page.update(
+            nativeVersion={"fileIdentity": identity, "branchId": spec.branch_id, "revision": revision},
+            records=rows,
+            before=cursor_encode(source, identity, _row_cursor(rows[0]) if rows else None, revision),
+            after=cursor_encode(source, identity, _row_cursor(rows[-1]) if rows else None, revision),
+            has_before=has_before,
+            has_after=has_after,
+        )
+        encode_response(page)
+        return page
 
 
 def read_history(root: Path, binding: dict, query: dict) -> dict:
@@ -165,6 +232,23 @@ def read_history(root: Path, binding: dict, query: dict) -> dict:
     page = {"version": 1, "binding": deepcopy(binding), "recordingId": recording_identity(binding),
             "nativeVersion": None, "records": [], "before": None, "after": None,
             "has_before": False, "has_after": False}
+
+    agent_layout = _load_agent_layout(root, binding)
+    if agent_layout is not None:
+        _, agent_spec, explicit_branch = agent_layout
+        legacy_dir = root / recording_identity(binding)
+        has_legacy = legacy_dir.exists() or legacy_dir.is_symlink()
+        if query["cursor"] is not None:
+            try:
+                return _read_single_spec_history(agent_spec, binding, source, query, deepcopy(page))
+            except RecorderError as error:
+                if error.code != "invalid_cursor" or explicit_branch or not has_legacy:
+                    raise
+        else:
+            agent_page = _read_single_spec_history(agent_spec, binding, source, query, deepcopy(page))
+            if agent_page["records"] or explicit_branch or not has_legacy:
+                return agent_page
+
     layout = _load_layout(root, binding)
     if layout is None:
         require(query["cursor"] is None, "invalid_cursor")
@@ -173,35 +257,7 @@ def read_history(root: Path, binding: dict, query: dict) -> dict:
 
     # Fast path ONLY for genuinely unrotated single-segment recordings (base_revision == 0).
     if len(specs) == 1 and specs[0].base_revision == 0 and specs[0].file_identity == root_identity:
-        spec = specs[0]
-        with _open_segment(spec) as (handle, info):
-            identity, revision = info["source_file_identity"], info["revision"]
-            cursor = None
-            if query["cursor"] is not None:
-                cursor, snapshot = cursor_decode(query["cursor"], source, identity)
-                require(snapshot <= revision, "invalid_cursor")
-                revision = snapshot
-                anchor = native_call(handle.extension, cursor["record_id"], at_revision=revision)
-                require(type(anchor) is dict and type(anchor.get("revision")) is int
-                        and type(anchor.get("ordinal")) is int
-                        and anchor["revision"] == cursor["revision"]
-                        and anchor["ordinal"] == cursor["ordinal"], "invalid_cursor")
-                _complete_entry(handle, anchor, binding, source, revision)
-            rows, has_before, has_after = _query_segment(
-                handle, spec, binding, source,
-                local_cursor=cursor, direction=query["direction"], limit=query["limit"],
-                local_snapshot=revision,
-            )
-            page.update(
-                nativeVersion={"fileIdentity": identity, "branchId": "main", "revision": revision},
-                records=rows,
-                before=cursor_encode(source, identity, _row_cursor(rows[0]) if rows else None, revision),
-                after=cursor_encode(source, identity, _row_cursor(rows[-1]) if rows else None, revision),
-                has_before=has_before,
-                has_after=has_after,
-            )
-            encode_response(page)
-            return page
+        return _read_single_spec_history(specs[0], binding, source, query, page)
 
     # Multi-segment path: resolve active revision first to establish head logical revision.
     with _open_segment(specs[-1]) as (_, active_info):
@@ -338,7 +394,15 @@ def read_history(root: Path, binding: dict, query: dict) -> dict:
     return page
 
 
-def _reconstruct_batch_events(handle, receipt: dict, binding: dict, source: str, revision: int) -> list[dict]:
+def _reconstruct_batch_events(
+    handle,
+    receipt: dict,
+    binding: dict,
+    source: str,
+    revision: int,
+    *,
+    branch_id: str = "main",
+) -> list[dict]:
     """Reconstruct and verify all 1..N events committed in a single native transaction."""
     row_ids = receipt["row_ids"]
     events: list[dict] = []
@@ -347,7 +411,7 @@ def _reconstruct_batch_events(handle, receipt: dict, binding: dict, source: str,
         row = native_call(handle.extension, row_id, at_revision=revision)
         require(type(row) is dict and type(row.get("revision")) is int and row["revision"] == revision
                 and type(row.get("ordinal")) is int and row["ordinal"] == ordinal
-                and row.get("branch_id") == "main"
+                and row.get("branch_id") == branch_id
                 and row.get("transaction_id") == receipt["transaction_id"]
                 and type(row.get("record")) is dict and row["record"].get("record_id") == row_id,
                 "receipt_mismatch")
@@ -355,7 +419,7 @@ def _reconstruct_batch_events(handle, receipt: dict, binding: dict, source: str,
         if kind == CHUNK_KIND:
             pending_chunk_ids.append(row_id)
         elif kind == KIND:
-            complete = _complete_entry(handle, row, binding, source, revision)
+            complete = _complete_entry(handle, row, binding, source, revision, branch_id=branch_id)
             evidence = complete["record"]["payload"]
             expected_chunks = evidence.get("chunkIds", [])
             require(pending_chunk_ids == expected_chunks, "receipt_mismatch")
@@ -368,8 +432,48 @@ def _reconstruct_batch_events(handle, receipt: dict, binding: dict, source: str,
 
 
 def read_status(root: Path, binding: dict) -> dict:
+    validate_binding(binding)
     result = {"version": 1, "mode": "hook", "binding": deepcopy(binding), "recordingId": recording_identity(binding),
               "nativeVersion": None, "receiptEncoding": "native-u64-decimal/v1", "receipt": None}
+    source = source_identity(binding)
+    agent_layout = _load_agent_layout(root, binding)
+    if agent_layout is not None:
+        root_identity, agent_spec, explicit_branch = agent_layout
+        legacy_dir = root / recording_identity(binding)
+        has_legacy = legacy_dir.exists() or legacy_dir.is_symlink()
+        with _open_segment(agent_spec) as (handle, info):
+            head_revision = info["revision"]
+            result["nativeVersion"] = {
+                "fileIdentity": root_identity,
+                "branchId": agent_spec.branch_id,
+                "revision": head_revision,
+            }
+            if head_revision > 0:
+                latest_ev = native_call(
+                    handle.extensions,
+                    kind=KIND,
+                    index_key=source,
+                    direction="before",
+                    limit=1,
+                    at_revision=head_revision,
+                )
+                require(
+                    type(latest_ev) is dict and latest_ev.get("schema") == "pact.extension.page.v1"
+                    and latest_ev.get("branch_id") == agent_spec.branch_id
+                    and type(latest_ev.get("rows")) is list,
+                    "corrupt_evidence",
+                )
+                if latest_ev["rows"]:
+                    latest_rev = latest_ev["rows"][0].get("revision")
+                    require(type(latest_rev) is int and 0 < latest_rev <= head_revision, "corrupt_evidence")
+                    return _populate_receipt_status(
+                        result, handle, info, binding, latest_rev, branch_id=agent_spec.branch_id,
+                    )
+        if explicit_branch or not has_legacy:
+            encode_response(result)
+            return result
+        result["nativeVersion"] = None
+
     layout = _load_layout(root, binding)
     if layout is None:
         return result
@@ -392,15 +496,23 @@ def read_status(root: Path, binding: dict) -> dict:
         return _populate_receipt_status(result, sealed_handle, sealed_info, binding, sealed_info["revision"])
 
 
-def _populate_receipt_status(result: dict, handle, info: dict, binding: dict, revision: int) -> dict:
+def _populate_receipt_status(
+    result: dict,
+    handle,
+    info: dict,
+    binding: dict,
+    revision: int,
+    *,
+    branch_id: str = "main",
+) -> dict:
     identity = info["source_file_identity"]
     page = native_call(handle.extensions, kind=RECEIPT_KIND, direction="before", limit=1, at_revision=revision)
     require(type(page) is dict and page.get("schema") == "pact.extension.page.v1"
-            and page.get("branch_id") == "main" and page.get("kind") == RECEIPT_KIND
+            and page.get("branch_id") == branch_id and page.get("kind") == RECEIPT_KIND
             and type(page.get("rows")) is list and len(page["rows"]) == 1, "receipt_mismatch")
     row = page["rows"][0]
     require(type(row) is dict and type(row.get("revision")) is int and row["revision"] == revision
-            and row.get("branch_id") == "main" and type(row.get("ordinal")) is int, "receipt_mismatch")
+            and row.get("branch_id") == branch_id and type(row.get("ordinal")) is int, "receipt_mismatch")
     record = row.get("record")
     require(type(record) is dict and record.get("schema") == RECEIPT_KIND
             and record.get("kind") == RECEIPT_KIND, "receipt_mismatch")
@@ -414,10 +526,10 @@ def _populate_receipt_status(result: dict, handle, info: dict, binding: dict, re
     validate_receipt(receipt)
     source = source_identity(binding)
     require(payload["schema"] == RECEIPT_KIND and receipt["version"]["file_identity"] == identity
-            and receipt["version"]["revision"] == revision and receipt["version"]["branch_id"] == "main"
+            and receipt["version"]["revision"] == revision and receipt["version"]["branch_id"] == branch_id
             and receipt["source"] == source and row["transaction_id"] == receipt["transaction_id"]
             and row["ordinal"] == len(receipt["row_ids"]), "receipt_mismatch")
-    events = _reconstruct_batch_events(handle, receipt, binding, source, revision)
+    events = _reconstruct_batch_events(handle, receipt, binding, source, revision, branch_id=branch_id)
     require(receipt["batch_id"] == multi_batch_identity(binding, events), "receipt_mismatch")
     result["receipt"] = wire_receipt(receipt)
     encode_response(result)

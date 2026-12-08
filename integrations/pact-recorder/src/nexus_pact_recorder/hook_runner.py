@@ -18,14 +18,17 @@ import sys
 from typing import Any
 
 # Absolute imports also support the SDK's runpy-loaded packaged callback script.
-from nexus_pact_recorder.hook_codec import PROTOCOL, recording_identity, validate_event
+from nexus_pact_recorder.hook_codec import (
+    PROTOCOL, agent_recording_identity, validate_event,
+)
 from nexus_pact_recorder.hook_storage import (
-    DEFAULT_MAX_SEGMENT_BYTES, DEFAULT_MAX_SEGMENTS, HookRecorder,
+    AgentHookRecorder, DEFAULT_MAX_SEGMENT_BYTES, DEFAULT_MAX_SEGMENTS,
 )
 from nexus_pact_recorder.pipeline_codec import _token, validate_binding
 from nexus_pact_recorder.protocol import checkpoint as validate_checkpoint, require, validate_receipt
 
 BATCH_PROTOCOL = "nexus.processing.batch/v1"
+CONTROL_PROTOCOL = "nexus.processing.control/v1"
 DEFAULT_MAX_OPEN_LANES = 24
 MIN_CLI_OPEN_LANES = 16
 MAX_CLI_OPEN_LANES = 32
@@ -40,7 +43,7 @@ def _plain(value):
 
 
 class HookLaneRecorder:
-    """Single-threaded LRU pool of open per-lane HookRecorders (default 24, bounded 16-32)."""
+    """Single-threaded LRU pool of open per-agent AgentHookRecorders (default 24, bounded 16-32)."""
 
     def __init__(
         self,
@@ -62,15 +65,12 @@ class HookLaneRecorder:
         self.max_open_lanes = max_open_lanes
         self.max_segment_bytes = max_segment_bytes
         self.max_segments = max_segments
-        self._lanes: OrderedDict[tuple[str, str], HookRecorder] = OrderedDict()
-        self._segment_index_cache: OrderedDict[
-            tuple[str, str, str, int], tuple[dict[str, int], list[str]]
-        ] = OrderedDict()
+        self._lanes: OrderedDict[str, AgentHookRecorder] = OrderedDict()
         self.closed = False
 
     @property
-    def lane(self) -> HookRecorder | None:
-        """Most recently used open lane writer, or None when no lanes are open."""
+    def lane(self) -> AgentHookRecorder | None:
+        """Most recently used open agent writer, or None when no agents are open."""
         if not self._lanes:
             return None
         return next(reversed(self._lanes.values()))
@@ -79,20 +79,30 @@ class HookLaneRecorder:
     def open_lane_count(self) -> int:
         return len(self._lanes)
 
-    def _lane_key(self, binding: dict) -> tuple[str, str]:
-        return (binding["agentId"], binding["sessionId"])
+    def _lane_key(self, binding: dict) -> str:
+        return binding["agentId"]
 
-    def _close_writer(self, writer: HookRecorder) -> None:
+    def _close_writer(self, writer: AgentHookRecorder) -> None:
         try:
             writer.close()
         except BaseException:
             self.closed = True  # An unjoined writer can never authorize another lane.
             raise
 
-    def _release_lane(self, key: tuple[str, str]) -> None:
+    def _release_lane(self, key: str) -> None:
         writer = self._lanes.pop(key, None)
         if writer is not None:
             self._close_writer(writer)
+
+    def release_agent(self, agent_id: str) -> bool:
+        """Close and release one open per-agent writer so off-path maintenance can run."""
+        require(not self.closed, "closed")
+        _token(agent_id)
+        writer = self._lanes.pop(agent_id, None)
+        if writer is None:
+            return False
+        self._close_writer(writer)
+        return True
 
     def _release_all(self) -> None:
         first_error: BaseException | None = None
@@ -107,7 +117,7 @@ class HookLaneRecorder:
         if first_error is not None:
             raise first_error
 
-    def _acquire(self, binding: dict) -> tuple[tuple[str, str], HookRecorder]:
+    def _acquire(self, binding: dict) -> tuple[str, AgentHookRecorder]:
         key = self._lane_key(binding)
         cached = self._lanes.get(key)
         if cached is not None:
@@ -116,17 +126,15 @@ class HookLaneRecorder:
         if len(self._lanes) >= self.max_open_lanes:
             _, evicted = self._lanes.popitem(last=False)
             self._close_writer(evicted)
-        target = self.root / recording_identity(binding)
-        # EvidenceRecorder reconciles its own frozen pending batch before
+        target = self.root / agent_recording_identity(self.gateway, binding["agentId"])
+        # AgentEvidenceRecorder reconciles its own frozen pending batch before
         # admitting this event. No external cursor, queue or replay exists.
-        writer = HookRecorder.open(
+        writer = AgentHookRecorder.open(
             self.root,
-            binding,
+            self.gateway,
+            binding["agentId"],
             self.generation,
             create=not target.exists() and not target.is_symlink(),
-            max_segment_bytes=self.max_segment_bytes,
-            max_segments=self.max_segments,
-            segment_index_cache=self._segment_index_cache,
         )
         self._lanes[key] = writer
         return key, writer
@@ -147,7 +155,7 @@ class HookLaneRecorder:
         key = self._lane_key(binding)
         try:
             _, writer = self._acquire(binding)
-            result = writer.record(observed)
+            result = writer.record(binding, observed)
             validate_receipt(result["receipt"])
             require(result["status"] in ("committed", "already_committed"), "receipt_mismatch")
         except BaseException:
@@ -172,7 +180,7 @@ class HookLaneRecorder:
         key = self._lane_key(binding)
         try:
             _, writer = self._acquire(binding)
-            result = writer.record_batch(observed_events, checkpoint=checkpoint)
+            result = writer.record_batch(binding, observed_events, checkpoint=checkpoint)
             validate_receipt(result["receipt"])
             require(result["status"] in ("committed", "already_committed"), "receipt_mismatch")
         except BaseException:
@@ -274,6 +282,34 @@ def _handle_batch(request: dict, generation: str, owner: HookLaneRecorder) -> di
     return response
 
 
+def _handle_control(request: dict, generation: str, owner: HookLaneRecorder) -> dict:
+    from egregore_nexus.hooks.events import encode_frame, _token as sdk_token
+
+    identity = {key: request.get(key) for key in ("protocol", "requestId", "generation")}
+    if set(request.keys()) != {"protocol", "requestId", "generation", "op", "agentId"}:
+        return {**identity, "error": {"code": "invalid_request"}}
+    try:
+        sdk_token(request["requestId"])
+        sdk_token(request["generation"])
+        _token(request["agentId"])
+    except (ValueError, TypeError, Exception):
+        return {**identity, "error": {"code": "invalid_request"}}
+    if request["generation"] != generation:
+        return {**identity, "error": {"code": "identity_mismatch"}}
+    if request["op"] != "release_agent":
+        return {**identity, "error": {"code": "invalid_request"}}
+    try:
+        released = owner.release_agent(request["agentId"])
+    except BaseException:
+        return {**identity, "error": {"code": "unavailable"}}
+    response = {**identity, "result": {"action": "continue", "released": released}}
+    try:
+        encode_frame(response)
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return {**identity, "error": {"code": "invalid_result"}}
+    return response
+
+
 def _serve(generation: str, protocol_fd: int, owner: HookLaneRecorder) -> int:
     from egregore_nexus.hooks.events import MAX_FRAME_BYTES, encode_frame
     from egregore_nexus.hooks.runner import _integer, _pairs
@@ -293,8 +329,11 @@ def _serve(generation: str, protocol_fd: int, owner: HookLaneRecorder) -> int:
             )
             if type(request) is not dict:
                 return 1
-            if request.get("protocol") == BATCH_PROTOCOL:
+            proto = request.get("protocol")
+            if proto == BATCH_PROTOCOL:
                 response = _handle_batch(request, generation, owner)
+            elif proto == CONTROL_PROTOCOL:
+                response = _handle_control(request, generation, owner)
             else:
                 response = _handle_single(request, generation, owner)
             output = encode_frame(response)
@@ -314,7 +353,7 @@ def main() -> int:
     args = parser.parse_args()
     if not (MIN_CLI_OPEN_LANES <= args.max_open_lanes <= MAX_CLI_OPEN_LANES):
         parser.error(f"--max-open-lanes must be between {MIN_CLI_OPEN_LANES} and {MAX_CLI_OPEN_LANES}")
-    if args.max_segment_bytes < 1024:
+    if args.max_segment_bytes is not None and args.max_segment_bytes < 1024:
         parser.error("--max-segment-bytes must be >= 1024")
     if args.max_segments is not None and args.max_segments < 1:
         parser.error("--max-segments must be >= 1")

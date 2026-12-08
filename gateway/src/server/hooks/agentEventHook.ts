@@ -14,6 +14,7 @@ export interface AgentHookEvent {
 type Runner = Pick<PersistentProcessRunner, "invoke" | "close" | "closed"> & {
   readonly alive?: boolean;
   invokeBatch?: PersistentProcessRunner["invokeBatch"];
+  invokeControl?: PersistentProcessRunner["invokeControl"];
 };
 export type AgentHookHealth = { state: "waiting" | "active" | "terminal" | "stopped"; error: string | null };
 
@@ -166,6 +167,23 @@ export class AgentEventHook {
     });
     this.operations.add(operation);
     void operation.finally(() => { this.operations.delete(operation); this.bytes -= bytes; }).catch(() => undefined);
+    return operation;
+  }
+
+  releaseAgent(agentId: string): Promise<boolean> {
+    if (this.stopped || !this.runner || this.runner.alive === false || typeof this.runner.invokeControl !== "function") {
+      return Promise.resolve(false);
+    }
+    const runner = this.runner;
+    const operation = Promise.resolve().then(async () => {
+      if (this.stopped || runner.alive === false) return false;
+      const response = await runner.invokeControl!("release_agent", agentId);
+      const result = (response as { result?: { action?: unknown; released?: unknown } }).result;
+      return result?.action === "continue" && result?.released === true;
+    }).catch(() => false);
+    const tracked = operation.then(() => undefined);
+    this.operations.add(tracked);
+    void tracked.finally(() => this.operations.delete(tracked)).catch(() => undefined);
     return operation;
   }
 

@@ -1,5 +1,6 @@
 import type { Client } from "@libsql/client";
-import { randomBytes } from "node:crypto";
+import { spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import type { WorkerCloseMode } from "../hooks/persistentProcessRunner";
 import { join } from "node:path";
 import type { Server } from "node:http";
@@ -54,6 +55,180 @@ const ALLOWED_EVENT_KINDS = new Set([
   "text", "thinking", "user_input", "tool_call", "plan", "commands", "turn_end", "compaction",
 ]);
 const SAFE_TOKEN_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const DEFAULT_MAINTENANCE_MIN_COMMITS = 16;
+const DEFAULT_MAINTENANCE_IDLE_MS = 5_000;
+const DEFAULT_MAINTENANCE_INTERVAL_MS = 60_000;
+const DEFAULT_MAINTENANCE_TIMEOUT_MS = 300_000;
+const MAINTENANCE_DEFER_DELAY_MS = 250;
+
+function jsonAsciiEscape(text: string): string {
+  return JSON.stringify(text).replace(/[^\x20-\x7e]/g, ch => {
+    const code = ch.charCodeAt(0);
+    return `\\u${code.toString(16).padStart(4, "0")}`;
+  });
+}
+
+/** Deterministic per-agent recording directory ID matching Python `hook_codec.agent_recording_identity`. */
+export function agentRecordingIdentity(gateway: string, agentId: string): string {
+  const canonical = `{"agentId":${jsonAsciiEscape(agentId)},"gateway":${jsonAsciiEscape(gateway)}}\n`;
+  return `nexus_agent_${createHash("sha256").update(canonical, "utf8").digest("hex")}`;
+}
+
+export interface HookMaintenanceSchedulerOptions {
+  gateway: string;
+  releaseAgent: (agentId: string) => Promise<boolean>;
+  setMaintainingAgent: (agentId: string | undefined) => void;
+  runMaintenance: (recordingId: string, signal: AbortSignal) => Promise<void>;
+  minCommits?: number;
+  idleMs?: number;
+  minIntervalMs?: number;
+  checkIntervalMs?: number;
+  now?: () => number;
+}
+
+interface AgentMaintenanceState {
+  commits: number;
+  lastCommitMs: number;
+  lastRunMs?: number;
+}
+
+/** Off-path PACT maintenance scheduler: compacts one idle agent at a time outside the write path. */
+export class HookMaintenanceScheduler {
+  private readonly states = new Map<string, AgentMaintenanceState>();
+  private readonly minCommits: number;
+  private readonly idleMs: number;
+  private readonly minIntervalMs: number;
+  private readonly now: () => number;
+  private timer?: ReturnType<typeof setInterval>;
+  private active?: Promise<void>;
+  private activeAbort?: AbortController;
+  private stopped = false;
+
+  constructor(private readonly options: HookMaintenanceSchedulerOptions) {
+    this.minCommits = Math.max(1, options.minCommits ?? DEFAULT_MAINTENANCE_MIN_COMMITS);
+    this.idleMs = Math.max(0, options.idleMs ?? DEFAULT_MAINTENANCE_IDLE_MS);
+    this.minIntervalMs = Math.max(0, options.minIntervalMs ?? DEFAULT_MAINTENANCE_INTERVAL_MS);
+    this.now = options.now ?? defaultMonotonicNow;
+    const checkMs = Math.max(10, options.checkIntervalMs ?? Math.max(1_000, this.idleMs));
+    this.timer = setInterval(() => {
+      void this.tick().catch(() => undefined);
+    }, checkMs);
+    this.timer.unref?.();
+  }
+
+  noteCommit(agentId: string): void {
+    if (this.stopped || !agentId || agentId === "unknown") return;
+    const now = this.now();
+    const existing = this.states.get(agentId);
+    if (existing) {
+      existing.commits += 1;
+      existing.lastCommitMs = now;
+    } else {
+      if (this.states.size >= 512) {
+        const oldest = this.states.keys().next().value;
+        if (oldest !== undefined) this.states.delete(oldest);
+      }
+      this.states.set(agentId, { commits: 1, lastCommitMs: now });
+    }
+  }
+
+  async tick(): Promise<boolean> {
+    if (this.stopped || this.active) return false;
+    const now = this.now();
+    let candidate: { agentId: string; state: AgentMaintenanceState } | undefined;
+    for (const [agentId, state] of this.states) {
+      if (state.commits < this.minCommits) continue;
+      if (now - state.lastCommitMs < this.idleMs) continue;
+      if (state.lastRunMs !== undefined && now - state.lastRunMs < this.minIntervalMs) continue;
+      if (!candidate || state.lastCommitMs < candidate.state.lastCommitMs) {
+        candidate = { agentId, state };
+      }
+    }
+    if (!candidate) return false;
+    const { agentId, state } = candidate;
+    const recordingId = agentRecordingIdentity(this.options.gateway, agentId);
+    const controller = new AbortController();
+    this.activeAbort = controller;
+    let ran = false;
+    this.active = (async () => {
+      this.options.setMaintainingAgent(agentId);
+      try {
+        if (this.stopped || controller.signal.aborted) return;
+        await this.options.releaseAgent(agentId);
+        if (this.stopped || controller.signal.aborted) return;
+        await this.options.runMaintenance(recordingId, controller.signal);
+        state.commits = 0;
+        ran = true;
+      } catch {
+        // Bounded retry on next minIntervalMs window; never disrupt live recording.
+      } finally {
+        state.lastRunMs = this.now();
+        this.options.setMaintainingAgent(undefined);
+        this.activeAbort = undefined;
+        this.active = undefined;
+      }
+    })();
+    await this.active;
+    return ran;
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+    this.activeAbort?.abort();
+    await this.active?.catch(() => undefined);
+  }
+}
+
+function spawnOffPathMaintenance(
+  python: string,
+  root: string,
+  recordingId: string,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, PYTHONUNBUFFERED: "1" };
+    delete env.PYTHONPATH;
+    delete env.PYTHONHOME;
+    const child = spawn(
+      python,
+      ["-I", "-m", "nexus_pact_recorder.hook_maintenance", "--root", root, "--recording-id", recordingId],
+      { env, shell: false, stdio: ["ignore", "ignore", "ignore"], cwd: root },
+    );
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      if (err) reject(err);
+      else resolve();
+    };
+    const killChild = () => {
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+    };
+    const onAbort = () => {
+      killChild();
+      finish();
+    };
+    const timer = setTimeout(() => {
+      killChild();
+      finish(new Error("recording_maintenance_timeout"));
+    }, timeoutMs);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+    child.once("error", err => finish(err));
+    child.once("close", code => {
+      if (code === 0 || signal.aborted) finish();
+      else finish(new Error(`recording_maintenance_exit_${code ?? "signal"}`));
+    });
+  });
+}
 
 export type RecordingFailureReason =
   | "timeout"
@@ -90,6 +265,8 @@ export interface HookRecordingOptions extends HotCacheDispatcherLimits {
   durableMode?: boolean;
   /** Minimum per-lane retry cooldown in ms after durable write failure. Default: 25. */
   minRetryDelayMs?: number;
+  /** Optional commit notification for off-path per-agent maintenance scheduling. */
+  onCommit?: (agentId: string) => void;
 }
 
 interface DiagnosticMeta {
@@ -275,6 +452,8 @@ export class HookRecordingHealth {
   private readonly laneBackoff = new Map<string, LaneBackoff>();
   private readonly reportedErrors = new WeakSet<object>();
   private readonly recordBatch?: (events: unknown[], checkpoint?: string) => Promise<void>;
+  private readonly onCommit?: (agentId: string) => void;
+  private maintainingAgentId?: string;
   private readonly cache: HotCacheLaneDispatcher<RecordingAdmission>;
 
   constructor(
@@ -287,6 +466,7 @@ export class HookRecordingHealth {
     this.maxCooldownMs = options.maxCooldownMs ?? Math.max(this.cooldownMs, DEFAULT_MAX_COOLDOWN_MS);
     this.rawNow = options.now ?? defaultMonotonicNow;
     this.recordBatch = options.recordBatch;
+    this.onCommit = options.onCommit;
     if (!Number.isSafeInteger(this.outageThreshold) || this.outageThreshold < 1 || this.outageThreshold > 100
       || !Number.isSafeInteger(this.cooldownMs) || this.cooldownMs < 1 || this.cooldownMs > 300_000
       || !Number.isSafeInteger(this.maxCooldownMs) || this.maxCooldownMs < this.cooldownMs || this.maxCooldownMs > 300_000) {
@@ -299,7 +479,7 @@ export class HookRecordingHealth {
         laneKey: admission => admission.key,
         eventKind: admission => admission.meta.eventKind,
         invocationId: admission => admission.meta.invocationId,
-        nextAttemptDelayMs: admission => this.entryDelayMs(admission.key),
+        nextAttemptDelayMs: admission => this.entryDelayMs(admission.key, admission.meta.agentId),
         buildContext: (raw, row) => this.buildAdmissionFromRow(raw, row),
         now: () => this.monotonicNow(),
         ...(options.hotCacheStore ? { store: options.hotCacheStore } : {}),
@@ -336,11 +516,16 @@ export class HookRecordingHealth {
     return this.monotonicElapsed;
   }
 
-  private entryDelayMs(key: string): number {
+  setMaintainingAgent(agentId: string | undefined): void {
+    this.maintainingAgentId = agentId;
+  }
+
+  private entryDelayMs(key: string, agentId?: string): number {
     const now = this.monotonicNow();
     const sharedDelay = remainingCooldownMs(this.outage, now, this.maxCooldownMs);
     const laneDelay = remainingCooldownMs(this.laneBackoff.get(key)?.window, now, this.maxCooldownMs);
-    return Math.max(sharedDelay, laneDelay);
+    const maintDelay = agentId && this.maintainingAgentId === agentId ? MAINTENANCE_DEFER_DELAY_MS : 0;
+    return Math.max(sharedDelay, laneDelay, maintDelay);
   }
 
   private backoffDelayMs(failures: number): number {
@@ -560,6 +745,9 @@ export class HookRecordingHealth {
         lane.error = null;
         if (this.fault === fault) this.fault = undefined;
       }
+      if (meta.agentId !== "unknown") {
+        this.onCommit?.(meta.agentId);
+      }
     } catch (error) {
       const classified = classifyWriterError(error);
       this.logFailure(classified.reason, classified.disposition, meta);
@@ -618,6 +806,12 @@ export async function createHookRecordingService(
     maxBatchSize?: number;
     flushIntervalMs?: number;
     minRetryDelayMs?: number;
+    maintenanceEnabled?: boolean;
+    maintenanceMinCommits?: number;
+    maintenanceIdleMs?: number;
+    maintenanceIntervalMs?: number;
+    maintenanceTimeoutMs?: number;
+    maintenanceRunner?: (recordingId: string, signal: AbortSignal) => Promise<void>;
   } = {},
 ): Promise<RecordingReader & { hotCache: HotCacheStore; stop(): Promise<void> }> {
   if (!connection.registerAgentHook) throw new RecordingError("recording_hook_transport_unavailable");
@@ -626,11 +820,14 @@ export async function createHookRecordingService(
   let hotCache: HotCacheStore | undefined = options.hotCacheStore;
   let process: AgentEventHook | undefined;
   let health: HookRecordingHealth | undefined;
+  let maintenance: HookMaintenanceScheduler | undefined;
   let detach: (() => void) | undefined;
   let reader: Awaited<ReturnType<typeof createDirectRecordingReader>> | undefined;
   let stopping: Promise<void> | undefined;
   const stop = () => stopping ??= (async () => {
     health?.stop(); detach?.(); detach = undefined;
+    // Stop off-path maintenance before draining/releasing root ownership.
+    await maintenance?.stop();
     // Spec §7 shutdown order: stop intake -> drain/flush PACT batch -> flush/release consumer
     // (closing HotCacheStore ONLY when owned standalone; never close the shared Gateway store)
     // -> close reader & release root.
@@ -703,8 +900,25 @@ export async function createHookRecordingService(
             ? process!.handle(events[0], checkpoint !== undefined ? { checkpoint } : undefined)
             : process!.handleBatch(events, checkpoint !== undefined ? { checkpoint } : undefined);
         },
+        onCommit: agentId => maintenance?.noteCommit(agentId),
       },
     );
+    if (options.maintenanceEnabled !== false) {
+      const maintTimeoutMs = options.maintenanceTimeoutMs ?? DEFAULT_MAINTENANCE_TIMEOUT_MS;
+      maintenance = new HookMaintenanceScheduler({
+        gateway,
+        releaseAgent: agentId => process!.releaseAgent(agentId),
+        setMaintainingAgent: agentId => health?.setMaintainingAgent(agentId),
+        runMaintenance: options.maintenanceRunner
+          ?? ((recordingId, signal) => {
+            owner.assertHeld();
+            return spawnOffPathMaintenance(config.python, config.root, recordingId, maintTimeoutMs, signal);
+          }),
+        ...(options.maintenanceMinCommits !== undefined ? { minCommits: options.maintenanceMinCommits } : {}),
+        ...(options.maintenanceIdleMs !== undefined ? { idleMs: options.maintenanceIdleMs } : {}),
+        ...(options.maintenanceIntervalMs !== undefined ? { minIntervalMs: options.maintenanceIntervalMs } : {}),
+      });
+    }
     reader = await createDirectRecordingReader({ ...config, gatewayUrl: gateway },
       { identity: "nexus-agent-hook", generation }, binding => health!.status(binding), { mode: "hook", maxReaders: 4 });
     health.resumePending();

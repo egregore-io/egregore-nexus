@@ -69,8 +69,8 @@ class HookRunnerTests(unittest.TestCase):
         from egregore_nexus.hooks import HookEvent
         owner = self.runner.HookLaneRecorder(self.root, BINDING["gateway"], GENERATION, max_open_lanes=16)
         self.addCleanup(owner.close)
-        from nexus_pact_recorder.hook_storage import HookRecorder
-        actual_open = HookRecorder.open
+        from nexus_pact_recorder.hook_storage import AgentHookRecorder
+        actual_open = AgentHookRecorder.open
         opened_all = []
 
         def checked_open(*args, **kwargs):
@@ -80,29 +80,40 @@ class HookRunnerTests(unittest.TestCase):
             opened_all.append(opened)
             return opened
 
-        with patch.object(HookRecorder, "open", side_effect=checked_open):
-            # Switching between 2 warm lanes keeps both open (2 opens, NOT 3).
-            for i, session in enumerate(("session-a", "session-b", "session-a")):
-                value = request(event(f"warm-{i}")); value["binding"]["sessionId"] = session
+        with patch.object(AgentHookRecorder, "open", side_effect=checked_open):
+            # Switching between 2 warm agents keeps both open (2 opens, NOT 3); multiple sessions of the same agent share 1 writer.
+            for i, (agent_id, session) in enumerate((
+                ("agent-00", "session-a"),
+                ("agent-01", "session-b"),
+                ("agent-00", "session-c"),
+            )):
+                value = request(event(f"warm-{i}"))
+                value["binding"]["agentId"] = agent_id
+                value["binding"]["sessionId"] = session
                 self.assertEqual(owner.observe(HookEvent.from_request(value)).to_wire(), {"action": "continue"})
             self.assertEqual(len(opened_all), 2)
             self.assertEqual(owner.open_lane_count, 2)
 
-            # Fill to capacity (16 distinct lanes), then touch session-b so session-a is LRU.
+            # Fill to capacity (16 distinct agents), then touch agent-01 so agent-00 is LRU.
             for idx in range(2, 16):
-                session = f"session-{idx:02d}"
-                value = request(event(f"fill-{idx}")); value["binding"]["sessionId"] = session
+                value = request(event(f"fill-{idx}"))
+                value["binding"]["agentId"] = f"agent-{idx:02d}"
+                value["binding"]["sessionId"] = f"session-{idx:02d}"
                 self.assertEqual(owner.observe(HookEvent.from_request(value)).to_wire(), {"action": "continue"})
             self.assertEqual(owner.open_lane_count, 16)
             self.assertEqual(len(opened_all), 16)
 
-            # Promote session-b (currently oldest) to MRU; session-a becomes LRU.
-            touch_b = request(event("touch-b")); touch_b["binding"]["sessionId"] = "session-b"
+            # Promote agent-01 (currently oldest) to MRU; agent-00 becomes LRU.
+            touch_b = request(event("touch-b"))
+            touch_b["binding"]["agentId"] = "agent-01"
+            touch_b["binding"]["sessionId"] = "session-b"
             self.assertEqual(owner.observe(HookEvent.from_request(touch_b)).to_wire(), {"action": "continue"})
             self.assertEqual(len(opened_all), 16)
 
-            # Opening a 17th lane evicts session-a (index 0), NOT session-b (index 1).
-            extra = request(event("extra-16")); extra["binding"]["sessionId"] = "session-16"
+            # Opening a 17th agent evicts agent-00 (index 0), NOT agent-01 (index 1).
+            extra = request(event("extra-16"))
+            extra["binding"]["agentId"] = "agent-16"
+            extra["binding"]["sessionId"] = "session-16"
             self.assertEqual(owner.observe(HookEvent.from_request(extra)).to_wire(), {"action": "continue"})
             self.assertEqual(owner.open_lane_count, 16)
             self.assertTrue(opened_all[0].recorder.closed)
@@ -114,17 +125,16 @@ class HookRunnerTests(unittest.TestCase):
 
     def test_single_lane_error_evicts_only_failed_lane_preserving_healthy_open_lanes(self):
         from egregore_nexus.hooks import HookEvent
-        from nexus_pact_recorder.hook_storage import HookRecorder
         owner = self.runner.HookLaneRecorder(self.root, BINDING["gateway"], GENERATION, max_open_lanes=16)
         self.addCleanup(owner.close)
-        req_a = request(event("a-1")); req_a["binding"]["sessionId"] = "session-a"
-        req_b = request(event("b-1")); req_b["binding"]["sessionId"] = "session-b"
+        req_a = request(event("a-1")); req_a["binding"]["agentId"] = "agent-a"; req_a["binding"]["sessionId"] = "session-a"
+        req_b = request(event("b-1")); req_b["binding"]["agentId"] = "agent-b"; req_b["binding"]["sessionId"] = "session-b"
         self.assertEqual(owner.observe(HookEvent.from_request(req_a)).to_wire(), {"action": "continue"})
         self.assertEqual(owner.observe(HookEvent.from_request(req_b)).to_wire(), {"action": "continue"})
-        writer_a = owner._lanes[(BINDING["agentId"], "session-a")]
-        writer_b = owner._lanes[(BINDING["agentId"], "session-b")]
+        writer_a = owner._lanes["agent-a"]
+        writer_b = owner._lanes["agent-b"]
         with patch.object(writer_b, "record", side_effect=RecorderError("native_outcome_unknown")):
-            req_b2 = request(event("b-2")); req_b2["binding"]["sessionId"] = "session-b"
+            req_b2 = request(event("b-2")); req_b2["binding"]["agentId"] = "agent-b"; req_b2["binding"]["sessionId"] = "session-b"
             with self.assertRaises(RecorderError):
                 owner.observe(HookEvent.from_request(req_b2))
         self.assertTrue(writer_b.recorder.closed)
@@ -194,10 +204,10 @@ class HookRunnerTests(unittest.TestCase):
 
     def test_failed_native_callback_is_not_implicit_continue(self):
         from egregore_nexus.hooks import HookEvent
-        from nexus_pact_recorder.hook_storage import HookRecorder
+        from nexus_pact_recorder.hook_storage import AgentHookRecorder
         owner = self.runner.HookLaneRecorder(self.root, BINDING["gateway"], GENERATION)
         self.addCleanup(owner.close)
-        with patch.object(HookRecorder, "record", side_effect=RecorderError("native_outcome_unknown")):
+        with patch.object(AgentHookRecorder, "record", side_effect=RecorderError("native_outcome_unknown")):
             with self.assertRaises(RecorderError):
                 owner.observe(HookEvent.from_request(request()))
         self.assertIsNone(owner.lane)
@@ -345,18 +355,18 @@ raise SystemExit(hook_runner.main())
         self.assertEqual(len(observed_single), 3)
         self.assertEqual(len(observed_batches), 1)
 
-    def test_lru_eviction_reuses_sealed_segment_index_cache(self):
-        # T-141 Gap 1: reopening a lane after LRU eviction inside a live HookLaneRecorder
-        # must reuse its immutable sealed-segment index cache with zero sealed-segment rescans.
+    def test_lru_eviction_reopens_single_per_agent_file_with_zero_segment_scans(self):
+        # T-1049: HookLaneRecorder writes a single per-agent .pact file with no segment rotation,
+        # so reopening an agent after LRU eviction never invokes sealed-segment scans.
         from unittest.mock import patch
         from nexus_pact_recorder import hook_storage
+        from nexus_pact_recorder.hook_codec import agent_recording_identity
 
         owner = self.runner.HookLaneRecorder(
             self.root,
             BINDING["gateway"],
             GENERATION,
             max_open_lanes=1,
-            max_segment_bytes=16384,
         )
         self.addCleanup(owner.close)
 
@@ -366,22 +376,18 @@ raise SystemExit(hook_runner.main())
             ev = event(f"lane-a-{i}", {"kind": "text", "data": {"text": blob}})
             reply = self.runner._handle_single(request(ev), GENERATION, owner)
             self.assertEqual(reply["result"], {"action": "continue"})
-        # One small write triggers rotation of lane-a-3 and leaves active session.pact < 16384 bytes.
-        reply_small = self.runner._handle_single(
-            request(event("lane-a-small", {"kind": "text", "data": {"text": "small"}})),
-            GENERATION,
-            owner,
-        )
-        self.assertEqual(reply_small["result"], {"action": "continue"})
-        self.assertGreaterEqual(len(owner._segment_index_cache), 3)
 
-        # Evict lane A by opening lane B (max_open_lanes=1).
+        agent_dir = self.root / agent_recording_identity(BINDING["gateway"], BINDING["agentId"])
+        self.assertFalse((agent_dir / "segments.json").exists())
+        self.assertEqual(sorted(p.name for p in (agent_dir / "pact").glob("*.pact")), ["agent.pact"])
+
+        # Evict agent A by opening agent B (max_open_lanes=1).
         ev_b = event("lane-b-0", {"kind": "text", "data": {"text": "other lane"}})
         ev_b["binding"] = {"agentId": "a_other", "runtimeId": "s_other", "sessionId": "s_other"}
         reply_b = self.runner._handle_single(request(ev_b), GENERATION, owner)
         self.assertEqual(reply_b["result"], {"action": "continue"})
 
-        # Reopen lane A: all sealed segments are already cached, so _scan_segment_index must not run.
+        # Reopen agent A: single per-agent file requires zero segment scans.
         with patch.object(hook_storage, "_scan_segment_index", side_effect=AssertionError("unexpected rescan")):
             ev_a_again = event("lane-a-4", {"kind": "text", "data": {"text": "after lru reopen"}})
             reply_again = self.runner._handle_single(request(ev_a_again), GENERATION, owner)
