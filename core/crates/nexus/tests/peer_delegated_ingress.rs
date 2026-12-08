@@ -53,8 +53,8 @@ fn delegated_peer_caller(link_namespace: &str, link_label: &str, sender: &str) -
         locality: Locality::Trusted,
         access: Some("peer".into()),
         tier: Tier::Agent,
-    },
-    device_authority: None,
+        device_authority: None,
+    }
 }
 
 fn peer_dm_params(

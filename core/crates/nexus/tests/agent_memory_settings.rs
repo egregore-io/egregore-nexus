@@ -68,8 +68,8 @@ fn local_operator() -> DaemonIpcCaller {
         access: None,
         principal_id: None,
         tier: Tier::Admin,
-    },
-    device_authority: None,
+        device_authority: None,
+    }
 }
 
 fn non_operator_agent() -> DaemonIpcCaller {
@@ -85,8 +85,8 @@ fn non_operator_agent() -> DaemonIpcCaller {
         access: None,
         principal_id: None,
         tier: Tier::Admin,
-    },
-    device_authority: None,
+        device_authority: None,
+    }
 }
 
 fn ipc_query(

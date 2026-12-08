@@ -41,8 +41,8 @@ fn ipc_operator() -> DaemonIpcCaller {
         access: None,
         principal_id: None,
         tier: Tier::Admin,
-    },
-    device_authority: None,
+        device_authority: None,
+    }
 }
 
 fn rpc_req<T: serde::Serialize>(method: &str, params: &T) -> Request {

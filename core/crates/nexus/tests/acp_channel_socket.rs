@@ -2746,8 +2746,8 @@ async fn delegate(state: &AppState, role: &str) -> DaemonIpcCaller {
         access: None,
         principal_id: None,
         tier: Tier::Agent,
-    },
-    device_authority: None,
+        device_authority: None,
+    }
 }
 
 #[tokio::test]

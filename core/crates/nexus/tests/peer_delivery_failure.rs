@@ -22,8 +22,8 @@ fn caller() -> DaemonIpcCaller {
         locality: Locality::Trusted,
         tier: Tier::Agent,
         access: Some("peer-delivery".into()),
-    },
-    device_authority: None,
+        device_authority: None,
+    }
 }
 fn request() -> Value {
     let report = "a".repeat(64);
@@ -713,6 +713,7 @@ fn upgrade_replay_after_legacy_commit_and_origin_history_recovers_same_receipt()
                 locality: Locality::Trusted,
                 tier: Tier::Agent,
                 access: Some("peer-delivery".into()),
+                device_authority: None,
             }
         };
 

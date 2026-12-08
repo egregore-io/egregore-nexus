@@ -35,8 +35,8 @@ fn operator() -> DaemonIpcCaller {
         access: None,
         principal_id: None,
         tier: Tier::Admin,
-    },
-    device_authority: None,
+        device_authority: None,
+    }
 }
 async fn query(
     state: &AppState,
