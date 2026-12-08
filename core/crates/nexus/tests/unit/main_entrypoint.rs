@@ -43,6 +43,49 @@ impl Drop for StreamDrop {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn shutdown_drain_completed_worker_with_tail_timeout_still_finalizes() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let start = tokio::time::Instant::now();
+    let worker = tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    });
+    let deadline = start + std::time::Duration::from_millis(50);
+    let outcome = super::drain_command_worker(
+        worker,
+        async {
+            events.lock().unwrap().push("tail-start");
+            std::future::pending::<()>().await;
+        },
+        deadline,
+    )
+    .await;
+    assert!(matches!(outcome, super::CommandDrainOutcome::TimedOut));
+    assert_eq!(tokio::time::Instant::now(), deadline);
+    let stream = StreamDrop(events.clone());
+    assert_eq!(
+        super::finalize_shutdown(
+            Ok(()),
+            async {
+                events.lock().unwrap().push("reap");
+                Ok(1)
+            },
+            move || drop(stream),
+            async {
+                events.lock().unwrap().push("checkpoint");
+                Ok(())
+            },
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["tail-start", "reap", "release", "checkpoint"]
+    );
+}
+
 #[tokio::test]
 async fn shutdown_finalizer_awaits_reaper_then_releases_then_awaits_checkpoint() {
     let events = Arc::new(Mutex::new(Vec::new()));
