@@ -23,6 +23,7 @@ import type { ProcessingHandoff } from "../hooks/processingTypes";
 import { makeDispatch } from "../httpApi/v1/$";
 import { handleConversationPromptPost } from "../httpApi/conversation.prompt";
 import { attachHeadlessGatewayWs } from "../gateway/headless";
+import { canonicalMembers } from "../read/canonical";
 import { projectSessionModels, parseSessionAcpState, QUEUE_MODEL_SWITCH } from "../acp/session";
 import {
   createManifestDaemonPushConnection,
@@ -130,6 +131,13 @@ describe("T-1161 Gateway push events", () => {
       state: (binding: { agentId: string; sessionId: string }) => Promise<unknown>;
       call: (binding: { agentId: string; sessionId: string }, method: string, params: Record<string, unknown>) => Promise<unknown>;
     };
+    daemonFleetStatusEvents?: {
+      subscribe(topic: string, afterSeq: number, handlers: {
+        onEvent(event: Record<string, unknown>): void;
+        onGap?(frame: unknown): void;
+        onError?(error: unknown): void;
+      }): () => void;
+    };
   } = {}) {
     const dispatchV1 = makeDispatch({
       db: async () => db,
@@ -179,6 +187,7 @@ describe("T-1161 Gateway push events", () => {
     const wss = await attachHeadlessGatewayWs(server, {
       fetchHandler,
       canonicalDb: () => db,
+      ...(options.daemonFleetStatusEvents ? { daemonFleetStatusEvents: options.daemonFleetStatusEvents as never } : {}),
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const addr = server.address() as { port: number };
@@ -1061,6 +1070,178 @@ describe("T-1161 Gateway push events", () => {
       // Foreign client must receive zero session.model frames
       expect(foreignClient.frames.filter((f) => f.t === "session.model")).toEqual([]);
       expect(countBeforeDedupe).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  describe("4. sys.fleet.status single changed agent row inline (no full-roster re-read on lifecycle)", () => {
+    it("enriches spawned/started/resume/stopped/offline/rename/removed on sys.fleet.status and agent.lifecycle with only the single changed /members row", async () => {
+      const db = await createTestDb();
+      for (const [idx, name] of ["alpha", "beta", "gamma", "delta", "epsilon"].entries()) {
+        await seedIdentityAndRuntime(db, {
+          agentId: `a_${idx + 1}`,
+          name,
+          sessionId: `s_${idx + 1}`,
+          runtimeId: `r_${idx + 1}`,
+          ownerAgentId: "a_owner",
+        });
+      }
+      const ownerToken = (await issueBearerToken({
+        actor: {
+          name: "owner",
+          agentId: "a_owner",
+          project: "default",
+          kind: Kind.Agent,
+          tier: Tier.Agent,
+          scopes: ["agent:read", "message:read"],
+          credentialFacet: "machine",
+        },
+        scopes: ["agent:read", "message:read"],
+      }, { db, now: Date.now })).accessToken;
+
+      let emitFleet!: (event: Record<string, unknown>) => void;
+      const harness = await createWsServerHarness(db, {
+        daemonFleetStatusEvents: {
+          subscribe(_topic, _afterSeq, handlers) {
+            emitFleet = handlers.onEvent;
+            return () => {};
+          },
+        },
+      });
+
+      const fleetClient = await harness.connectWs("/api/agui/ws", ownerToken);
+      fleetClient.send({ t: "subscribe", topic: "sys.fleet.status", afterSeq: 0 });
+      fleetClient.send({ t: "runtime.subscribe", subscriptionId: "sub_beta", agentId: "a_2" });
+      await vi.waitFor(() =>
+        expect(fleetClient.frames.some((f) => f.t === "subscribe.ack" && f.topic === "sys.fleet.status")).toBe(true),
+      );
+      await vi.waitFor(() =>
+        expect(fleetClient.frames.some((f) => f.t === "runtime.snapshot")).toBe(true),
+      );
+
+      // Emit each lifecycle verb for a_2 (beta) and confirm each event carries ONLY beta's exact /members row
+      let seq = 1;
+      for (const [lifecycle, nextStatus, nextName] of [
+        ["spawned", "online", "beta"],
+        ["started", "busy", "beta"],
+        ["resume", "online", "beta"],
+        ["stopped", "stopped", "beta"],
+        ["offline", "offline", "beta"],
+        ["rename", "online", "beta-renamed"],
+      ] as const) {
+        await db.batch([
+          {
+            sql: "UPDATE identities SET name = ?, updated_at = ? WHERE agent_id = 'a_2'",
+            args: [nextName, 2000 + seq],
+          },
+          {
+            sql: "UPDATE runtime_descriptors SET status = ?, updated_at = ? WHERE runtime_id = 'r_2'",
+            args: [nextStatus, 2000 + seq],
+          },
+        ], "write");
+        const expectedRow = (await canonicalMembers(db, { includeOffline: true }))
+          .find((m) => m.agentId === "a_2");
+        expect(expectedRow).toBeDefined();
+
+        emitFleet({
+          kind: "agent_lifecycle",
+          topic: "sys.fleet.status",
+          seq,
+          ts: 2000 + seq,
+          agent: nextName,
+          sessionId: "s_2",
+          lifecycle,
+          data: lifecycle === "rename"
+            ? { oldName: "beta", newName: nextName, agentId: "a_2" }
+            : { agentId: "a_2" },
+        });
+        seq += 1;
+
+        await vi.waitFor(() => {
+          const match = fleetClient.frames.find(
+            (f) =>
+              f.type === "developer.event" &&
+              (f.event as Record<string, unknown>)?.topic === "sys.fleet.status" &&
+              (f.event as Record<string, unknown>)?.lifecycle === lifecycle,
+          ) as { event?: { data?: Record<string, unknown> } } | undefined;
+          expect(match).toBeDefined();
+          expect(match?.event?.data?.member).toEqual(expectedRow);
+          expect(match?.event?.data).not.toHaveProperty("members");
+          expect(JSON.stringify(match).length).toBeLessThan(1024);
+        });
+      }
+
+      // Removed lifecycle carries removed: true, agentId/sessionId, and member: null
+      emitFleet({
+        kind: "agent_lifecycle",
+        topic: "sys.fleet.status",
+        seq,
+        ts: 2000 + seq,
+        agent: "beta-renamed",
+        sessionId: "s_2",
+        lifecycle: "removed",
+        data: { agentId: "a_2" },
+      });
+      await vi.waitFor(() => {
+        const match = fleetClient.frames.find(
+          (f) =>
+            f.type === "developer.event" &&
+            (f.event as Record<string, unknown>)?.topic === "sys.fleet.status" &&
+            (f.event as Record<string, unknown>)?.lifecycle === "removed",
+        ) as { event?: { data?: Record<string, unknown> } } | undefined;
+        expect(match?.event?.data).toMatchObject({
+          removed: true,
+          agentId: "a_2",
+          sessionId: "s_2",
+          member: null,
+        });
+      });
+
+      // Projection completion agent.lifecycle also carries single changed member row inline
+      let projHandler!: (frame: any) => void;
+      const projectionService = new GatewayProjectionService(db, {
+        ready: Promise.resolve(),
+        subscribeProjections: (handlers) => {
+          projHandler = handlers.onFrame;
+          return () => {};
+        },
+        ackProjection: async () => {},
+        close: () => {},
+      });
+      await projectionService.start();
+      cleanups.push(() => projectionService.close());
+      projHandler({
+        t: "projection",
+        event: {
+          eventId: "proj_fleet_member_1",
+          daemonEpoch: "epoch-1",
+          seq: 1,
+          occurredAt: 9000,
+          kind: "runtime.upserted",
+          version: 1,
+          payload: {
+            runtimeId: "r_2",
+            agentId: "a_2",
+            sessionId: "s_2",
+            harness: "claude",
+            mode: "headed",
+            transport: "pty",
+            presence: "online",
+            active: true,
+          },
+        },
+      });
+      await vi.waitFor(() => {
+        expect(
+          fleetClient.frames.some(
+            (f) =>
+              f.t === "agent.lifecycle" &&
+              f.agentId === "a_2" &&
+              f.phase === "ready" &&
+              (f.member as Record<string, unknown>)?.agentId === "a_2" &&
+              (f.member as Record<string, unknown>)?.name === "beta-renamed",
+          ),
+        ).toBe(true);
+      });
     });
   });
 });
