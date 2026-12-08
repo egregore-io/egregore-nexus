@@ -59,6 +59,12 @@ old page IDs, and ambiguous/cancelled work must retire its exact generation
 before another caller can reuse shared selection. Idle reaping never treats an
 active transaction as idle.
 
+An ordinary MCP transport close advances the caller's close epoch, fencing
+queued work and old contexts. It does not permanently ban the Nexus session.
+Newly initialized transport sessions can reconnect under a fresh epoch; old
+transport IDs are rechecked against the Hub's canonical SessionTable after
+waits and immediately before dispatch.
+
 One managed upstream is shared during normal operation. The inherited stdio
 supervisor hands failed-generation cleanup to a retained asynchronous task;
 replacement can overlap that retirement. The generation fence prevents old

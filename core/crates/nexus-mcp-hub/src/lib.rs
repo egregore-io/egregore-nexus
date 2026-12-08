@@ -96,7 +96,7 @@ pub struct McpHub {
     broker_mode: BrokerMode,
     admin_token: String,
     tokens: TokenRegistry,
-    sessions: SessionTable,
+    sessions: Arc<SessionTable>,
     focus: FocusStore,
     grants: Arc<GrantStore>,
     vault: Arc<dyn SecretVault>,
@@ -177,7 +177,7 @@ impl McpHub {
             broker_mode,
             admin_token: admin_token.into(),
             tokens,
-            sessions: SessionTable::new(),
+            sessions: Arc::new(SessionTable::new()),
             focus,
             grants: Arc::new(grants),
             vault,
@@ -249,8 +249,11 @@ impl McpHub {
             hub.register_provider(Arc::new(pw))?;
         }
         if let Some(ref chrome_cfg) = config.chrome_devtools {
-            let chrome =
-                chrome_pool::SharedChromeProvider::new(chrome_cfg.clone(), hub.grants_arc())?;
+            let chrome = chrome_pool::SharedChromeProvider::new(
+                chrome_cfg.clone(),
+                hub.grants_arc(),
+                hub.sessions_arc(),
+            )?;
             hub.register_provider(Arc::new(chrome))?;
         }
         Ok(hub)
@@ -304,6 +307,11 @@ impl McpHub {
 
     pub fn sessions(&self) -> &SessionTable {
         &self.sessions
+    }
+
+    /// Canonical transport-session ownership for providers that queue before effects.
+    pub fn sessions_arc(&self) -> Arc<SessionTable> {
+        Arc::clone(&self.sessions)
     }
 
     pub fn focus(&self) -> &FocusStore {

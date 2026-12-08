@@ -6,6 +6,7 @@ use std::sync::Arc;
 use axum::{response::Html, routing::get, Router};
 use nexus_mcp_hub::chrome_pool::{ChromePoolConfig, SharedChromeProvider};
 use nexus_mcp_hub::grants::GrantStore;
+use nexus_mcp_hub::session::SessionTable;
 use nexus_mcp_hub::types::{
     CallerOrigin, McpProvider, ToolCallOutcome, ToolCallRequest, VerifiedCaller,
 };
@@ -53,6 +54,65 @@ fn message(outcome: &ToolCallOutcome) -> &str {
         .unwrap()
 }
 
+fn fixture_chrome() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("NEXUS_TEST_CHROME_EXECUTABLE") {
+        let path = std::path::PathBuf::from(path);
+        assert!(
+            path.is_absolute() && path.is_file(),
+            "explicit fixture Chrome must be an absolute executable path"
+        );
+        return path;
+    }
+    // Remote images provision Playwright Chromium rather than a system Chrome channel.
+    // Only the binary is reused; --isolated still creates a fresh disposable profile.
+    let cache =
+        std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/ms-playwright");
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(cache).expect("native fixture needs a provisioned Chrome binary")
+    {
+        let entry = entry.unwrap();
+        if entry.file_name().to_string_lossy().starts_with("chromium-") {
+            for suffix in ["chrome-linux64/chrome", "chrome-linux/chrome"] {
+                let path = entry.path().join(suffix);
+                if path.is_file() {
+                    candidates.push(path);
+                }
+            }
+        }
+    }
+    candidates.sort();
+    candidates
+        .pop()
+        .expect("set NEXUS_TEST_CHROME_EXECUTABLE or provision a fixture Chrome")
+}
+
+fn record_fixture_binary(path: &std::path::Path) {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut binary = std::fs::File::open(path).unwrap();
+    let mut sha = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = binary.read(&mut buffer).unwrap();
+        if count == 0 {
+            break;
+        }
+        sha.update(&buffer[..count]);
+    }
+    let version = std::process::Command::new(path)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(version.status.success());
+    assert!(version.stdout.len() < 512);
+    println!(
+        "fixture Chrome: {} SHA256={} version={}",
+        path.display(),
+        hex::encode(sha.finalize()),
+        String::from_utf8_lossy(&version.stdout).trim()
+    );
+}
+
 #[tokio::test]
 #[ignore = "explicit native Chrome/MCP qualification; requires pinned npm package and a disposable Chrome installation"]
 async fn pinned_native_contract_keeps_two_callers_pages_and_storage_separate() {
@@ -65,8 +125,20 @@ async fn pinned_native_contract_keeps_two_callers_pages_and_storage_separate() {
     });
     let mut config = ChromePoolConfig::default_npx();
     config.upstream.default_timeout_ms = 60_000;
-    let provider =
-        Arc::new(SharedChromeProvider::new(config, Arc::new(GrantStore::in_memory())).unwrap());
+    let chrome = fixture_chrome();
+    record_fixture_binary(&chrome);
+    config.upstream.args.extend([
+        "--executablePath".into(),
+        chrome.to_string_lossy().into_owned(),
+    ]);
+    let provider = Arc::new(
+        SharedChromeProvider::new(
+            config,
+            Arc::new(GrantStore::in_memory()),
+            Arc::new(SessionTable::new()),
+        )
+        .unwrap(),
+    );
     let a = caller("A");
     let b = caller("B");
     let browser = Arc::clone(&provider);
@@ -138,10 +210,17 @@ async fn pinned_native_contract_keeps_two_callers_pages_and_storage_separate() {
         provider
             .close_caller_session(&a.agent_id, &a.session_id)
             .await;
-        assert!(provider
+        let reconnected_a = provider
             .call_tool(request(&a, "list_pages", json!({})))
             .await
-            .is_err());
+            .unwrap();
+        assert!(
+            reconnected_a.structured_content.as_ref().unwrap()["pages"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "a fresh stateless call must not inherit closed pages"
+        );
         assert_eq!(
             first_page(
                 &provider

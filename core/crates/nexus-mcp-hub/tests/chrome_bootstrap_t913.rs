@@ -40,4 +40,6 @@ async fn chrome_bootstrap_is_opt_in_and_suppresses_only_registered_aliases() {
     }
     let grants = hub.grants_arc();
     assert!(std::ptr::eq(hub.grants(), grants.as_ref()));
+    let sessions = hub.sessions_arc();
+    assert!(std::ptr::eq(hub.sessions(), sessions.as_ref()));
 }
