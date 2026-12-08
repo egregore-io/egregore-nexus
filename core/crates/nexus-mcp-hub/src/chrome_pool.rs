@@ -422,6 +422,12 @@ impl SharedChromeProvider {
         Ok(())
     }
 
+    fn pages_output(owned: &CallerPages) -> ToolCallOutcome {
+        ToolCallOutcome::ok_json(
+            json!({"pages":owned.pages.values().map(|p|p.public(owned.selected)).collect::<Vec<_>>()}),
+        )
+    }
+
     fn output(outcome: ToolCallOutcome, owned: &CallerPages) -> Result<ToolCallOutcome, HubError> {
         if outcome.is_error {
             return Ok(ToolCallOutcome::err_text(
@@ -556,7 +562,11 @@ impl SharedChromeProvider {
             return Err(invalid("pageId is not valid for this operation"));
         }
         if req.tool_id == "list_pages" {
-            return Self::output(before, state.callers.get(&key).expect("caller exists"));
+            // Native list_pages also describes the globally selected page's dialog/emulation.
+            // Only the independently filtered pages collection belongs to this caller.
+            return Ok(Self::pages_output(
+                state.callers.get(&key).expect("caller exists"),
+            ));
         }
         if req.tool_id == "new_page" {
             arguments.insert(
@@ -619,7 +629,26 @@ impl SharedChromeProvider {
                 return Err(unsupported());
             }
         }
-        Self::output(outcome, state.callers.get(&key).expect("caller exists"))
+        let owned = state.callers.get(&key).expect("caller exists");
+        if req.tool_id == "close_page" {
+            return if outcome.is_error {
+                Ok(ToolCallOutcome::err_text(
+                    "Chrome page could not be closed; ownership retained",
+                ))
+            } else {
+                Ok(Self::pages_output(owned))
+            };
+        }
+        if !outcome.is_error
+            && !after
+                .iter()
+                .any(|p| p.selected && owned.pages.contains_key(&p.id))
+        {
+            // A page can close itself during script/navigation. Never return selected-page
+            // metadata if native response construction moved to another caller's page.
+            return Err(unsupported());
+        }
+        Self::output(outcome, owned)
     }
 }
 

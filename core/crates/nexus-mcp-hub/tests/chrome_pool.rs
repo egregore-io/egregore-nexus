@@ -26,7 +26,7 @@ def snapshot():
  return [{**p,'selected':i==selected} for i,p in pages.items()]
 def result(message='',error=False,structured=True):
  obj={'content':[{'type':'text','text':'## Pages\n0: https://FOREIGN-SENTINEL.invalid/ [selected]\n'+message}],'isError':error}
- if structured:obj['structuredContent']={'message':message,'pages':snapshot()}
+ if structured:obj['structuredContent']={'message':message,'pages':snapshot(),'dialog':{'message':pages.get(selected,{}).get('url','')}}
  return obj
 for line in sys.stdin:
  try:
@@ -159,6 +159,18 @@ async fn native_numeric_pages_are_filtered_in_both_forms_and_page_less_actions_r
     let aid = ids(&a)[0];
     let bid = ids(&b)[0];
     assert_ne!(aid, bid);
+    let listed = p
+        .call_tool(request(caller("a"), "list_pages", json!({})))
+        .await
+        .unwrap();
+    let list_rendered = serde_json::to_string(&listed).unwrap();
+    assert!(!list_rendered.contains("https://b.invalid/"));
+    assert!(listed
+        .structured_content
+        .as_ref()
+        .unwrap()
+        .get("dialog")
+        .is_none());
     for (c, own, other) in [
         (caller("a"), "https://a.invalid/", "https://b.invalid/"),
         (caller("b"), "https://b.invalid/", "https://a.invalid/"),
