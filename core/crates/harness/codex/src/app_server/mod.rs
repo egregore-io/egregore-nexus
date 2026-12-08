@@ -28,9 +28,9 @@ pub use approvals::{
 };
 pub use bridge::{
     adaptive_resume_timeout_for_rollout_bytes, adaptive_revive_attempt_timeout_for_rollout_bytes,
-    latest_rollout_thread_id, BridgeLaunchOptions, CodexBridge, ThreadDiscovered,
-    UnpublishedCodexBridge, ADAPTIVE_ATTEMPT_MAX_TIMEOUT, ADAPTIVE_RESUME_BASE_TIMEOUT,
-    ADAPTIVE_RESUME_MAX_TIMEOUT,
+    latest_rollout_thread_id, BridgeLaunchOptions, CodexBridge, SharedServerReady,
+    ThreadDiscovered, UnpublishedCodexBridge, ADAPTIVE_ATTEMPT_MAX_TIMEOUT,
+    ADAPTIVE_RESUME_BASE_TIMEOUT, ADAPTIVE_RESUME_MAX_TIMEOUT,
 };
 pub use bridge::{
     thread_spawn_meta, thread_spawn_meta_with_budget, RolloutScanBudget, ThreadSpawnMeta,

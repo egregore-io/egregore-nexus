@@ -654,6 +654,14 @@ fn defer_thread_persistence(attempt: BindingAttempt, callback: ThreadDiscovered,
     });
 }
 
+/// Outcome of adopting or starting the single daemon-managed shared `codex app-server`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedServerReady {
+    pub socket: PathBuf,
+    pub adopted_existing: bool,
+    pub pid: Option<u32>,
+}
+
 /// Owns app-server lifecycle, rollout discovery, notification forwarding, and inject binding for
 /// headed Codex sessions.
 #[derive(Clone)]
@@ -792,6 +800,38 @@ impl CodexBridge {
         Ok(Some(ServerRef::Shared {
             entry,
             adopted_existing,
+        }))
+    }
+
+    /// Adopt an already-running shared `codex app-server` for `opts.session_dir`, or start one
+    /// before individual Codex agents resume.
+    ///
+    /// Serializes on the exact same `slot.gate` and enforces the exact same `CODEX_HOME`
+    /// auth-boundary isolation as [`spawn_unpublished_revive_with_timeout_base`].
+    pub async fn ensure_shared_server_ready(
+        &self,
+        mut opts: SupervisorOpts,
+        memory_limits: &nexus_common::ScopeMemoryLimits,
+        adopt_only: bool,
+    ) -> Result<Option<SharedServerReady>, CodexRpcError> {
+        if !is_shared_app_server_dir(&opts.session_dir) {
+            return Err(CodexRpcError::Connect(format!(
+                "ensure_shared_server_ready requires shared server dir, got {}",
+                opts.session_dir.display()
+            )));
+        }
+        let home = resolve_opts_codex_home(&opts, None, &[])?;
+        opts.codex_home = Some(home.clone());
+        let Some(server) = self
+            .ensure_shared_server(opts, &home, memory_limits, adopt_only)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(SharedServerReady {
+            socket: server.socket(),
+            adopted_existing: server.adopted_existing(),
+            pid: server.process_ledger().map(|ids| ids.os_pid),
         }))
     }
 
@@ -1558,9 +1598,8 @@ impl CodexBridge {
             launch_args,
             memory_limits,
         } = options;
-        let approvals: Arc<dyn ApprovalHandler> = Arc::new(
-            BrokeredApprovals::new(approval_port).with_hook_records(hook_records.clone()),
-        );
+        let approvals: Arc<dyn ApprovalHandler> =
+            Arc::new(BrokeredApprovals::new(approval_port).with_hook_records(hook_records.clone()));
         let child_observer = self.child_observer.lock().unwrap().clone();
         let await_binding = known_thread_id.is_some();
         let shared_mode = is_shared_app_server_dir(&opts.session_dir);
@@ -3227,10 +3266,8 @@ async fn bind_thread(
         cwd = resume_cwd.as_deref().unwrap_or(""),
         "codex bridge: resuming thread for transport bind"
     );
-    let resume_timeout = adaptive_resume_timeout_for_rollout(
-        ADAPTIVE_RESUME_BASE_TIMEOUT,
-        rollout_path.as_deref(),
-    );
+    let resume_timeout =
+        adaptive_resume_timeout_for_rollout(ADAPTIVE_RESUME_BASE_TIMEOUT, rollout_path.as_deref());
     let before_resume = attempt.0.owner.native_revision();
     let outcome = attempt
         .setup(resume_with_config_reconciliation(
@@ -3486,12 +3523,8 @@ fn recommended_revive_timeout_in(
     thread_id: &str,
     resume_codex_homes: &[PathBuf],
 ) -> Duration {
-    let rollout_path = locate_resume_rollout_readonly(
-        session_dir,
-        canonical_home,
-        resume_codex_homes,
-        thread_id,
-    );
+    let rollout_path =
+        locate_resume_rollout_readonly(session_dir, canonical_home, resume_codex_homes, thread_id);
     let rollout_bytes = rollout_path
         .as_deref()
         .and_then(|path| std::fs::metadata(path).ok())

@@ -40,7 +40,6 @@ use nexus_harness_claude::headed::headed_pty_args_with_mcp_hub;
 use nexus_harness_claude::native::bridge::{
     write_launch_settings_with_mcp_hub_in_cwd, ClaudeNativeBridgePaths,
 };
-use nexus_harness_hermes::gateway_profile::write_hermes_gateway_profile_with_mcp_hub;
 use nexus_harness_claude::storage::{ClaudeRuntimeLaunch, ClaudeRuntimeStateRepo};
 use nexus_harness_codex::{
     remote_command_with_policy, remote_resume_command_with_executable,
@@ -54,6 +53,7 @@ use nexus_harness_core::{
     resolve_opencode_executable_in_context, Harness as HarnessContract,
     HarnessIdentity as ContractHarnessIdentity, HeadedRuntimeKind, NativeProcessPlatform,
 };
+use nexus_harness_hermes::gateway_profile::write_hermes_gateway_profile_with_mcp_hub;
 use nexus_pty::command::{harness_command_with_identity, HarnessIdentity};
 use nexus_pty::{
     bracketed_paste, HarnessInput, MuxHarness, PtyError, RepaintWitness, ScreenModelBackend,
@@ -366,7 +366,9 @@ fn held_terminal_interrupt(state: nexus_contracts::TurnState) -> CtrlCOutcome {
     } else {
         "Ctrl+C held: no verified active turn"
     };
-    CtrlCOutcome::Held { notice: notice.into() }
+    CtrlCOutcome::Held {
+        notice: notice.into(),
+    }
 }
 
 #[async_trait]
@@ -4186,7 +4188,10 @@ async fn finish_held_claude_operator_prompt(
         Err(error) => {
             if completion.is_pending_interrupted(accepted.id) {
                 match accepted
-                    .wait_operator_accepted(Duration::from_secs(30), STOP_INTERRUPT_ACCEPTANCE_GRACE)
+                    .wait_operator_accepted(
+                        Duration::from_secs(30),
+                        STOP_INTERRUPT_ACCEPTANCE_GRACE,
+                    )
                     .await
                 {
                     Ok(OperatorAcceptance::Accepted) => return,
@@ -5272,9 +5277,11 @@ impl AntigravityNativeHarness {
             let retained = retain_agy_operator(accepted, observer.clone());
             if retained {
                 if self.completion.should_auto_send_now() {
-                    if let Ok(_send_now_lane) =
-                        tokio::time::timeout(SEND_NOW_LANE_WAIT, self.completion.lock_operator_input())
-                            .await
+                    if let Ok(_send_now_lane) = tokio::time::timeout(
+                        SEND_NOW_LANE_WAIT,
+                        self.completion.lock_operator_input(),
+                    )
+                    .await
                     {
                         try_auto_send_now_holding_lane(&self.input, &self.completion, &|| false)
                             .await;
@@ -6777,12 +6784,8 @@ impl PtySupervisor {
             let bell = bell
                 .ok_or_else(|| PtyError::Spawn("hermes gateway launch requires a bell".into()))?;
             let profile = hermes_gateway_profile(t.session, launch_label)?;
-            write_hermes_gateway_profile_with_mcp_hub(
-                &profile,
-                mcp_hub.as_ref(),
-                Some(nexus_exe),
-            )
-            .map_err(|e| PtyError::Spawn(format!("write Hermes gateway profile: {e}")))?;
+            write_hermes_gateway_profile_with_mcp_hub(&profile, mcp_hub.as_ref(), Some(nexus_exe))
+                .map_err(|e| PtyError::Spawn(format!("write Hermes gateway profile: {e}")))?;
             if let Some(hub) = &mcp_hub {
                 env.push((NEXUS_MCP_URL_ENV.into(), hub.hub_url.clone()));
                 env.push((NEXUS_MCP_TOKEN_ENV.into(), hub.token.clone()));
@@ -7495,9 +7498,7 @@ impl PtySupervisor {
                 .get(&screen_state_session)
                 .cloned()?;
             let screen = terminal.contents_for_input()?;
-            Some(
-                nexus_harness_antigravity::native::input_queue::native_queue_screen_state(&screen),
-            )
+            Some(nexus_harness_antigravity::native::input_queue::native_queue_screen_state(&screen))
         }));
         if let Some(publisher) = self.gateway_stream.clone() {
             owner.set_queue_state_publisher(publisher);
@@ -8735,9 +8736,7 @@ impl PtySupervisor {
             );
         }
         let Some(screen) = self.terminal_screens.lock().unwrap().get(id).cloned() else {
-            return Err(
-                "headed terminal screen model is unavailable; refusing mode switch".into(),
-            );
+            return Err("headed terminal screen model is unavailable; refusing mode switch".into());
         };
         HeadedAgyTeardownGuard::verify_screen_idle_and_empty(&screen)?;
         let snap = screen.human_input_snapshot();
@@ -9493,6 +9492,70 @@ impl PtySupervisor {
         Ok(())
     }
 
+    pub(crate) async fn ensure_shared_app_server_ready(
+        &self,
+        nexus_exe: &str,
+        harness_token: &str,
+        state_dir: &str,
+        cwd: Option<&str>,
+        codex_home: Option<PathBuf>,
+        adopt_only: bool,
+    ) -> Result<Option<nexus_harness_codex::app_server::SharedServerReady>, PtyError> {
+        let server_dir =
+            nexus_harness_codex::CodexAppServer::shared_dir_for_state_dir(Path::new(state_dir));
+        if !adopt_only {
+            let mut b = std::fs::DirBuilder::new();
+            b.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                b.mode(0o700);
+            }
+            b.create(&server_dir).map_err(|e| {
+                PtyError::Io(format!("create shared app-server dir {server_dir:?}: {e}"))
+            })?;
+        }
+        let default_prog = native_harness_program(harness_token, NativeProcessPlatform::current())
+            .unwrap_or(harness_token);
+        let prog = if adopt_only {
+            default_prog.to_string()
+        } else {
+            resolve_codex_executable_in_context(default_prog, cwd.map(Path::new), &[]).map_err(
+                |e| PtyError::Spawn(format!("resolve shared app-server executable: {e}")),
+            )?
+        };
+        let shared_memory = self.resolved_agent_memory(harness_token, None);
+        let mut base_env = Vec::new();
+        for key in [
+            "NEXUS_HOME",
+            "NEXUS_NO_AUTOSTART",
+            "TOKIO_WORKER_THREADS",
+            nexus_pty::systemd_scope::NO_SYSTEMD_SCOPE_ENV,
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                if !value.is_empty() {
+                    base_env.push((key.to_string(), value));
+                }
+            }
+        }
+        let base_env = with_nexus_cli_path(base_env, nexus_exe);
+        let opts_env = merge_agent_memory_env(&shared_memory, base_env);
+        let opts = SupervisorOpts {
+            codex_exe: prog,
+            session_dir: server_dir,
+            codex_home,
+            model: None,
+            bus_mcp: None,
+            mcp_hub: None,
+            cwd: cwd.map(PathBuf::from),
+            env: opts_env,
+        };
+        self.codex_bridge
+            .ensure_shared_server_ready(opts, &shared_memory.scope_limits(), adopt_only)
+            .await
+            .map_err(|e| PtyError::Spawn(format!("shared app-server pre-start failed: {e}")))
+    }
+
     pub(crate) fn recommended_appserver_revive_timeout(
         &self,
         base: std::time::Duration,
@@ -9863,7 +9926,14 @@ impl PtySupervisor {
         client_key: &str,
         nexus_exe: &str,
         cwd: &str,
-    ) -> Result<(Vec<(String, String)>, nexus_common::ScopeMemoryLimits, Vec<String>), PtyError> {
+    ) -> Result<
+        (
+            Vec<(String, String)>,
+            nexus_common::ScopeMemoryLimits,
+            Vec<String>,
+        ),
+        PtyError,
+    > {
         let prepared = self
             .prepare_headed_launch(
                 SpawnTarget {

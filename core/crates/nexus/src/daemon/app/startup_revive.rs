@@ -42,6 +42,14 @@ struct ActiveReviveAttempt {
     refundable: Arc<AtomicBool>,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum SharedServerBootGate {
+    #[default]
+    NotStarted,
+    Preparing,
+    Ready,
+}
+
 #[derive(Default)]
 pub(super) struct CoordInner {
     next_id: u64,
@@ -51,6 +59,7 @@ pub(super) struct CoordInner {
     pub(super) workers: HashSet<String>,
     pub(super) tasks: Vec<JoinHandle<()>>,
     pub(super) degraded_boot_epoch: Option<String>,
+    shared_server_boot: SharedServerBootGate,
 }
 
 pub(crate) struct StartupReviveCoordinator {
@@ -105,6 +114,17 @@ struct SupervisionWorkerGuard {
 impl Drop for SupervisionWorkerGuard {
     fn drop(&mut self) {
         self.coord.inner.lock().unwrap().workers.remove(&self.rid);
+    }
+}
+
+struct SharedServerBootGuard {
+    coord: Arc<StartupReviveCoordinator>,
+}
+impl Drop for SharedServerBootGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.coord.inner.lock() {
+            g.shared_server_boot = SharedServerBootGate::Ready;
+        }
     }
 }
 
@@ -697,38 +717,94 @@ impl AppState {
         self.startup_revive.inner.lock().unwrap().tasks.push(task);
     }
 
-    async fn schedule_supervision_workers(&self) {
-        let Ok(Some(plan)) = self.ds().startup_revive_state().await else {
-            return;
-        };
-        for c in plan.candidates.into_iter().filter(|c| {
-            matches!(
-                c.state,
-                CState::Pending | CState::InProgress | CState::Respawned | CState::Adopted
-            ) || (c.state == CState::Failed
-                && c.supervision.as_ref().is_some_and(|s| {
-                    s.report.state == Health::Backoff && s.report.next_retry_at_ms.is_some()
-                }))
-        }) {
-            let mut g = self.startup_revive.inner.lock().unwrap();
-            if self.startup_revive.shutdown.is_cancelled() {
-                break;
+    fn schedule_supervision_workers(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let Ok(Some(plan)) = self.ds().startup_revive_state().await else {
+                return;
+            };
+            let mut due_other = Vec::new();
+            let mut due_app_server = Vec::new();
+            for c in plan.candidates.into_iter().filter(|c| {
+                matches!(
+                    c.state,
+                    CState::Pending | CState::InProgress | CState::Respawned | CState::Adopted
+                ) || (c.state == CState::Failed
+                    && c.supervision.as_ref().is_some_and(|s| {
+                        s.report.state == Health::Backoff && s.report.next_retry_at_ms.is_some()
+                    }))
+            }) {
+                if revive_route(Some(c.transport.as_str())) == ReviveRoute::CodexAppServer {
+                    due_app_server.push(c);
+                } else {
+                    due_other.push(c);
+                }
             }
-            if !g.workers.insert(c.runtime_id.clone()) {
-                continue;
+            let spawn_list = |cands: Vec<StartupReviveCandidate>, epoch: &str| {
+                for c in cands {
+                    let mut g = self.startup_revive.inner.lock().unwrap();
+                    if self.startup_revive.shutdown.is_cancelled() {
+                        break;
+                    }
+                    if !g.workers.insert(c.runtime_id.clone()) {
+                        continue;
+                    }
+                    let (st, epoch) = (self.clone(), epoch.to_string());
+                    let h = tokio::spawn(async move {
+                        let _guard = SupervisionWorkerGuard {
+                            coord: st.startup_revive.clone(),
+                            rid: c.runtime_id.clone(),
+                        };
+                        st.run_candidate_revive_loop(epoch, c.runtime_id, c.agent_id)
+                            .await;
+                    });
+                    g.tasks.retain(|t| !t.is_finished());
+                    g.tasks.push(h);
+                }
+            };
+
+            // Non-app-server harnesses never wait on shared app-server boot preparation.
+            spawn_list(due_other, &plan.boot_epoch);
+
+            if due_app_server.is_empty() {
+                return;
             }
-            let (st, epoch) = (self.clone(), plan.boot_epoch.clone());
-            let h = tokio::spawn(async move {
-                let _guard = SupervisionWorkerGuard {
-                    coord: st.startup_revive.clone(),
-                    rid: c.runtime_id.clone(),
-                };
-                st.run_candidate_revive_loop(epoch, c.runtime_id, c.agent_id)
-                    .await;
-            });
-            g.tasks.retain(|t| !t.is_finished());
-            g.tasks.push(h);
-        }
+            let needs_boot_prep = due_app_server
+                .iter()
+                .any(|c| matches!(c.state, CState::Pending | CState::Failed));
+            let boot_gate = {
+                let mut g = self.startup_revive.inner.lock().unwrap();
+                if self.startup_revive.shutdown.is_cancelled() {
+                    return;
+                }
+                if !needs_boot_prep || g.shared_server_boot == SharedServerBootGate::Ready {
+                    SharedServerBootGate::Ready
+                } else if g.shared_server_boot == SharedServerBootGate::NotStarted {
+                    g.shared_server_boot = SharedServerBootGate::Preparing;
+                    let st = self.clone();
+                    let prep_cands = due_app_server.clone();
+                    let h = tokio::spawn(async move {
+                        let _guard = SharedServerBootGuard {
+                            coord: st.startup_revive.clone(),
+                        };
+                        st.prepare_shared_app_server_for_boot(&prep_cands).await;
+                        drop(_guard);
+                        if !st.startup_revive.shutdown.is_cancelled() {
+                            st.schedule_supervision_workers().await;
+                        }
+                    });
+                    g.tasks.retain(|t| !t.is_finished());
+                    g.tasks.push(h);
+                    SharedServerBootGate::Preparing
+                } else {
+                    SharedServerBootGate::Preparing
+                }
+            };
+            if boot_gate == SharedServerBootGate::Ready {
+                spawn_list(due_app_server, &plan.boot_epoch);
+            }
+        })
     }
 
     pub async fn shutdown_startup_revive_coordinator(&self) {
@@ -869,6 +945,12 @@ impl AppState {
             // before a persisted cooldown/cap can strand it after graceful runtime-row retirement.
             self.adopt_surviving_host_before_retry(&epoch, &rid, &aid)
                 .await;
+            if self
+                .adopt_surviving_app_server_before_retry(&epoch, &rid, &aid)
+                .await
+            {
+                continue;
+            }
             if !self.await_supervision_attempt(&epoch, &rid, &aid).await {
                 return;
             }
@@ -1126,16 +1208,16 @@ impl AppState {
                 .mark_terminal_locked(&lease, epoch, rid, aid, CState::Adopted, None)
                 .await;
         }
-        let adopt_mux_live = if revive_route(row.transport.as_deref()) == ReviveRoute::Pty {
-            match &self.pty {
+        let adopt_mux_live = match revive_route(row.transport.as_deref()) {
+            ReviveRoute::Pty => match &self.pty {
                 Some(sup) => matches!(
                     sup.probe_mux_owner(&row.session_id).await,
                     nexus_mux::MuxOwnerProbe::LiveVerified { .. }
                 ),
                 None => false,
-            }
-        } else {
-            false
+            },
+            ReviveRoute::CodexAppServer => self.is_surviving_app_server_adoptable(&row).await,
+            _ => false,
         };
         if cand.attempts == u32::MAX {
             return self
@@ -1201,7 +1283,10 @@ impl AppState {
                     .await
             }
         };
-        let adopt_mux = matches!(&plan, RevivePlan::AdoptMux(_));
+        let adopt_mux = matches!(
+            &plan,
+            RevivePlan::AdoptMux(_) | RevivePlan::CodexAppServer(_, _, _, _, _, _, true, _, _)
+        );
         if cand.attempts >= max_att && !paced && !adopt_mux {
             return self
                 .mark_terminal_locked(
@@ -1345,7 +1430,14 @@ impl AppState {
                     "startup_revive spawn_unpublished_runtime hit live mux host conflict; capping without retry"
                 );
                 return self
-                    .mark_terminal(epoch, rid, aid, CState::Failed, Some("mux_host_conflict"), &cancel)
+                    .mark_terminal(
+                        epoch,
+                        rid,
+                        aid,
+                        CState::Failed,
+                        Some("mux_host_conflict"),
+                        &cancel,
+                    )
                     .await;
             }
             Ok(Err(super::revive_headed::SpawnRuntimeError::Other(err))) => {
@@ -1811,7 +1903,7 @@ impl AppState {
     ///
     /// Current-session liveness check used when retiring a failed candidate's durable witness
     /// (must not clobber a newer live runtime for the same session).
-    fn is_runtime_alive_for_revive(&self, row: &SessionRow) -> bool {
+    pub(super) fn is_runtime_alive_for_revive(&self, row: &SessionRow) -> bool {
         let sid = &row.session_id;
         match revive_route(row.transport.as_deref()) {
             ReviveRoute::Acp => self.agent_concrete.as_ref().is_some_and(|a| a.is_live(sid)),
@@ -1978,6 +2070,33 @@ impl AppState {
             }
             _ => false,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn mark_surviving_adopted_locked(
+        &self,
+        _lease: &LifecycleLease,
+        epoch: &str,
+        rid: &str,
+        aid: &str,
+        expected_state: CState,
+        expected_attempts: u32,
+        expected_generation: Option<u64>,
+    ) {
+        self.update_cand(
+            epoch,
+            rid,
+            "startup_revive_surviving_adopt",
+            |c| {
+                c.agent_id == aid
+                    && c.state == expected_state
+                    && c.attempts == expected_attempts
+                    && c.supervision.as_ref().map(|s| s.generation) == expected_generation
+            },
+            CState::Adopted,
+            None,
+        )
+        .await;
     }
 
     async fn update_cand(
@@ -2416,11 +2535,7 @@ mod tests {
             revive_attempt_timeout_ms: attempt_timeout_ms,
             ..Config::default()
         };
-        let state = AppState::wire_pty_with_registry(
-            store.clone(),
-            &cfg,
-            AdapterRegistry::new(),
-        );
+        let state = AppState::wire_pty_with_registry(store.clone(), &cfg, AdapterRegistry::new());
         state.wait_for_runtime_identity_ready().await.unwrap();
         let alive = Arc::new(AtomicBool::new(true));
         let health = Arc::new(Mutex::new(InputHealth::Unresponsive(
@@ -2522,13 +2637,11 @@ mod tests {
 
         // Now activate Online strictly after readiness succeeds.
         state
-            .activate_revived_pty_online_checked(
-                &sid,
-                &row.project,
-                row.paused,
-                &witness,
-                &|| !sd.is_cancelled() && !cancel.is_cancelled() && state.startup_revive.is_owner(&sid.0, attempt_id),
-            )
+            .activate_revived_pty_online_checked(&sid, &row.project, row.paused, &witness, &|| {
+                !sd.is_cancelled()
+                    && !cancel.is_cancelled()
+                    && state.startup_revive.is_owner(&sid.0, attempt_id)
+            })
             .await
             .unwrap();
         let after_ready = Sessions::new(&store)
@@ -4461,17 +4574,11 @@ mod tests {
         );
         let witness = sup.transport().current_binding(&sid).expect("pty witness");
         state
-            .activate_revived_pty_online_checked(
-                &sid,
-                &row.project,
-                row.paused,
-                &witness,
-                &|| {
-                    !sd.is_cancelled()
-                        && !cancel.is_cancelled()
-                        && state.startup_revive.is_owner(&sid.0, attempt_id)
-                },
-            )
+            .activate_revived_pty_online_checked(&sid, &row.project, row.paused, &witness, &|| {
+                !sd.is_cancelled()
+                    && !cancel.is_cancelled()
+                    && state.startup_revive.is_owner(&sid.0, attempt_id)
+            })
             .await
             .unwrap();
 
@@ -5083,11 +5190,8 @@ mod t1096_tests {
         let probe1 = ProbeState::default();
         let mut cfg = fast_config();
         cfg.revive_crash_loop_window_ms = 250;
-        let state1 = AppState::wire_with_registry(
-            store.clone(),
-            &cfg,
-            registry_with_probe(probe1.clone()),
-        );
+        let state1 =
+            AppState::wire_with_registry(store.clone(), &cfg, registry_with_probe(probe1.clone()));
         state1.hold_automatic_supervision_for_test().await.unwrap();
         state1
             .agent_concrete
@@ -5144,11 +5248,8 @@ mod t1096_tests {
             .await
             .unwrap();
         let probe2 = ProbeState::default();
-        let state2 = AppState::wire_with_registry(
-            store.clone(),
-            &cfg,
-            registry_with_probe(probe2.clone()),
-        );
+        let state2 =
+            AppState::wire_with_registry(store.clone(), &cfg, registry_with_probe(probe2.clone()));
         state2.wait_for_runtime_identity_ready().await.unwrap();
         wait_for(Duration::from_secs(4), || async {
             DaemonState::new(&store)
