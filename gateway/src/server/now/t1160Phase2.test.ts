@@ -20,7 +20,7 @@ import { Kind, Tier } from "@shared/types";
 import type { GatewayCallerIdentity } from "../api/http";
 import { GatewayProjectionService, type GatewayProjectionConnection } from "../projection/service";
 import { canonicalRuntimes } from "../read/canonical";
-import { startGatewayHotCache, stopGatewayHotCache } from "../recording/hotCacheSqlite";
+import { startGatewayHotCache, stopGatewayHotCache } from "../recording/hotCacheRuntime";
 import { migrateGatewayStore } from "../store/migrations";
 import {
   getDurableEventsStats,
@@ -290,9 +290,9 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       emitted.some(
         (d) =>
           d.topic === "now.agent.lifecycle" &&
-          d.data.runtimeId === "rt_gone" &&
+          (d.data.incarnation as { id?: string } | undefined)?.id === "rt_gone" &&
           d.data.detail === "daemon_restarted" &&
-          d.data.daemonBootId === "daemon-boot-2",
+          d.data.phase === "stopped",
       ),
     ).toBe(true);
     const rtGone = store.getRuntimes({ includeStopped: true }).find((r) => r.runtimeId === "rt_gone");
@@ -581,7 +581,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     // Wait until Class A presence hits RAM NowStore BEFORE sending Class B message:
     await waitFor(() => nowStore.getMembers().some((m) => m.agentId === "a_msg" && m.presence === "busy"));
     const projectionAppendsBeforeMsg = hotCacheAppendSpy.mock.calls.filter(
-      (call) => call[0]?.lane === "projection",
+      ([entry]) => entry.lane === "projection",
     );
     expect(projectionAppendsBeforeMsg).toEqual([]);
 
@@ -606,7 +606,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
 
     await waitFor(() => durableNotified.some((e) => e.topic === "evt.message.accepted"));
 
-    expect(hotCacheAppendSpy.mock.calls.filter((call) => call[0]?.lane === "projection")).toEqual([]);
+    expect(hotCacheAppendSpy.mock.calls.filter(([entry]) => entry.lane === "projection")).toEqual([]);
     expect(afterReceipt).toHaveBeenCalledTimes(1);
     expect((await db.execute("SELECT count(*) AS n FROM projection_events")).rows[0]?.n).toBe(0);
 
@@ -748,7 +748,8 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
       ],
     });
 
-    // Public thread vs private DM (only visible to u_alice & a_bob, NOT u_eve!)
+    // Thread `t_public` (with Alice as member) vs private DM (only visible to u_alice & a_bob, NOT u_eve!)
+    nowStore.setThreadMembers("t_public", ["u_alice", "alice"]);
     nowStore.recordThreadHeadFromMessage(
       { messageId: "m_pub", scope: "thread", threadId: "t_public", fromAgentId: "u_alice", body: "public hi" },
       1100,
