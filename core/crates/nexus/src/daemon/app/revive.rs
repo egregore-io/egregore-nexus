@@ -1433,12 +1433,16 @@ impl AppState {
             self.spawn_raw_stream_writer_for_terminal(session).await;
             match headed_runtime_from_agent_token(harness) {
                 HeadedRuntimeKind::ClaudeNative => {
-                    self.spawn_claude_native_forwarder_if_needed(session).await;
+                    self.spawn_claude_native_forwarder_with_model_reporting(session, !defer_online)
+                        .await;
                     self.kick_setup_monitor();
                 }
                 HeadedRuntimeKind::AntigravityNative => {
-                    self.spawn_antigravity_native_forwarder_if_needed(session)
-                        .await;
+                    self.spawn_antigravity_native_forwarder_with_model_reporting(
+                        session,
+                        !defer_online,
+                    )
+                    .await;
                     self.kick_setup_monitor();
                 }
                 HeadedRuntimeKind::OpenCodePlugin => {
@@ -1518,37 +1522,55 @@ impl AppState {
         };
         check_witness()?;
         if let Some(w) = &self.loop_wiring {
-            let transition = Arc::new(w.store.lock_presence_transition().await);
-            self.presence
-                .recover_online_checked_under_transition(session, &transition, &check_witness)
-                .await
-                .map_err(|err| match err {
-                    CheckedOnlineRecoveryError::WitnessLost(lost) => lost,
-                    CheckedOnlineRecoveryError::Store(e) => {
-                        PtyOnlineActivationError::Store(e.to_contract_error())
-                    }
-                })?;
-            w.registry.set(
-                session,
-                if paused {
-                    nexus_dispatch::AgentState::Paused
-                } else {
-                    nexus_dispatch::AgentState::Idle
-                },
-            );
-            w.spawn_loop_under_transition(session, project, &transition);
-            w.ring(session);
+            {
+                let transition = Arc::new(w.store.lock_presence_transition().await);
+                self.presence
+                    .recover_online_checked_under_transition(session, &transition, &check_witness)
+                    .await
+                    .map_err(|err| match err {
+                        CheckedOnlineRecoveryError::WitnessLost(lost) => lost,
+                        CheckedOnlineRecoveryError::Store(e) => {
+                            PtyOnlineActivationError::Store(e.to_contract_error())
+                        }
+                    })?;
+            }
+            // Attach deferred native model reporting strictly after the runtime is marked live
+            // and before spawning/ringing dispatch, so Claude/Antigravity come online with a live
+            // observer and never fail or race against `!runtime.active` (T-1130).
+            self.ensure_live_headed_model_observer(session).await;
+            let transition = w.store.lock_presence_transition().await;
+            match check_witness() {
+                Ok(()) | Err(PtyOnlineActivationError::InputUnresponsive) => {
+                    w.registry.set(
+                        session,
+                        if paused {
+                            nexus_dispatch::AgentState::Paused
+                        } else {
+                            nexus_dispatch::AgentState::Idle
+                        },
+                    );
+                    w.spawn_loop_under_transition(session, project, &transition);
+                    w.ring(session);
+                }
+                Err(PtyOnlineActivationError::ReplacedOrCancelled) => {
+                    return Err(PtyOnlineActivationError::ReplacedOrCancelled);
+                }
+                Err(PtyOnlineActivationError::ChildExited | PtyOnlineActivationError::Store(_)) => {}
+            }
         } else {
-            let transition = Arc::new(self.store.lock_presence_transition().await);
-            self.presence
-                .recover_online_checked_under_transition(session, &transition, &check_witness)
-                .await
-                .map_err(|err| match err {
-                    CheckedOnlineRecoveryError::WitnessLost(lost) => lost,
-                    CheckedOnlineRecoveryError::Store(e) => {
-                        PtyOnlineActivationError::Store(e.to_contract_error())
-                    }
-                })?;
+            {
+                let transition = Arc::new(self.store.lock_presence_transition().await);
+                self.presence
+                    .recover_online_checked_under_transition(session, &transition, &check_witness)
+                    .await
+                    .map_err(|err| match err {
+                        CheckedOnlineRecoveryError::WitnessLost(lost) => lost,
+                        CheckedOnlineRecoveryError::Store(e) => {
+                            PtyOnlineActivationError::Store(e.to_contract_error())
+                        }
+                    })?;
+            }
+            self.ensure_live_headed_model_observer(session).await;
         }
         let _ = self
             .append_agent_lifecycle_for_session(session, "resume")

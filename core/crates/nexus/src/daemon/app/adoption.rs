@@ -617,6 +617,18 @@ impl AppState {
     /// launch, revive, and boot adoption so already-running Claude TUIs continue feeding
     /// `stream_events` without requiring a relaunch.
     pub(crate) async fn spawn_claude_native_forwarder_if_needed(&self, session: &SessionId) {
+        self.spawn_claude_native_forwarder_with_model_reporting(session, true)
+            .await;
+    }
+
+    /// Start the headed Claude native JSONL forwarder, optionally deferring captured model
+    /// reporting attachment until the runtime is marked live/online (e.g. cold-boot
+    /// `startup_revive` readiness window, T-1130).
+    pub(crate) async fn spawn_claude_native_forwarder_with_model_reporting(
+        &self,
+        session: &SessionId,
+        attach_model_reporting: bool,
+    ) {
         const HARNESS: &str = "claude";
         let Some(w) = &self.loop_wiring else { return };
         // Capture before path/identity reads. A late attachment must never borrow NEW's owner.
@@ -740,15 +752,17 @@ impl AppState {
                 return;
             }
         }
-        if let Some(owner) = &completion {
-            if let Err(error) = self
-                .attach_claude_model_reporting(session, owner, &paths)
-                .await
-            {
-                // Display/archive are independent from model admission. The failed captured
-                // setup already revoked its claim and left modeled input unavailable; keep
-                // forwarding native output without fabricating a reporting fallback.
-                tracing::warn!(session=%session,error=%error,"failed to attach captured Claude model reporting");
+        if attach_model_reporting {
+            if let Some(owner) = &completion {
+                if let Err(error) = self
+                    .attach_claude_model_reporting(session, owner, &paths)
+                    .await
+                {
+                    // Display/archive are independent from model admission. The failed captured
+                    // setup already revoked its claim and left modeled input unavailable; keep
+                    // forwarding native output without fabricating a reporting fallback.
+                    tracing::warn!(session=%session,error=%error,"failed to attach captured Claude model reporting");
+                }
             }
         }
         let attach = || {
@@ -783,6 +797,17 @@ impl AppState {
 
     /// Start the headed Antigravity native hook/transcript forwarder once for a session.
     pub(crate) async fn spawn_antigravity_native_forwarder_if_needed(&self, session: &SessionId) {
+        self.spawn_antigravity_native_forwarder_with_model_reporting(session, true)
+            .await;
+    }
+
+    /// Start the headed Antigravity native hook/transcript forwarder, optionally deferring
+    /// captured model reporting attachment until the runtime is marked live/online (T-1130).
+    pub(crate) async fn spawn_antigravity_native_forwarder_with_model_reporting(
+        &self,
+        session: &SessionId,
+        attach_model_reporting: bool,
+    ) {
         const HARNESS: &str = "agy";
         let Some(w) = &self.loop_wiring else { return };
         let completion = self
@@ -924,15 +949,17 @@ impl AppState {
                 release();
                 return;
             }
-            if let Err(error) = self
-                .attach_antigravity_model_reporting(session, owner, &paths)
-                .await
-            {
-                tracing::warn!(
-                    session = %session,
-                    error = %error,
-                    "failed to attach captured Antigravity model reporting"
-                );
+            if attach_model_reporting {
+                if let Err(error) = self
+                    .attach_antigravity_model_reporting(session, owner, &paths)
+                    .await
+                {
+                    tracing::warn!(
+                        session = %session,
+                        error = %error,
+                        "failed to attach captured Antigravity model reporting"
+                    );
+                }
             }
         }
         let approval_tracker = self

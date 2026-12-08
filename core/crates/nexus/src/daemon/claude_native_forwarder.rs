@@ -193,6 +193,11 @@ pub(super) struct ClaudeActivity {
     pub(super) native_session: Option<String>,
     resume_seed_unconfirmed: bool,
     pub(super) offset: u64,
+    /// Pre-respawn `hooks.jsonl` byte floor preserved until model reporting first resolves
+    /// `Ready`, so deferred online activation still observes a fresh `SessionStart` emitted
+    /// during the startup readiness window (same-ID or rotated) and preserves conflict checks
+    /// (T-1130).
+    hook_source_floor: u64,
     unknown: bool,
     ambiguous: bool,
     pub(super) open: Option<ClaudeHookRecord>,
@@ -551,6 +556,7 @@ impl ClaudeTurnCompletion {
                 native_session,
                 resume_seed_unconfirmed: false,
                 offset,
+                hook_source_floor: offset,
                 unknown: true,
                 ambiguous: false,
                 open: None,
@@ -1123,7 +1129,11 @@ impl ClaudeTurnCompletion {
         }
         let (root, offset, allow_resume_rotation) = (
             state.native_session.clone(),
-            state.offset,
+            if state.model_reporting_attached {
+                state.offset
+            } else {
+                state.hook_source_floor
+            },
             state.resume_seed_unconfirmed,
         );
         drop(state);
@@ -1351,6 +1361,7 @@ impl ClaudeTurnCompletion {
                     state.revision += 1;
                 }
                 state.resume_seed_unconfirmed = false;
+                state.hook_source_floor = state.offset;
                 let source = source.into_checkpoint();
                 reporter.offset = source.byte_floor();
                 reporter.source = Some(source);
@@ -1501,6 +1512,7 @@ impl ClaudeTurnCompletion {
             // Historical bytes at that newly attached source cannot establish fresh activity.
             state.offset =
                 std::fs::metadata(&path).map_or(state.offset, |m| m.len().max(state.offset));
+            state.hook_source_floor = state.offset;
             state.unknown = true;
             *source = Some(path);
         }
@@ -2330,6 +2342,9 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
             resumed = false;
             state.adopted_idle = None;
             state.offset = record.end_offset;
+            if matches!(state.model_source_state, ModelSourceState::Ready) {
+                state.hook_source_floor = state.offset;
+            }
             if !record.valid {
                 state.unknown = true;
                 state.ambiguous = true;
@@ -2337,38 +2352,41 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
             }
             // The bridge belongs to the runtime; Claude's session id is a field. A
             // `SessionStart` naming a new id (resume, fork, `/clear`) moves the tracker to that
-            // session, and any turn of the superseded session is over.
-            if record.kind.as_deref() == Some("SessionStart")
-                && record.session_id.is_some()
-                && state.native_session != record.session_id
-            {
-                state.native_session = record.session_id.clone();
-                state.transcript_input_at_ms = None;
-                state.transcript_turn = ClaudeTurnAncestry::default();
-                state.resume_seed_unconfirmed = false;
-                state.statusline_active = None;
-                state.last_persisted_switch_id = None;
-                state.open = None;
-                state.ambiguous = false;
-                let dropped_links = state
-                    .interrupted
-                    .retain_for_session(record.session_id.as_deref());
-                for link in dropped_links {
-                    *link.settlement_override.lock().unwrap() =
-                        Some(Err(nexus_pty::headed_delivery_uncertain_error(
-                            "native session rotated before interrupted bus redelivery completed",
-                        )));
-                    inputs.retain(|p| p.id != link.pending_id);
-                }
-                subagent_actions.push(SubagentHookAction::ClearAll);
-                inputs.retain(|pending| {
-                    (!pending.retained_after_queue_admission && !pending.superseded_by_redelivery)
-                        || pending.native_session == record.session_id
-                });
-                for pending in inputs.iter_mut() {
-                    if pending.owner == self.owner && pending.native_session.is_none() {
-                        pending.native_session = record.session_id.clone();
+            // session, and any turn of the superseded session is over. A fresh post-respawn
+            // `SessionStart` naming the already-seeded id also confirms `--resume` (T-1130).
+            if record.kind.as_deref() == Some("SessionStart") && record.session_id.is_some() {
+                if state.native_session != record.session_id {
+                    state.native_session = record.session_id.clone();
+                    state.transcript_input_at_ms = None;
+                    state.transcript_turn = ClaudeTurnAncestry::default();
+                    state.resume_seed_unconfirmed = false;
+                    state.statusline_active = None;
+                    state.last_persisted_switch_id = None;
+                    state.open = None;
+                    state.ambiguous = false;
+                    let dropped_links = state
+                        .interrupted
+                        .retain_for_session(record.session_id.as_deref());
+                    for link in dropped_links {
+                        *link.settlement_override.lock().unwrap() =
+                            Some(Err(nexus_pty::headed_delivery_uncertain_error(
+                                "native session rotated before interrupted bus redelivery completed",
+                            )));
+                        inputs.retain(|p| p.id != link.pending_id);
                     }
+                    subagent_actions.push(SubagentHookAction::ClearAll);
+                    inputs.retain(|pending| {
+                        (!pending.retained_after_queue_admission
+                            && !pending.superseded_by_redelivery)
+                            || pending.native_session == record.session_id
+                    });
+                    for pending in inputs.iter_mut() {
+                        if pending.owner == self.owner && pending.native_session.is_none() {
+                            pending.native_session = record.session_id.clone();
+                        }
+                    }
+                } else if state.resume_seed_unconfirmed {
+                    state.resume_seed_unconfirmed = false;
                 }
             }
             if state.native_session.is_none() || state.native_session != record.session_id {

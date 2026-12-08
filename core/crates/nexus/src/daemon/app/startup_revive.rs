@@ -4199,6 +4199,153 @@ mod tests {
             assert_eq!(drain_online_status_events(&mut ws_rx, &sid), 0);
         }
     }
+
+    #[tokio::test]
+    async fn t1130_deferred_claude_cold_revive_attaches_model_observer_and_accepts_prompt_on_online()
+    {
+        let (dir, state, store, mut row, _alive, health) =
+            setup_headed_pty_state("s_t1130_claude_cold", 80, 2_000).await;
+        let sid = row.session_id.clone();
+        row.agent = Some("claude".into());
+        let sup = state.pty.as_ref().unwrap().clone();
+
+        // Seed hermetic Claude bridge paths + pre-respawn hooks.jsonl + transcript.
+        let bridge_dir = dir.path().join("claude-bridge");
+        std::fs::create_dir_all(&bridge_dir).unwrap();
+        let hooks_path = bridge_dir.join("hooks.jsonl");
+        let transcript_path = dir.path().join("native-claude.jsonl");
+        std::fs::write(&transcript_path, "").unwrap();
+        let seed_id = "claude-t1130-seed";
+        let old_hook = serde_json::json!({
+            "event": "SessionStart",
+            "at": 1796690000000_u64,
+            "payload": {
+                "session_id": seed_id,
+                "transcript_path": transcript_path.to_string_lossy(),
+                "source": "startup"
+            }
+        });
+        std::fs::write(&hooks_path, format!("{old_hook}\n")).unwrap();
+        nexus_harness_claude::storage::ClaudeRuntimeStateRepo::new(&store)
+            .upsert_launch(nexus_harness_claude::storage::ClaudeRuntimeLaunch {
+                runtime_id: sid.clone(),
+                bridge_dir: bridge_dir.clone(),
+                claude_session_id: Some(seed_id.into()),
+                launch_cwd: dir.path().to_path_buf(),
+                transcript_path: Some(transcript_path.clone()),
+                bridge_pid: None,
+                hook_pids_json: None,
+            })
+            .await
+            .unwrap();
+
+        // Register a cold-resume ClaudeTurnCompletion before deferred machinery attaches.
+        let owner = Arc::new(
+            crate::daemon::claude_native_forwarder::ClaudeTurnCompletion::for_resume(
+                Some(seed_id.into()),
+                Some(hooks_path.clone()),
+            ),
+        );
+        sup.insert_claude_turn_completion_for_test(sid.clone(), owner.clone());
+
+        // Step 1: Deferred cold-boot attachment while runtime.active == false.
+        state
+            .attach_pty_session_machinery_with_online_mode(
+                &sup,
+                &sid,
+                &row.project,
+                row.agent.as_deref(),
+                row.paused,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let rev_before = owner
+            .observe_turn()
+            .stamp
+            .map(|s| s.revision)
+            .unwrap_or(0);
+        // Step 2: During the deferred readiness window, Claude emits its only cold-resume
+        // SessionStart and the forwarder advances past it while runtime is still offline/inactive.
+        {
+            use std::io::Write;
+            let fresh_hook = serde_json::json!({
+                "event": "SessionStart",
+                "at": 1796695280838_u64,
+                "payload": {
+                    "session_id": seed_id,
+                    "transcript_path": transcript_path.to_string_lossy(),
+                    "source": "resume"
+                }
+            });
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&hooks_path)
+                .unwrap();
+            writeln!(file, "{fresh_hook}").unwrap();
+        }
+        // Wait for the running forwarder to observe the fresh SessionStart (advancing offset).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_hook = false;
+        while tokio::time::Instant::now() < deadline {
+            if owner
+                .observe_turn()
+                .stamp
+                .is_some_and(|s| s.revision > rev_before)
+            {
+                saw_hook = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_hook,
+            "forwarder must observe SessionStart during the deferred readiness window"
+        );
+
+        // Step 3: Screen becomes Healthy and startup_revive promotes runtime Online.
+        *health.lock().unwrap() = InputHealth::Healthy;
+        let sd = CancellationToken::new();
+        let cancel = CancellationToken::new();
+        let (attempt_id, _refundable) = state.startup_revive.alloc(
+            "boot_t1130",
+            &sid.0,
+            row.agent_id.as_deref().unwrap_or(""),
+            1,
+            1,
+            cancel.clone(),
+        );
+        let witness = sup.transport().current_binding(&sid).expect("pty witness");
+        state
+            .activate_revived_pty_online_checked(
+                &sid,
+                &row.project,
+                row.paused,
+                &witness,
+                &|| {
+                    !sd.is_cancelled()
+                        && !cancel.is_cancelled()
+                        && state.startup_revive.is_owner(&sid.0, attempt_id)
+                },
+            )
+            .await
+            .unwrap();
+
+        // Step 4: Model observer must be live immediately and prompt readiness wait must succeed
+        // immediately (not poisoned to "canceled" and not hanging 30s on "readiness timed out").
+        assert!(
+            state.model_reporting.has_live_observer(&sid),
+            "T-1130: cold-revived Claude runtime must have a live model observer immediately after Online activation"
+        );
+        owner
+            .wait_for_model_source_with_setup_probe(Duration::from_secs(1), || None)
+            .await
+            .expect("T-1130: cold-revived Claude prompt readiness wait must succeed immediately");
+
+        state.shutdown_startup_revive_coordinator().await;
+        state.teardown_owned_transports_for_shutdown().await;
+    }
 }
 
 #[cfg(test)]
