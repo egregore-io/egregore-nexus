@@ -1,5 +1,5 @@
-//! Enrol registered headless ACP runtimes in the daemon-owned hook record port (`T-341` / `T-65` seam).
-//! Permission-decision authority stays unenrolled here (`permission_port` remains `None`).
+//! Enrol registered headless ACP runtimes in the daemon-owned hook record and permission decision
+//! ports (`T-341` / `T-65` / `T-663` / `T-771` seam).
 
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use nexus_contracts::{AgentId, ContractError, SessionId};
 use nexus_store::repos::{AgentRuntimes, Agents, Sessions};
 use nexus_store::Store;
 
-use crate::daemon::hook_decisions::HookDecisionBroker;
+use crate::daemon::hook_decisions::{HeadlessAcpDecisionPort, HookDecisionBroker};
 
 pub(super) struct DaemonAcpHost {
     pub store: Arc<Store>,
@@ -65,6 +65,10 @@ impl AcpHostFactory for DaemonAcpHost {
                 agent_id: AgentId(aid.to_string()),
                 runtime_id: runtime.clone(),
                 record_port: self.broker.clone(),
+                permission_port: Some(Arc::new(HeadlessAcpDecisionPort::new(
+                    self.broker.clone(),
+                    aid,
+                ))),
             },
         })
     }
