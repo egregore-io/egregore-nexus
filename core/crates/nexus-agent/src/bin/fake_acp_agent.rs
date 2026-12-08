@@ -801,6 +801,9 @@ async fn main() -> Result<()> {
                     if let Some(title) = title {
                         fields = fields.title(title);
                     }
+                    if let Some(raw_input) = spec.get("rawInput") {
+                        fields = fields.raw_input(raw_input.clone());
+                    }
                     let outcome_path = std::env::var("FAKE_ACP_PERMISSION_OUTCOME_PATH").ok();
                     return cx
                         .send_request(RequestPermissionRequest::new(
