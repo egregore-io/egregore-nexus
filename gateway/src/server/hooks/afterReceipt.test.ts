@@ -1225,4 +1225,81 @@ describe("after_receipt processing", () => {
       await removeTempPath(scaleDbPath);
     }
   }, 30_000);
+
+  it("T-1153: settles scope=notification message.accepted as a completed no-op while preserving failure for unknown scopes", async () => {
+    const execute = vi.fn();
+    const mergeDaemon = vi.fn();
+    const processor = new AfterReceiptProcessor(db, {
+      execute,
+      mergeDaemon,
+      now: () => 50,
+    });
+
+    try {
+      const notifEvent: CanonicalProjectionEvent = {
+        eventId: "message:m_notif_1",
+        daemonEpoch: "boot-1",
+        seq: 2,
+        occurredAt: 20,
+        kind: "message.accepted",
+        version: 1,
+        payload: {
+          messageId: "m_notif_1",
+          scope: "notification",
+          fromName: "github",
+          body: "CI passed",
+          createdAt: 20,
+        },
+      };
+      await applyCanonicalProjection(db, notifEvent, { recordAfterCommitObligation: true });
+      await expect(processor.accept(notifEvent)).resolves.toBe("completed");
+      expect(await countAfterCommitObligations(db)).toBe(0);
+      expect((await db.execute("SELECT * FROM hook_receipt_completion")).rows).toHaveLength(0);
+      expect(processor.status()).toMatchObject({ status: "ok", lastError: null, pendingCount: 0 });
+
+      const failedNotifEvent: CanonicalProjectionEvent = {
+        eventId: "message:m_notif_2",
+        daemonEpoch: "boot-1",
+        seq: 3,
+        occurredAt: 30,
+        kind: "message.accepted",
+        version: 1,
+        payload: {
+          messageId: "m_notif_2",
+          scope: "notification",
+          fromName: "github",
+          body: "release tagged",
+          createdAt: 30,
+        },
+      };
+      await applyCanonicalProjection(db, failedNotifEvent, { recordAfterCommitObligation: true });
+      await db.execute(
+        `UPDATE projection_after_commit_obligations
+         SET state = 'failed', attempts = 49, last_error = 'projection_error'
+         WHERE event_id = 'message:m_notif_2'`,
+      );
+      await expect(processor.retryPending()).resolves.toBe(1);
+      expect(await countAfterCommitObligations(db)).toBe(0);
+      expect((await db.execute("SELECT * FROM hook_receipt_completion")).rows).toHaveLength(0);
+      expect(processor.status()).toMatchObject({ status: "ok", lastError: null, pendingCount: 0 });
+
+      await expect(
+        processor.accept({
+          ...accepted,
+          eventId: "message:m_unknown_scope",
+          seq: 4,
+          payload: {
+            messageId: "m_unknown_scope",
+            scope: "bogus",
+            fromName: "fixture-sender",
+            body: "invalid",
+          },
+        }),
+      ).rejects.toThrow("unsupported accepted-message scope bogus");
+      expect(execute).not.toHaveBeenCalled();
+      expect(mergeDaemon).not.toHaveBeenCalled();
+    } finally {
+      await processor.close();
+    }
+  });
 });
