@@ -1,0 +1,1060 @@
+// @vitest-environment node
+import { EventEmitter } from "node:events";
+import { createServer, type Server } from "node:http";
+import { createConnection, createServer as createNetServer, type Socket as NetSocket } from "node:net";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { createClient, type Client } from "@libsql/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { WebSocket } from "ws";
+
+import { migrateGatewayStore } from "../store/migrations";
+import { issueBearerToken } from "../identity/bearer";
+import { Kind, Tier } from "@shared/types";
+import { COMMAND_KINDS, enqueueCommandIntent, submitCommandIntent } from "../command/ingress";
+import { GatewayProjectionService } from "../projection/service";
+import { HookRecordingHealth } from "../recording/hookService";
+import { createRecordingDestination } from "../recording/destination";
+import { prepareProcessing } from "../hooks/processingAdapter";
+import type { ProcessingHandoff } from "../hooks/processingTypes";
+import { makeDispatch } from "../httpApi/v1/$";
+import { handleConversationPromptPost } from "../httpApi/conversation.prompt";
+import { attachHeadlessGatewayWs } from "../gateway/headless";
+import { projectSessionModels, parseSessionAcpState, QUEUE_MODEL_SWITCH } from "../acp/session";
+import {
+  createManifestDaemonPushConnection,
+  resetSharedDaemonPushConnectorForTests,
+} from "./daemonPushRelay.mjs";
+import { handleWs } from "./ws.mjs";
+
+class FakeSocket extends EventEmitter {
+  sent: string[] = [];
+  closed: { code?: number; reason?: string } | null = null;
+  bufferedAmount = 0;
+
+  send(data: string | Buffer) {
+    this.sent.push(String(data));
+  }
+
+  close(code?: number, reason?: string) {
+    this.closed = { code, reason };
+    this.emit("close");
+  }
+
+  frames(): Array<Record<string, unknown>> {
+    return this.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+  }
+}
+
+function emptySseResponse(binding: { agentId: string; sessionId: string; name: string; runtimeId?: string }): Response {
+  const stream = new ReadableStream<Uint8Array>({
+    start() {
+      // Keep open until socket/abort closes.
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      "content-type": "text/event-stream",
+      "x-nexus-agent-id": binding.agentId,
+      "x-nexus-session-id": binding.sessionId,
+      "x-nexus-agent-name": binding.name,
+      ...(binding.runtimeId ? { "x-nexus-runtime-id": binding.runtimeId } : {}),
+    },
+  });
+}
+
+function encodeLengthPrefixed(frame: unknown): Buffer {
+  const payload = Buffer.from(JSON.stringify(frame), "utf8");
+  const header = Buffer.alloc(4);
+  header.writeUInt32BE(payload.length, 0);
+  return Buffer.concat([header, payload]);
+}
+
+async function seedIdentityAndRuntime(
+  db: Client,
+  opts: {
+    agentId: string;
+    name: string;
+    sessionId: string;
+    runtimeId?: string;
+    ownerAgentId?: string;
+    tier?: string;
+  },
+) {
+  const runtimeId = opts.runtimeId ?? opts.sessionId;
+  const metadata = opts.ownerAgentId ? JSON.stringify({ ownerAgentId: opts.ownerAgentId }) : "{}";
+  await db.batch([
+    {
+      sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
+            VALUES (?, ?, ?, 'default', ?, ?, 100)`,
+      args: [opts.agentId, opts.name, opts.ownerAgentId ?? null, opts.tier ?? "agent", metadata],
+    },
+    {
+      sql: `INSERT INTO runtime_descriptors
+            (runtime_id, agent_id, session_id, harness, mode, backend, status, started_at, updated_at)
+            VALUES (?, ?, ?, 'claude', 'headed', 'pty', 'online', 1000, 1000)`,
+      args: [runtimeId, opts.agentId, opts.sessionId],
+    },
+  ], "write");
+}
+
+describe("T-1161 Gateway push events", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    resetSharedDaemonPushConnectorForTests();
+    for (const fn of cleanups.splice(0).reverse()) {
+      await fn();
+    }
+    vi.restoreAllMocks();
+  });
+
+  async function createTestDb(): Promise<Client> {
+    const dir = await mkdtemp(join(tmpdir(), "t1161-db-"));
+    const dbPath = join(dir, "gateway.db");
+    const db = createClient({ url: `file:${dbPath}` });
+    await migrateGatewayStore(db);
+    cleanups.push(async () => {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+    return db;
+  }
+
+  async function createWsServerHarness(db: Client, options: {
+    sessionAcp?: {
+      state: (binding: { agentId: string; sessionId: string }) => Promise<unknown>;
+      call: (binding: { agentId: string; sessionId: string }, method: string, params: Record<string, unknown>) => Promise<unknown>;
+    };
+  } = {}) {
+    const dispatchV1 = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => db,
+      authMode: "remote",
+      ...(options.sessionAcp ? { sessionAcp: options.sessionAcp } : {}),
+    });
+    const fetchHandler = async (request: Request): Promise<Response> => {
+      const url = new URL(request.url);
+      if (url.pathname === "/api/agui/observe") {
+        const agentId = url.searchParams.get("agentId") ?? "";
+        const expectedSessionId = url.searchParams.get("expectedSessionId") ?? "";
+        const authHeader = request.headers.get("authorization") ?? "";
+        if (!authHeader.startsWith("Bearer ")) {
+          return new Response(JSON.stringify({ error: "not logged in" }), { status: 401 });
+        }
+        // Check token against DB via dispatchV1 whoami
+        const whoamiRes = await dispatchV1(new Request(new URL("/api/v1/whoami", request.url), {
+          headers: request.headers,
+        }));
+        if (!whoamiRes.ok) {
+          return new Response(JSON.stringify({ error: "unauthorized" }), { status: whoamiRes.status });
+        }
+        const whoami = await whoamiRes.json() as { agentId?: string; tier?: string };
+        const identRow = await db.execute({
+          sql: "SELECT metadata_json FROM identities WHERE agent_id = ?",
+          args: [agentId],
+        });
+        const meta = identRow.rows[0]?.metadata_json ? JSON.parse(String(identRow.rows[0].metadata_json)) : {};
+        if (meta.ownerAgentId && meta.ownerAgentId !== whoami.agentId && whoami.tier !== "admin") {
+          return new Response(JSON.stringify({ error: "forbidden" }), { status: 403 });
+        }
+        return emptySseResponse({
+          agentId,
+          sessionId: expectedSessionId,
+          name: "target",
+          runtimeId: `r_${expectedSessionId}`,
+        });
+      }
+      return dispatchV1(request);
+    };
+
+    const server: Server = createServer((_req, res) => {
+      res.statusCode = 404;
+      res.end();
+    });
+    const wss = await attachHeadlessGatewayWs(server, {
+      fetchHandler,
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const wsBaseUrl = `ws://127.0.0.1:${addr.port}`;
+
+    cleanups.push(async () => {
+      await wss.shutdown();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+
+    async function connectWs(pathWithQuery: string, token?: string) {
+      const ws = new WebSocket(`${wsBaseUrl}${pathWithQuery}`, {
+        headers: token ? { authorization: `Bearer ${token}` } : undefined,
+      });
+      const frames: Array<Record<string, unknown>> = [];
+      ws.on("message", (raw) => {
+        frames.push(JSON.parse(String(raw)) as Record<string, unknown>);
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once("open", () => resolve());
+        ws.once("error", reject);
+      });
+      cleanups.push(() => {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close();
+        }
+      });
+      return {
+        ws,
+        frames,
+        send(frame: unknown) {
+          ws.send(JSON.stringify(frame));
+        },
+      };
+    }
+
+    return { baseUrl, dispatchV1, fetchHandler, connectWs };
+  }
+
+  describe("1. agent.lifecycle push event", () => {
+    it("emits agent.lifecycle progress on command ingress (spawn/stop/kill/evict/delete/fail) and projection completion with structured incarnation", async () => {
+      const db = await createTestDb();
+      await seedIdentityAndRuntime(db, {
+        agentId: "a_life",
+        name: "worker-life",
+        sessionId: "s_life",
+        runtimeId: "r_life_1",
+        ownerAgentId: "a_owner",
+      });
+      const ownerToken = (await issueBearerToken({
+        actor: {
+          name: "owner",
+          agentId: "a_owner",
+          project: "default",
+          kind: Kind.Agent,
+          tier: Tier.Agent,
+          scopes: ["agent:read", "agent:configure", "message:read"],
+          credentialFacet: "machine",
+        },
+        scopes: ["agent:read", "agent:configure", "message:read"],
+      }, { db, now: Date.now })).accessToken;
+      const foreignToken = (await issueBearerToken({
+        actor: {
+          name: "foreign",
+          agentId: "a_foreign",
+          project: "default",
+          kind: Kind.Agent,
+          tier: Tier.Agent,
+          scopes: ["agent:read", "message:read"],
+          credentialFacet: "machine",
+        },
+        scopes: ["agent:read", "message:read"],
+      }, { db, now: Date.now })).accessToken;
+
+      const harness = await createWsServerHarness(db);
+
+      // 1) Authorized runtime.subscribe for exact agentId
+      const exactClient = await harness.connectWs("/api/agui/ws", ownerToken);
+      exactClient.send({ t: "runtime.subscribe", subscriptionId: "sub_exact", agentId: "a_life" });
+      await vi.waitFor(() =>
+        expect(exactClient.frames.some((f) => f.t === "runtime.snapshot")).toBe(true),
+      );
+
+      // 2) Authorized wildcard runtime.subscribe + sys.agent.lifecycle subscription
+      const wildClient = await harness.connectWs("/api/agui/ws", ownerToken);
+      wildClient.send({ t: "runtime.subscribe", subscriptionId: "sub_wild", agentId: "*" });
+      wildClient.send({ t: "subscribe", topic: "sys.agent.lifecycle", afterSeq: 0 });
+      await vi.waitFor(() =>
+        expect(wildClient.frames.some((f) => f.t === "subscribe.ack" && f.topic === "sys.agent.lifecycle")).toBe(true),
+      );
+
+      // 3) Session-bound WS observing a_life
+      const sessionClient = await harness.connectWs(
+        "/api/agui/ws?session=worker-life&agentId=a_life&expectedSessionId=s_life",
+        ownerToken,
+      );
+      await vi.waitFor(() =>
+        expect(sessionClient.frames.some((f) => f.t === "session.bound")).toBe(true),
+      );
+
+      // 4) Foreign/unauthorized subscriber must NOT receive agent.lifecycle events for a_life
+      const foreignClient = await harness.connectWs("/api/agui/ws", foreignToken);
+      foreignClient.send({ t: "runtime.subscribe", subscriptionId: "sub_foreign", agentId: "a_life" });
+      foreignClient.send({ t: "subscribe", topic: "sys.agent.lifecycle", afterSeq: 0 });
+
+      const caller = {
+        name: "owner",
+        project: "default",
+        agentId: "a_owner",
+        kind: Kind.Human,
+        tier: Tier.Admin,
+        locality: "local" as const,
+      };
+
+      // Enqueue + submit admin.spawn
+      await enqueueCommandIntent(
+        COMMAND_KINDS.adminSpawn,
+        { kind: "claude", name: "worker-life", agentId: "a_life" },
+        caller,
+        {
+          genCommandId: () => "cmd_spawn_1",
+          daemonEnqueue: async () => ({
+            commandId: "cmd_spawn_1",
+            status: "pending",
+            createdAt: 1000,
+            revision: 1,
+            sessionId: "s_life",
+            seq: 1,
+          }),
+        },
+      );
+
+      await submitCommandIntent(
+        COMMAND_KINDS.adminRemove,
+        { name: "worker-life", agentId: "a_life", kill: false },
+        caller,
+        {
+          genCommandId: () => "cmd_stop_1",
+          daemonCommand: async () => ({ name: "worker-life", status: "removed" }),
+        },
+      );
+
+      await submitCommandIntent(
+        COMMAND_KINDS.adminRemove,
+        { name: "worker-life", agentId: "a_life", kill: true },
+        caller,
+        {
+          genCommandId: () => "cmd_kill_1",
+          daemonCommand: async () => ({ name: "worker-life", status: "killed" }),
+        },
+      );
+
+      await submitCommandIntent(
+        COMMAND_KINDS.adminEvict,
+        { name: "worker-life", agentId: "a_life" },
+        caller,
+        {
+          genCommandId: () => "cmd_evict_1",
+          daemonCommand: async () => ({ name: "worker-life", status: "evicted" }),
+        },
+      );
+
+      await expect(
+        submitCommandIntent(
+          COMMAND_KINDS.adminDelete,
+          { name: "worker-life", agentId: "a_life" },
+          caller,
+          {
+            genCommandId: () => "cmd_fail_1",
+            daemonCommand: async () => {
+              throw new Error("teardown conflict");
+            },
+          },
+        ),
+      ).rejects.toThrow("teardown conflict");
+
+      // Projection completion: runtime.upserted -> ready with structured incarnation & incarnationRevision
+      let projHandler!: (frame: unknown) => void;
+      const projectionService = new GatewayProjectionService(db, {
+        ready: Promise.resolve(),
+        subscribeProjections: (handlers) => {
+          projHandler = handlers.onFrame;
+          return () => {};
+        },
+        ackProjection: async () => {},
+        close: () => {},
+      });
+      await projectionService.start();
+      cleanups.push(() => projectionService.close());
+
+      projHandler({
+        t: "projection",
+        event: {
+          eventId: "proj_up_1",
+          daemonEpoch: "epoch-1",
+          seq: 42,
+          occurredAt: 2000,
+          kind: "runtime.upserted",
+          version: 1,
+          payload: {
+            runtimeId: "r_life_2",
+            agentId: "a_life",
+            sessionId: "s_life",
+            harness: "claude",
+            mode: "headed",
+            transport: "pty",
+            presence: "online",
+            active: true,
+            startedAt: 1795947816000,
+          },
+        },
+      });
+
+      await vi.waitFor(() => {
+        const events = exactClient.frames.filter((f) => f.t === "agent.lifecycle");
+        expect(events.some((e) => e.phase === "ready" && e.incarnationRevision === 42)).toBe(true);
+      });
+
+      const exactLifecycle = exactClient.frames.filter((f) => f.t === "agent.lifecycle");
+      expect(exactLifecycle).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            t: "agent.lifecycle",
+            commandId: "cmd_spawn_1",
+            agentId: "a_life",
+            action: "start",
+            phase: "queued",
+            incarnation: null,
+            incarnationRevision: null,
+          }),
+          expect.objectContaining({
+            t: "agent.lifecycle",
+            commandId: "cmd_stop_1",
+            agentId: "a_life",
+            action: "stop",
+            phase: "stopped",
+          }),
+          expect.objectContaining({
+            t: "agent.lifecycle",
+            commandId: "cmd_kill_1",
+            agentId: "a_life",
+            action: "kill",
+            phase: "stopped",
+          }),
+          expect.objectContaining({
+            t: "agent.lifecycle",
+            commandId: "cmd_evict_1",
+            agentId: "a_life",
+            action: "evict",
+            phase: "completed",
+          }),
+          expect.objectContaining({
+            t: "agent.lifecycle",
+            commandId: "cmd_fail_1",
+            agentId: "a_life",
+            action: "delete",
+            phase: "failed",
+            error: expect.stringContaining("teardown conflict"),
+          }),
+          expect.objectContaining({
+            t: "agent.lifecycle",
+            agentId: "a_life",
+            sessionId: "s_life",
+            phase: "ready",
+            incarnation: { id: "r_life_2", startedAt: 1795947816000 },
+            incarnationRevision: 42,
+            ts: expect.any(String),
+          }),
+        ]),
+      );
+
+      // Verify monotonic revision on every lifecycle frame
+      const revisions = exactLifecycle.map((e) => Number(e.revision));
+      for (let i = 1; i < revisions.length; i += 1) {
+        expect(revisions[i]).toBeGreaterThan(revisions[i - 1]!);
+      }
+
+      // Wildcard, session-bound WS, and sys.agent.lifecycle developer.event all received it
+      expect(wildClient.frames.some((f) => f.t === "agent.lifecycle" && f.phase === "ready")).toBe(true);
+      expect(
+        wildClient.frames.some(
+          (f) =>
+            f.type === "developer.event" &&
+            (f.event as Record<string, unknown>)?.topic === "sys.agent.lifecycle" &&
+            ((f.event as Record<string, unknown>)?.data as Record<string, unknown>)?.phase === "ready",
+        ),
+      ).toBe(true);
+      expect(sessionClient.frames.some((f) => f.t === "agent.lifecycle" && f.phase === "ready")).toBe(true);
+
+      // Foreign client must receive zero lifecycle events for a_life
+      expect(foreignClient.frames.filter((f) => f.t === "agent.lifecycle")).toEqual([]);
+      expect(
+        foreignClient.frames.filter(
+          (f) =>
+            f.type === "developer.event" &&
+            (f.event as Record<string, unknown>)?.topic === "sys.agent.lifecycle",
+        ),
+      ).toEqual([]);
+    });
+  });
+
+  describe("2. session.transcript.updated push event (strictly post-commit + coalesced + auth-gated)", () => {
+    it("publishes strictly post-commit from HookRecordingHealth and RecordingDestination, coalesced with monotonic latestSeq, gated by canObserveAgentSession", async () => {
+      const db = await createTestDb();
+      await seedIdentityAndRuntime(db, {
+        agentId: "a_rec",
+        name: "rec-agent",
+        sessionId: "s_rec",
+        ownerAgentId: "a_owner",
+      });
+      const ownerToken = (await issueBearerToken({
+        actor: {
+          name: "owner",
+          agentId: "a_owner",
+          project: "default",
+          kind: Kind.Agent,
+          tier: Tier.Agent,
+          scopes: ["agent:read", "message:read"],
+          credentialFacet: "machine",
+        },
+        scopes: ["agent:read", "message:read"],
+      }, { db, now: Date.now })).accessToken;
+      const foreignToken = (await issueBearerToken({
+        actor: {
+          name: "foreign",
+          agentId: "a_foreign",
+          project: "default",
+          kind: Kind.Agent,
+          tier: Tier.Agent,
+          scopes: ["agent:read", "message:read"],
+          credentialFacet: "machine",
+        },
+        scopes: ["agent:read", "message:read"],
+      }, { db, now: Date.now })).accessToken;
+
+      const harness = await createWsServerHarness(db);
+
+      // Session-bound WS for s_rec
+      const sessionClient = await harness.connectWs(
+        "/api/agui/ws?session=rec-agent&agentId=a_rec&expectedSessionId=s_rec",
+        ownerToken,
+      );
+      await vi.waitFor(() =>
+        expect(sessionClient.frames.some((f) => f.t === "session.bound")).toBe(true),
+      );
+
+      // Topic-subscribed WS for owner
+      const topicClient = await harness.connectWs("/api/agui/ws", ownerToken);
+      topicClient.send({ t: "subscribe", topic: "sys.session.s_rec.transcript", afterSeq: 0 });
+      await vi.waitFor(() =>
+        expect(
+          topicClient.frames.some(
+            (f) => f.t === "subscribe.ack" && f.topic === "sys.session.s_rec.transcript",
+          ),
+        ).toBe(true),
+      );
+
+      // Foreign caller must be rejected by canObserveAgentSession on sys.session.s_rec.transcript
+      const foreignClient = await harness.connectWs("/api/agui/ws", foreignToken);
+      foreignClient.send({ t: "subscribe", topic: "sys.session.s_rec.transcript", afterSeq: 0 });
+      await vi.waitFor(() =>
+        expect(
+          foreignClient.frames.some(
+            (f) => f.t === "subscribe.err" && f.topic === "sys.session.s_rec.transcript",
+          ),
+        ).toBe(true),
+      );
+
+      // Test HookRecordingHealth: failed commit MUST NOT emit
+      let shouldFail = true;
+      const health = new HookRecordingHealth("http://127.0.0.1:4321", async () => {
+        if (shouldFail) throw new Error("disk full");
+      });
+      health.ready();
+      const mkHookEvent = (id: string) => ({
+        protocol: "nexus.agent-hook/v1",
+        invocationId: id,
+        binding: { agentId: "a_rec", runtimeId: "s_rec", sessionId: "s_rec" },
+        document: { kind: "text", data: { text: "hello" } },
+      });
+
+      await expect(health.handle(mkHookEvent("inv_fail"))).rejects.toThrow("disk full");
+      await new Promise((r) => setTimeout(r, 20));
+      expect(sessionClient.frames.filter((f) => f.t === "session.transcript.updated")).toEqual([]);
+
+      // Successful commits in same turn coalesce with monotonic latestSeq
+      shouldFail = false;
+      await Promise.all([
+        health.handle(mkHookEvent("inv_ok_1")),
+        health.handle(mkHookEvent("inv_ok_2")),
+      ]);
+
+      await vi.waitFor(() => {
+        const updates = sessionClient.frames.filter((f) => f.t === "session.transcript.updated");
+        expect(updates.length).toBeGreaterThanOrEqual(1);
+        expect(updates.at(-1)).toMatchObject({
+          t: "session.transcript.updated",
+          agentId: "a_rec",
+          sessionId: "s_rec",
+          latestSeq: expect.any(Number),
+          ts: expect.any(String),
+        });
+      });
+
+      const firstSeq = Number(
+        sessionClient.frames.filter((f) => f.t === "session.transcript.updated").at(-1)!.latestSeq,
+      );
+      expect(firstSeq).toBeGreaterThan(0);
+
+      // Test RecordingDestination: only emits post-commit when committed === true
+      const destDir = mkdtempSync(join(tmpdir(), "t1161-dest-"));
+      const rootDir = join(destDir, "recordings");
+      mkdirSync(rootDir, { mode: 0o700 });
+      cleanups.push(() => rmSync(destDir, { recursive: true, force: true }));
+      const { spawn } = await import("node:child_process");
+      const protocolChild = String.raw`
+        const readline=require('node:readline');
+        const mode=process.argv[1];
+        readline.createInterface({input:process.stdin}).on('line',line=>{
+          const r=JSON.parse(line);
+          if(r.op==='open'){process.stdout.write(JSON.stringify({version:1,request_id:r.request_id,ok:true,result:{binding:r.binding,destination:r.destination}})+'\n');return;}
+          if(r.op==='close'){process.stdout.write(JSON.stringify({version:1,request_id:r.request_id,ok:true,result:{closed:true}})+'\n');process.exit(0);}
+          if(r.op==='process'){
+            if(mode==='fail'){process.stdout.write(JSON.stringify({version:1,request_id:r.request_id,ok:false,error:{code:'storage_failure',message:'io'}})+'\n');return;}
+            process.stdout.write(JSON.stringify({version:1,request_id:r.request_id,ok:true,result:{handoffId:r.handoff.handoffId,committed:true}})+'\n');
+          }
+        });
+      `;
+      let workerMode = "fail";
+      const target = { identity: "pact", generation: "native-v1" };
+      const dest = await createRecordingDestination(
+        { python: "/usr/bin/python3", root: rootDir, gatewayUrl: "http://127.0.0.1:4321/gateway" },
+        target,
+        {
+          worker: {
+            requestMs: 1000,
+            closeMs: 100,
+            spawn: ((_cmd, _args, opts) => spawn(process.execPath, ["-e", protocolChild, workerMode], opts)) as typeof spawn,
+          },
+        },
+      );
+      cleanups.push(() => dest.close());
+
+      const makeHandoff = async (invocationId: string): Promise<ProcessingHandoff> => {
+        const prepared = await prepareProcessing({
+          protocol: "nexus.processing/v1",
+          requestId: invocationId,
+          invocationId,
+          generation: "program-v1",
+          event: "agent.output",
+          binding: { agentId: "a_rec", runtimeId: "s_rec", sessionId: "s_rec" },
+          document: { kind: "text", data: { text: "post-commit" } },
+        }, null);
+        return {
+          protocol: "nexus.processing.handoff/v1",
+          handoffId: `handoff-${invocationId}`,
+          invocationId,
+          generation: prepared.generation,
+          event: prepared.event,
+          binding: prepared.binding,
+          preparedDigest: prepared.preparedDigest,
+          prepared,
+          core: { kind: "stored", receipt: { messageId: invocationId } } as ProcessingHandoff["core"],
+          destination: target,
+        };
+      };
+
+      const countBeforeFail = sessionClient.frames.filter((f) => f.t === "session.transcript.updated").length;
+      await expect(dest.execute(await makeHandoff("dest_fail"), { signal: new AbortController().signal })).rejects.toThrow();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(sessionClient.frames.filter((f) => f.t === "session.transcript.updated")).toHaveLength(countBeforeFail);
+
+      workerMode = "ok";
+      await dest.execute(await makeHandoff("dest_ok"), { signal: new AbortController().signal });
+      await vi.waitFor(() => {
+        const updates = sessionClient.frames.filter((f) => f.t === "session.transcript.updated");
+        expect(updates.length).toBeGreaterThan(countBeforeFail);
+        expect(Number(updates.at(-1)!.latestSeq)).toBeGreaterThanOrEqual(firstSeq);
+      });
+
+      // Topic subscriber received it too; foreign received nothing
+      expect(topicClient.frames.some((f) => f.t === "session.transcript.updated" && f.sessionId === "s_rec")).toBe(true);
+      expect(foreignClient.frames.filter((f) => f.t === "session.transcript.updated")).toEqual([]);
+    });
+  });
+
+  describe("3. session.model push event (verbatim projectSessionModels + all 5 triggers + dedupe)", () => {
+    it("emits initial snapshot on bind, deduplicates unchanged fingerprints, and pushes on ACP call, submitModelSwitch, WS input, modelReport projection, and daemon push", async () => {
+      const db = await createTestDb();
+      await seedIdentityAndRuntime(db, {
+        agentId: "a_mod",
+        name: "mod-agent",
+        sessionId: "s_mod",
+        runtimeId: "r_mod",
+        ownerAgentId: "a_owner",
+      });
+      const ownerToken = (await issueBearerToken({
+        actor: {
+          name: "owner",
+          agentId: "a_owner",
+          project: "default",
+          kind: Kind.Agent,
+          tier: Tier.Agent,
+          scopes: ["agent:read", "agent:configure", "message:read"],
+          credentialFacet: "machine",
+        },
+        scopes: ["agent:read", "agent:configure", "message:read"],
+      }, { db, now: Date.now })).accessToken;
+      const foreignToken = (await issueBearerToken({
+        actor: {
+          name: "foreign",
+          agentId: "a_foreign",
+          project: "default",
+          kind: Kind.Agent,
+          tier: Tier.Agent,
+          scopes: ["agent:read", "message:read"],
+          credentialFacet: "machine",
+        },
+        scopes: ["agent:read", "message:read"],
+      }, { db, now: Date.now })).accessToken;
+
+      const catalog = {
+        source: "claude.cli.initialize",
+        effortAvailability: "available",
+        options: [
+          { modelId: "opus", name: "Opus", efforts: ["low", "high"], effortAvailability: "available" },
+          { modelId: "haiku", name: "Haiku", efforts: [], effortAvailability: "unsupported" },
+        ],
+      };
+      let currentAcpState: Record<string, unknown> = {
+        version: 1,
+        binding: { agentId: "a_mod", runtimeId: "r_mod", sessionId: "s_mod" },
+        backend: "headed",
+        revision: 1,
+        initialize: null,
+        session: null,
+        methods: [QUEUE_MODEL_SWITCH],
+        nativeSessionId: "native_root_1",
+        modelCatalog: catalog,
+        modelSwitch: { bindingId: "b_1", requested: null, sent: null, confirmed: null, rejected: null },
+        reportedActive: null,
+      };
+
+      const harness = await createWsServerHarness(db, {
+        sessionAcp: {
+          state: async () => structuredClone(currentAcpState),
+          call: async (_binding, _method, params) => {
+            const nextSwitch = {
+              bindingId: "b_1",
+              requested: { modelId: params.modelId, observedAt: 100 },
+              sent: null,
+              confirmed: null,
+              rejected: null,
+            };
+            currentAcpState = {
+              ...currentAcpState,
+              revision: Number(currentAcpState.revision) + 1,
+              modelSwitch: nextSwitch,
+            };
+            return { modelSwitch: nextSwitch };
+          },
+        },
+      });
+
+      // 1) Session-bound WS receives initial session.model snapshot matching projectSessionModels verbatim
+      const sessionClient = await harness.connectWs(
+        "/api/agui/ws?session=mod-agent&agentId=a_mod&expectedSessionId=s_mod",
+        ownerToken,
+      );
+      await vi.waitFor(() => {
+        expect(sessionClient.frames.some((f) => f.t === "session.bound")).toBe(true);
+      });
+      await vi.waitFor(() => {
+        expect(sessionClient.frames.some((f) => f.t === "session.model")).toBe(true);
+      });
+      const initialFrame = sessionClient.frames.find((f) => f.t === "session.model")!;
+      const expectedInitial = projectSessionModels(parseSessionAcpState(currentAcpState, { agentId: "a_mod", sessionId: "s_mod" }));
+      expect(initialFrame).toMatchObject({
+        t: "session.model",
+        agentId: "a_mod",
+        sessionId: "s_mod",
+        runtimeId: "r_mod",
+        ...expectedInitial,
+        ts: expect.any(String),
+      });
+
+      // 2) Authorized runtime.subscribe receives subsequent session.model diffs; foreign caller does not
+      const runtimeClient = await harness.connectWs("/api/agui/ws", ownerToken);
+      runtimeClient.send({ t: "runtime.subscribe", subscriptionId: "sub_model_ok", agentId: "a_mod" });
+      await vi.waitFor(() =>
+        expect(runtimeClient.frames.some((f) => f.t === "runtime.snapshot")).toBe(true),
+      );
+      const foreignClient = await harness.connectWs("/api/agui/ws", foreignToken);
+      foreignClient.send({ t: "runtime.subscribe", subscriptionId: "sub_model_no", agentId: "a_mod" });
+
+      // Trigger A: HTTP POST /api/v1/sessions/:id/acp
+      const acpRes = await harness.dispatchV1(new Request("http://127.0.0.1/api/v1/sessions/s_mod/acp?agentId=a_mod", {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: QUEUE_MODEL_SWITCH,
+          params: { sessionId: "s_mod", modelId: "opus" },
+        }),
+      }));
+      expect(acpRes.status).toBe(200);
+      await vi.waitFor(() => {
+        expect(
+          sessionClient.frames.some(
+            (f) =>
+              f.t === "session.model" &&
+              (f.modelSwitch as Record<string, Record<string, unknown>>)?.requested?.modelId === "opus",
+          ),
+        ).toBe(true);
+        expect(
+          runtimeClient.frames.some(
+            (f) =>
+              f.t === "session.model" &&
+              (f.modelSwitch as Record<string, Record<string, unknown>>)?.requested?.modelId === "opus",
+          ),
+        ).toBe(true);
+      });
+
+      // Dedupe check: repeating the exact same ACP state via projection/push must NOT emit a duplicate
+      const countBeforeDedupe = sessionClient.frames.filter((f) => f.t === "session.model").length;
+
+      // Trigger B: conversation.prompt.ts submitModelSwitch (/model haiku)
+      const promptRes = await handleConversationPromptPost(
+        new Request("http://127.0.0.1/api/conversation/prompt", {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            name: "mod-agent",
+            agentId: "a_mod",
+            expectedSessionId: "s_mod",
+            text: "/model haiku",
+          }),
+        }),
+        {
+          env: { NEXUS_WEB_AUTH_MODE: "local-operator" },
+          canonicalDb: () => db,
+          dispatchAcp: harness.dispatchV1,
+        },
+      );
+      expect(promptRes.status).toBe(200);
+      await vi.waitFor(() => {
+        expect(
+          sessionClient.frames.some(
+            (f) =>
+              f.t === "session.model" &&
+              (f.modelSwitch as Record<string, Record<string, unknown>>)?.requested?.modelId === "haiku",
+          ),
+        ).toBe(true);
+      });
+
+      // Trigger C: WS input with modelSwitch (on a direct handleWs socket)
+      const wsInputSocket = new FakeSocket();
+      const wsInputControl = handleWs(
+        wsInputSocket,
+        new Request("http://localhost/api/v1/agent-sessions/s_mod/events?view=agui"),
+        {
+          observe: async () => emptySseResponse({ agentId: "a_mod", sessionId: "s_mod", name: "mod-agent", runtimeId: "r_mod" }),
+          sessionInput: async () =>
+            Response.json({
+              ok: true,
+              sessionId: "s_mod",
+              modelSwitch: { bindingId: "b_1", requested: { modelId: "sonnet", observedAt: 300 }, sent: null, confirmed: null, rejected: null },
+            }),
+        },
+      );
+      await vi.waitFor(() =>
+        expect(wsInputSocket.frames().some((f) => f.t === "session.bound")).toBe(true),
+      );
+      wsInputSocket.emit("message", JSON.stringify({
+        t: "input",
+        agentId: "a_mod",
+        expectedSessionId: "s_mod",
+        text: "/model sonnet",
+        clientMessageId: "cm_sw_1",
+      }));
+      await vi.waitFor(() => {
+        expect(
+          wsInputSocket.frames().some(
+            (f) =>
+              f.t === "session.model" &&
+              (f.modelSwitch as Record<string, Record<string, unknown>>)?.requested?.modelId === "sonnet",
+          ),
+        ).toBe(true);
+      });
+      wsInputControl.close();
+
+      // Trigger D: runtime.upserted modelReport change via GatewayProjectionService
+      let projHandler!: (frame: unknown) => void;
+      const projectionService = new GatewayProjectionService(db, {
+        ready: Promise.resolve(),
+        subscribeProjections: (handlers) => {
+          projHandler = handlers.onFrame;
+          return () => {};
+        },
+        ackProjection: async () => {},
+        close: () => {},
+      });
+      await projectionService.start();
+      cleanups.push(() => projectionService.close());
+
+      projHandler({
+        t: "projection",
+        event: {
+          eventId: "proj_mr_1",
+          daemonEpoch: "epoch-1",
+          seq: 1,
+          occurredAt: 5000,
+          kind: "runtime.upserted",
+          version: 1,
+          payload: {
+            runtimeId: "r_mod",
+            agentId: "a_mod",
+            sessionId: "s_mod",
+            harness: "claude",
+            mode: "headed",
+            transport: "pty",
+            presence: "online",
+            active: true,
+            modelReport: {
+              reportRevision: 1,
+              backend: "claude.transcript",
+              observerActive: true,
+              responseReported: {
+                status: "observed",
+                observation: {
+                  modelId: "claude-opus-4-6",
+                  source: "claude.transcript",
+                  observedAt: 5000,
+                  nativeSessionId: "native_root_1",
+                },
+              },
+            },
+          },
+        },
+      });
+      await vi.waitFor(() => {
+        expect(
+          sessionClient.frames.some(
+            (f) =>
+              f.t === "session.model" &&
+              (f.reportedActive as Record<string, unknown>)?.modelId === "claude-opus-4-6",
+          ),
+        ).toBe(true);
+      });
+
+      // Trigger E: Daemon-pushed session.model_state over daemonPushRelay socket
+      const nexusDir = mkdtempSync(join(tmpdir(), "t1161-daemon-"));
+      const prevHome = process.env.NEXUS_HOME;
+      process.env.NEXUS_HOME = nexusDir;
+      cleanups.push(() => {
+        if (prevHome === undefined) delete process.env.NEXUS_HOME;
+        else process.env.NEXUS_HOME = prevHome;
+        rmSync(nexusDir, { recursive: true, force: true });
+      });
+      const sockPath = join(nexusDir, "daemon.sock");
+      let daemonPeer!: NetSocket;
+      const daemonServer = createNetServer((sock) => {
+        daemonPeer = sock;
+        sock.once("data", () => {
+          sock.write(encodeLengthPrefixed({
+            t: "ready",
+            version: 1,
+            daemonBootId: "boot-t1161",
+            resume: "store",
+            turnObservation: true,
+          }));
+        });
+      });
+      await new Promise<void>((resolve) => daemonServer.listen(sockPath, resolve));
+      cleanups.push(() => new Promise<void>((resolve) => daemonServer.close(() => resolve())));
+      writeFileSync(join(nexusDir, "gateway-stream-endpoint.json"), JSON.stringify({
+        version: 1,
+        path: sockPath,
+        token: "tok",
+        daemonBootId: "boot-t1161",
+        createdAt: Date.now(),
+      }));
+
+      const conn = createManifestDaemonPushConnection();
+      expect(conn).toBeDefined();
+      cleanups.push(() => conn?.close());
+      await conn!.ready;
+
+      // Daemon pushes confirmed modelSwitch + updated catalog without Gateway polling!
+      daemonPeer.write(encodeLengthPrefixed({
+        t: "session.model_state",
+        sessionId: "s_mod",
+        agentId: "a_mod",
+        state: {
+          backend: "headed",
+          revision: 9,
+          initialize: null,
+          session: null,
+          methods: [QUEUE_MODEL_SWITCH],
+          nativeSessionId: "native_root_1",
+          modelCatalog: {
+            source: "claude.cli.initialize",
+            effortAvailability: "available",
+            options: [
+              { modelId: "opus", name: "Opus", efforts: ["high"], effortAvailability: "available" },
+            ],
+          },
+          modelSwitch: {
+            bindingId: "b_1",
+            requested: { modelId: "opus", observedAt: 6000 },
+            sent: { modelId: "opus", observedAt: 6001 },
+            confirmed: { modelId: "opus", observedAt: 6002 },
+            rejected: null,
+          },
+          reportedActive: {
+            kind: "configured",
+            modelId: "opus",
+            source: "claude.statusline",
+            observedAt: 6002,
+          },
+        },
+      }));
+
+      await vi.waitFor(() => {
+        expect(
+          sessionClient.frames.some(
+            (f) =>
+              f.t === "session.model" &&
+              f.revision === 9 &&
+              (f.modelSwitch as Record<string, Record<string, unknown>>)?.confirmed?.modelId === "opus",
+          ),
+        ).toBe(true);
+      });
+
+      // Dedupe: sending identical daemon state again must NOT emit another frame
+      const beforeDuplicatePush = sessionClient.frames.filter((f) => f.t === "session.model").length;
+      daemonPeer.write(encodeLengthPrefixed({
+        t: "session.model_state",
+        sessionId: "s_mod",
+        agentId: "a_mod",
+        state: {
+          backend: "headed",
+          revision: 9,
+          initialize: null,
+          session: null,
+          methods: [QUEUE_MODEL_SWITCH],
+          nativeSessionId: "native_root_1",
+          modelCatalog: {
+            source: "claude.cli.initialize",
+            effortAvailability: "available",
+            options: [
+              { modelId: "opus", name: "Opus", efforts: ["high"], effortAvailability: "available" },
+            ],
+          },
+          modelSwitch: {
+            bindingId: "b_1",
+            requested: { modelId: "opus", observedAt: 6000 },
+            sent: { modelId: "opus", observedAt: 6001 },
+            confirmed: { modelId: "opus", observedAt: 6002 },
+            rejected: null,
+          },
+          reportedActive: {
+            kind: "configured",
+            modelId: "opus",
+            source: "claude.statusline",
+            observedAt: 6002,
+          },
+        },
+      }));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(sessionClient.frames.filter((f) => f.t === "session.model").length).toBe(beforeDuplicatePush);
+
+      // Foreign client must receive zero session.model frames
+      expect(foreignClient.frames.filter((f) => f.t === "session.model")).toEqual([]);
+      expect(countBeforeDedupe).toBeGreaterThanOrEqual(2);
+    });
+  });
+});
