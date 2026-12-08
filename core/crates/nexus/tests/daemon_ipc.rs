@@ -2864,6 +2864,176 @@ async fn read_client_terminal_queries_execute_inside_daemon() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn read_client_resolve_switch_session_uses_daemon_ipc_without_panicking() {
+    let state = state().await;
+    let mut registration = register_request();
+    registration.project = "default".into();
+    registration.harness = hid("claude");
+    registration.harness_session_id = "claude-native-switch-ipc".into();
+    let registered = state.identity.register(registration.clone()).await.unwrap();
+    let agent_id = registered
+        .agent_id
+        .clone()
+        .expect("registered agent carries stable agent_id");
+
+    // Seed a non-agent human session to confirm switch target resolution rejects non-agents.
+    Sessions::new(&state.store)
+        .create(NewSession {
+            session_id: SessionId("s_human_switch_target".into()),
+            kind: "human".into(),
+            name: Some("human-switch-target".into()),
+            project: "default".into(),
+            client_key: None,
+            agent: None,
+            role: None,
+            tier: "admin".into(),
+            harness_session_id: None,
+            cwd: None,
+            transport: None,
+        })
+        .await
+        .unwrap();
+
+    let home = std::env::temp_dir().join(format!(
+        "nexus-read-switch-ipc-test-{}-{}",
+        std::process::id(),
+        nexus_common::now()
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    let handle =
+        daemon_ipc::spawn_daemon_ipc(state.clone(), "boot-read-switch".into(), &home).unwrap();
+    let client = ReadClient::from_daemon_for_tests(home.clone());
+
+    // 1. Existing agent resolves by name, stable a_* agent id, and canonical s_* session id.
+    assert_eq!(
+        client.resolve_switch_session("ipc-agent").await.unwrap(),
+        registered.session_id
+    );
+    assert_eq!(
+        client.resolve_switch_session(&agent_id.0).await.unwrap(),
+        registered.session_id
+    );
+    assert_eq!(
+        client
+            .resolve_switch_session(&registered.session_id.0)
+            .await
+            .unwrap(),
+        registered.session_id
+    );
+
+    // 2. Missing target fails cleanly with NOT_FOUND instead of panicking.
+    let missing = client
+        .resolve_switch_session("no-such-agent-xyz")
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, nexus_contracts::codes::NOT_FOUND);
+    assert!(
+        missing.message.contains("no-such-agent-xyz"),
+        "unexpected missing target error: {}",
+        missing.message
+    );
+
+    // 3. Empty target fails cleanly with INVALID_PARAMS.
+    let empty = client.resolve_switch_session("").await.unwrap_err();
+    assert_eq!(empty.code, nexus_contracts::codes::INVALID_PARAMS);
+
+    // 4. Non-agent target fails cleanly with INVALID_PARAMS.
+    let non_agent = client
+        .resolve_switch_session("human-switch-target")
+        .await
+        .unwrap_err();
+    assert_eq!(non_agent.code, nexus_contracts::codes::INVALID_PARAMS);
+    assert!(
+        non_agent.message.contains("not an agent runtime"),
+        "unexpected non-agent error: {}",
+        non_agent.message
+    );
+
+    // 5. Non-operator (agent) caller fails closed with UNAUTHORIZED.
+    let agent_client = ReadClient::from_daemon_with_identity_for_tests(home.clone(), registration);
+    let unauthorized = agent_client
+        .resolve_switch_session("ipc-agent")
+        .await
+        .unwrap_err();
+    assert_eq!(unauthorized.code, nexus_contracts::codes::UNAUTHORIZED);
+
+    // 6. Read-only resolution must not enqueue any durable command_intents.
+    let mut rows = state
+        .store
+        .conn
+        .query("SELECT COUNT(*) FROM command_intents", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        0
+    );
+
+    // 7. Real `nexus switch no-such-agent-xyz --headless` CLI binary crosses daemon IPC cleanly
+    //    without panicking in ReadClient::store().
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_nexus"))
+        .args(["switch", "no-such-agent-xyz", "--headless"])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &home)
+        .env("NEXUS_HOME", &home)
+        .env("NEXUS_NO_AUTOSTART", "1")
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "missing target must exit non-zero"
+    );
+    assert_ne!(
+        output.status.code(),
+        Some(101),
+        "nexus switch must not panic (exit 101); stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("panicked") && !stderr.contains("unreachable"),
+        "nexus switch must not panic; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("no-such-agent-xyz"),
+        "expected clean not-found error mentioning target; stderr:\n{stderr}"
+    );
+
+    // 8. `nexus resume <target> --headless` delegates to `switch_target` and must also cross
+    //    daemon IPC cleanly without panicking.
+    let resume_output = tokio::process::Command::new(env!("CARGO_BIN_EXE_nexus"))
+        .args(["resume", "no-such-agent-xyz", "--headless"])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &home)
+        .env("NEXUS_HOME", &home)
+        .env("NEXUS_NO_AUTOSTART", "1")
+        .output()
+        .await
+        .unwrap();
+    let resume_stderr = String::from_utf8_lossy(&resume_output.stderr);
+    assert!(!resume_output.status.success());
+    assert_ne!(
+        resume_output.status.code(),
+        Some(101),
+        "nexus resume --headless must not panic; stderr:\n{resume_stderr}"
+    );
+    assert!(
+        !resume_stderr.contains("panicked") && !resume_stderr.contains("unreachable"),
+        "nexus resume --headless must not panic; stderr:\n{resume_stderr}"
+    );
+    assert!(
+        resume_stderr.contains("no-such-agent-xyz"),
+        "expected clean not-found error mentioning target; stderr:\n{resume_stderr}"
+    );
+
+    drop(handle);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[tokio::test]
 async fn local_session_queue_read_reports_structured_session_not_retained_error() {
     let state = state().await;

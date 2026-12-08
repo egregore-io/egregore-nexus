@@ -1152,6 +1152,14 @@ impl ReadClient {
     /// Resolve a target name, `a_*` agent id, or `s_*` session id to the exact canonical Nexus
     /// session id for `nexus switch`. Refuses non-agent targets before submitting any command.
     pub async fn resolve_switch_session(&self, target: &str) -> Result<SessionId, ContractError> {
+        if matches!(self.backend, ReadClientBackend::Daemon(_)) {
+            return self
+                .daemon_query(
+                    "local.terminal.switchSession",
+                    &serde_json::json!({ "target": target }),
+                )
+                .await;
+        }
         let row = self.attach_row(target).await?;
         if !row.is_agent() {
             return Err(ContractError {

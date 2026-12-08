@@ -804,7 +804,9 @@ async fn handle_query(
     }
     if matches!(
         method.as_str(),
-        "local.terminal.describe" | "local.terminal.revivePlan"
+        "local.terminal.describe"
+            | "local.terminal.revivePlan"
+            | "local.terminal.switchSession"
     ) {
         return handle_local_terminal_query(state, request_id, caller, &method, &params).await;
     }
@@ -1915,6 +1917,10 @@ async fn handle_local_terminal_query(
             };
             plan.and_then(|value| serde_json::to_value(value).map_err(json_contract_error))
         }
+        "local.terminal.switchSession" => read
+            .resolve_switch_session(target)
+            .await
+            .and_then(|session_id| serde_json::to_value(session_id).map_err(json_contract_error)),
         _ => unreachable!("terminal query method checked by caller"),
     };
     match result {
