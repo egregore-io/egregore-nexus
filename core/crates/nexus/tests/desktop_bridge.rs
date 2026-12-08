@@ -136,6 +136,29 @@ async fn send_dm(sender: &StoreClient, to: &str, body: &str) -> String {
     ack.message_id.0
 }
 
+async fn send_dm_once_registered(sender: &StoreClient, to: &str, body: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut last_err = None;
+    while Instant::now() < deadline {
+        match sender
+            .command::<_, nexus_contracts::Ack>(
+                nexus_store::command_kinds::message_post::SEND,
+                &dm_request(to, body),
+            )
+            .await
+        {
+            Ok(ack) => return ack.message_id.0,
+            Err(err) => {
+                last_err = Some(err.message);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    }
+    panic!(
+        "timed out waiting for {to} to auto-register before DM send; last_err={last_err:?}"
+    );
+}
+
 async fn in_flight_state(state: &AppState, message_id: &str) -> Option<String> {
     let mut rows = state
         .store
@@ -152,16 +175,24 @@ async fn in_flight_state(state: &AppState, message_id: &str) -> Option<String> {
     rows.next().await.unwrap().map(|r| r.get::<String>(0).unwrap())
 }
 
-async fn wait_for_delivered(state: &AppState, message_id: &str) {
+async fn assert_not_settled(state: &AppState, message_id: &str, context: &str) {
+    let current = in_flight_state(state, message_id).await;
+    assert!(
+        !matches!(current.as_deref(), Some("acked") | Some("delivered")),
+        "{context}: message {message_id} must not be settled yet; state={current:?}"
+    );
+}
+
+async fn wait_for_acked(state: &AppState, message_id: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if in_flight_state(state, message_id).await.as_deref() == Some("delivered") {
+        if in_flight_state(state, message_id).await.as_deref() == Some("acked") {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!(
-        "timed out waiting for {message_id} delivered; state={:?}",
+        "timed out waiting for {message_id} acked; state={:?}",
         in_flight_state(state, message_id).await
     );
 }
@@ -374,7 +405,11 @@ async fn mcp_auto_registers_external_session_appears_in_members_and_round_trips_
     );
 
     drop(client_to_srv);
-    assert_eq!(mcp_task.await.unwrap(), ExitCode::SUCCESS);
+    let mcp_exit = tokio::time::timeout(Duration::from_secs(10), mcp_task)
+        .await
+        .expect("mcp_task clean exit timeout")
+        .unwrap();
+    assert_eq!(mcp_exit, ExitCode::SUCCESS);
     worker.abort();
 }
 
@@ -408,18 +443,7 @@ async fn stdio_bridge_round_trips_dm_acks_only_after_ack_and_survives_nack() {
     });
 
     // Wait briefly for auto-registration, then send DM from peer.
-    let msg_id = loop {
-        let send_res: Result<nexus_contracts::Ack, _> = peer
-            .command(
-                nexus_store::command_kinds::message_post::SEND,
-                &dm_request("desk-opencode", "wake up opencode"),
-            )
-            .await;
-        if let Ok(ack) = send_res {
-            break ack.message_id.0;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    };
+    let msg_id = send_dm_once_registered(&peer, "desk-opencode", "wake up opencode").await;
 
     // 1. Bridge emits batch JSON line to plugin stdout.
     let batch1 = read_json_line(&mut bridge_out).await;
@@ -432,11 +456,8 @@ async fn stdio_bridge_round_trips_dm_acks_only_after_ack_and_survives_nack() {
             .contains("wake up opencode"),
         "batch text missing DM body: {batch1}"
     );
-    // Before ack: message MUST NOT be delivered yet.
-    assert_ne!(
-        in_flight_state(&state, &msg_id).await.as_deref(),
-        Some("delivered")
-    );
+    // Before ack: message MUST NOT be settled yet.
+    assert_not_settled(&state, &msg_id, "before client ack").await;
 
     // 2. Plugin nacks (e.g. no active OpenCode session yet) -> message MUST stay unacked and retry!
     send_json_line(
@@ -446,18 +467,15 @@ async fn stdio_bridge_round_trips_dm_acks_only_after_ack_and_survives_nack() {
     .await;
     let batch2 = read_json_line(&mut bridge_out).await;
     assert_eq!(batch2["batchId"], batch_id);
-    assert_ne!(
-        in_flight_state(&state, &msg_id).await.as_deref(),
-        Some("delivered")
-    );
+    assert_not_settled(&state, &msg_id, "after client nack").await;
 
-    // 3. Plugin injects via ctx.session.prompt and sends ack -> NOW marked delivered!
+    // 3. Plugin injects via ctx.session.prompt and sends ack -> NOW marked acked!
     send_json_line(
         &mut plugin_to_bridge,
         &json!({ "type": "ack", "batchId": batch_id }),
     )
     .await;
-    wait_for_delivered(&state, &msg_id).await;
+    wait_for_acked(&state, &msg_id).await;
 
     // 4. Desktop agent replies via shared MCP identity (`client_key = mcp:desk-opencode`).
     let reply_client = StoreClient::from_store_with_identity_for_tests_resolving(
@@ -485,7 +503,11 @@ async fn stdio_bridge_round_trips_dm_acks_only_after_ack_and_survives_nack() {
 
     let _ = shutdown_tx.send(true);
     drop(plugin_to_bridge);
-    bridge_task.await.unwrap().expect("stdio bridge clean exit");
+    tokio::time::timeout(Duration::from_secs(10), bridge_task)
+        .await
+        .expect("stdio bridge exit timeout")
+        .unwrap()
+        .expect("stdio bridge clean exit");
     worker.abort();
 }
 
@@ -516,29 +538,18 @@ async fn stdio_bridge_eof_before_ack_preserves_undelivered_message() {
         .await
     });
 
-    let msg_id = loop {
-        let res: Result<nexus_contracts::Ack, _> = peer
-            .command(
-                nexus_store::command_kinds::message_post::SEND,
-                &dm_request("desk-eof", "must not be lost on crash"),
-            )
-            .await;
-        if let Ok(ack) = res {
-            break ack.message_id.0;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    };
+    let msg_id = send_dm_once_registered(&peer, "desk-eof", "must not be lost on crash").await;
 
     let _batch = read_json_line(&mut bridge_out).await;
     // Simulate plugin crash / EOF before sending ack.
     drop(plugin_to_bridge);
-    bridge_task.await.unwrap().expect("clean EOF exit");
+    tokio::time::timeout(Duration::from_secs(10), bridge_task)
+        .await
+        .expect("stdio bridge EOF exit timeout")
+        .unwrap()
+        .expect("clean EOF exit");
 
-    assert_ne!(
-        in_flight_state(&state, &msg_id).await.as_deref(),
-        Some("delivered"),
-        "EOF before ack must NOT mark message delivered"
-    );
+    assert_not_settled(&state, &msg_id, "EOF before ack").await;
     worker.abort();
 }
 
@@ -584,28 +595,14 @@ async fn codex_bridge_waits_for_dynamic_thread_binding_retries_failure_and_acks_
     });
 
     // Wait for bridge auto-registration, then send DM BEFORE any Codex thread is bound.
-    let msg_id = loop {
-        let res: Result<nexus_contracts::Ack, _> = peer
-            .command(
-                nexus_store::command_kinds::message_post::SEND,
-                &dm_request("desk-codex", "wake codex desktop"),
-            )
-            .await;
-        if let Ok(ack) = res {
-            break ack.message_id.0;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    };
+    let msg_id = send_dm_once_registered(&peer, "desk-codex", "wake codex desktop").await;
 
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(
         attempts.lock().unwrap().is_empty(),
         "must not drain or inject before a Codex thread is bound"
     );
-    assert_ne!(
-        in_flight_state(&state, &msg_id).await.as_deref(),
-        Some("delivered")
-    );
+    assert_not_settled(&state, &msg_id, "before Codex thread bound").await;
 
     // Simulate Codex `SessionStart` hook binding the active desktop thread.
     write_codex_thread_binding(
@@ -619,8 +616,12 @@ async fn codex_bridge_waits_for_dynamic_thread_binding_retries_failure_and_acks_
     .unwrap();
 
     // Bridge retries after first failure, succeeds on second attempt, acks, and exits (`once=true`).
-    bridge_task.await.unwrap().expect("codex bridge ok");
-    wait_for_delivered(&state, &msg_id).await;
+    tokio::time::timeout(Duration::from_secs(10), bridge_task)
+        .await
+        .expect("codex bridge exit timeout")
+        .unwrap()
+        .expect("codex bridge ok");
+    wait_for_acked(&state, &msg_id).await;
 
     let recorded = attempts.lock().unwrap();
     assert_eq!(recorded.len(), 2, "expected 1 failed + 1 succeeded push");
@@ -658,25 +659,19 @@ async fn watch_fallback_auto_registers_delivers_dm_and_acks() {
         .await
     });
 
-    let msg_id = loop {
-        let res: Result<nexus_contracts::Ack, _> = peer
-            .command(
-                nexus_store::command_kinds::message_post::SEND,
-                &dm_request("desk-watch", "hello claude desktop watcher"),
-            )
-            .await;
-        if let Ok(ack) = res {
-            break ack.message_id.0;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    };
+    let msg_id =
+        send_dm_once_registered(&peer, "desk-watch", "hello claude desktop watcher").await;
 
     let line = read_json_line(&mut reader).await;
     assert!(line["text"]
         .as_str()
         .unwrap()
         .contains("hello claude desktop watcher"));
-    watch_task.await.unwrap().expect("watch fallback ok");
-    wait_for_delivered(&state, &msg_id).await;
+    tokio::time::timeout(Duration::from_secs(10), watch_task)
+        .await
+        .expect("watch fallback exit timeout")
+        .unwrap()
+        .expect("watch fallback ok");
+    wait_for_acked(&state, &msg_id).await;
     worker.abort();
 }
