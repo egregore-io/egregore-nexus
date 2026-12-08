@@ -1516,6 +1516,8 @@ async fn shared_app_server_kill_and_wait_interrupts_active_turn_and_preserves_si
     .to_string();
 
     let mut base_env: Vec<(String, String)> = vec![
+        // Keep fake servers test-owned so shutdown reaps them instead of detaching a scope.
+        ("NEXUS_NO_SYSTEMD_SCOPE".into(), "1".into()),
         (
             "FAKE_CODEX_REQUEST_LOG".into(),
             req_log.display().to_string(),
@@ -1662,6 +1664,10 @@ async fn shared_app_server_kill_and_wait_interrupts_active_turn_and_preserves_si
 
     // Now test fail-closed behavior when native `turn/interrupt` is refused on a second shared server.
     bridge.finalize_for_shutdown().await;
+    assert!(
+        nexus_common::process_ids::runtime_process_ids_for_pid(pid_shared).is_none(),
+        "finalize_for_shutdown must reap the first test-owned shared server"
+    );
     let root_err = tempdir("t624-shared-kill-failclosed");
     let shared_err_dir = root_err.join("codex-app-server");
     let cwd_err = root_err.join("work");
@@ -1699,6 +1705,10 @@ async fn shared_app_server_kill_and_wait_interrupts_active_turn_and_preserves_si
         )
         .await
         .expect("launch refused-interrupt session");
+    let pid_refused = bridge_err
+        .process_ledger(&s_refused)
+        .expect("refused shared ledger")
+        .os_pid;
     let tid_refused = bridge_err
         .transport()
         .bound_thread_id(&s_refused)
@@ -1739,6 +1749,10 @@ async fn shared_app_server_kill_and_wait_interrupts_active_turn_and_preserves_si
     );
 
     bridge_err.finalize_for_shutdown().await;
+    assert!(
+        nexus_common::process_ids::runtime_process_ids_for_pid(pid_refused).is_none(),
+        "finalize_for_shutdown must reap the refused-interrupt test-owned shared server"
+    );
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(root_err);
 }
