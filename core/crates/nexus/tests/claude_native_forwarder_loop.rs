@@ -385,8 +385,9 @@ async fn claude_manual_prompt_does_not_consume_a_different_programmatic_receipt(
         sink.events.lock().unwrap().first(),
         Some(WsEvent::AgentUpdate { kind: AgentUpdateKind::UserInput, data, .. })
             if data.get("text").and_then(serde_json::Value::as_str) == Some("manual input")
+                && data.get("promptId").and_then(serde_json::Value::as_str) == Some("p_manual")
                 && data.get("clientMessageId").and_then(serde_json::Value::as_str)
-                    == Some("claude_user:p_manual")
+                    .is_some_and(|id| id.starts_with("claude_user:p_manual:"))
     ));
 
     use std::io::Write;
@@ -4739,5 +4740,92 @@ async fn headed_acp_claude_real_forwarder_transcript_fallback_turn_end_follows_r
     assert_eq!(r_done.value()["id"], 101);
     assert_eq!(r_done.value()["result"]["stopReason"], "end_turn");
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn t141_mid_turn_prompts_reusing_prompt_id_emit_distinct_client_message_ids() {
+    // Live T-141 Gap 3B repro: Claude reuses the active turn's prompt_id on mid-turn queued
+    // UserPromptSubmit hooks. Each distinct hook record must receive a distinct clientMessageId
+    // while preserving the raw promptId so downstream dedupers do not drop real prompts.
+    let root = temp_dir("t141-prompt-id-collision");
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_t141_collision".into());
+    let paths = ClaudeNativeBridgePaths::new(&root, &session);
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    std::fs::write(&transcript, "").unwrap();
+    ClaudeRuntimeStateRepo::new(&store)
+        .upsert_launch(ClaudeRuntimeLaunch {
+            runtime_id: session.clone(),
+            bridge_dir: paths.bridge_dir.clone(),
+            claude_session_id: Some("claude-collision".into()),
+            launch_cwd: root.clone(),
+            transcript_path: Some(transcript),
+            bridge_pid: None,
+            hook_pids_json: None,
+        })
+        .await
+        .unwrap();
+
+    use nexus_harness_claude::native::forwarder::forward_once_with_observations;
+    use serde_json::json;
+
+    let hooks_body = format!(
+        "{}\n{}\n",
+        json!({
+            "event": "UserPromptSubmit",
+            "at": 1_796_715_807_884u64,
+            "payload": {
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "claude-collision",
+                "prompt_id": "ec9a48b9-1fce-4b77-902a-e1cf2fbd38a9",
+                "prompt": "first prompt in turn"
+            }
+        }),
+        json!({
+            "event": "UserPromptSubmit",
+            "at": 1_796_715_828_551u64,
+            "payload": {
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "claude-collision",
+                "prompt_id": "ec9a48b9-1fce-4b77-902a-e1cf2fbd38a9",
+                "prompt": "second distinct prompt sharing prompt_id"
+            }
+        }),
+    );
+    std::fs::write(&paths.hook_log_path, hooks_body).unwrap();
+
+    let sink = Arc::new(CaptureSink::default());
+    forward_once_with_observations(store, session, paths, sink.clone(), None, None)
+        .await
+        .unwrap();
+
+    let user_inputs: Vec<(String, String, String)> = sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|ev| match ev {
+            WsEvent::AgentUpdate {
+                kind: AgentUpdateKind::UserInput,
+                data,
+                ..
+            } => Some((
+                data["text"].as_str().unwrap().to_string(),
+                data["promptId"].as_str().unwrap().to_string(),
+                data["clientMessageId"].as_str().unwrap().to_string(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(user_inputs.len(), 2, "expected both prompts: {user_inputs:?}");
+    assert_eq!(user_inputs[0].1, "ec9a48b9-1fce-4b77-902a-e1cf2fbd38a9");
+    assert_eq!(user_inputs[1].1, "ec9a48b9-1fce-4b77-902a-e1cf2fbd38a9");
+    assert_ne!(
+        user_inputs[0].2, user_inputs[1].2,
+        "distinct prompts reusing Claude's prompt_id must not collide on clientMessageId: {user_inputs:?}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }

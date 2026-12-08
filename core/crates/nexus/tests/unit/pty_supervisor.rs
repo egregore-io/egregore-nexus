@@ -4257,6 +4257,61 @@ async fn claude_receipt_requires_exact_offset_native_session_and_live_owner() {
     assert!(!retired.was_accepted());
 }
 
+#[tokio::test]
+async fn t141_claude_dropped_registration_after_transcript_acceptance_still_absorbs_hook() {
+    // Live T-141 Gap 3A repro (trisha seg10 rev 24 lens:... + rev 25 claude_user:...):
+    // Case 1: Hook observed in observe_hooks -> transcript accepts & emits caller UserInput ->
+    // wait_accepted() returns and drops ClaudeAcceptedInputRegistration BEFORE emit_hook_prefix
+    // calls accept_native_user_input. Hook MUST still be absorbed (no duplicate claude_user:*).
+    let dir = tempfile::tempdir().unwrap();
+    let transcript = dir.path().join("transcript.jsonl");
+    std::fs::write(&transcript, "x".repeat(100)).unwrap();
+    let t_fid = nexus_harness_claude::native::forwarder::file_identity(
+        &std::fs::symlink_metadata(&transcript).unwrap(),
+    );
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    completion.observe_transcript_source(&transcript, Some(&t_fid), 100);
+    let observer = Arc::new(CountAcceptance::default());
+    let reg1 = completion.register_accepted_input("why did this happen?", observer.clone());
+    let hook1 = native_hook("UserPromptSubmit", "why did this happen?", 120);
+    completion.observe_hooks(std::slice::from_ref(&hook1), Some(120), true);
+    completion
+        .accept_transcript_inputs(&[nexus_harness_claude::native::transcript::TranscriptUserInput {
+            session_id: Some("native".into()),
+            text: "why did this happen?".into(),
+            at_ms: None,
+            end_offset: 140,
+        }])
+        .await;
+    assert!(reg1.was_accepted());
+    drop(reg1);
+    assert!(
+        completion.accept_native_user_input(&hook1).await,
+        "dropped registration after transcript acceptance must still absorb its observed UserPromptSubmit hook"
+    );
+
+    // Case 2: Transcript accepts & drops registration BEFORE the late UserPromptSubmit hook arrives.
+    let reg2 = completion.register_accepted_input("late hook prompt", observer.clone());
+    completion
+        .accept_transcript_inputs(&[nexus_harness_claude::native::transcript::TranscriptUserInput {
+            session_id: Some("native".into()),
+            text: "late hook prompt".into(),
+            at_ms: None,
+            end_offset: 200,
+        }])
+        .await;
+    assert!(reg2.was_accepted());
+    drop(reg2);
+    let hook2 = native_hook("UserPromptSubmit", "late hook prompt", 220);
+    completion.observe_hooks(std::slice::from_ref(&hook2), Some(220), true);
+    assert!(
+        completion.accept_native_user_input(&hook2).await,
+        "dropped registration after transcript acceptance must still absorb a late UserPromptSubmit hook"
+    );
+    // A second unrelated duplicate hook must NOT be swallowed once absorbed.
+    assert!(!completion.accept_native_user_input(&hook2).await);
+}
+
 #[test]
 fn claude_replay_truncation_missing_and_invalid_evidence_cannot_clear_open_work() {
     let completion = ClaudeTurnCompletion::new(Some("native".into()), None);
