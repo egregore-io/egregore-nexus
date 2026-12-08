@@ -36,6 +36,7 @@ impl SwitchPhase {
 pub(super) struct NativeModelChoice {
     discovery: tokio::sync::OnceCell<Option<ModelCatalog>>,
     state: Mutex<Switch>,
+    on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 #[derive(Default)]
@@ -58,8 +59,33 @@ impl Switch {
 type Authorization = Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync>;
 
 impl NativeModelChoice {
+    pub(super) fn set_on_change(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_change.lock().unwrap() = Some(cb);
+    }
+
+    fn notify_change(&self) {
+        if let Some(cb) = self.on_change.lock().unwrap().clone() {
+            cb();
+        }
+    }
+
     pub(super) async fn catalog(&self) -> Option<&ModelCatalog> {
-        self.discovery.get_or_init(discover).await.as_ref()
+        let mut newly_discovered = false;
+        let result = self
+            .discovery
+            .get_or_init(|| async {
+                let discovered = discover().await;
+                if discovered.is_some() {
+                    newly_discovered = true;
+                }
+                discovered
+            })
+            .await
+            .as_ref();
+        if newly_discovered {
+            self.notify_change();
+        }
+        result
     }
 
     pub(super) fn snapshot(&self, owner: &str) -> (u64, Value) {
@@ -112,36 +138,48 @@ impl NativeModelChoice {
             state.requested = request.clone();
             (request, json!({"modelSwitch":state.facts(&binding)}))
         };
+        self.notify_change();
         let state = self.clone();
         tokio::spawn(async move {
             let result = switch_model(&state, &owner, &screen, &root, &choice, &authorized).await;
-            let mut switch = state.state.lock().unwrap();
-            switch.pending = None;
-            switch.revision += 1;
-            let mut fact = request;
-            fact["observedAt"] = json!(nexus_common::now());
-            match result {
-                Ok(()) => {
-                    fact["source"] = json!(CONFIRMATION_SOURCE);
-                    fact["kind"] = json!("configured");
-                    fact["nativeSessionId"] = json!(root);
-                    switch.confirmed = fact;
-                    switch.confirmed_choice = Some(choice);
-                }
-                Err(reason) => {
-                    fact["reason"] = json!(reason);
-                    switch.rejected = fact;
+            {
+                let mut switch = state.state.lock().unwrap();
+                switch.pending = None;
+                switch.revision += 1;
+                let mut fact = request;
+                fact["observedAt"] = json!(nexus_common::now());
+                match result {
+                    Ok(()) => {
+                        fact["source"] = json!(CONFIRMATION_SOURCE);
+                        fact["kind"] = json!("configured");
+                        fact["nativeSessionId"] = json!(root);
+                        switch.confirmed = fact;
+                        switch.confirmed_choice = Some(choice);
+                    }
+                    Err(reason) => {
+                        fact["reason"] = json!(reason);
+                        switch.rejected = fact;
+                    }
                 }
             }
+            state.notify_change();
         });
         Ok(reply)
     }
 
     fn publish_phase(&self, phase: SwitchPhase) {
-        let mut state = self.state.lock().unwrap();
-        if state.pending != Some(phase) {
-            state.pending = Some(phase);
-            state.revision += 1;
+        let changed = {
+            let mut state = self.state.lock().unwrap();
+            if state.pending != Some(phase) {
+                state.pending = Some(phase);
+                state.revision += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.notify_change();
         }
     }
 }

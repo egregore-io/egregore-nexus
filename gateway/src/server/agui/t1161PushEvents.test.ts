@@ -13,7 +13,7 @@ import { WebSocket } from "ws";
 
 import { migrateGatewayStore } from "../store/migrations";
 import { issueBearerToken } from "../identity/bearer";
-import { Kind, Tier } from "@shared/types";
+import { Kind, Locality, Tier } from "@shared/types";
 import { COMMAND_KINDS, enqueueCommandIntent, submitCommandIntent } from "../command/ingress";
 import { GatewayProjectionService } from "../projection/service";
 import { HookRecordingHealth } from "../recording/hookService";
@@ -178,6 +178,7 @@ describe("T-1161 Gateway push events", () => {
     });
     const wss = await attachHeadlessGatewayWs(server, {
       fetchHandler,
+      canonicalDb: () => db,
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const addr = server.address() as { port: number };
@@ -290,7 +291,7 @@ describe("T-1161 Gateway push events", () => {
         agentId: "a_owner",
         kind: Kind.Human,
         tier: Tier.Admin,
-        locality: "local" as const,
+        locality: Locality.Local,
       };
 
       // Enqueue + submit admin.spawn
@@ -356,7 +357,7 @@ describe("T-1161 Gateway push events", () => {
       ).rejects.toThrow("teardown conflict");
 
       // Projection completion: runtime.upserted -> ready with structured incarnation & incarnationRevision
-      let projHandler!: (frame: unknown) => void;
+      let projHandler!: (frame: any) => void;
       const projectionService = new GatewayProjectionService(db, {
         ready: Promise.resolve(),
         subscribeProjections: (handlers) => {
@@ -374,7 +375,7 @@ describe("T-1161 Gateway push events", () => {
         event: {
           eventId: "proj_up_1",
           daemonEpoch: "epoch-1",
-          seq: 42,
+          seq: 1,
           occurredAt: 2000,
           kind: "runtime.upserted",
           version: 1,
@@ -394,7 +395,7 @@ describe("T-1161 Gateway push events", () => {
 
       await vi.waitFor(() => {
         const events = exactClient.frames.filter((f) => f.t === "agent.lifecycle");
-        expect(events.some((e) => e.phase === "ready" && e.incarnationRevision === 42)).toBe(true);
+        expect(events.some((e) => e.phase === "ready" && e.incarnationRevision === 1)).toBe(true);
       });
 
       const exactLifecycle = exactClient.frames.filter((f) => f.t === "agent.lifecycle");
@@ -444,7 +445,7 @@ describe("T-1161 Gateway push events", () => {
             sessionId: "s_life",
             phase: "ready",
             incarnation: { id: "r_life_2", startedAt: 1795947816000 },
-            incarnationRevision: 42,
+            incarnationRevision: 1,
             ts: expect.any(String),
           }),
         ]),
@@ -616,7 +617,8 @@ describe("T-1161 Gateway push events", () => {
           worker: {
             requestMs: 1000,
             closeMs: 100,
-            spawn: ((_cmd, _args, opts) => spawn(process.execPath, ["-e", protocolChild, workerMode], opts)) as typeof spawn,
+            spawn: ((_cmd: unknown, _args: unknown, opts: unknown) =>
+              spawn(process.execPath, ["-e", protocolChild, workerMode], opts as Record<string, unknown>)) as unknown as typeof spawn,
           },
         },
       );
@@ -820,6 +822,7 @@ describe("T-1161 Gateway push events", () => {
         }),
         {
           env: { NEXUS_WEB_AUTH_MODE: "local-operator" },
+          getWriteDb: async () => db,
           canonicalDb: () => db,
           dispatchAcp: harness.dispatchV1,
         },
@@ -872,7 +875,7 @@ describe("T-1161 Gateway push events", () => {
       wsInputControl.close();
 
       // Trigger D: runtime.upserted modelReport change via GatewayProjectionService
-      let projHandler!: (frame: unknown) => void;
+      let projHandler!: (frame: any) => void;
       const projectionService = new GatewayProjectionService(db, {
         ready: Promise.resolve(),
         subscribeProjections: (handlers) => {
@@ -907,8 +910,11 @@ describe("T-1161 Gateway push events", () => {
               reportRevision: 1,
               backend: "claude.transcript",
               observerActive: true,
+              configured: { status: "unknown", capability: "unsupported" },
+              turnSelected: { status: "unknown", capability: "unsupported" },
               responseReported: {
                 status: "observed",
+                capability: "supported",
                 observation: {
                   modelId: "claude-opus-4-6",
                   source: "claude.transcript",

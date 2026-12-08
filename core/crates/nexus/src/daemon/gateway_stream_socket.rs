@@ -138,6 +138,14 @@ pub enum GatewayStreamFrame {
         session_id: String,
         native_queue: nexus_contracts::NativeQueueState,
     },
+    /// Best-effort live ACP/model state push when model catalog or switch state changes (T-1161).
+    #[serde(rename = "session.model_state", rename_all = "camelCase")]
+    SessionModelState {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        state: Value,
+    },
     #[serde(rename = "raw", rename_all = "camelCase")]
     Raw {
         session_id: String,
@@ -486,6 +494,20 @@ impl GatewayStreamPublisher {
         let _ = self.tx.send(GatewayStreamFrame::NativeQueueState {
             session_id: session_id.to_string(),
             native_queue,
+        });
+    }
+
+    /// Best-effort live push of ACP/model catalog and modelSwitch transition state (T-1161).
+    pub fn publish_session_model_state(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        state: Value,
+    ) {
+        let _ = self.tx.send(GatewayStreamFrame::SessionModelState {
+            session_id: session_id.to_string(),
+            agent_id: agent_id.map(str::to_string),
+            state,
         });
     }
 
@@ -953,7 +975,9 @@ where
                                     projection_batch_in_flight =
                                         send_projection_batch(&mut writer, &publisher).await?;
                                 }
-                            } else if subscriptions.matches(&frame) {
+                            } else if matches!(frame, GatewayStreamFrame::SessionModelState { .. })
+                                || subscriptions.matches(&frame)
+                            {
                                 write_gateway_stream_frame(&mut writer, &frame)
                                     .await
                                     .map_err(|e| NexusError::Internal(format!("gateway stream write live frame: {e}")))?;

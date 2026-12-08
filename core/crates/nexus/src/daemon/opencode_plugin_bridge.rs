@@ -203,6 +203,7 @@ impl OpenCodePluginBridge {
                 "session.bound",
                 json!({ "nativeSessionId": root }),
             );
+            notify_model_state(&self.state);
         }
         true
     }
@@ -220,6 +221,10 @@ impl OpenCodePluginBridge {
     pub fn with_hook_record_port(self, port: Arc<dyn HookRecordPort>) -> Self {
         self.attach_hook_record_port(port);
         self
+    }
+
+    pub fn set_model_state_publisher(&self, publisher: Arc<dyn Fn(Value) + Send + Sync>) {
+        let _ = self.state.model_state_publisher.set(publisher);
     }
 
     /// Override the bounded append timeout for [`HookRecordPort`] calls (used in hermetic tests).
@@ -357,6 +362,7 @@ impl OpenCodePluginBridge {
             hook_instance_id: nexus_common::new_binding_id(),
             hook_sequence: AtomicU64::new(0),
             hook_record_timeout_ms: AtomicU64::new(DEFAULT_HOOK_RECORD_APPEND_TIMEOUT_MS),
+            model_state_publisher: OnceLock::new(),
         });
         let app = Router::new()
             .route("/turn/next", get(next_turn))
@@ -461,25 +467,7 @@ impl HarnessInput for OpenCodePluginInput {
     }
 
     async fn acp_state(&self) -> Result<Value, nexus_contracts::ContractError> {
-        let root = self.state.child_root.lock().unwrap().clone();
-        let turns = self.state.turns.lock().unwrap();
-        let available = self.state.alive.load(Ordering::SeqCst)
-            && self.state.owner_valid.load(Ordering::SeqCst)
-            && root.is_some()
-            && turns.models.available();
-        let methods = if available {
-            self.acp_config_methods()
-        } else {
-            Default::default()
-        };
-        Ok(json!({
-            "backend": "headed", "initialize": null, "session": null,
-            "revision": self.state.revision.load(Ordering::SeqCst),
-            "nativeSessionId": root, "methods": methods,
-            "modelCatalog": available.then(|| turns.models.catalog()),
-            "reason": (!available).then_some("native_model_catalog_unavailable"),
-            "modelSwitch": turns.models.facts(&self.state.owner_id)
-        }))
+        Ok(build_acp_state(&self.state))
     }
 
     async fn acp_call(
@@ -505,21 +493,25 @@ impl HarnessInput for OpenCodePluginInput {
                 message: "invalid model selection".into(),
             })?;
         let check = super::services::acp_session::capture_configure_check()?;
-        let bound = self.state.child_root.lock().unwrap();
-        let mut turns = self.state.turns.lock().unwrap();
-        if bound.is_none()
-            || params.session_id != self.state.session_id.0
-            || !self.state.alive.load(Ordering::SeqCst)
-            || !self.state.owner_valid.load(Ordering::SeqCst)
-        {
-            return Err(ContractError {
-                code: codes::INVALID_PARAMS,
-                message: "native model binding unavailable".into(),
+        let reply = {
+            let bound = self.state.child_root.lock().unwrap();
+            let mut turns = self.state.turns.lock().unwrap();
+            if bound.is_none()
+                || params.session_id != self.state.session_id.0
+                || !self.state.alive.load(Ordering::SeqCst)
+                || !self.state.owner_valid.load(Ordering::SeqCst)
+            {
+                return Err(ContractError {
+                    code: codes::INVALID_PARAMS,
+                    message: "native model binding unavailable".into(),
+                }
+                .into());
             }
-            .into());
-        }
-        let reply = turns.models.queue(&self.state.owner_id, params, check)?;
-        self.state.revision.fetch_add(1, Ordering::SeqCst);
+            let reply = turns.models.queue(&self.state.owner_id, params, check)?;
+            self.state.revision.fetch_add(1, Ordering::SeqCst);
+            reply
+        };
+        notify_model_state(&self.state);
         Ok(reply)
     }
 
@@ -904,6 +896,37 @@ struct BridgeState {
     hook_instance_id: String,
     hook_sequence: AtomicU64,
     hook_record_timeout_ms: AtomicU64,
+    model_state_publisher: OnceLock<Arc<dyn Fn(Value) + Send + Sync>>,
+}
+
+fn build_acp_state(state: &BridgeState) -> Value {
+    let root = state.child_root.lock().unwrap().clone();
+    let turns = state.turns.lock().unwrap();
+    let available = state.alive.load(Ordering::SeqCst)
+        && state.owner_valid.load(Ordering::SeqCst)
+        && root.is_some()
+        && turns.models.available();
+    let methods: std::collections::BTreeSet<&'static str> = if available {
+        [nexus_contracts::headed_models::QUEUE_MODEL_SWITCH]
+            .into_iter()
+            .collect()
+    } else {
+        Default::default()
+    };
+    json!({
+        "backend": "headed", "initialize": null, "session": null,
+        "revision": state.revision.load(Ordering::SeqCst),
+        "nativeSessionId": root, "methods": methods,
+        "modelCatalog": available.then(|| turns.models.catalog()),
+        "reason": (!available).then_some("native_model_catalog_unavailable"),
+        "modelSwitch": turns.models.facts(&state.owner_id)
+    })
+}
+
+fn notify_model_state(state: &BridgeState) {
+    if let Some(publisher) = state.model_state_publisher.get() {
+        publisher(build_acp_state(state));
+    }
 }
 
 struct ModelReporter {
@@ -1095,17 +1118,21 @@ async fn plugin_model_catalog(
     if !authorized(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let root = state.child_root.lock().unwrap();
-    let mut turns = state.turns.lock().unwrap();
-    if root.as_deref() != Some(&catalog.session_id)
-        || !state.alive.load(Ordering::SeqCst)
-        || !state.owner_valid.load(Ordering::SeqCst)
-    {
-        return StatusCode::CONFLICT.into_response();
-    }
-    let accepted = turns.models.set_catalog(catalog.options);
-    state.revision.fetch_add(1, Ordering::SeqCst);
+    let accepted = {
+        let root = state.child_root.lock().unwrap();
+        let mut turns = state.turns.lock().unwrap();
+        if root.as_deref() != Some(&catalog.session_id)
+            || !state.alive.load(Ordering::SeqCst)
+            || !state.owner_valid.load(Ordering::SeqCst)
+        {
+            return StatusCode::CONFLICT.into_response();
+        }
+        let accepted = turns.models.set_catalog(catalog.options);
+        state.revision.fetch_add(1, Ordering::SeqCst);
+        accepted
+    };
     if accepted {
+        notify_model_state(&state);
         StatusCode::NO_CONTENT
     } else {
         StatusCode::BAD_REQUEST
@@ -1122,36 +1149,43 @@ async fn take_model_selection(
     if !authorized(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let root = state.child_root.lock().unwrap();
-    let mut turns = state.turns.lock().unwrap();
-    if root.as_deref() != Some(&binding.session_id)
-        || !state.alive.load(Ordering::SeqCst)
-        || !state.owner_valid.load(Ordering::SeqCst)
-    {
-        return StatusCode::CONFLICT.into_response();
-    }
-    let Turns { active, models, .. } = &mut *turns;
-    let Some(turn) = active.get_mut(&id) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let reply = {
+        let root = state.child_root.lock().unwrap();
+        let mut turns = state.turns.lock().unwrap();
+        if root.as_deref() != Some(&binding.session_id)
+            || !state.alive.load(Ordering::SeqCst)
+            || !state.owner_valid.load(Ordering::SeqCst)
+        {
+            return StatusCode::CONFLICT.into_response();
+        }
+        let Turns { active, models, .. } = &mut *turns;
+        let Some(turn) = active.get_mut(&id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if turn.binding.as_ref() != Some(&binding) || turn.accepted {
+            return StatusCode::CONFLICT.into_response();
+        }
+        if !turn.selection_checked {
+            turn.selection_checked = true;
+            turn.selection = models.take(&state.owner_id);
+        } else if turn
+            .selection
+            .as_ref()
+            .is_some_and(|selection| !models.recheck(&state.owner_id, selection))
+        {
+            // The same prepared prompt may return after native activity. Never
+            // claim another model choice for this turn.
+            turn.selection = None;
+        }
+        state.revision.fetch_add(1, Ordering::SeqCst);
+        match &turn.selection {
+            Some(selection) => Some(selection.native_override()),
+            None => None,
+        }
     };
-    if turn.binding.as_ref() != Some(&binding) || turn.accepted {
-        return StatusCode::CONFLICT.into_response();
-    }
-    if !turn.selection_checked {
-        turn.selection_checked = true;
-        turn.selection = models.take(&state.owner_id);
-    } else if turn
-        .selection
-        .as_ref()
-        .is_some_and(|selection| !models.recheck(&state.owner_id, selection))
-    {
-        // The same prepared prompt may return after native activity. Never
-        // claim another model choice for this turn.
-        turn.selection = None;
-    }
-    state.revision.fetch_add(1, Ordering::SeqCst);
-    match &turn.selection {
-        Some(selection) => Json(selection.native_override()).into_response(),
+    notify_model_state(&state);
+    match reply {
+        Some(selection) => Json(selection).into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
     }
 }
@@ -1164,26 +1198,33 @@ async fn plugin_model(
     if !authorized(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if let Some(root) = state.child_root.lock().unwrap().as_deref() {
-        let mut turns = state.turns.lock().unwrap();
-        if state.alive.load(Ordering::SeqCst) && state.owner_valid.load(Ordering::SeqCst) {
-            if let Some(selection) = turns.active.values_mut().find_map(|turn| {
-                let binding = turn.binding.as_ref()?;
-                if binding.session_id == root
-                    && turn
-                        .selection
-                        .as_ref()?
-                        .matches(&info, root, &binding.message_id)
-                {
-                    turn.selection.take()
-                } else {
-                    None
+    let mut confirmed = false;
+    {
+        if let Some(root) = state.child_root.lock().unwrap().as_deref() {
+            let mut turns = state.turns.lock().unwrap();
+            if state.alive.load(Ordering::SeqCst) && state.owner_valid.load(Ordering::SeqCst) {
+                if let Some(selection) = turns.active.values_mut().find_map(|turn| {
+                    let binding = turn.binding.as_ref()?;
+                    if binding.session_id == root
+                        && turn
+                            .selection
+                            .as_ref()?
+                            .matches(&info, root, &binding.message_id)
+                    {
+                        turn.selection.take()
+                    } else {
+                        None
+                    }
+                }) {
+                    turns.models.confirm(&state.owner_id, &selection, root);
+                    state.revision.fetch_add(1, Ordering::SeqCst);
+                    confirmed = true;
                 }
-            }) {
-                turns.models.confirm(&state.owner_id, &selection, root);
-                state.revision.fetch_add(1, Ordering::SeqCst);
             }
         }
+    }
+    if confirmed {
+        notify_model_state(&state);
     }
     let mut model = state.model.lock().unwrap();
     if state.alive.load(Ordering::SeqCst)

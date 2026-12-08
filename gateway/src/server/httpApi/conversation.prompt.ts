@@ -12,6 +12,7 @@ import {
   type CommandIngressOptions,
 } from "@server/command/ingress";
 import { QUEUE_MODEL_SWITCH } from "@server/acp/session";
+import { gatewayPushEvents } from "@server/agui/pushEventsBus.mjs";
 import { resolveGatewayCaller } from "@server/auth/requestIdentity";
 import { browserMutationCsrfFailure } from "@server/auth/browserMutationAuth.mjs";
 import {
@@ -130,6 +131,11 @@ async function submitModelSwitch(
   if (response.headers.get("x-nexus-session-id") !== sessionId || rpc.result?.modelSwitch?.requested?.modelId !== words[1]) {
     return json({ error: "model switch acknowledgement unavailable; outcome is unconfirmed" }, 502);
   }
+  gatewayPushEvents.invalidateSessionModel({
+    agentId,
+    sessionId,
+    runtimeId: response.headers.get("x-nexus-runtime-id"),
+  });
   return json({ ok: true, sessionId, modelSwitch: rpc.result.modelSwitch });
 }
 

@@ -1681,6 +1681,13 @@ impl AppState {
             }
             .into());
         }
+        if let Some(publisher) = self.ws.gateway_stream_publisher() {
+            if let Ok(mut state) = self.agent.acp_state(&session).await {
+                state["version"] = serde_json::json!(1);
+                state["binding"] = after;
+                publisher.publish_session_model_state(&session.0, Some(&req.agent_id), state);
+            }
+        }
         Ok(response)
     }
 

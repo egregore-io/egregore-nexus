@@ -1307,5 +1307,56 @@ async fn advertises_and_finishes_each_late_gateway_subscription() {
     task.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn gateway_stream_forwards_session_model_state_without_session_lane_subscription() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let publisher = GatewayStreamPublisher::new(16);
+    let (client, server) = duplex(4096);
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let server_task = tokio::spawn(serve_gateway_stream_connection(
+        server,
+        store,
+        publisher.clone(),
+        "expected-token".to_string(),
+        "boot_test".to_string(),
+    ));
+
+    write_gateway_client_frame(
+        &mut client_write,
+        &GatewayStreamClientFrame::Hello {
+            version: 1,
+            token: "expected-token".to_string(),
+            subscriptions: vec![],
+            hooks: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = read_gateway_stream_frame_named(&mut client_read, "ready").await;
+
+    publisher.publish_session_model_state(
+        "s_model_push",
+        Some("a_model_push"),
+        json!({
+            "backend": "headed",
+            "revision": 4,
+            "methods": ["nexus/queue_model_switch"],
+            "modelCatalog": { "source": "claude.cli.initialize", "options": [] },
+            "modelSwitch": { "bindingId": "b_1", "requested": null, "sent": null, "confirmed": null, "rejected": null },
+        }),
+    );
+
+    let frame = read_gateway_stream_frame_named(&mut client_read, "session.model_state").await;
+    let wire = serde_json::to_value(&frame).unwrap();
+    assert_eq!(wire["t"], "session.model_state");
+    assert_eq!(wire["sessionId"], "s_model_push");
+    assert_eq!(wire["agentId"], "a_model_push");
+    assert_eq!(wire["state"]["revision"], 4);
+
+    drop((client_read, client_write));
+    server_task.await.unwrap().unwrap();
+}
+
 #[path = "unit/gateway_stream_observation.rs"]
 mod observation_tests;

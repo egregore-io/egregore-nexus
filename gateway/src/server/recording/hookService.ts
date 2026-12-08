@@ -6,6 +6,7 @@ import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { performance } from "node:perf_hooks";
 import { sharedDaemonPushConnector, type DaemonPushConnection } from "../agui/daemonPushRelay.mjs";
+import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
 import { AgentEventHook, agentHookRequest } from "../hooks/agentEventHook";
 import { ProcessingAdapterError } from "../hooks/processingAdapter";
 import { acquireRecordingRoot, recordingConfig, RecordingError, type RecordingConfig } from "./config";
@@ -90,6 +91,8 @@ export interface HookRecordingOptions extends HotCacheDispatcherLimits {
   durableMode?: boolean;
   /** Minimum per-lane retry cooldown in ms after durable write failure. Default: 25. */
   minRetryDelayMs?: number;
+  /** Optional post-commit transcript notification hook. Defaults to gatewayPushEvents.publishTranscriptUpdated. */
+  onCommitted?: (event: { agentId: string; sessionId: string; seq: number }) => void;
 }
 
 interface DiagnosticMeta {
@@ -247,6 +250,7 @@ type RecordingAdmission = {
   seq: number;
   fault: RecordingFault | undefined;
   meta: DiagnosticMeta;
+  binding: { agentId: string; sessionId: string };
   lane: RecordingLane;
 };
 
@@ -275,6 +279,7 @@ export class HookRecordingHealth {
   private readonly laneBackoff = new Map<string, LaneBackoff>();
   private readonly reportedErrors = new WeakSet<object>();
   private readonly recordBatch?: (events: unknown[], checkpoint?: string) => Promise<void>;
+  private readonly onCommitted: (event: { agentId: string; sessionId: string; seq: number }) => void;
   private readonly cache: HotCacheLaneDispatcher<RecordingAdmission>;
 
   constructor(
@@ -287,6 +292,7 @@ export class HookRecordingHealth {
     this.maxCooldownMs = options.maxCooldownMs ?? Math.max(this.cooldownMs, DEFAULT_MAX_COOLDOWN_MS);
     this.rawNow = options.now ?? defaultMonotonicNow;
     this.recordBatch = options.recordBatch;
+    this.onCommitted = options.onCommitted ?? ((committed) => gatewayPushEvents.publishTranscriptUpdated(committed));
     if (!Number.isSafeInteger(this.outageThreshold) || this.outageThreshold < 1 || this.outageThreshold > 100
       || !Number.isSafeInteger(this.cooldownMs) || this.cooldownMs < 1 || this.cooldownMs > 300_000
       || !Number.isSafeInteger(this.maxCooldownMs) || this.maxCooldownMs < this.cooldownMs || this.maxCooldownMs > 300_000) {
@@ -455,6 +461,7 @@ export class HookRecordingHealth {
       seq: ++this.admittedSeq,
       fault: this.fault,
       meta,
+      binding: { agentId: request.binding.agentId, sessionId: request.binding.sessionId },
       lane: { state: "waiting", error: null, invocation: request.invocationId },
     };
   }
@@ -508,6 +515,7 @@ export class HookRecordingHealth {
         seq: row.seq,
         fault: this.fault,
         meta,
+        binding: { agentId: request.binding.agentId, sessionId: request.binding.sessionId },
         lane: { state: "waiting", error: null, invocation: request.invocationId },
       };
       this.admitted(admission);
@@ -547,7 +555,7 @@ export class HookRecordingHealth {
 
   private async commitWith(
     write: () => Promise<void>,
-    { key, epoch, fault, meta, lane }: RecordingAdmission,
+    { key, epoch, fault, meta, lane, seq, binding }: RecordingAdmission,
   ): Promise<void> {
     try {
       await write();
@@ -560,6 +568,11 @@ export class HookRecordingHealth {
         lane.error = null;
         if (this.fault === fault) this.fault = undefined;
       }
+      this.onCommitted({
+        agentId: binding.agentId,
+        sessionId: binding.sessionId,
+        seq,
+      });
     } catch (error) {
       const classified = classifyWriterError(error);
       this.logFailure(classified.reason, classified.disposition, meta);

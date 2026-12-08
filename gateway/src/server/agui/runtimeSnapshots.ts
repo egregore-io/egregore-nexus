@@ -34,14 +34,14 @@ const runtimeRow = z.object({
   remote:z.boolean().optional(),
   node:z.string().optional(),
 });
-const rowsResponse = z.object({agentId:identifier,runtimes:z.array(runtimeRow)});
+const rowsResponse = z.object({agentId:identifier.optional(),runtimes:z.array(runtimeRow)});
 
 function parseRows(value:unknown,agentId:string):AgentRuntimeSummary[] {
   const parsed=rowsResponse.parse(value);
-  if(parsed.agentId!==agentId) throw new Error("canonical agent mismatch");
+  if(agentId!=="*" && parsed.agentId!==agentId) throw new Error("canonical agent mismatch");
   const seen=new Set<string>();
   return parsed.runtimes.map(row => {
-    if(row.agentId!==agentId || seen.has(row.runtimeId)) throw new Error("canonical runtime ownership mismatch");
+    if((agentId!=="*" && row.agentId!==agentId) || seen.has(row.runtimeId)) throw new Error("canonical runtime ownership mismatch");
     seen.add(row.runtimeId);
     const {subagents,...rest}=row;
     return {
@@ -99,7 +99,9 @@ export function createRuntimeSnapshotSource(options:{fetchHandler(request:Reques
         currentTimeout=timeout;
         const revision=bus.revision("runtime-snapshots");
         try {
-          const url=new URL(`/api/v1/agents/${encodeURIComponent(agentId)}/runtimes?includeStopped=true`,request.url);
+          const url=agentId==="*"
+            ? new URL("/api/v1/runtimes?includeStopped=true",request.url)
+            : new URL(`/api/v1/agents/${encodeURIComponent(agentId)}/runtimes?includeStopped=true`,request.url);
           const response=await options.fetchHandler(new Request(url,{method:"GET",headers:request.headers,signal:abort.signal}));
           if(stopped || expired) return;
           if(revision!==bus.revision("runtime-snapshots")) {rerun=true;return;}

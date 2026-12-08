@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { createDaemonPushDeveloperEventSource, sharedDaemonPushConnector } from "./daemonPushRelay.mjs";
+import { gatewayPushEvents, sessionModelContentFingerprint } from "./pushEventsBus.mjs";
 import { gatewayChangeBus } from "../store/changeBus";
 import {
   closeSharedHookDecisionsClient,
@@ -25,6 +26,9 @@ const SESSION_BACKPRESSURE_REASON = "session.bp:";
 const DEVELOPER_BACKPRESSURE_REASON = "developer.backpressure:";
 const TOOL_CALL_TOPIC_PREFIX = "sys.agent.";
 const TOOL_CALL_TOPIC_SUFFIX = ".tool_call";
+const AGENT_LIFECYCLE_TOPIC = "sys.agent.lifecycle";
+const TRANSCRIPT_TOPIC_PREFIX = "sys.session.";
+const TRANSCRIPT_TOPIC_SUFFIX = ".transcript";
 // Fleet-wide agent status (presence/spawned/removed) — ephemeral daemon push events
 // published under the pseudo session id "fleet". Any WS client may subscribe; fleet
 // status is discovery-level data.
@@ -60,9 +64,21 @@ export function handleWs(socket, request, deps = {}) {
   const abort = new AbortController();
   const commands = new CommandFrames(socket, request, deps, sessionInput, sessionLane, abort.signal);
   const commandQueue = new SessionCommandQueue(socket, request, deps, sessionLane, abort.signal);
+  const pushEvents = deps.pushEvents ?? gatewayPushEvents;
   const acpRequests = new SessionAcpRequests(socket, deps.hookDecisions, deps.peerLinkManager);
-  const subscriptions = new DeveloperEventSubscriptions(socket, request, deps, sessionLane.expectedNode);
-  const runtimeSubscriptions = new RuntimeSnapshotSubscriptions(socket, request, deps.runtimeSnapshots);
+  const subscriptions = new DeveloperEventSubscriptions(socket, request, deps, sessionLane.expectedNode, pushEvents);
+  const runtimeSubscriptions = new RuntimeSnapshotSubscriptions(socket, request, deps.runtimeSnapshots, deps, pushEvents);
+  const sessionModelDedupe = new Map();
+  let boundSessionInfo;
+  const sendSessionModelDeduped = (frame) => {
+    if (finished || !frame || typeof frame !== "object") return false;
+    const key = `${frame.agentId ?? ""}\u0000${frame.sessionId ?? ""}`;
+    const fp = sessionModelContentFingerprint(frame);
+    if (!fp || sessionModelDedupe.get(key) === fp) return true;
+    sessionModelDedupe.set(key, fp);
+    return sendJson(socket, frame);
+  };
+  let sessionPushUnsubscribes = [];
   let finished = false;
   let resolveClosed;
   const closed = new Promise((resolve) => {
@@ -74,6 +90,9 @@ export function handleWs(socket, request, deps = {}) {
     finished = true;
     sessionLane.fail("agent-session socket closed before lane binding completed");
     abort.abort();
+    for (const off of sessionPushUnsubscribes.splice(0)) {
+      try { off(); } catch {}
+    }
     acpRequests.close();
     subscriptions.close();
     runtimeSubscriptions.close();
@@ -107,6 +126,10 @@ export function handleWs(socket, request, deps = {}) {
       commands,
       commandQueue,
       sessionLane,
+      deps,
+      pushEvents,
+      sendSessionModelDeduped,
+      getBoundSessionInfo: () => boundSessionInfo,
     });
   });
 
@@ -178,7 +201,46 @@ export function handleWs(socket, request, deps = {}) {
         acpRequests.start(boundTarget, runtimeId, resolveRuntime, remoteNode, resolvePeerCaller);
         // Remote sessions do not use the local daemon's command-queue observation feed.
         if (!remoteNode) commandQueue.start(boundTarget);
-        subscriptions.bindSession(boundTarget.name, remoteNode);
+        subscriptions.bindSession(boundTarget.name, remoteNode, boundTarget);
+        boundSessionInfo = {
+          agentId: boundTarget.agentId,
+          sessionId: boundTarget.expectedSessionId,
+          runtimeId: runtimeId ?? null,
+        };
+        if (!remoteNode) {
+          sessionPushUnsubscribes.push(
+            pushEvents.subscribeAgentLifecycle((frame) => {
+              if (!finished && frame.agentId === boundTarget.agentId) {
+                sendJson(socket, frame);
+              }
+            }),
+            pushEvents.subscribeTranscriptUpdated((frame) => {
+              if (!finished && frame.sessionId === boundTarget.expectedSessionId) {
+                sendJson(socket, frame);
+              }
+            }),
+          );
+          if (deps.sessionModels) {
+            const modelSub = deps.sessionModels.subscribeSession(
+              request,
+              {
+                agentId: boundTarget.agentId,
+                sessionId: boundTarget.expectedSessionId,
+                runtimeId: runtimeId ?? null,
+              },
+              (frame) => sendSessionModelDeduped(frame),
+            );
+            sessionPushUnsubscribes.push(() => modelSub.close());
+          } else {
+            sessionPushUnsubscribes.push(
+              pushEvents.subscribeSessionModel((frame) => {
+                if (!finished && frame.agentId === boundTarget.agentId && frame.sessionId === boundTarget.expectedSessionId) {
+                  sendSessionModelDeduped(frame);
+                }
+              }),
+            );
+          }
+        }
       }
       const sseObserver = boundTarget && deps.commandQueueHub?.requestRefresh
         ? {
@@ -224,10 +286,11 @@ function validRuntimeSubscriptionId(value, limit = 128) {
 }
 
 class RuntimeSnapshotSubscriptions {
-  #socket; #request; #source;
+  #socket; #request; #source; #deps; #pushEvents;
   #active = new Map(); #used = new Set(); #closed = false;
-  constructor(socket, request, source) {
+  constructor(socket, request, source, deps = {}, pushEvents = gatewayPushEvents) {
     this.#socket = socket; this.#request = request; this.#source = source;
+    this.#deps = deps; this.#pushEvents = pushEvents;
   }
   subscribe(frame) {
     if (this.#closed) return;
@@ -243,7 +306,13 @@ class RuntimeSnapshotSubscriptions {
       sendJson(this.#socket,{t:"input.err",error:"runtime subscription limit reached; reconnect with fresh IDs"});return;
     }
     this.#used.add(subscriptionId);
-    const entry = {close:undefined};
+    const modelDedupe = new Map();
+    const entry = {
+      close: undefined,
+      authorized: false,
+      offLifecycle: undefined,
+      offModel: undefined,
+    };
     this.#active.set(subscriptionId,entry);
     const send = value => {
       if (this.#closed || this.#active.get(subscriptionId) !== entry) return false;
@@ -253,12 +322,64 @@ class RuntimeSnapshotSubscriptions {
       }
       this.#socket.send(payload);return true;
     };
+    const cleanupEntry = () => {
+      entry.offLifecycle?.();
+      entry.offLifecycle = undefined;
+      entry.offModel?.();
+      entry.offModel = undefined;
+      entry.close?.();
+      entry.close = undefined;
+    };
+    const isObserveAllowed = async (targetAgentId) => {
+      if (typeof this.#deps.authorizeObserve !== "function") return true;
+      try {
+        return Boolean(await this.#deps.authorizeObserve(this.#request, { agentId: targetAgentId }));
+      } catch {
+        return false;
+      }
+    };
     try {
       if (!this.#source) throw new Error("canonical source unavailable");
-      const reader = this.#source.subscribe(this.#request,subscriptionId,agentId,send);
-      entry.close = () => reader.close();
-      if (this.#closed || this.#active.get(subscriptionId) !== entry) reader.close();
+      const reader = this.#source.subscribe(this.#request,subscriptionId,agentId,(value) => {
+        if (value?.t === "runtime.snapshot") {
+          entry.authorized = true;
+        } else if (value?.t === "runtime.unavailable") {
+          entry.authorized = false;
+        }
+        return send(value);
+      });
+      entry.offLifecycle = this.#pushEvents.subscribeAgentLifecycle((lifecycleFrame) => {
+        if (this.#closed || this.#active.get(subscriptionId) !== entry || !entry.authorized) return;
+        if (agentId !== "*" && lifecycleFrame.agentId !== agentId) return;
+        void (async () => {
+          if (!(await isObserveAllowed(lifecycleFrame.agentId))) return;
+          if (this.#closed || this.#active.get(subscriptionId) !== entry || !entry.authorized) return;
+          send(lifecycleFrame);
+        })();
+      });
+      entry.offModel = this.#pushEvents.subscribeSessionModel((modelFrame) => {
+        if (this.#closed || this.#active.get(subscriptionId) !== entry || !entry.authorized) return;
+        if (agentId !== "*" && modelFrame.agentId !== agentId) return;
+        void (async () => {
+          if (!(await isObserveAllowed(modelFrame.agentId))) return;
+          if (this.#closed || this.#active.get(subscriptionId) !== entry || !entry.authorized) return;
+          const modelKey = `${modelFrame.agentId}\u0000${modelFrame.sessionId}`;
+          const fp = sessionModelContentFingerprint(modelFrame);
+          if (!fp || modelDedupe.get(modelKey) === fp) return;
+          modelDedupe.set(modelKey, fp);
+          send(modelFrame);
+        })();
+      });
+      entry.close = () => {
+        entry.offLifecycle?.();
+        entry.offLifecycle = undefined;
+        entry.offModel?.();
+        entry.offModel = undefined;
+        reader.close();
+      };
+      if (this.#closed || this.#active.get(subscriptionId) !== entry) cleanupEntry();
     } catch {
+      cleanupEntry();
       send({t:"runtime.unavailable",subscriptionId,agentId,sequence:1,reason:"unavailable"});
       this.#active.delete(subscriptionId);
     }
@@ -574,6 +695,10 @@ async function handleClientFrame(
     commands,
     commandQueue,
     sessionLane,
+    deps,
+    pushEvents,
+    sendSessionModelDeduped,
+    getBoundSessionInfo,
   },
 ) {
   let frame;
@@ -727,6 +852,42 @@ async function handleClientFrame(
       if (body?.modelSwitch) {
         assertResponseSession(input.target, body);
         sendJson(socket, { t: "input.ack", clientMessageId, sessionId: body.sessionId, modelSwitch: body.modelSwitch });
+        const boundInfo = getBoundSessionInfo?.();
+        const targetAgentId = stringField(input.target?.agentId) ?? boundInfo?.agentId;
+        if (targetAgentId && body.sessionId) {
+          if (deps?.sessionModels) {
+            pushEvents?.invalidateSessionModel({
+              agentId: targetAgentId,
+              sessionId: body.sessionId,
+              runtimeId: boundInfo?.runtimeId ?? null,
+            });
+          } else {
+            sendSessionModelDeduped?.({
+              t: "session.model",
+              agentId: targetAgentId,
+              sessionId: body.sessionId,
+              runtimeId: boundInfo?.runtimeId ?? null,
+              version: 1,
+              binding: {
+                agentId: targetAgentId,
+                runtimeId: boundInfo?.runtimeId ?? body.sessionId,
+                sessionId: body.sessionId,
+              },
+              backend: "headed",
+              revision: 1,
+              availability: "available",
+              effortAvailability: "unavailable",
+              reason: null,
+              modelSwitch: body.modelSwitch,
+              configOptions: [],
+              selectors: [],
+              configured: [],
+              reportedActive: null,
+              methods: ["_nexus/session/queue_model_switch"],
+              ts: new Date().toISOString(),
+            });
+          }
+        }
         return;
       }
       const receipt = normalizeQueueReceipt(body?.receipt, clientMessageId);
@@ -2197,9 +2358,11 @@ function commandCodeForStatus(status) {
 
 class DeveloperEventSubscriptions {
   #socket;
+  #request;
   #source;
   #topics = new Map();
   #sessionName;
+  #boundTarget;
   #toolCallRows = new Map();
   #toolCallNames = new Map();
   #toolCallSeq = new Map();
@@ -2208,11 +2371,14 @@ class DeveloperEventSubscriptions {
   #daemonFleetSource;
   #closed = false;
   #deps;
+  #pushEvents;
 
-  constructor(socket, request, deps, remoteNode) {
+  constructor(socket, request, deps, remoteNode, pushEvents = gatewayPushEvents) {
     this.#socket = socket;
+    this.#request = request;
     this.#sessionName = sessionNameFromRequest(request);
     this.#deps = deps;
+    this.#pushEvents = pushEvents;
     this.#source = deps.developerEvents;
     this.#daemonToolCallSource = Object.prototype.hasOwnProperty.call(deps, "daemonToolCallEvents")
       ? deps.daemonToolCallEvents
@@ -2224,7 +2390,8 @@ class DeveloperEventSubscriptions {
       : createDaemonPushDeveloperEventSource(FLEET_SESSION_KEY);
   }
 
-  bindSession(name, remoteNode) {
+  bindSession(name, remoteNode, boundTarget) {
+    if (boundTarget) this.#boundTarget = boundTarget;
     const canonicalName = stringField(name);
     if (!canonicalName) return;
     this.#sessionName = canonicalName;
@@ -2264,6 +2431,17 @@ class DeveloperEventSubscriptions {
 
     if (topic === FLEET_STATUS_TOPIC) {
       this.#subscribeFleetStatus(topic, afterSeq);
+      return;
+    }
+
+    if (topic === AGENT_LIFECYCLE_TOPIC) {
+      void this.#subscribeAgentLifecycle(topic, afterSeq);
+      return;
+    }
+
+    const transcriptSessionId = transcriptTopicSessionId(topic);
+    if (transcriptSessionId) {
+      void this.#subscribeTranscriptUpdated(topic, transcriptSessionId, afterSeq);
       return;
     }
 
@@ -2465,6 +2643,133 @@ class DeveloperEventSubscriptions {
       },
     });
     state.daemonUnsubscribe = () => { unsubscribeIdentityRemoved(); unsubscribePeerRoster(); unsubscribeDaemon(); };
+  }
+
+  async #authorizeObserveGate(target) {
+    if (target?.sessionId && this.#boundTarget?.expectedSessionId === target.sessionId) {
+      return true;
+    }
+    if (target?.agentId && this.#boundTarget?.agentId === target.agentId) {
+      return true;
+    }
+    if (typeof this.#deps.authorizeObserve === "function") {
+      try {
+        return Boolean(await this.#deps.authorizeObserve(this.#request, target ?? {}));
+      } catch {
+        return false;
+      }
+    }
+    if (target?.sessionId && typeof this.#deps.fetchHandler === "function") {
+      try {
+        const url = new URL(`/api/v1/sessions/${encodeURIComponent(target.sessionId)}/hitl-status`, this.#request.url);
+        const res = await this.#deps.fetchHandler(new Request(url, { method: "GET", headers: this.#request.headers }));
+        if (res.ok) return true;
+        if (res.status === 503) {
+          const body = await res.json().catch(() => null);
+          return body?.error?.code === "hitl_status_unavailable";
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    }
+    if (this.#boundTarget) {
+      return !target?.agentId || target.agentId === this.#boundTarget.agentId;
+    }
+    return false;
+  }
+
+  async #subscribeAgentLifecycle(topic, afterSeq) {
+    let devSubscription;
+    let devHandled = false;
+    if (this.#source && typeof this.#source.subscribe === "function") {
+      this.#stopTopic(topic, false);
+      const state = { topic, cursor: afterSeq, active: true, ephemeral: false };
+      this.#topics.set(topic, state);
+      try {
+        devSubscription = this.#source.subscribe(topic, afterSeq, {
+          onEvent: (event) => {
+            if (!state.active || this.#closed) return false;
+            const seq = Number(event?.seq ?? 0);
+            if (!Number.isInteger(seq) || seq <= state.cursor) return true;
+            return this.#sendEvent(state, event);
+          },
+          onError: () => {},
+        });
+        devHandled = true;
+      } catch {
+        this.#stopTopic(topic, false);
+      }
+    }
+
+    if (!devHandled && !this.#boundTarget && typeof this.#deps.authorizeObserve === "function") {
+      const callerAllowed = await this.#authorizeObserveGate({});
+      if (this.#closed) {
+        devSubscription?.close?.();
+        return;
+      }
+      if (!callerAllowed) {
+        devSubscription?.close?.();
+        sendJson(this.#socket, { t: "subscribe.err", topic, error: "agent lifecycle access required" });
+        return;
+      }
+    }
+
+    if (!devHandled) {
+      this.#stopTopic(topic, false);
+    }
+    const state = this.#topics.get(topic) ?? { topic, cursor: afterSeq, active: true, ephemeral: true };
+    state.active = true;
+    this.#topics.set(topic, state);
+    sendJson(this.#socket, { t: "subscribe.ack", topic, afterSeq });
+
+    const deliverEnvelope = async (lifecycleFrame, envelope) => {
+      if (!state.active || this.#closed) return;
+      if (this.#boundTarget && lifecycleFrame.agentId !== this.#boundTarget.agentId) return;
+      if (!this.#boundTarget && typeof this.#deps.authorizeObserve === "function") {
+        if (!(await this.#authorizeObserveGate({ agentId: lifecycleFrame.agentId }))) return;
+      }
+      if (!state.active || this.#closed) return;
+      const seq = Number(envelope?.seq ?? 0);
+      if (!Number.isInteger(seq) || seq <= state.cursor) return;
+      this.#sendEvent(state, envelope);
+    };
+
+    const offLifecycle = this.#pushEvents.subscribeAgentLifecycle((lifecycleFrame, envelope) => {
+      void deliverEnvelope(lifecycleFrame, envelope);
+    });
+    state.daemonUnsubscribe = () => {
+      devSubscription?.close?.();
+      offLifecycle();
+    };
+    for (const envelope of this.#pushEvents.replayAgentLifecycleSince(afterSeq)) {
+      if (!state.active || this.#closed) break;
+      const lifecycleFrame = envelope?.data;
+      if (lifecycleFrame) void deliverEnvelope(lifecycleFrame, envelope);
+    }
+  }
+
+  async #subscribeTranscriptUpdated(topic, sessionId, afterSeq) {
+    const allowed = await this.#authorizeObserveGate({ sessionId });
+    if (this.#closed) return;
+    if (!allowed) {
+      sendJson(this.#socket, { t: "subscribe.err", topic, error: "agent session access required" });
+      return;
+    }
+    this.#stopTopic(topic, false);
+    const state = { topic, cursor: afterSeq, active: true, ephemeral: true };
+    this.#topics.set(topic, state);
+    sendJson(this.#socket, { t: "subscribe.ack", topic, afterSeq });
+    const sendTranscript = (frame) => {
+      if (!state.active || this.#closed || frame.sessionId !== sessionId) return;
+      if (!Number.isInteger(frame.latestSeq) || frame.latestSeq <= state.cursor) return;
+      if (sendJson(this.#socket, frame)) {
+        state.cursor = frame.latestSeq;
+      }
+    };
+    state.daemonUnsubscribe = this.#pushEvents.subscribeTranscriptUpdated(sendTranscript);
+    const current = this.#pushEvents.latestTranscriptState(sessionId);
+    if (current) sendTranscript(current);
   }
 
   #sendEvent(state, event) {
@@ -2852,6 +3157,14 @@ function toolCallTopicAgent(topic) {
   }
   const agent = topic.slice(TOOL_CALL_TOPIC_PREFIX.length, -TOOL_CALL_TOPIC_SUFFIX.length);
   return stringField(agent);
+}
+
+function transcriptTopicSessionId(topic) {
+  if (!topic.startsWith(TRANSCRIPT_TOPIC_PREFIX) || !topic.endsWith(TRANSCRIPT_TOPIC_SUFFIX)) {
+    return undefined;
+  }
+  const sessionId = topic.slice(TRANSCRIPT_TOPIC_PREFIX.length, -TRANSCRIPT_TOPIC_SUFFIX.length);
+  return stringField(sessionId);
 }
 
 function isTerminalToolStatus(status) {

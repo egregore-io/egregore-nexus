@@ -16,6 +16,7 @@ import {
   type GatewayProjectionRetentionConfig,
 } from "../store/config";
 import { gatewayChangeBus, type GatewayChangeBus } from "../store/changeBus";
+import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
 import {
   getProjectionCursor,
   getProjectionEventsMetrics,
@@ -298,6 +299,7 @@ export class GatewayProjectionService {
           if (FLEET_ROSTER_EVENT_KINDS.has(event.kind)) changeBus.publish("fleet-roster");
           if (event.kind === "identity.removed") changeBus.publish("identity-removed");
           for (const key of projectionChangeKeys(event)) changeBus.publish(key);
+          await publishProjectionPushEvents(this.db, event).catch(() => undefined);
         }
       },
       now: this.now,
@@ -938,6 +940,109 @@ function projectionChangeKeys(event: CanonicalProjectionEvent): string[] {
 
 function addKey(keys: string[], prefix: string, value: unknown): void {
   if (typeof value === "string" && value.length > 0) keys.push(`${prefix}:${value}`);
+}
+
+async function publishProjectionPushEvents(
+  db: Client,
+  event: CanonicalProjectionEvent,
+): Promise<void> {
+  if (!event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)) return;
+  const payload = event.payload as Record<string, unknown>;
+  const seq = Number.isSafeInteger(event.seq) && event.seq > 0 ? event.seq : null;
+
+  if (event.kind === "runtime.upserted") {
+    const agentId = typeof payload.agentId === "string" ? payload.agentId.trim() : "";
+    const runtimeId = typeof payload.runtimeId === "string" ? payload.runtimeId.trim() : "";
+    if (!agentId || !runtimeId) return;
+    const sessionId =
+      typeof payload.sessionId === "string" && payload.sessionId.trim()
+        ? payload.sessionId.trim()
+        : runtimeId;
+    const isStopped = payload.active === false || payload.presence === "stopped";
+    let startedAt =
+      typeof payload.startedAt === "number" && Number.isFinite(payload.startedAt) && payload.startedAt > 0
+        ? payload.startedAt
+        : undefined;
+    if (startedAt === undefined) {
+      const row = (
+        await db.execute({
+          sql: "SELECT started_at, updated_at FROM runtime_descriptors WHERE runtime_id = ? LIMIT 1",
+          args: [runtimeId],
+        })
+      ).rows[0];
+      const rawStarted = Number(row?.started_at ?? row?.updated_at ?? event.occurredAt);
+      if (Number.isFinite(rawStarted) && rawStarted > 0) startedAt = rawStarted;
+    }
+    const effectiveStartedAt = startedAt ?? (event.occurredAt > 0 ? event.occurredAt : Date.now());
+    const active = gatewayPushEvents.activeLifecycleCommandFor(agentId);
+    gatewayPushEvents.emitAgentLifecycle({
+      commandId: active?.commandId ?? null,
+      agentId,
+      sessionId,
+      action: active?.action ?? (isStopped ? "stop" : "start"),
+      phase: isStopped ? "stopped" : "ready",
+      detail: isStopped ? "stopped" : (typeof payload.presence === "string" ? payload.presence : "online"),
+      incarnation: { id: runtimeId, startedAt: effectiveStartedAt },
+      incarnationRevision: seq,
+    });
+    if (payload.modelReport != null) {
+      gatewayPushEvents.invalidateSessionModel({ agentId, sessionId, runtimeId });
+    }
+    return;
+  }
+
+  if (event.kind === "runtime.stopped") {
+    const runtimeId = typeof payload.runtimeId === "string" ? payload.runtimeId.trim() : "";
+    if (!runtimeId) return;
+    const row = (
+      await db.execute({
+        sql: "SELECT agent_id, session_id, started_at, updated_at FROM runtime_descriptors WHERE runtime_id = ? LIMIT 1",
+        args: [runtimeId],
+      })
+    ).rows[0];
+    const agentId =
+      (typeof payload.agentId === "string" && payload.agentId.trim()) ||
+      (typeof row?.agent_id === "string" && row.agent_id.trim()) ||
+      gatewayPushEvents.resolveAgentId({ sessionId: runtimeId });
+    if (!agentId) return;
+    const sessionId =
+      (typeof payload.sessionId === "string" && payload.sessionId.trim()) ||
+      (typeof row?.session_id === "string" && row.session_id.trim()) ||
+      runtimeId;
+    const rawStarted = Number(row?.started_at ?? row?.updated_at ?? event.occurredAt);
+    const effectiveStartedAt =
+      Number.isFinite(rawStarted) && rawStarted > 0
+        ? rawStarted
+        : (event.occurredAt > 0 ? event.occurredAt : Date.now());
+    const active = gatewayPushEvents.activeLifecycleCommandFor(agentId);
+    gatewayPushEvents.emitAgentLifecycle({
+      commandId: active?.commandId ?? null,
+      agentId,
+      sessionId,
+      action: active?.action ?? "stop",
+      phase: "stopped",
+      detail: "stopped",
+      incarnation: { id: runtimeId, startedAt: effectiveStartedAt },
+      incarnationRevision: seq,
+    });
+    return;
+  }
+
+  if (event.kind === "identity.removed") {
+    const agentId = typeof payload.agentId === "string" ? payload.agentId.trim() : "";
+    if (!agentId) return;
+    const active = gatewayPushEvents.activeLifecycleCommandFor(agentId);
+    gatewayPushEvents.emitAgentLifecycle({
+      commandId: active?.commandId ?? null,
+      agentId,
+      sessionId: active?.sessionId ?? null,
+      action: active?.action ?? "delete",
+      phase: "completed",
+      detail: "deleted",
+      incarnation: null,
+      incarnationRevision: null,
+    });
+  }
 }
 
 let processService: Promise<GatewayProjectionService | undefined> | undefined;

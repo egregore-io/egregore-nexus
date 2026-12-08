@@ -170,10 +170,15 @@ pub struct ClaudeTurnCompletion {
     /// Per-binding discovered Claude CLI model + effort catalog (cached on success; transient
     /// failures use serialized exponential backoff).
     pub(super) model_catalog: tokio::sync::Mutex<ModelCatalogCache>,
+    /// Synchronized snapshot of cached catalog so sync observers can publish live model state.
+    pub(super) cached_catalog_snapshot: Mutex<Option<ModelCatalog>>,
     /// Launch context (`cwd` + `env`) used to probe the installed Claude CLI.
     pub(super) probe_context: Mutex<ClaudeProbeContext>,
     /// Optional persistence callback invoked once when a model/effort switch is confirmed.
     persist_model_effort: Mutex<Option<Arc<dyn Fn(String, Option<String>) + Send + Sync>>>,
+    /// Optional live publisher for Gateway `session.model` push frames (`T-1161`).
+    pub(super) model_state_publisher: Mutex<Option<Arc<dyn Fn(Value) + Send + Sync>>>,
+    pub(super) last_published_model_state: Mutex<Option<Value>>,
     pub(super) unsubmitted_paste: Mutex<UnsubmittedPasteTracker>,
 }
 
@@ -594,8 +599,11 @@ impl ClaudeTurnCompletion {
             setup_kick: Mutex::new(None),
             subagents: Mutex::new(None),
             model_catalog: tokio::sync::Mutex::new(ModelCatalogCache::default()),
+            cached_catalog_snapshot: Mutex::new(None),
             probe_context: Mutex::new(ClaudeProbeContext::default()),
             persist_model_effort: Mutex::new(None),
+            model_state_publisher: Mutex::new(None),
+            last_published_model_state: Mutex::new(None),
             unsubmitted_paste: Mutex::new(UnsubmittedPasteTracker::default()),
         }
     }
@@ -1380,6 +1388,7 @@ impl ClaudeTurnCompletion {
             }
         }
         self.model_source_notify.notify_waiters();
+        self.notify_model_state();
     }
 
     /// One atomic, binding-owned snapshot. Ambiguous/truncated facts remain unknown even when
@@ -1441,12 +1450,20 @@ impl ClaudeTurnCompletion {
         self.submission_notify.notify_waiters();
         self.receipt_poll_wake.notify_waiters();
         self.model_source_notify.notify_waiters();
+        self.notify_model_state();
     }
     pub(crate) fn attach_resume_identity(&self, native_session: Option<String>) {
-        let mut state = self.activity.lock().unwrap();
-        if self.adopting && state.valid_owner && state.native_session.is_none() {
-            state.revision += u64::from(native_session.is_some());
-            state.native_session = native_session;
+        let mut changed = false;
+        {
+            let mut state = self.activity.lock().unwrap();
+            if self.adopting && state.valid_owner && state.native_session.is_none() {
+                changed = native_session.is_some();
+                state.revision += u64::from(changed);
+                state.native_session = native_session;
+            }
+        }
+        if changed {
+            self.notify_model_state();
         }
     }
     /// Use the completed baseline of the pane this binding adopted for bus admission only.
@@ -2331,6 +2348,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
         if let Some((model, effort)) = persist {
             self.notify_model_effort_persisted(model, effort);
         }
+        self.notify_model_state();
     }
 
     fn observe_hooks(&self, records: &[ClaudeHookRecord], file_len: Option<u64>, complete: bool) {
@@ -2621,6 +2639,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
             }
         }
         self.notify.notify_waiters();
+        self.notify_model_state();
         if saw_stop_interrupt {
             self.submission_notify.notify_waiters();
         }
@@ -2738,6 +2757,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
         if wake {
             self.notify.notify_waiters();
         }
+        self.notify_model_state();
     }
 
     fn observe_local_command_output(
@@ -2769,6 +2789,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
         if wake {
             self.notify.notify_waiters();
         }
+        self.notify_model_state();
     }
 }
 
@@ -3259,6 +3280,7 @@ impl ClaudeTurnCompletion {
         );
         drop(state);
         self.notify.notify_waiters();
+        self.notify_model_state();
         true
     }
 
@@ -3380,11 +3402,17 @@ impl ClaudeTurnCompletion {
                 transcript_floor,
                 check,
             )? {
-                return Ok(json!({"modelSwitch":state.model_switch.json()}));
+                let sw = state.model_switch.json();
+                drop(state);
+                self.notify_model_state();
+                return Ok(json!({"modelSwitch":sw}));
             }
             if state.model_switch_worker {
+                let sw = state.model_switch.json();
+                drop(state);
                 self.notify.notify_waiters();
-                return Ok(json!({"modelSwitch":state.model_switch.json()}));
+                self.notify_model_state();
+                return Ok(json!({"modelSwitch":sw}));
             }
             state.model_switch_worker = true;
         }
@@ -3424,17 +3452,23 @@ impl ClaudeTurnCompletion {
                     reported_lane_wait = false;
                     if !owner.dispatch_model(&*input).await {
                         owner.confirm_model_dialog(&*input).await;
-                        let mut state = owner.activity.lock().unwrap();
-                        if state.valid_owner && state.model_switch.blocked_by_old_command() {
-                            Self::observe_model_dialog(&mut state, &*input);
-                        }
-                        if !state.valid_owner
-                            || (!state.model_switch.blocked_by_old_command()
-                                && state.model_switch.queued_command().is_none())
-                        {
-                            state.model_switch_worker = false;
+                        let stop_worker = {
+                            let mut state = owner.activity.lock().unwrap();
+                            if state.valid_owner && state.model_switch.blocked_by_old_command() {
+                                Self::observe_model_dialog(&mut state, &*input);
+                            }
+                            !state.valid_owner
+                                || (!state.model_switch.blocked_by_old_command()
+                                    && state.model_switch.queued_command().is_none())
+                        };
+                        owner.notify_model_state();
+                        if stop_worker {
+                            owner.activity.lock().unwrap().model_switch_worker = false;
+                            owner.notify_model_state();
                             return;
                         }
+                    } else {
+                        owner.notify_model_state();
                     }
                 }
                 // Periodically recheck the native dialog while this binding owns one.
@@ -3442,7 +3476,9 @@ impl ClaudeTurnCompletion {
                 tokio::select! { _ = changed => {}, _ = tokio::time::sleep(Duration::from_millis(500)) => {} }
             }
         });
-        Ok(json!({"modelSwitch":self.switch_state().2}))
+        let sw = self.switch_state().2;
+        self.notify_model_state();
+        Ok(json!({"modelSwitch":sw}))
     }
 
     fn observe_model_dialog(state: &mut ClaudeActivity, input: &dyn HarnessInput) {
@@ -3841,12 +3877,17 @@ impl ClaudeTurnCompletion {
         }
         let state = self.activity.lock().unwrap();
         if state.model_switch.reason() == Some(MANUAL) {
+            drop(state);
+            self.notify_model_state();
             return Err(model_confirmation_hold());
         }
         let reason = state
             .model_switch
             .reason()
-            .unwrap_or("waiting_for_composer");
+            .unwrap_or("waiting_for_composer")
+            .to_owned();
+        drop(state);
+        self.notify_model_state();
         Err(nexus_pty::headed_pre_entry_deferred_error(format!(
             "model switch pending: {reason}; input was not submitted"
         )))

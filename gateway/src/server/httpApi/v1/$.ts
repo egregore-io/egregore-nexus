@@ -122,8 +122,19 @@ import { browserMutationCsrfFailure } from "@server/auth/browserMutationAuth.mjs
 import { DaemonIpcError } from "@server/daemon/ipc";
 import { callDaemonQuery } from "@server/daemon/ipcQuery.mjs";
 import { boundAcpGrants, canAccessAcpTarget } from "@server/acp/authority";
-import { QUEUE_MODEL_SWITCH, createSessionAcpBackend, parseSessionAcpState, projectSessionModels, parseAcpRequest,
-  acpInitialization, acpError, ACP_READ_METHODS, type SessionAcpBackend } from "@server/acp/session";
+import {
+  QUEUE_MODEL_SWITCH,
+  createSessionAcpBackend,
+  parseSessionAcpState,
+  projectSessionModels,
+  parseAcpRequest,
+  acpInitialization,
+  acpError,
+  ACP_READ_METHODS,
+  type SessionAcpBackend,
+} from "@server/acp/session";
+import { gatewayPushEvents } from "@server/agui/pushEventsBus.mjs";
+import { buildSessionModelFrame } from "@server/agui/sessionModels";
 import {
   canonicalAgentAccessGrantsByAgentId,
   canonicalAgentSessionTarget,
@@ -916,6 +927,48 @@ export function makeDispatch(deps: DispatchDeps) {
           }))()
           : backend.call(binding, rpc.method, rpc.params, apiReq.caller, request.signal);
         const value = await result;
+        if (write && rpc.method !== "session/cancel") {
+          void (async () => {
+            try {
+              const rawState = await backend.state(binding, apiReq.caller!, request.signal);
+              const stateObj =
+                rawState && typeof rawState === "object" && !Array.isArray(rawState)
+                  ? { ...(rawState as Record<string, unknown>) }
+                  : undefined;
+              const callObj =
+                value && typeof value === "object" && !Array.isArray(value)
+                  ? (value as Record<string, unknown>)
+                  : undefined;
+              if (stateObj) {
+                if (callObj?.modelSwitch !== undefined && stateObj.modelSwitch === undefined) {
+                  stateObj.modelSwitch = callObj.modelSwitch;
+                }
+                const parsed = parseSessionAcpState(stateObj, binding);
+                const report =
+                  parsed.backend === "headed"
+                    ? await canonicalSessionModelReport(canonicalDb, parsed.binding).catch(() => undefined)
+                    : undefined;
+                const projected = projectSessionModels(parsed, report);
+                gatewayPushEvents.publishSessionModel(
+                  buildSessionModelFrame({
+                    agentId,
+                    sessionId,
+                    runtimeId: parsed.binding.runtimeId,
+                    projected,
+                  }),
+                );
+                return;
+              }
+            } catch {
+              // Fall back to invalidation so mounted sessionModel sources re-read.
+            }
+            gatewayPushEvents.invalidateSessionModel({
+              agentId,
+              sessionId,
+              runtimeId: observedRuntimeId,
+            });
+          })();
+        }
         if (rpc.id === undefined) return withAgentSessionBinding(new Response(null, { status: 204 }), target, observedRuntimeId);
         return bound({ jsonrpc: "2.0", id: rpc.id, result: value });
       } catch (error) {

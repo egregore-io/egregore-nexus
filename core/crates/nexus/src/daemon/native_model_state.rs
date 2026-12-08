@@ -1,7 +1,8 @@
 //! Model-reporting, catalog-cache, and native turn-ancestry state for `claude_native_forwarder`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nexus_harness_claude::native::{
@@ -265,23 +266,103 @@ impl ClaudeTurnCompletion {
         *self.probe_context.lock().unwrap() = ctx;
     }
 
+    pub(crate) fn set_model_state_publisher(&self, publisher: Arc<dyn Fn(Value) + Send + Sync>) {
+        *self.model_state_publisher.lock().unwrap() = Some(publisher);
+        *self.last_published_model_state.lock().unwrap() = None;
+    }
+
+    pub(crate) fn build_acp_state(&self, catalog: Option<&ModelCatalog>) -> Value {
+        let (revision, native_session, switch, statusline_active, confirmed_choice) =
+            self.switch_state_with_active();
+        let catalog = catalog.filter(|_| native_session.is_some());
+        let available = native_session.is_some() && catalog.is_some();
+        let methods: BTreeSet<&'static str> = if available {
+            [nexus_contracts::headed_models::QUEUE_MODEL_SWITCH]
+                .into_iter()
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let reason = if native_session.is_none() {
+            Some("awaiting_native_session")
+        } else if catalog.is_none() {
+            Some("native_model_catalog_unavailable")
+        } else {
+            None
+        };
+        let reported_active = statusline_active.and_then(|active| {
+            if native_session.as_deref() != Some(active.native_session_id.as_str()) {
+                return None;
+            }
+            let choice_id = catalog.and_then(|cat| {
+                cat.resolve_choice_id(&active.model_id, confirmed_choice.as_deref())
+            });
+            let mut reported = serde_json::json!({
+                "kind": "configured",
+                "modelId": active.model_id,
+                "source": nexus_harness_claude::native::statusline::SOURCE,
+                "observedAt": active.observed_at,
+                "nativeSessionId": active.native_session_id,
+            });
+            if let Some(effort) = active.effort {
+                reported["effort"] = serde_json::json!(effort);
+            }
+            if let Some(choice_id) = choice_id {
+                reported["choiceId"] = serde_json::json!(choice_id);
+            }
+            Some(reported)
+        });
+        serde_json::json!({
+            "backend": "headed",
+            "revision": revision,
+            "initialize": null,
+            "session": null,
+            "methods": methods,
+            "reason": reason,
+            "modelCatalog": catalog.map(|c| c.json()),
+            "modelSwitch": switch,
+            "nativeSessionId": native_session,
+            "reportedActive": reported_active,
+        })
+    }
+
+    pub(crate) fn notify_model_state(&self) {
+        let Some(publisher) = self.model_state_publisher.lock().unwrap().clone() else {
+            return;
+        };
+        let catalog = self.cached_catalog_snapshot.lock().unwrap().clone();
+        let state = self.build_acp_state(catalog.as_ref());
+        {
+            let mut last = self.last_published_model_state.lock().unwrap();
+            if last.as_ref() == Some(&state) {
+                return;
+            }
+            *last = Some(state.clone());
+        }
+        publisher(state);
+    }
+
     #[doc(hidden)]
     pub(crate) fn seed_model_catalog(&self, catalog: Option<ModelCatalog>) {
-        let mut cache = self
-            .model_catalog
-            .try_lock()
-            .expect("seed_model_catalog must not race with an active catalog probe");
-        match catalog {
-            Some(catalog) => {
-                cache.cached = Some(catalog);
-                cache.consecutive_failures = 0;
-                cache.retry_not_before = None;
-            }
-            None => {
-                cache.cached = None;
-                cache.record_failure(Instant::now());
+        {
+            let mut cache = self
+                .model_catalog
+                .try_lock()
+                .expect("seed_model_catalog must not race with an active catalog probe");
+            match catalog.clone() {
+                Some(catalog) => {
+                    cache.cached = Some(catalog);
+                    cache.consecutive_failures = 0;
+                    cache.retry_not_before = None;
+                }
+                None => {
+                    cache.cached = None;
+                    cache.record_failure(Instant::now());
+                }
             }
         }
+        *self.cached_catalog_snapshot.lock().unwrap() = catalog;
+        self.notify_model_state();
     }
 
     #[doc(hidden)]
@@ -312,6 +393,9 @@ impl ClaudeTurnCompletion {
                 cache.cached = Some(catalog.clone());
                 cache.consecutive_failures = 0;
                 cache.retry_not_before = None;
+                drop(cache);
+                *self.cached_catalog_snapshot.lock().unwrap() = Some(catalog.clone());
+                self.notify_model_state();
                 Some(catalog)
             }
             None => {
@@ -319,5 +403,47 @@ impl ClaudeTurnCompletion {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod t1161_model_push_tests {
+    use super::*;
+    use nexus_harness_claude::native::model_catalog::{EffortAvailability, ModelOption};
+    use std::sync::Mutex;
+
+    #[test]
+    fn model_state_publisher_pushes_on_catalog_seed_and_deduplicates_identical_snapshots() {
+        let owner = ClaudeTurnCompletion::new(Some("native_1".into()), None);
+        let published: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = published.clone();
+        owner.set_model_state_publisher(Arc::new(move |state| {
+            sink.lock().unwrap().push(state);
+        }));
+
+        let catalog = ModelCatalog {
+            options: vec![ModelOption {
+                model_id: "opus".into(),
+                name: "Opus".into(),
+                description: None,
+                resolved_model_id: None,
+                alias: false,
+                efforts: vec!["high".into()],
+                effort_availability: EffortAvailability::Available,
+            }],
+            effort_availability: EffortAvailability::Available,
+            effort_reason: None,
+        };
+        owner.seed_model_catalog(Some(catalog.clone()));
+        // Re-seeding identical catalog must not push duplicate frame.
+        owner.seed_model_catalog(Some(catalog));
+
+        let frames = published.lock().unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["nativeSessionId"], "native_1");
+        assert_eq!(
+            frames[0]["modelCatalog"]["source"],
+            "claude.cli.initialize"
+        );
     }
 }

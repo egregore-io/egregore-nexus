@@ -13,7 +13,8 @@ import { createAcpWebSocketTransport, type AcpWebSocketOptions } from "../acp/ch
 import { initializeAcpContextStore, readAcpStoreInstance } from "../acp/contextStore";
 import { makeAcpContextWiring } from "../acp/contextWiring";
 import { createSessionAcpBackend } from "../acp/session";
-import { observeScoped } from "../httpApi/agui.observe";
+import { observeScoped, canObserveAgentSession } from "../httpApi/agui.observe";
+import { boundAcpGrants } from "../acp/authority";
 import { attachAguiWsUpgrade } from "../agui/ws.mjs";
 import {
   aguiAcpBridgeEnabled,
@@ -21,6 +22,17 @@ import {
   type AguiAcpLaneBridge,
 } from "../agui/acpLaneBridge";
 import { createRuntimeSnapshotSource, type RuntimeSnapshotSource } from "../agui/runtimeSnapshots";
+import {
+  createSessionModelSource,
+  projectAndPublishSessionModelFromAcpState,
+  type SessionModelSource,
+} from "../agui/sessionModels";
+import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
+import {
+  canonicalAgentAccessGrantsByAgentId,
+  canonicalAgentSessionTarget,
+} from "../read/canonical";
+import type { GatewayCallerIdentity } from "../api/http";
 import { closeSharedDaemonPushConnector } from "../agui/daemonPushRelay.mjs";
 import { closeSharedHookDecisionsClient, getSharedHookDecisionsClient } from "../hookDecisionsClient.mjs";
 import {
@@ -197,8 +209,10 @@ export interface HeadlessGatewayWsOptions {
   acp?: AcpWebSocketOptions;
   acpLaneBridge?: AguiAcpLaneBridge;
   fetchHandler: (request: Request) => Promise<Response>;
+  canonicalDb?: () => Client | Promise<Client>;
   developerEvents?: GatewayDeveloperEventSource;
   runtimeSnapshots?: RuntimeSnapshotSource;
+  sessionModels?: SessionModelSource;
   peerLinkManager?: PeerLinkManager;
   peerRelay?: PeerRelay;
 }
@@ -502,6 +516,68 @@ export async function attachHeadlessGatewayWs(
   const developerEvents = options.developerEvents ?? createGatewayDeveloperEventSource();
   const ownsRuntimeSnapshots = !options.runtimeSnapshots;
   const runtimeSnapshots = options.runtimeSnapshots ?? createRuntimeSnapshotSource({fetchHandler:options.fetchHandler});
+  const ownsSessionModels = !options.sessionModels;
+  const sessionModels = options.sessionModels ?? createSessionModelSource({ fetchHandler: options.fetchHandler });
+  const resolveCanonicalDb = async (): Promise<Client | undefined> => {
+    try {
+      return options.canonicalDb ? await options.canonicalDb() : getGatewayStore();
+    } catch {
+      return undefined;
+    }
+  };
+  const authorizeObserve = async (
+    request: Request,
+    target: { agentId?: string; sessionId?: string },
+  ): Promise<boolean> => {
+    const whoamiRes = await options.fetchHandler(
+      new Request(new URL("/api/v1/whoami", request.url), {
+        method: "GET",
+        headers: request.headers,
+      }),
+    ).catch(() => undefined);
+    if (!whoamiRes?.ok) return false;
+    if (!target.agentId && !target.sessionId) return true;
+    const db = await resolveCanonicalDb();
+    if (db) {
+      try {
+        const caller = (await whoamiRes.json()) as GatewayCallerIdentity;
+        const observeTarget = await canonicalAgentSessionTarget(db, {
+          ...(target.sessionId ? { sessionId: target.sessionId } : {}),
+          ...(target.agentId ? { agentId: target.agentId } : {}),
+          ...(target.sessionId && target.agentId ? { exact: true } : {}),
+        });
+        if (!observeTarget) return false;
+        const grants = await canonicalAgentAccessGrantsByAgentId(db, observeTarget.owner.agentId).catch(() => []);
+        const permitted = boundAcpGrants(grants, caller, false);
+        return canObserveAgentSession(observeTarget.owner, caller, permitted);
+      } catch {
+        return false;
+      }
+    }
+    if (target.sessionId) {
+      const hitlUrl = new URL(`/api/v1/sessions/${encodeURIComponent(target.sessionId)}/hitl-status`, request.url);
+      if (target.agentId) hitlUrl.searchParams.set("agentId", target.agentId);
+      const hitlRes = await options.fetchHandler(
+        new Request(hitlUrl, { method: "GET", headers: request.headers }),
+      ).catch(() => undefined);
+      if (!hitlRes) return false;
+      if (hitlRes.ok) return true;
+      if (hitlRes.status === 503) {
+        const errBody = (await hitlRes.json().catch(() => null)) as { error?: { code?: string } } | null;
+        return errBody?.error?.code === "hitl_status_unavailable";
+      }
+      return false;
+    }
+    return false;
+  };
+  const unregisterDaemonModelState = gatewayPushEvents.registerDaemonModelStateHandler((payload) => {
+    void projectAndPublishSessionModelFromAcpState({
+      canonicalDb: () => (options.canonicalDb ? options.canonicalDb() : getGatewayStore()),
+      sessionId: payload.sessionId,
+      agentId: payload.agentId,
+      rawState: payload.state,
+    });
+  });
   const acpTransport = options.acp ? createAcpWebSocketTransport(options.acp) : undefined;
   const acpLaneBridge =
     options.acpLaneBridge ??
@@ -513,6 +589,9 @@ export async function attachHeadlessGatewayWs(
       fetchHandler: options.fetchHandler,
       developerEvents,
       runtimeSnapshots,
+      sessionModels,
+      authorizeObserve,
+      pushEvents: gatewayPushEvents,
       acpTransport,
       acpLaneBridge,
       peerLinkManager: options.peerLinkManager,
@@ -520,16 +599,20 @@ export async function attachHeadlessGatewayWs(
       publicOrigin: publicOrigin || undefined,
     });
   } catch (error) {
+    unregisterDaemonModelState();
     await Promise.allSettled([acpTransport?.close(), acpLaneBridge?.close()]);
     if (ownsDeveloperEvents) developerEvents.close();
     if (ownsRuntimeSnapshots) runtimeSnapshots.close();
+    if (ownsSessionModels) sessionModels.close();
     throw error;
   }
   const shutdown = wss.shutdown.bind(wss);
   let closing: Promise<void> | undefined;
   Object.assign(wss, { shutdown: () => closing ??= shutdown().finally(() => {
+    unregisterDaemonModelState();
     if (ownsDeveloperEvents) developerEvents.close();
     if (ownsRuntimeSnapshots) runtimeSnapshots.close();
+    if (ownsSessionModels) sessionModels.close();
   }) });
   server.once("close", () => { void wss.shutdown().catch(() => undefined); });
   return wss;

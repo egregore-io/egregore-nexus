@@ -63,6 +63,7 @@ struct BridgeState {
     model: Option<ModelCapture>,
     config: model_config::ModelConfiguration,
     adapter_owner: Option<uuid::Uuid>,
+    model_state_publisher: Option<Arc<dyn Fn(Value) + Send + Sync>>,
 }
 
 struct ModelCapture {
@@ -681,6 +682,11 @@ impl HermesGatewayBridge {
         self.hooks.timeout_ms.store(ms, Ordering::SeqCst);
     }
 
+    pub fn set_model_state_publisher(&self, publisher: Arc<dyn Fn(Value) + Send + Sync>) {
+        let mut guard = self.state.0.lock().unwrap();
+        guard.model_state_publisher = Some(publisher);
+    }
+
     /// Override the bounded FIFO queue capacity for observational hook records before the worker
     /// starts (used in hermetic saturation tests).
     pub fn set_hook_record_queue_capacity(&self, capacity: usize) {
@@ -969,20 +975,31 @@ fn handle_client(
                 }
             }
             Some("model_catalog" | "model_binding" | "model_config_result") => {
-                let (lock, changed) = &*state;
-                let mut guard = lock.lock().unwrap();
-                if subscribed && guard.adapter_owner == Some(connection) {
-                    if frame["t"] == "model_catalog" {
-                        guard.config.register_catalog(&frame["options"]);
-                    } else if frame["t"] == "model_binding" {
-                        guard.config.bind_root(&frame["sessionId"]);
-                    } else if guard
-                        .model_root()
-                        .is_some_and(|root| frame["sessionId"] == root)
-                    {
-                        guard.config.accept_receipt(&frame);
+                let notify = {
+                    let (lock, changed) = &*state;
+                    let mut guard = lock.lock().unwrap();
+                    if subscribed && guard.adapter_owner == Some(connection) {
+                        if frame["t"] == "model_catalog" {
+                            guard.config.register_catalog(&frame["options"]);
+                        } else if frame["t"] == "model_binding" {
+                            guard.config.bind_root(&frame["sessionId"]);
+                        } else if guard
+                            .model_root()
+                            .is_some_and(|root| frame["sessionId"] == root)
+                        {
+                            guard.config.accept_receipt(&frame);
+                        }
+                        changed.notify_all();
+                        guard
+                            .model_state_publisher
+                            .clone()
+                            .map(|cb| (cb, model_config::model_state_from_guard(&guard)))
+                    } else {
+                        None
                     }
-                    changed.notify_all();
+                };
+                if let Some((cb, snapshot)) = notify {
+                    cb(snapshot);
                 }
             }
             Some("telemetry") => {

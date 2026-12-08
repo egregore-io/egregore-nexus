@@ -14,6 +14,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createConnection } from "node:net";
+import { gatewayPushEvents } from "./pushEventsBus.mjs";
 
 let sharedConnection;
 const RECONNECT_BASE_MS = 100;
@@ -616,6 +617,16 @@ class DaemonPushConnection {
         return;
       }
       for (const handlers of [...this.#projectionHandlers]) handlers.onFrame(frame);
+      return;
+    }
+    if (frame.t === "session.model_state") {
+      if (typeof frame.sessionId === "string" && frame.sessionId) {
+        gatewayPushEvents.notifyDaemonModelState({
+          sessionId: frame.sessionId,
+          ...(typeof frame.agentId === "string" && frame.agentId ? { agentId: frame.agentId } : {}),
+          state: frame.state,
+        });
+      }
       return;
     }
     if (frame.t !== "agent.update" && frame.t !== "raw" && frame.t !== "developer.event" && frame.t !== "turn.observation" && frame.t !== "queue.state" && frame.t !== "gap") return;

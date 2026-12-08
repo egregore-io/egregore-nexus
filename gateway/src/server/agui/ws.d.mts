@@ -112,6 +112,9 @@ export interface AguiWsDeps {
   hookDecisions?: import("../hookDecisionsClient.mjs").HookDecisionsClient | null;
   peerLinkManager?: import("../peer/manager").PeerLinkManager;
   peerRelay?: import("../peer/relay").PeerRelay;
+  pushEvents?: import("./pushEventsBus.mjs").GatewayPushEvents;
+  sessionModels?: import("./sessionModels").SessionModelSource;
+  authorizeObserve?: (request: Request, target: { agentId?: string; sessionId?: string }) => Promise<boolean> | boolean;
 }
 
 export interface CommandQueueHubHandlers {

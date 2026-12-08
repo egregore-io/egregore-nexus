@@ -4441,58 +4441,11 @@ impl HarnessInput for ClaudeNativeHarness {
         } else {
             None
         };
-        let (revision, native_session, switch, statusline_active, confirmed_choice) =
-            self.completion.switch_state_with_active();
+        let (_, native_session, _, _, _) = self.completion.switch_state_with_active();
         let catalog = catalog
             .as_ref()
             .filter(|_| native_session.is_some() && native_session == native_session_before);
-        let available = native_session.is_some() && catalog.is_some();
-        let methods = if available {
-            self.acp_config_methods()
-        } else {
-            Default::default()
-        };
-        let reason = if native_session.is_none() {
-            Some("awaiting_native_session")
-        } else if catalog.is_none() {
-            Some("native_model_catalog_unavailable")
-        } else {
-            None
-        };
-        let reported_active = statusline_active.and_then(|active| {
-            if native_session.as_deref() != Some(active.native_session_id.as_str()) {
-                return None;
-            }
-            let choice_id = catalog.and_then(|cat| {
-                cat.resolve_choice_id(&active.model_id, confirmed_choice.as_deref())
-            });
-            let mut reported = serde_json::json!({
-                "kind": "configured",
-                "modelId": active.model_id,
-                "source": nexus_harness_claude::native::statusline::SOURCE,
-                "observedAt": active.observed_at,
-                "nativeSessionId": active.native_session_id,
-            });
-            if let Some(effort) = active.effort {
-                reported["effort"] = serde_json::json!(effort);
-            }
-            if let Some(choice_id) = choice_id {
-                reported["choiceId"] = serde_json::json!(choice_id);
-            }
-            Some(reported)
-        });
-        Ok(serde_json::json!({
-            "backend": "headed",
-            "revision": revision,
-            "initialize": null,
-            "session": null,
-            "methods": methods,
-            "reason": reason,
-            "modelCatalog": catalog.map(|c| c.json()),
-            "modelSwitch": switch,
-            "nativeSessionId": native_session,
-            "reportedActive": reported_active,
-        }))
+        Ok(self.completion.build_acp_state(catalog))
     }
 
     async fn acp_call(
@@ -6813,6 +6766,13 @@ impl PtySupervisor {
                 bridge
                     .attach_hook_record_port(broker as Arc<dyn nexus_harness_core::HookRecordPort>);
             }
+            if let Some(publisher) = self.gateway_stream.clone() {
+                let session_id = t.session.0.clone();
+                let agent_id = t.agent_id.to_owned();
+                bridge.set_model_state_publisher(Arc::new(move |state| {
+                    publisher.publish_session_model_state(&session_id, Some(&agent_id), state);
+                }));
+            }
             env.push((
                 "NEXUS_HERMES_BRIDGE_SOCKET".into(),
                 bridge.endpoint().to_string(),
@@ -7503,16 +7463,41 @@ impl PtySupervisor {
             owner.set_queue_state_publisher(publisher);
         }
         let terminal = self.terminal_screen(session);
+        let model_choice: Arc<native_model_choice::NativeModelChoice> = Arc::default();
+        let harness = Arc::new(AntigravityNativeHarness {
+            model_choice: model_choice.clone(),
+            input,
+            completion: owner.clone(),
+            terminal,
+        });
+        if let Some(publisher) = self.gateway_stream.clone() {
+            let session_id = session.0.clone();
+            let weak_harness = Arc::downgrade(&harness);
+            let last_state: Arc<Mutex<Option<serde_json::Value>>> = Arc::default();
+            model_choice.set_on_change(Arc::new(move || {
+                let Some(harness) = weak_harness.upgrade() else {
+                    return;
+                };
+                let publisher = publisher.clone();
+                let session_id = session_id.clone();
+                let last_state = last_state.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        use nexus_agent::adapter::HarnessBackend;
+                        if let Ok(state) = harness.acp_state().await {
+                            let mut last = last_state.lock().unwrap();
+                            if last.as_ref() != Some(&state) {
+                                *last = Some(state.clone());
+                                drop(last);
+                                publisher.publish_session_model_state(&session_id, None, state);
+                            }
+                        }
+                    });
+                }
+            }));
+        }
         self.with_antigravity_owner(session, &owner, || {
-            self.transport.bind(
-                session.clone(),
-                Arc::new(AntigravityNativeHarness {
-                    model_choice: Arc::default(),
-                    input,
-                    completion: owner.clone(),
-                    terminal,
-                }),
-            )
+            self.transport.bind(session.clone(), harness)
         })
         .ok_or_else(|| PtyError::Io("native observation binding was replaced during launch".into()))
     }
@@ -7673,6 +7658,12 @@ impl PtySupervisor {
                     }
                 },
             ));
+        }
+        if let Some(publisher) = self.gateway_stream.clone() {
+            let session_id = session.0.clone();
+            owner.set_model_state_publisher(Arc::new(move |state| {
+                publisher.publish_session_model_state(&session_id, None, state);
+            }));
         }
         self.with_claude_owner(session, &owner, || {
             self.transport.bind(
@@ -10246,6 +10237,13 @@ impl PtySupervisor {
         );
         if let Some(broker) = self.hook_decisions.get().cloned() {
             bridge.attach_hook_record_port(broker as Arc<dyn nexus_harness_core::HookRecordPort>);
+        }
+        if let Some(publisher) = self.gateway_stream.clone() {
+            let session_id = t.session.0.clone();
+            let agent_id = t.agent_id.to_owned();
+            bridge.set_model_state_publisher(Arc::new(move |state| {
+                publisher.publish_session_model_state(&session_id, Some(&agent_id), state);
+            }));
         }
         let files = write_opencode_plugin_files(&PathBuf::from(state_dir), t.session)
             .map_err(|e| PtyError::Io(format!("write opencode plugin files: {e}")))?;
