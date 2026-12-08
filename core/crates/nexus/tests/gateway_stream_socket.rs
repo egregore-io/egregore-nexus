@@ -1477,3 +1477,241 @@ async fn ws_sink_enriches_spawned_and_removed_fleet_events_with_single_member_ro
 
 #[path = "unit/gateway_stream_observation.rs"]
 mod observation_tests;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1161_opencode_bridge_model_state_publisher_with_gateway_stream_and_reentrancy() {
+    use nexus::daemon::opencode_plugin_bridge::{OpenCodePluginBridge, OpenCodePluginBridgeOptions};
+    use nexus_pty::HarnessInput;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let publisher = GatewayStreamPublisher::new(32);
+    let (client, server) = duplex(16_384);
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let server_task = tokio::spawn(serve_gateway_stream_connection(
+        server,
+        store,
+        publisher.clone(),
+        "oc-token".to_string(),
+        "boot_t1161_oc".to_string(),
+    ));
+    write_gateway_client_frame(
+        &mut client_write,
+        &GatewayStreamClientFrame::Hello {
+            version: 1,
+            token: "oc-token".to_string(),
+            subscriptions: vec![],
+            hooks: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = read_gateway_stream_frame_named(&mut client_read, "ready").await;
+
+    let session = SessionId("s_t1161_opencode".into());
+    let events = Arc::new(WsSink::new(16, None)) as Arc<dyn EventSink>;
+    let bridge = OpenCodePluginBridge::start(
+        session.clone(),
+        events,
+        OpenCodePluginBridgeOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    let reentered = Arc::new(AtomicUsize::new(0));
+    let input_cb = bridge.input();
+    let pub_cb = publisher.clone();
+    let reentered_cb = reentered.clone();
+    bridge.set_model_state_publisher(Arc::new(move |state| {
+        // Re-entrancy proof: `acp_state()` locks `child_root` and `turns` on the bridge.
+        let reread = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(HarnessInput::acp_state(&*input_cb))
+        })
+        .unwrap();
+        assert_eq!(reread["nativeSessionId"], state["nativeSessionId"]);
+        reentered_cb.fetch_add(1, Ordering::SeqCst);
+        pub_cb.publish_session_model_state("s_t1161_opencode", Some("a_oc"), state);
+    }));
+
+    assert!(bridge.bind_child_root("oc_native_root"));
+    let first = timeout(Duration::from_secs(2), async {
+        loop {
+            if let GatewayStreamFrame::SessionModelState {
+                session_id,
+                agent_id,
+                state,
+            } = read_gateway_stream_frame_named(&mut client_read, "opencode bind").await
+            {
+                break (session_id, agent_id, state);
+            }
+        }
+    })
+    .await
+    .expect("SessionModelState frame on OpenCode bind_child_root");
+    assert_eq!(first.0, "s_t1161_opencode");
+    assert_eq!(first.1.as_deref(), Some("a_oc"));
+    assert_eq!(first.2["nativeSessionId"], "oc_native_root");
+
+    // Push model catalog via HTTP endpoint on the real bridge.
+    let addr = bridge
+        .endpoint()
+        .base_url()
+        .strip_prefix("http://")
+        .unwrap()
+        .to_string();
+    let mut http = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let body = json!({
+        "sessionId": "oc_native_root",
+        "options": [
+            {
+                "provider": "anthropic",
+                "model": "claude-opus-4-6",
+                "name": "Opus 4.6",
+                "efforts": ["high"]
+            }
+        ]
+    })
+    .to_string();
+    let req = format!(
+        "POST /model-catalog HTTP/1.1\r\nHost: bridge\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        bridge.endpoint().token(),
+        body.len()
+    );
+    http.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    http.read_to_end(&mut resp).await.unwrap();
+    assert!(String::from_utf8_lossy(&resp).contains("204"));
+
+    let catalog_frame = timeout(Duration::from_secs(2), async {
+        loop {
+            if let GatewayStreamFrame::SessionModelState { state, .. } =
+                read_gateway_stream_frame_named(&mut client_read, "opencode catalog").await
+            {
+                if state["modelCatalog"].is_object() {
+                    break state;
+                }
+            }
+        }
+    })
+    .await
+    .expect("SessionModelState frame on OpenCode /model/catalog");
+    assert_eq!(
+        catalog_frame["modelCatalog"]["options"][0]["modelId"],
+        "anthropic/claude-opus-4-6"
+    );
+    assert!(reentered.load(Ordering::SeqCst) >= 2);
+
+    bridge.shutdown();
+    drop((client_read, client_write));
+    let _ = server_task.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t1161_hermes_bridge_model_state_publisher_with_gateway_stream_and_reentrancy() {
+    use nexus::daemon::hermes_gateway::HermesGatewayBridge;
+    use nexus_dispatch::Bell;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let publisher = GatewayStreamPublisher::new(32);
+    let (client, server) = duplex(16_384);
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let server_task = tokio::spawn(serve_gateway_stream_connection(
+        server,
+        store,
+        publisher.clone(),
+        "hermes-token".to_string(),
+        "boot_t1161_hermes".to_string(),
+    ));
+    write_gateway_client_frame(
+        &mut client_write,
+        &GatewayStreamClientFrame::Hello {
+            version: 1,
+            token: "hermes-token".to_string(),
+            subscriptions: vec![],
+            hooks: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = read_gateway_stream_frame_named(&mut client_read, "ready").await;
+
+    let events = Arc::new(WsSink::new(16, None)) as Arc<dyn EventSink>;
+    let bridge = HermesGatewayBridge::start(
+        SessionId("s_t1161_hermes".into()),
+        dir.path().join("hermes-bridge.sock"),
+        "hermes-secret".into(),
+        events,
+        Bell::new(),
+    )
+    .unwrap();
+
+    let reentered = Arc::new(AtomicUsize::new(0));
+    let bridge_cb = bridge.clone();
+    let pub_cb = publisher.clone();
+    let reentered_cb = reentered.clone();
+    bridge.set_model_state_publisher(Arc::new(move |state| {
+        // Re-entrancy proof: `model_state_snapshot()` locks `bridge.state.0` on the callback thread.
+        let reread = bridge_cb.model_state_snapshot();
+        assert_eq!(reread["revision"], state["revision"]);
+        reentered_cb.fetch_add(1, Ordering::SeqCst);
+        pub_cb.publish_session_model_state("s_t1161_hermes", Some("a_hermes"), state);
+    }));
+
+    let mut sock = UnixStream::connect(bridge.endpoint()).unwrap();
+    let sub = json!({
+        "t": "subscribe",
+        "token": "hermes-secret",
+        "sessionId": "s_t1161_hermes",
+    });
+    writeln!(sock, "{sub}").unwrap();
+    let cat = json!({
+        "t": "model_catalog",
+        "token": "hermes-secret",
+        "options": [{"provider": "anthropic", "model": "claude-opus-4-6", "efforts": ["high"]}],
+    });
+    writeln!(sock, "{cat}").unwrap();
+    let bind = json!({
+        "t": "model_binding",
+        "token": "hermes-secret",
+        "sessionId": "hermes-native-1",
+    });
+    writeln!(sock, "{bind}").unwrap();
+    sock.flush().unwrap();
+
+    let frame = timeout(Duration::from_secs(2), async {
+        loop {
+            if let GatewayStreamFrame::SessionModelState {
+                session_id,
+                agent_id,
+                state,
+            } = read_gateway_stream_frame_named(&mut client_read, "hermes model_binding").await
+            {
+                if state["nativeSessionId"] == "hermes-native-1" && state["modelCatalog"].is_object() {
+                    break (session_id, agent_id, state);
+                }
+            }
+        }
+    })
+    .await
+    .expect("SessionModelState frame from HermesGatewayBridge");
+    assert_eq!(frame.0, "s_t1161_hermes");
+    assert_eq!(frame.1.as_deref(), Some("a_hermes"));
+    assert_eq!(
+        frame.2["modelCatalog"]["options"][0]["modelId"],
+        "anthropic/claude-opus-4-6"
+    );
+    assert!(reentered.load(Ordering::SeqCst) >= 2);
+
+    drop(sock);
+    drop(bridge);
+    drop((client_read, client_write));
+    let _ = server_task.await;
+}

@@ -904,18 +904,16 @@ impl AgentTurnExecutionPort for PtyTransport {
     }
 
     fn busy_input_behavior(&self, recipient: &SessionId) -> nexus_contracts::BusyInputBehavior {
-        self.sessions.lock().unwrap().get(recipient).map_or(
+        let input = self.sessions.lock().unwrap().get(recipient).cloned();
+        input.map_or(
             nexus_contracts::BusyInputBehavior::NexusMainTurnQueue,
             |input| input.busy_input_behavior(),
         )
     }
 
     fn accepts_prompt_while_busy(&self, recipient: &SessionId) -> bool {
-        self.sessions
-            .lock()
-            .unwrap()
-            .get(recipient)
-            .is_some_and(|input| input.accepts_prompt_while_busy())
+        let input = self.sessions.lock().unwrap().get(recipient).cloned();
+        input.is_some_and(|input| input.accepts_prompt_while_busy())
     }
 
     /// Ordinary bus dispatch must never acquire interrupt authority, even if a separate
@@ -926,14 +924,15 @@ impl AgentTurnExecutionPort for PtyTransport {
     }
 
     fn request_fast_turn_observation(&self, recipient: &SessionId) {
-        if let Some(input) = self.sessions.lock().unwrap().get(recipient) {
+        let input = self.sessions.lock().unwrap().get(recipient).cloned();
+        if let Some(input) = input {
             input.request_fast_turn_observation();
         }
     }
 
     fn observe_turn(&self, recipient: &SessionId) -> nexus_contracts::TurnObservation {
-        let sessions = self.sessions.lock().unwrap();
-        match sessions.get(recipient) {
+        let input = self.sessions.lock().unwrap().get(recipient).cloned();
+        match input {
             Some(input) => nexus_contracts::TurnObservation {
                 steer_capability: SteerCapability::InterruptAndSend,
                 ..input.observe_turn()
@@ -955,9 +954,16 @@ impl AgentTurnExecutionPort for PtyTransport {
 
     fn active_turn_sessions(&self) -> Vec<SessionId> {
         let mut active = self.active_turns.sessions();
-        for (session, input) in self.sessions.lock().unwrap().iter() {
-            if input.has_observed_open_turn() && !active.contains(session) {
-                active.push(session.clone());
+        let sessions: Vec<(SessionId, Arc<HeadedBinding>)> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(session, input)| (session.clone(), input.clone()))
+            .collect();
+        for (session, input) in sessions {
+            if input.has_observed_open_turn() && !active.contains(&session) {
+                active.push(session);
             }
         }
         active

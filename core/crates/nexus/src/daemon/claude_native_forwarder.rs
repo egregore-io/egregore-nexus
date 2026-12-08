@@ -1099,6 +1099,20 @@ impl ClaudeTurnCompletion {
         reporting: nexus_agent::adapter::NativeModelReporting,
         source: ClaudeModelSource,
     ) -> bool {
+        let (attached, resolved) = self.attach_model_reporting_deferred(reporting, source);
+        if resolved {
+            self.notify_model_state();
+        }
+        attached
+    }
+
+    /// Attach model reporting while caller holds external supervisor exclusion, returning
+    /// `(attached, should_notify_model_state)` so the caller can publish outside all locks.
+    pub(crate) fn attach_model_reporting_deferred(
+        &self,
+        reporting: nexus_agent::adapter::NativeModelReporting,
+        source: ClaudeModelSource,
+    ) -> (bool, bool) {
         let mut state = self.activity.lock().unwrap();
         if !state.valid_owner
             || state.model_reporting_attached
@@ -1107,7 +1121,7 @@ impl ClaudeTurnCompletion {
                 .sink()
                 .accepts_profile(reporting.profile().identity())
         {
-            return false;
+            return (false, false);
         }
         state.transcript_turn = ClaudeTurnAncestry::default();
         state.transcript_input_at_ms = None;
@@ -1125,8 +1139,9 @@ impl ClaudeTurnCompletion {
             usage_message_bytes: 0,
             last_statusline: None,
         });
-        self.resolve_model_source(&mut state);
-        !matches!(state.model_source_state, ModelSourceState::Unavailable(_))
+        let resolved = self.resolve_model_source(&mut state);
+        let attached = !matches!(state.model_source_state, ModelSourceState::Unavailable(_));
+        (attached, resolved)
     }
 
     pub(crate) fn capture_model_source(
@@ -1306,13 +1321,15 @@ impl ClaudeTurnCompletion {
         true
     }
 
-    // Called only under captured activity exclusion. Never resolves another completion owner.
-    fn resolve_model_source(&self, state: &mut ClaudeActivity) {
+    // Called only under captured activity exclusion. Never resolves another completion owner,
+    // and never invokes `notify_model_state()` while `self.activity` is locked; returns whether
+    // model source state transitioned so the caller notifies after dropping the mutex guard.
+    fn resolve_model_source(&self, state: &mut ClaudeActivity) -> bool {
         let Some(reporter) = state.model_reporting.as_mut() else {
-            return;
+            return false;
         };
         let Some(pending) = reporter.pending.take() else {
-            return;
+            return false;
         };
         let selected = if !reporter
             .reporting
@@ -1358,7 +1375,7 @@ impl ClaudeTurnCompletion {
             }
         };
         match selected {
-            Ok(None) => return,
+            Ok(None) => return false,
             Ok(Some(source))
                 if (state.resume_seed_unconfirmed
                     || state
@@ -1388,7 +1405,7 @@ impl ClaudeTurnCompletion {
             }
         }
         self.model_source_notify.notify_waiters();
-        self.notify_model_state();
+        true
     }
 
     /// One atomic, binding-owned snapshot. Ambiguous/truncated facts remain unknown even when
@@ -1430,7 +1447,7 @@ impl ClaudeTurnCompletion {
         self.activity.lock().unwrap().unknown
     }
     pub fn invalidate(&self) {
-        let _raw_write = self.raw_write_lane.lock().unwrap();
+        let raw_write = self.raw_write_lane.lock().unwrap();
         let mut state = self.activity.lock().unwrap();
         if state.valid_owner {
             state.valid_owner = false;
@@ -1445,6 +1462,7 @@ impl ClaudeTurnCompletion {
             .unwrap()
             .retain(|pending| !pending.retained_after_queue_admission);
         drop(state);
+        drop(raw_write);
         self.clear_tracked_subagents();
         self.notify.notify_waiters();
         self.submission_notify.notify_waiters();
@@ -2357,13 +2375,17 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
         if !state.valid_owner {
             return;
         }
-        self.resolve_model_source(&mut state);
+        let resolved = self.resolve_model_source(&mut state);
         state.model_switch.hook_len = file_len.filter(|len| complete && *len >= state.offset);
         if file_len.is_none_or(|len| len < state.offset) {
             state.revision +=
                 u64::from(!state.unknown || (!state.ambiguous && state.open.is_some()));
             state.unknown = true;
             state.ambiguous |= state.open.is_some();
+            drop(state);
+            if resolved {
+                self.notify_model_state();
+            }
             // A truncated source cannot close established work, even after cursor rewind.
             return;
         }
@@ -3425,7 +3447,7 @@ impl ClaudeTurnCompletion {
                 let changed = owner.notify.notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
-                {
+                let stop_worker = {
                     // Bounded, so a worker whose binding was replaced while a held delivery kept
                     // the lane ends instead of waiting on it.
                     let Ok(_lane) =
@@ -3452,24 +3474,24 @@ impl ClaudeTurnCompletion {
                     reported_lane_wait = false;
                     if !owner.dispatch_model(&*input).await {
                         owner.confirm_model_dialog(&*input).await;
-                        let stop_worker = {
-                            let mut state = owner.activity.lock().unwrap();
-                            if state.valid_owner && state.model_switch.blocked_by_old_command() {
-                                Self::observe_model_dialog(&mut state, &*input);
-                            }
-                            !state.valid_owner
-                                || (!state.model_switch.blocked_by_old_command()
-                                    && state.model_switch.queued_command().is_none())
-                        };
-                        owner.notify_model_state();
-                        if stop_worker {
-                            owner.activity.lock().unwrap().model_switch_worker = false;
-                            owner.notify_model_state();
-                            return;
+                        let mut state = owner.activity.lock().unwrap();
+                        if state.valid_owner && state.model_switch.blocked_by_old_command() {
+                            Self::observe_model_dialog(&mut state, &*input);
                         }
+                        let stop = !state.valid_owner
+                            || (!state.model_switch.blocked_by_old_command()
+                                && state.model_switch.queued_command().is_none());
+                        if stop {
+                            state.model_switch_worker = false;
+                        }
+                        stop
                     } else {
-                        owner.notify_model_state();
+                        false
                     }
+                };
+                owner.notify_model_state();
+                if stop_worker {
+                    return;
                 }
                 // Periodically recheck the native dialog while this binding owns one.
                 // Hook notifications usually wake the lane first.

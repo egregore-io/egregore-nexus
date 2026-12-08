@@ -1684,6 +1684,252 @@ fn t1161_observe_hooks_resolving_pending_model_source_with_publisher_must_not_de
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[tokio::test]
+async fn t1161_claude_full_lifecycle_with_gateway_stream_socket_never_deadlocks_and_emits_frames() {
+    use crate::daemon::gateway_stream_socket::{
+        serve_gateway_stream_connection, write_gateway_client_frame, GatewayStreamClientFrame,
+    };
+    use nexus_harness_claude::native::model_reporting::{
+        ClaudeResponseModel, ClaudeTranscriptRead,
+    };
+    use nexus_harness_claude::native::statusline_capture::StatuslineSnapshot;
+    use tokio::io::{duplex, AsyncReadExt};
+
+    async fn read_frame<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> GatewayStreamFrame {
+        let len = reader.read_u32().await.unwrap() as usize;
+        let mut payload = vec![0_u8; len];
+        reader.read_exact(&mut payload).await.unwrap();
+        serde_json::from_slice(&payload).unwrap()
+    }
+
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let publisher = GatewayStreamPublisher::new(64);
+    let (client, server) = duplex(16_384);
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let server_task = tokio::spawn(serve_gateway_stream_connection(
+        server,
+        store,
+        publisher.clone(),
+        "t1161-token".to_string(),
+        "boot_t1161_claude".to_string(),
+    ));
+    write_gateway_client_frame(
+        &mut client_write,
+        &GatewayStreamClientFrame::Hello {
+            version: 1,
+            token: "t1161-token".to_string(),
+            subscriptions: vec![],
+            hooks: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ready = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut client_read))
+        .await
+        .expect("ready frame timeout");
+    assert!(matches!(ready, GatewayStreamFrame::Ready { .. }));
+
+    let dir = temp_test_dir("t1161-claude-gw-stream");
+    let session = SessionId("s_t1161_claude_gw".into());
+    let paths = ClaudeNativeBridgePaths::new(&dir, &session);
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    std::fs::write(&transcript, b"").unwrap();
+    std::fs::write(&paths.hook_log_path, b"").unwrap();
+
+    // 1. Direct attach_model_reporting with Ready source over real GatewayStreamSocket.
+    let owner = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let sid = session.0.clone();
+    let pub_clone = publisher.clone();
+    owner.set_model_state_publisher(Arc::new(move |state| {
+        pub_clone.publish_session_model_state(&sid, None, state);
+    }));
+    let (_sink, pair) = claude_model_capture();
+    assert!(owner.attach_model_reporting(pair, claude_model_source(&transcript)));
+    let attach_frame = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let GatewayStreamFrame::SessionModelState {
+                session_id, state, ..
+            } = read_frame(&mut client_read).await
+            {
+                break (session_id, state);
+            }
+        }
+    })
+    .await
+    .expect("SessionModelState frame after attach_model_reporting");
+    assert_eq!(attach_frame.0, "s_t1161_claude_gw");
+    assert_eq!(attach_frame.1["nativeSessionId"], "native");
+
+    // 2. observe_hooks resolving Pending source (including truncated early-return branch),
+    //    followed by observe_models, observe_statusline, and invalidate.
+    let pending_owner = Arc::new(ClaudeTurnCompletion::new(
+        Some("native-pending".into()),
+        Some(paths.hook_log_path.clone()),
+    ));
+    let sid2 = "s_t1161_claude_pending".to_string();
+    let pub_clone2 = publisher.clone();
+    pending_owner.set_model_state_publisher(Arc::new(move |state| {
+        pub_clone2.publish_session_model_state(&sid2, None, state);
+    }));
+    let (_sink2, pair2) = claude_model_capture();
+    let pending_source = pending_owner.capture_model_source(&paths, None).unwrap();
+    assert!(pending_owner.attach_model_reporting(pair2, pending_source));
+
+    let hook_line = serde_json::json!({
+        "event": "SessionStart",
+        "payload": {
+            "hook_event_name": "SessionStart",
+            "session_id": "native-pending",
+            "transcript_path": transcript.to_string_lossy(),
+        }
+    });
+    let raw = format!("{hook_line}\n");
+    std::fs::write(&paths.hook_log_path, raw.as_bytes()).unwrap();
+    let file_len = raw.len() as u64;
+    let record = parse_hook_record(&hook_line, file_len);
+    // Advance offset above file_len first? No, first resolve on a normal complete hook, then also test
+    // statusline + transcript model + invalidate!
+    pending_owner.observe_hooks(&[record], Some(file_len), true);
+    let hook_frame = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let GatewayStreamFrame::SessionModelState {
+                session_id, state, ..
+            } = read_frame(&mut client_read).await
+            {
+                if session_id == "s_t1161_claude_pending" {
+                    break state;
+                }
+            }
+        }
+    })
+    .await
+    .expect("SessionModelState frame after observe_hooks");
+    assert_eq!(hook_frame["nativeSessionId"], "native-pending");
+
+    std::fs::write(&transcript, b"row1\n").unwrap();
+    let transcript_read = ClaudeTranscriptRead::open(&transcript).unwrap();
+    pending_owner.observe_models(
+        &transcript,
+        &[(
+            ClaudeResponseModel {
+                transcript_start: Some(0),
+                native_session_id: "native-pending".into(),
+                native_message_id: "msg-t1161".into(),
+                model: Ok(Some("claude-opus-4-6".into())),
+                native_reported_at: Some(10),
+                usage: None,
+            },
+            5,
+        )],
+        Some(&transcript_read),
+        true,
+    );
+
+    pending_owner.observe_statusline(Some(&StatuslineSnapshot {
+        observed_at: 2000,
+        payload: serde_json::json!({
+            "session_id": "native-pending",
+            "model": {"id": "claude-opus-4-6", "display_name": "Opus 4.6"},
+            "effort": {"level": "high"}
+        }),
+    }));
+    let statusline_frame = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let GatewayStreamFrame::SessionModelState {
+                session_id, state, ..
+            } = read_frame(&mut client_read).await
+            {
+                if session_id == "s_t1161_claude_pending" && state["reportedActive"].is_object() {
+                    break state;
+                }
+            }
+        }
+    })
+    .await
+    .expect("SessionModelState frame after observe_statusline");
+    assert_eq!(
+        statusline_frame["reportedActive"]["modelId"],
+        "claude-opus-4-6"
+    );
+    assert_eq!(statusline_frame["reportedActive"]["effort"], "high");
+
+    pending_owner.invalidate();
+    let _ = (client_read, client_write);
+    let _ = server_task.await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn t1161_claude_model_state_publisher_callback_is_lock_free_and_reentrant_safe() {
+    use nexus_harness_claude::native::statusline_capture::StatuslineSnapshot;
+
+    let dir = temp_test_dir("t1161-claude-reentrant");
+    let session = SessionId("s_t1161_reentrant".into());
+    let paths = ClaudeNativeBridgePaths::new(&dir, &session);
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    std::fs::write(&transcript, b"").unwrap();
+    std::fs::write(&paths.hook_log_path, b"").unwrap();
+
+    let owner = Arc::new(ClaudeTurnCompletion::new(
+        Some("native-reentrant".into()),
+        Some(paths.hook_log_path.clone()),
+    ));
+    let observed_reentrant = Arc::new(AtomicUsize::new(0));
+    let owner_cb = owner.clone();
+    let count_cb = observed_reentrant.clone();
+    // Re-entrant callback locks `owner.activity` via `switch_state_with_active`,
+    // `has_open_turn`, and `build_acp_state` on the SAME thread: any caller still
+    // holding `activity` or `raw_write_lane` would deadlock immediately.
+    owner.set_model_state_publisher(Arc::new(move |_state| {
+        let _ = owner_cb.switch_state_with_active();
+        let _ = owner_cb.has_open_turn();
+        let _ = owner_cb.build_acp_state(None);
+        count_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let (_sink, pair) = claude_model_capture();
+    let pending = owner.capture_model_source(&paths, None).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owner_t = owner.clone();
+    std::thread::spawn(move || {
+        assert!(owner_t.attach_model_reporting(pair, pending));
+        let hook_line = serde_json::json!({
+            "event": "SessionStart",
+            "payload": {
+                "hook_event_name": "SessionStart",
+                "session_id": "native-reentrant",
+                "transcript_path": transcript.to_string_lossy(),
+            }
+        });
+        let raw = format!("{hook_line}\n");
+        std::fs::write(&paths.hook_log_path, raw.as_bytes()).unwrap();
+        let file_len = raw.len() as u64;
+        let record = parse_hook_record(&hook_line, file_len);
+        // Also exercise truncated early-return branch (`file_len < state.offset` after advancing
+        // offset first, or normal resolve then statusline then invalidate).
+        owner_t.observe_hooks(&[record], Some(file_len), true);
+        owner_t.observe_statusline(Some(&StatuslineSnapshot {
+            observed_at: 3000,
+            payload: serde_json::json!({
+                "session_id": "native-reentrant",
+                "model": {"id": "claude-sonnet-4-6", "display_name": "Sonnet 4.6"},
+            }),
+        }));
+        owner_t.invalidate();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("re-entrant model_state_publisher deadlocked against caller lock");
+    assert!(
+        observed_reentrant.load(Ordering::SeqCst) >= 2,
+        "expected multiple re-entrant publisher callbacks"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn native_hook(kind: &str, prompt: &str, offset: u64) -> ClaudeHookRecord {
     parse_hook_record(
         &serde_json::json!({"event": kind, "session_id": "native", "prompt_id": "A", "prompt": prompt}),

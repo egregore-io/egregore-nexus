@@ -501,3 +501,115 @@ fn native_model_choice_queue_entry_publishes_confirmed_snapshot() {
         );
     });
 }
+
+#[test]
+fn t1161_native_model_choice_on_change_with_gateway_stream_and_reentrancy() {
+    use crate::daemon::gateway_stream_socket::{
+        serve_gateway_stream_connection, write_gateway_client_frame, GatewayStreamClientFrame,
+        GatewayStreamFrame, GatewayStreamPublisher,
+    };
+    use tokio::io::{duplex, AsyncReadExt};
+
+    async fn read_frame<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> GatewayStreamFrame {
+        let len = reader.read_u32().await.unwrap() as usize;
+        let mut payload = vec![0_u8; len];
+        reader.read_exact(&mut payload).await.unwrap();
+        serde_json::from_slice(&payload).unwrap()
+    }
+
+    run_with_watchdog("t1161_native_model_choice_on_change_gw", || async {
+        let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let publisher = GatewayStreamPublisher::new(32);
+        let (client, server) = duplex(8192);
+        let (mut client_read, mut client_write) = tokio::io::split(client);
+        let server_task = tokio::spawn(serve_gateway_stream_connection(
+            server,
+            store,
+            publisher.clone(),
+            "agy-gw-token".to_string(),
+            "boot_t1161_agy".to_string(),
+        ));
+        write_gateway_client_frame(
+            &mut client_write,
+            &GatewayStreamClientFrame::Hello {
+                version: 1,
+                token: "agy-gw-token".to_string(),
+                subscriptions: vec![],
+                hooks: None,
+            },
+        )
+        .await
+        .unwrap();
+        let ready = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut client_read))
+            .await
+            .unwrap();
+        assert!(matches!(ready, GatewayStreamFrame::Ready { .. }));
+
+        let rig = setup_rig(AfterEnter::Confirm, None, None, None).await;
+        let state = Arc::new(NativeModelChoice::default());
+        let owner_id = rig.owner.owner_id().to_string();
+        let reentrant_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let state_cb = state.clone();
+        let pub_cb = publisher.clone();
+        let owner_cb = owner_id.clone();
+        let calls_cb = reentrant_calls.clone();
+        state.set_on_change(Arc::new(move || {
+            // Re-entrancy proof: `snapshot` locks `NativeModelChoice.state` on the callback thread.
+            let (revision, switch) = state_cb.snapshot(&owner_cb);
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            pub_cb.publish_session_model_state(
+                "s_t1161_agy_model",
+                None,
+                serde_json::json!({
+                    "backend": "headed",
+                    "revision": revision,
+                    "modelSwitch": switch,
+                }),
+            );
+        }));
+
+        let authorized: Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync> =
+            Arc::new(|| Ok(()));
+        let params = QueuedModelSwitchParams {
+            session_id: "s_t1161_agy_model".into(),
+            model_id: "gemini-3.0-pro".into(),
+            effort: Some("high".into()),
+        };
+        let _ = state
+            .queue(
+                rig.owner.clone(),
+                rig.screen.clone(),
+                MODEL_ROOT.into(),
+                &rig.catalog,
+                params,
+                authorized,
+            )
+            .expect("queue native model switch");
+
+        let confirmed_state = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let GatewayStreamFrame::SessionModelState {
+                    session_id, state, ..
+                } = read_frame(&mut client_read).await
+                {
+                    assert_eq!(session_id, "s_t1161_agy_model");
+                    if state["modelSwitch"]["confirmed"]["kind"] == "configured" {
+                        break state;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("expected confirmed SessionModelState frame from Antigravity on_change");
+
+        assert!(reentrant_calls.load(Ordering::SeqCst) >= 2);
+        assert_eq!(
+            confirmed_state["modelSwitch"]["confirmed"]["nativeSessionId"],
+            MODEL_ROOT
+        );
+
+        let _ = (client_read, client_write);
+        let _ = server_task.await;
+    });
+}

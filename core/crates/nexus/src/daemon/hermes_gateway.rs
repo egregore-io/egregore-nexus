@@ -687,6 +687,11 @@ impl HermesGatewayBridge {
         guard.model_state_publisher = Some(publisher);
     }
 
+    #[doc(hidden)]
+    pub fn model_state_snapshot(&self) -> Value {
+        self.model_state()
+    }
+
     /// Override the bounded FIFO queue capacity for observational hook records before the worker
     /// starts (used in hermetic saturation tests).
     pub fn set_hook_record_queue_capacity(&self, capacity: usize) {
