@@ -2173,3 +2173,99 @@ async fn t663_r2_split_store_rollback_second_store_failure_surfaces_error_and_re
 
     state2.teardown_owned_transports_for_shutdown().await;
 }
+
+/// T-1168: Switching an offline headed `agy` runtime to headless ACP must emit BOTH `"resume"`
+/// (from ACP runtime publication, matching headed PTY / Codex / OpenCode) AND `"mode_switched"`
+/// on `sys.agent.lifecycle` so live subscribers (Lens / Gateway) immediately see the switched
+/// headless agent online with `transport = "acp"` instead of staying frozen on stale `offline`.
+#[tokio::test]
+async fn t1168_headless_agy_switch_emits_resume_and_mode_switched_lifecycle_events() {
+    let root = tempfile::tempdir().unwrap();
+    let nexus_home = root.path().join("nexus-home");
+    std::fs::create_dir_all(&nexus_home).unwrap();
+    let args_log = root.path().join("fake-agy-args.log");
+    let fake_agy = write_fake_agy_script(root.path(), &args_log);
+    let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
+
+    let id_db = root.path().join("identity.db");
+    let daemon_store = DaemonStore::open(id_db.to_str().unwrap()).await.unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+    let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
+    let fail_resume = Arc::new(AtomicBool::new(false));
+    let busy_turn = Arc::new(AtomicBool::new(false));
+    let mut registry = AdapterRegistry::new();
+    {
+        let log_f = log.clone();
+        let fail_f = fail_resume.clone();
+        let busy_f = busy_turn.clone();
+        registry.register_observed(
+            &hid("agy"),
+            Arc::new(move |_| {
+                Arc::new(RecordingAgyAcpAdapter::new(
+                    log_f.clone(),
+                    fail_f.clone(),
+                    busy_f.clone(),
+                ))
+            }),
+            AntigravityAdapter::model_reporting_profile(),
+        );
+    }
+
+    let state = AppState::wire_pty_with_registry(store.clone(), &Config::default(), registry)
+        .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    state.skip_revive_readiness_for_test();
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    let key = "11681168-1111-2222-3333-444444444444";
+    let sid = register_split_agy_runtime(
+        &state,
+        "s_t1168_nel",
+        "a_t1168_nel",
+        "nel",
+        "/tmp",
+        "pty",
+        "headed",
+        "mux",
+        Some(key),
+    )
+    .await;
+    AgentRuntimes::new(&store).stop(&sid.0).await.unwrap();
+    Sessions::new(&store)
+        .set_presence(&sid, Presence::Offline)
+        .await
+        .unwrap();
+
+    let dev_events = nexus_store::repos::DeveloperEvents::new(&store);
+    let before_seq = dev_events
+        .latest_seq(nexus_store::repos::AGENT_LIFECYCLE_TOPIC)
+        .await
+        .unwrap();
+
+    let resp = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": true }),
+    )
+    .await;
+    assert!(resp.error.is_none(), "switch failed: {:?}", resp.error);
+
+    let after = dev_events
+        .since(nexus_store::repos::AGENT_LIFECYCLE_TOPIC, before_seq)
+        .await
+        .unwrap();
+    let lifecycles: Vec<&str> = after
+        .iter()
+        .filter(|row| row.session_id.as_deref() == Some(sid.0.as_str()))
+        .filter_map(|row| row.lifecycle.as_deref())
+        .collect();
+    assert!(
+        lifecycles.contains(&"mode_switched"),
+        "expected mode_switched lifecycle event, got {lifecycles:?}"
+    );
+    assert!(
+        lifecycles.contains(&"resume"),
+        "expected ACP revive to emit resume lifecycle event (matching PTY/Codex/OpenCode), got {lifecycles:?}"
+    );
+
+    state.teardown_owned_transports_for_shutdown().await;
+}

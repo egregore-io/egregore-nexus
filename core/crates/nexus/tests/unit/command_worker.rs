@@ -5305,5 +5305,159 @@ async fn t1089_harness_compact_retries_headed_pre_entry_deferred_and_fails_on_te
     assert_eq!(terminal_row.attempts, 1);
 }
 
+#[tokio::test]
+async fn t1168_acp_turn_release_clears_prompt_retry_hold_for_immediate_queued_drain() {
+    use nexus_contracts::ports::{
+        PromptAcceptanceFence, PromptAcceptanceOutcome, PromptAcceptanceReceipt,
+        PromptFenceDecision, PromptTransportReceipt,
+    };
+    use nexus_contracts::{EventSink, WsEvent};
+
+    struct BusyThenIdleAcpExec {
+        busy: AtomicBool,
+        captured_fence: Mutex<Option<Arc<dyn PromptAcceptanceFence>>>,
+        delivered: Mutex<Vec<String>>,
+    }
+
+    struct ReadyReceipt;
+
+    #[async_trait::async_trait]
+    impl PromptAcceptanceReceipt for ReadyReceipt {
+        async fn wait(self: Box<Self>) -> PromptTransportReceipt {
+            PromptTransportReceipt::AcceptedWritten
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for BusyThenIdleAcpExec {
+        async fn launch(&self, _: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+            unreachable!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+            unreachable!()
+        }
+        async fn inject_turn(
+            &self,
+            _: &SessionId,
+            _: &NexusBatch,
+        ) -> Result<(), ContractError> {
+            Ok(())
+        }
+        fn is_harness_alive(&self, _: &SessionId) -> Option<bool> {
+            Some(true)
+        }
+        async fn submit_prompt_for_acceptance(
+            &self,
+            _: &SessionId,
+            text: String,
+            _: Arc<dyn EventSink>,
+            _: WsEvent,
+            fence: Arc<dyn PromptAcceptanceFence>,
+        ) -> PromptAcceptanceOutcome {
+            if self.busy.load(Ordering::Acquire) {
+                return PromptAcceptanceOutcome::BusyDeferred;
+            }
+            match fence.acquire_before_shutdown().await {
+                PromptFenceDecision::DeferredForShutdown => {
+                    PromptAcceptanceOutcome::DeferredForShutdown
+                }
+                PromptFenceDecision::Armed(guard) => {
+                    assert!(guard.try_enter());
+                    drop(guard);
+                    self.busy.store(true, Ordering::Release);
+                    *self.captured_fence.lock().unwrap() = Some(fence);
+                    self.delivered.lock().unwrap().push(text);
+                    PromptAcceptanceOutcome::Submitted(Box::new(ReadyReceipt))
+                }
+            }
+        }
+    }
+
+    let exec = Arc::new(BusyThenIdleAcpExec {
+        busy: AtomicBool::new(false),
+        captured_fence: Mutex::new(None),
+        delivered: Mutex::new(Vec::new()),
+    });
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    let operator = state
+        .identity
+        .register(human_register("operator", "ck_t1168_drain"))
+        .await
+        .unwrap();
+    exact_test_agent(&state).await;
+    bind_exact_test_runtime(&state, "s_t1168_acp").await;
+    let sid = SessionId("s_t1168_acp".into());
+    Sessions::new(&state.store)
+        .set_transport(&sid, "acp")
+        .await
+        .unwrap();
+
+    let repo = CommandIntents::new(&state.store);
+    let mk_prompt = |id: &str, text: &str, created_at: i64| {
+        let mut row = prompt_intent(id, &operator, "operator", "ck_t1168_drain", text, created_at);
+        row.request_json = serde_json::json!({
+            "name": "target",
+            "agentId": "a_exact",
+            "expectedSessionId": "s_t1168_acp",
+            "text": text,
+            "clientMessageId": format!("cm_{id}")
+        })
+        .to_string();
+        row
+    };
+
+    repo.insert_pending(mk_prompt("cmd_t1168_p1", "first turn", 1))
+        .await
+        .unwrap();
+    assert!(process_next_for_lane(&state, WorkerLane::HarnessPrompt)
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.get("cmd_t1168_p1").await.unwrap().unwrap().status,
+        "done"
+    );
+
+    repo.insert_pending(mk_prompt("cmd_t1168_p2", "queued follow-up", 2))
+        .await
+        .unwrap();
+    assert!(process_next_for_lane(&state, WorkerLane::HarnessPrompt)
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.get("cmd_t1168_p2").await.unwrap().unwrap().status,
+        "pending",
+        "queued follow-up must defer cleanly without cancelling Turn 1"
+    );
+    assert!(
+        state.is_prompt_retry_held(&sid),
+        "BusyDeferred must arm per-session retry backoff while Turn 1 is active"
+    );
+
+    exec.busy.store(false, Ordering::Release);
+    let fence = exec
+        .captured_fence
+        .lock()
+        .unwrap()
+        .take()
+        .expect("Turn 1 captured acceptance fence");
+    fence.notify_turn_released();
+
+    assert!(
+        !state.is_prompt_retry_held(&sid),
+        "notify_turn_released must clear prompt_retry_not_before immediately so queued ACP prompts do not stall behind backoff"
+    );
+    assert!(process_next_for_lane(&state, WorkerLane::HarnessPrompt)
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.get("cmd_t1168_p2").await.unwrap().unwrap().status,
+        "done"
+    );
+    assert_eq!(
+        *exec.delivered.lock().unwrap(),
+        vec!["first turn".to_string(), "queued follow-up".to_string()]
+    );
+}
+
 #[path = "stop_observation.rs"]
 mod stop_observation;
