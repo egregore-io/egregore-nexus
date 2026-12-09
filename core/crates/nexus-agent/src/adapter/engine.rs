@@ -3610,7 +3610,11 @@ impl AcpEngine {
         const ADVERTISEMENT_WAIT: Duration = Duration::from_secs(3);
         let deadline = tokio::time::Instant::now() + ADVERTISEMENT_WAIT;
         let advertised = loop {
+            // `touch()` wakes with `notify_waiters`, which only reaches enabled futures: enable
+            // before the check so an advertisement landing in between is never missed.
             let notified = self.updates.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(advertised) = self.updates.advertises_command("compact") {
                 break advertised;
             }
