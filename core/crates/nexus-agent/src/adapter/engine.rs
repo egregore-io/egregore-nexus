@@ -3066,6 +3066,7 @@ impl AcpEngine {
     /// over ACP.
     pub async fn new_session(&self, cwd: Option<&str>, ctx: &LaunchCtx) -> Result<(), NexusError> {
         let _config = self.config_lock.lock().await;
+        validate_launch_config_for_ctx(ctx).map_err(NexusError::Invalid)?;
         let req = build_new_session_request_for_capabilities(cwd, ctx, self.supports_mcp_http());
         {
             let mut guard = self.conn.lock().await;
@@ -3144,6 +3145,7 @@ impl AcpEngine {
         ctx: &LaunchCtx,
     ) -> Result<(), NexusError> {
         let _config = self.config_lock.lock().await;
+        validate_launch_config_for_ctx(ctx).map_err(NexusError::Invalid)?;
         let session_id = SessionId::new(resume_key);
         let request =
             build_load_session_request_for_capabilities(resume_key, cwd, ctx, self.supports_mcp_http());
@@ -3244,6 +3246,7 @@ impl AcpEngine {
         ctx: &LaunchCtx,
     ) -> Result<(), NexusError> {
         let _config = self.config_lock.lock().await;
+        validate_launch_config_for_ctx(ctx).map_err(NexusError::Invalid)?;
         let session_id = SessionId::new(resume_key);
         let request = build_resume_session_request_for_capabilities(
             resume_key,
@@ -4490,8 +4493,35 @@ pub fn build_resume_session_request_for_capabilities(
         .meta(ctx.session_meta.clone())
 }
 
+/// Validate `ctx.launch_config` fail-closed against active MCP Hub suppressed servers (`T-1103`).
+pub fn validate_launch_config_for_ctx(ctx: &LaunchCtx) -> Result<(), String> {
+    if let Some(launch_cfg) = ctx.launch_config.as_ref() {
+        let suppressed: &[String] = ctx
+            .mcp_hub
+            .as_ref()
+            .map(|h| h.suppressed_servers.as_slice())
+            .unwrap_or(&[]);
+        launch_cfg.validate(suppressed)?;
+    }
+    Ok(())
+}
+
+/// Checked variant of [`bus_mcp_servers_for_capabilities`] that fails closed if
+/// `ctx.launch_config` violates schema bounds or Hub suppression rules (`T-1103`).
+pub fn try_bus_mcp_servers_for_capabilities(
+    ctx: &LaunchCtx,
+    supports_http: bool,
+) -> Result<Vec<SchemaMcpServer>, String> {
+    validate_launch_config_for_ctx(ctx)?;
+    Ok(bus_mcp_servers_for_capabilities(ctx, supports_http))
+}
+
 /// Build the ACP `mcpServers` list for a session request given whether the harness advertised
 /// `agentCapabilities.mcpCapabilities.http`.
+///
+/// Callers in session open/load/resume validate `ctx.launch_config` fail-closed via
+/// [`validate_launch_config_for_ctx`] beforehand; direct callers that need checked errors should
+/// use [`try_bus_mcp_servers_for_capabilities`].
 pub fn bus_mcp_servers_for_capabilities(
     ctx: &LaunchCtx,
     supports_http: bool,

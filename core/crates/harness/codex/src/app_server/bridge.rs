@@ -379,6 +379,9 @@ pub struct BridgeLaunchOptions {
     pub launch_args: Vec<String>,
     /// Optional systemd `MemoryHigh` / `MemoryMax` scope limits applied when spawning `codex app-server`.
     pub memory_limits: nexus_common::ScopeMemoryLimits,
+    /// Optional resolved per-agent launch configuration (`T-1103`) applied as `-c` TOML overrides
+    /// underneath Nexus-managed `mcp_hub` / `nexus-bus` overrides.
+    pub launch_config: Option<nexus_contracts::LaunchConfig>,
 }
 
 /// Live codex app-server resources for one headed session.
@@ -1375,8 +1378,12 @@ impl CodexBridge {
             opts.codex_home = Some(home.clone());
             // Validate policy before spawning any app-server subprocess.
             let policy = refuse_unsupported(resolve_home_policy(&home, &options.launch_args))?;
-            let server =
-                CodexAppServer::start_with_memory_limits(opts, &options.memory_limits).await?;
+            let server = CodexAppServer::start_with_memory_limits_and_launch_config(
+                opts,
+                &options.memory_limits,
+                options.launch_config.as_ref(),
+            )
+            .await?;
             (home, policy, ServerRef::Exclusive(server))
         };
         let rollout_root = home.join("sessions");
@@ -1634,6 +1641,7 @@ impl CodexBridge {
             hook_records,
             launch_args,
             memory_limits,
+            launch_config,
         } = options;
         let approvals: Arc<dyn ApprovalHandler> =
             Arc::new(BrokeredApprovals::new(approval_port).with_hook_records(hook_records.clone()));
@@ -1895,7 +1903,11 @@ impl CodexBridge {
             }
         } else {
             tokio::select! {
-                server = CodexAppServer::start_with_memory_limits(opts, &memory_limits) => {
+                server = CodexAppServer::start_with_memory_limits_and_launch_config(
+                    opts,
+                    &memory_limits,
+                    launch_config.as_ref(),
+                ) => {
                     ServerRef::Exclusive(server?)
                 }
                 _ = attempt.0.owner.revoked() => return Err(stale_binding()),

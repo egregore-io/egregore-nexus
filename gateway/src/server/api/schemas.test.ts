@@ -158,5 +158,31 @@ describe("T-1103 spawnSchema launchConfig", () => {
         },
       }).success,
     ).toBe(false);
+
+    expect(
+      spawnSchema.safeParse({
+        kind: "claude",
+        launchConfig: {
+          version: 1,
+          mcpServers: {
+            bad: { type: "stdio", command: "node", args: ["a\0b"] },
+          },
+        },
+      }).success,
+    ).toBe(false);
+
+    let deep: unknown = true;
+    for (let i = 0; i <= 64; i += 1) {
+      deep = { n: deep };
+    }
+    expect(
+      spawnSchema.safeParse({
+        kind: "claude",
+        launchConfig: {
+          version: 1,
+          settings: deep as Record<string, unknown>,
+        },
+      }).success,
+    ).toBe(false);
   });
 });

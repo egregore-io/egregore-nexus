@@ -125,8 +125,8 @@ fn spawn_request(name: &str) -> SpawnRequest {
         headless: true,
         backend: None,
         auto_reply: None,
-    },
-    launch_config: None,
+        launch_config: None,
+    }
 }
 
 async fn setup_source(state: &AppState) {

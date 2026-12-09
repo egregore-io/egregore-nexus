@@ -98,14 +98,41 @@ const LAUNCH_MCP_SERVER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const LAUNCH_SKILL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const LAUNCH_HUB_GRANT_TARGET_RE = /^(\*|[A-Za-z0-9_-]{1,64}(\/[A-Za-z0-9_-]{1,64})?)$/;
 const MAX_LAUNCH_SETTINGS_BYTES = 64 * 1024;
+const MAX_LAUNCH_SETTINGS_DEPTH = 64;
 const MAX_LAUNCH_SKILL_BYTES = 64 * 1024;
+
+function hasNoNulAndBoundedDepth(val: unknown, depth: number): boolean {
+  if (depth > MAX_LAUNCH_SETTINGS_DEPTH) return false;
+  if (Array.isArray(val)) {
+    return val.every((item) => hasNoNulAndBoundedDepth(item, depth + 1));
+  }
+  if (val && typeof val === "object") {
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (k.includes("\0") || !hasNoNulAndBoundedDepth(v, depth + 1)) return false;
+    }
+  }
+  return true;
+}
+
+function validStringMap(map: Record<string, string>): boolean {
+  for (const [k, v] of Object.entries(map)) {
+    if (!k.trim() || k.includes("\0") || v.includes("\0")) return false;
+  }
+  return true;
+}
 
 export const launchMcpServerSpecSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("stdio"),
     command: z.string().trim().min(1).refine((v) => !v.includes("\0"), "invalid command"),
-    args: z.array(z.string()).max(64).optional(),
-    env: z.record(z.string(), z.string()).optional(),
+    args: z
+      .array(z.string().refine((v) => !v.includes("\0"), "arg must not contain NUL"))
+      .max(64)
+      .optional(),
+    env: z
+      .record(z.string(), z.string())
+      .refine(validStringMap, "env keys must be non-empty and values must not contain NUL")
+      .optional(),
   }).strict(),
   z.object({
     type: z.literal("http"),
@@ -113,7 +140,10 @@ export const launchMcpServerSpecSchema = z.discriminatedUnion("type", [
       (v) => (v.startsWith("http://") || v.startsWith("https://")) && !v.includes("\0"),
       "must be an http(s) URL",
     ),
-    headers: z.record(z.string(), z.string()).optional(),
+    headers: z
+      .record(z.string(), z.string())
+      .refine(validStringMap, "header keys must be non-empty and values must not contain NUL")
+      .optional(),
   }).strict(),
 ]);
 
@@ -137,6 +167,10 @@ export const launchConfigSchema = z.object({
   version: z.literal(1),
   settings: z
     .record(z.string(), z.unknown())
+    .refine(
+      (val) => hasNoNulAndBoundedDepth(val, 1),
+      "launchConfig.settings exceeds depth 64 or contains NUL key",
+    )
     .refine(
       (val) => Buffer.byteLength(JSON.stringify(val), "utf8") <= MAX_LAUNCH_SETTINGS_BYTES,
       "launchConfig.settings exceeds 64 KiB limit",

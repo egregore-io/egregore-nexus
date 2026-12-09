@@ -48,18 +48,25 @@ impl AppState {
         if identity.disabled_at.is_some() {
             return Err(invalid("agent identity is disabled"));
         }
-        if let Some(cfg) = launch_config {
-            crate::daemon::launch_config::apply_launch_config_before_spawn(
-                std::path::Path::new(&self.nexus_home),
-                session,
-                agent_id,
-                cfg,
+        let mut launch_cfg_guard = if let Some(cfg) = launch_config {
+            Some(
+                crate::daemon::launch_config::apply_launch_config_before_spawn(
+                    std::path::Path::new(&self.nexus_home),
+                    session,
+                    agent_id,
+                    cfg,
+                )
+                .await?,
             )
-            .await?;
-        }
+        } else {
+            None
+        };
         let resumed = self.explicit_resume_row(row, None).await?;
         if &resumed != session {
             return Err(invalid("resume returned a different canonical session"));
+        }
+        if let Some(ref mut guard) = launch_cfg_guard {
+            guard.commit();
         }
         Ok(nexus_contracts::SpawnResponse {
             session_id: resumed,

@@ -9,26 +9,76 @@ impl AppState {
         project: &str,
         owner: Option<&Caller>,
     ) -> Result<SpawnResponse, nexus_contracts::ContractError> {
-        if let Some(cfg) = req.launch_config.as_ref() {
+        let pre_session = nexus_common::new_session_id();
+        let pre_identity = self
+            .resolve_launch_identity_for_session(&req, project, &pre_session)
+            .await
+            .map_err(|e| e.to_contract_error())?;
+        let pre_synced_agent_id = if let Some(cfg) = req.launch_config.as_ref() {
             cfg.validate(&[]).map_err(|msg| nexus_contracts::ContractError {
                 code: nexus_contracts::codes::INVALID_PARAMS,
                 message: msg,
             })?;
-        }
+            // Sync Hub grants strictly before spawning whenever the durable agent_id is already
+            // known (existing agent identity); for brand-new mock-port identities whose agent_id
+            // derives from the returned session_id, sync right after spawn with full rollback.
+            let synthesized = format!("a_{}", pre_session.0);
+            if pre_identity.agent_id != synthesized {
+                crate::daemon::launch_config::sync_launch_config_hub_grants(
+                    std::path::Path::new(&self.nexus_home),
+                    &pre_identity.agent_id,
+                    cfg,
+                )
+                .await?;
+                Some(pre_identity.agent_id.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let resp = self.agent.launch(req.clone()).await?;
         let identity = self
             .resolve_launch_identity_for_session(&req, project, &resp.session_id)
             .await
             .map_err(|e| e.to_contract_error())?;
-        if let Some(cfg) = req.launch_config.as_ref() {
-            crate::daemon::launch_config::apply_launch_config_before_spawn(
-                std::path::Path::new(&self.nexus_home),
-                &resp.session_id,
-                &identity.agent_id,
-                cfg,
-            )
-            .await?;
-        }
+        let mut launch_cfg_guard = if let Some(cfg) = req.launch_config.as_ref() {
+            if pre_synced_agent_id.as_deref() == Some(identity.agent_id.as_str()) {
+                // Hub grants already synced before spawn; persist snapshot with rollback guard.
+                let previous = crate::daemon::launch_config::load_launch_config_snapshot(
+                    std::path::Path::new(&self.nexus_home),
+                    &resp.session_id,
+                )
+                .ok()
+                .flatten();
+                crate::daemon::launch_config::save_launch_config_snapshot(
+                    std::path::Path::new(&self.nexus_home),
+                    &resp.session_id,
+                    cfg,
+                )
+                .map_err(|e| nexus_contracts::ContractError {
+                    code: nexus_contracts::codes::INTERNAL_ERROR,
+                    message: format!("persist launch config snapshot: {e}"),
+                })?;
+                Some(crate::daemon::launch_config::LaunchConfigSnapshotGuard::new_armed(
+                    std::path::Path::new(&self.nexus_home),
+                    &resp.session_id,
+                    previous,
+                ))
+            } else {
+                Some(
+                    crate::daemon::launch_config::apply_launch_config_before_spawn(
+                        std::path::Path::new(&self.nexus_home),
+                        &resp.session_id,
+                        &identity.agent_id,
+                        cfg,
+                    )
+                    .await?,
+                )
+            }
+        } else {
+            None
+        };
         let mut admission_fence = self
             .capture_launch_admission_epoch(&identity.agent_id, &resp.session_id)
             .await;
@@ -60,13 +110,19 @@ impl AppState {
                         )
                         .await
                         .map_err(|e| e.to_contract_error())?;
-                        return self
+                        let result = self
                             .finish_fresh_launch(
                                 &identity.agent_id,
                                 resp.session_id,
                                 admission_fence,
                             )
                             .await;
+                        if result.is_ok() {
+                            if let Some(ref mut guard) = launch_cfg_guard {
+                                guard.commit();
+                            }
+                        }
+                        return result;
                     }
                 },
             )
@@ -95,7 +151,14 @@ impl AppState {
         self.persist_runtime_resurrection_descriptor(&registered, "headless", "acp", None)
             .await
             .map_err(|e| e.to_contract_error())?;
-        self.finish_fresh_launch(&identity.agent_id, resp.session_id, admission_fence)
-            .await
+        let result = self
+            .finish_fresh_launch(&identity.agent_id, resp.session_id, admission_fence)
+            .await;
+        if result.is_ok() {
+            if let Some(ref mut guard) = launch_cfg_guard {
+                guard.commit();
+            }
+        }
+        result
     }
 }

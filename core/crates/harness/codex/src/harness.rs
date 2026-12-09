@@ -130,6 +130,106 @@ impl CodexAdapter {
             };
         command.env = ctx.env.clone();
         let preparation_error = (|| {
+            let suppressed: &[String] = ctx
+                .mcp_hub
+                .as_ref()
+                .map(|h| h.suppressed_servers.as_slice())
+                .unwrap_or(&[]);
+            if let Some(cfg) = ctx.launch_config.as_ref() {
+                cfg.validate(suppressed)?;
+                if let Some(caller_settings) = cfg.settings.as_ref() {
+                    let sanitized = crate::headed::sanitize_caller_codex_settings(caller_settings);
+                    update_codex_config_env(&mut command, |object| {
+                        let existing = std::mem::take(object);
+                        let mut merged = sanitized.clone();
+                        nexus_contracts::deep_merge_json_overlay(&mut merged, existing);
+                        *object = merged;
+                        Ok(())
+                    })?;
+                }
+                if ctx.suppress_acp_mcp && !cfg.mcp_servers.is_empty() {
+                    update_codex_config_env(&mut command, |object| {
+                        let mcp_servers = object
+                            .entry("mcp_servers")
+                            .or_insert_with(|| serde_json::json!({}))
+                            .as_object_mut()
+                            .ok_or("CODEX_CONFIG mcp_servers must be an object")?;
+                        for (name, spec) in &cfg.mcp_servers {
+                            let entry = match spec {
+                                nexus_contracts::LaunchMcpServerSpec::Stdio {
+                                    command,
+                                    args,
+                                    env,
+                                } => {
+                                    let mut obj = serde_json::Map::new();
+                                    obj.insert(
+                                        "command".to_string(),
+                                        serde_json::Value::String(command.clone()),
+                                    );
+                                    if !args.is_empty() {
+                                        obj.insert(
+                                            "args".to_string(),
+                                            serde_json::Value::Array(
+                                                args.iter()
+                                                    .cloned()
+                                                    .map(serde_json::Value::String)
+                                                    .collect(),
+                                            ),
+                                        );
+                                    }
+                                    if !env.is_empty() {
+                                        obj.insert(
+                                            "env".to_string(),
+                                            serde_json::Value::Object(
+                                                env.iter()
+                                                    .map(|(k, v)| {
+                                                        (
+                                                            k.clone(),
+                                                            serde_json::Value::String(v.clone()),
+                                                        )
+                                                    })
+                                                    .collect(),
+                                            ),
+                                        );
+                                    }
+                                    serde_json::Value::Object(obj)
+                                }
+                                nexus_contracts::LaunchMcpServerSpec::Http { url, headers } => {
+                                    let mut obj = serde_json::Map::new();
+                                    obj.insert(
+                                        "url".to_string(),
+                                        serde_json::Value::String(url.clone()),
+                                    );
+                                    if !headers.is_empty() {
+                                        obj.insert(
+                                            "http_headers".to_string(),
+                                            serde_json::Value::Object(
+                                                headers
+                                                    .iter()
+                                                    .map(|(k, v)| {
+                                                        (
+                                                            k.clone(),
+                                                            serde_json::Value::String(v.clone()),
+                                                        )
+                                                    })
+                                                    .collect(),
+                                            ),
+                                        );
+                                    }
+                                    serde_json::Value::Object(obj)
+                                }
+                            };
+                            mcp_servers.insert(name.clone(), entry);
+                        }
+                        Ok(())
+                    })?;
+                }
+                if let Some(cwd) = ctx.cwd.as_deref() {
+                    let skills_root = Path::new(cwd).join(".codex").join("skills");
+                    nexus_common::materialize_managed_launch_skills(&skills_root, &cfg.skills)
+                        .map_err(|e| format!("materialize Codex launch skills: {e}"))?;
+                }
+            }
             if let Some(cwd) = ctx.cwd.as_deref() {
                 add_launch_hooks(&mut command, cwd)?;
             }

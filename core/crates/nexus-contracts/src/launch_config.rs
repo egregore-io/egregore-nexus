@@ -19,8 +19,14 @@ pub const LAUNCH_CONFIG_VERSION: u32 = 1;
 /// Maximum serialized byte size of [`LaunchConfig::settings`].
 pub const MAX_LAUNCH_SETTINGS_BYTES: usize = 64 * 1024;
 
+/// Maximum JSON object/array nesting depth permitted in [`LaunchConfig::settings`].
+pub const MAX_LAUNCH_SETTINGS_DEPTH: usize = 64;
+
 /// Maximum number of custom non-Hub MCP servers in one [`LaunchConfig`].
 pub const MAX_LAUNCH_MCP_SERVERS: usize = 32;
+
+/// Maximum number of CLI arguments for one stdio MCP server in [`LaunchConfig::mcp_servers`].
+pub const MAX_LAUNCH_MCP_ARGS: usize = 64;
 
 /// Maximum number of MCP Hub grant rules in one [`LaunchConfig`].
 pub const MAX_LAUNCH_HUB_GRANTS: usize = 64;
@@ -47,7 +53,7 @@ pub enum LaunchGrantEffect {
 /// One resolved MCP Hub grant rule (`*`, `<provider>`, or `<provider>/<tool>`).
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LaunchHubGrant {
     pub target: String,
     pub effect: LaunchGrantEffect,
@@ -56,7 +62,7 @@ pub struct LaunchHubGrant {
 /// One agent-local (non-Hub) MCP server specification injected at launch.
 #[typeshare(serialized_as = "Value")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LaunchMcpServerSpec {
     Stdio {
         command: String,
@@ -75,7 +81,7 @@ pub enum LaunchMcpServerSpec {
 /// One resolved skill materialized launch-locally (`<skills_dir>/<name>/SKILL.md`).
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LaunchSkillSpec {
     pub name: String,
     pub content: String,
@@ -84,7 +90,7 @@ pub struct LaunchSkillSpec {
 /// Bounded per-agent launch configuration handed from the Lens Nexus plugin (or CLI) to Nexus.
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LaunchConfig {
     #[serde(default = "default_launch_config_version")]
     pub version: u32,
@@ -168,6 +174,39 @@ fn normalized_server_key(name: &str) -> String {
     name.trim().to_ascii_lowercase().replace('-', "_")
 }
 
+fn validate_settings_value(value: &Value, depth: usize) -> Result<(), String> {
+    if depth > MAX_LAUNCH_SETTINGS_DEPTH {
+        return Err(format!(
+            "launchConfig.settings exceeds max nesting depth of {MAX_LAUNCH_SETTINGS_DEPTH}"
+        ));
+    }
+    match value {
+        Value::Object(map) => validate_settings_map(map, depth + 1),
+        Value::Array(items) => {
+            for item in items {
+                validate_settings_value(item, depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_settings_map(map: &Map<String, Value>, depth: usize) -> Result<(), String> {
+    if depth > MAX_LAUNCH_SETTINGS_DEPTH {
+        return Err(format!(
+            "launchConfig.settings exceeds max nesting depth of {MAX_LAUNCH_SETTINGS_DEPTH}"
+        ));
+    }
+    for (key, value) in map {
+        if key.contains('\0') {
+            return Err("launchConfig.settings keys must not contain NUL bytes".to_string());
+        }
+        validate_settings_value(value, depth)?;
+    }
+    Ok(())
+}
+
 impl LaunchConfig {
     /// Fail-closed validation of schema bounds, reserved names, path safety, and Hub-suppression
     /// bypass prevention.
@@ -180,6 +219,7 @@ impl LaunchConfig {
         }
 
         if let Some(settings) = &self.settings {
+            validate_settings_map(settings, 1)?;
             let encoded_len = serde_json::to_vec(settings)
                 .map_err(|err| format!("serialize launchConfig.settings: {err}"))?
                 .len();
@@ -221,14 +261,31 @@ impl LaunchConfig {
                 ));
             }
             match spec {
-                LaunchMcpServerSpec::Stdio { command, .. } => {
+                LaunchMcpServerSpec::Stdio { command, args, env } => {
                     if command.trim().is_empty() || command.contains('\0') {
                         return Err(format!(
                             "launchConfig.mcpServers.{name}.command must be a non-empty executable"
                         ));
                     }
+                    if args.len() > MAX_LAUNCH_MCP_ARGS {
+                        return Err(format!(
+                            "launchConfig.mcpServers.{name}.args exceeds limit of {MAX_LAUNCH_MCP_ARGS}"
+                        ));
+                    }
+                    if args.iter().any(|arg| arg.contains('\0')) {
+                        return Err(format!(
+                            "launchConfig.mcpServers.{name}.args must not contain NUL bytes"
+                        ));
+                    }
+                    for (k, v) in env {
+                        if k.trim().is_empty() || k.contains('\0') || v.contains('\0') {
+                            return Err(format!(
+                                "launchConfig.mcpServers.{name}.env contains invalid key or NUL byte"
+                            ));
+                        }
+                    }
                 }
-                LaunchMcpServerSpec::Http { url, .. } => {
+                LaunchMcpServerSpec::Http { url, headers } => {
                     let trimmed = url.trim();
                     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
                         || trimmed.contains('\0')
@@ -236,6 +293,13 @@ impl LaunchConfig {
                         return Err(format!(
                             "launchConfig.mcpServers.{name}.url must be an http:// or https:// URL"
                         ));
+                    }
+                    for (k, v) in headers {
+                        if k.trim().is_empty() || k.contains('\0') || v.contains('\0') {
+                            return Err(format!(
+                                "launchConfig.mcpServers.{name}.headers contains invalid key or NUL byte"
+                            ));
+                        }
                     }
                 }
             }
@@ -295,11 +359,24 @@ impl LaunchConfig {
 
 /// Deep-merge a Nexus-protected JSON object `overlay` on top of a caller-supplied `base` map so
 /// Nexus-owned bridge keys (hooks, statusLine, nexus-bus, Hub suppression) always take precedence.
+/// Bounded to [`MAX_LAUNCH_SETTINGS_DEPTH`] levels to prevent stack overflow on pathological inputs.
 pub fn deep_merge_json_overlay(base: &mut Map<String, Value>, overlay: Map<String, Value>) {
+    deep_merge_json_overlay_depth(base, overlay, 0);
+}
+
+fn deep_merge_json_overlay_depth(
+    base: &mut Map<String, Value>,
+    overlay: Map<String, Value>,
+    depth: usize,
+) {
     for (k, v) in overlay {
+        if depth >= MAX_LAUNCH_SETTINGS_DEPTH {
+            base.insert(k, v);
+            continue;
+        }
         match (base.get_mut(&k), v) {
             (Some(Value::Object(base_obj)), Value::Object(overlay_obj)) => {
-                deep_merge_json_overlay(base_obj, overlay_obj);
+                deep_merge_json_overlay_depth(base_obj, overlay_obj, depth + 1);
             }
             (_, val) => {
                 base.insert(k, val);

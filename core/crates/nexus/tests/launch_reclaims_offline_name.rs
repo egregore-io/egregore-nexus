@@ -346,8 +346,8 @@ fn spawn_request() -> SpawnRequest {
         headless: true,
         backend: None,
         auto_reply: None,
-    },
-    launch_config: None,
+        launch_config: None,
+    }
 }
 
 fn id_launch_request(agent_id: &str) -> SpawnRequest {
@@ -364,8 +364,8 @@ fn id_launch_request(agent_id: &str) -> SpawnRequest {
         headless: true,
         backend: None,
         auto_reply: None,
-    },
-    launch_config: None,
+        launch_config: None,
+    }
 }
 
 fn new_agent(agent_id: &str, name: &str) -> NewAgent {
@@ -439,8 +439,8 @@ fn codex_resume_request(name: &str) -> SpawnRequest {
         headless: false,
         backend: None,
         auto_reply: None,
-    },
-    launch_config: None,
+        launch_config: None,
+    }
 }
 
 fn codex_resume_request_without_name() -> SpawnRequest {
@@ -457,8 +457,8 @@ fn codex_resume_request_without_name() -> SpawnRequest {
         headless: false,
         backend: None,
         auto_reply: None,
-    },
-    launch_config: None,
+        launch_config: None,
+    }
 }
 
 fn claude_resume_request(name: &str) -> SpawnRequest {
@@ -475,8 +475,8 @@ fn claude_resume_request(name: &str) -> SpawnRequest {
         headless: false,
         backend: None,
         auto_reply: None,
-    },
-    launch_config: None,
+        launch_config: None,
+    }
 }
 
 fn opencode_resume_request(name: &str) -> SpawnRequest {
@@ -493,8 +493,8 @@ fn opencode_resume_request(name: &str) -> SpawnRequest {
         headless: false,
         backend: None,
         auto_reply: None,
-    },
-    launch_config: None,
+        launch_config: None,
+    }
 }
 
 #[tokio::test]

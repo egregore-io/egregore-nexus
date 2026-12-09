@@ -17,8 +17,8 @@ fn spawn(kind: &str, backend: Option<&str>) -> SpawnRequest {
         headless: false,
         backend: backend.map(str::to_string),
         auto_reply: None,
-    },
-    launch_config: None,
+        launch_config: None,
+    }
 }
 
 #[test]

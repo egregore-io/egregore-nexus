@@ -278,6 +278,25 @@ fn claude_mcp_server_spec_json(spec: &nexus_contracts::LaunchMcpServerSpec) -> V
     }
 }
 
+/// Strip reserved Nexus-owned keys from caller-supplied Claude `launchConfig.settings` (`T-1103`).
+///
+/// Custom MCP servers must be declared through validated `launchConfig.mcpServers` (never smuggled
+/// via `settings.mcpServers`, where they would bypass Hub suppression when `mcp_hub.is_some()`),
+/// and caller `settings.env` may never overwrite `NEXUS_*` identity/token environment variables.
+pub fn sanitize_caller_claude_settings(
+    caller_settings: &serde_json::Map<String, Value>,
+) -> serde_json::Map<String, Value> {
+    let mut sanitized = caller_settings.clone();
+    sanitized.retain(|key, _| {
+        let norm = key.trim().to_ascii_lowercase().replace('-', "_");
+        norm != "mcpservers" && norm != "mcp_servers"
+    });
+    if let Some(Value::Object(env_obj)) = sanitized.get_mut("env") {
+        env_obj.retain(|k, _| !k.trim().to_ascii_uppercase().starts_with("NEXUS_"));
+    }
+    sanitized
+}
+
 /// Prepare the bridge directory and write launch-local Claude settings merged with optional
 /// caller-supplied [`nexus_contracts::LaunchConfig`] (`T-1103`). Nexus-owned bridge keys
 /// (`hooks`, `statusLine`, `mcpServers`, Hub suppression keys) always take precedence over
@@ -331,7 +350,7 @@ pub fn write_launch_settings_with_launch_config(
         }
     }
     let merged = if let Some(caller_settings) = launch_config.and_then(|c| c.settings.as_ref()) {
-        let mut base = caller_settings.clone();
+        let mut base = sanitize_caller_claude_settings(caller_settings);
         if let Value::Object(nexus_obj) = nexus_settings {
             nexus_contracts::deep_merge_json_overlay(&mut base, nexus_obj);
         }

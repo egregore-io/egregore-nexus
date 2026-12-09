@@ -843,16 +843,35 @@ impl Agent {
         let resolved_memory = self.resolve_agent_memory(&env, None);
         let env = Self::merge_resolved_memory_env(&resolved_memory, env);
         let launch_config = if let Some(nexus_home) = env_value(&env, "NEXUS_HOME") {
-            nexus_common::load_launch_config_snapshot(std::path::Path::new(&nexus_home), &session)
-                .map_err(|e| {
+            let loaded = nexus_common::load_launch_config_snapshot(
+                std::path::Path::new(&nexus_home),
+                &session,
+            )
+            .map_err(|e| {
+                (
+                    None,
+                    ContractError {
+                        code: nexus_contracts::codes::INVALID_PARAMS,
+                        message: format!("load launch config snapshot for {session}: {e}"),
+                    },
+                )
+            })?;
+            if let Some(cfg) = loaded.as_ref() {
+                let suppressed: &[String] = mcp_hub
+                    .as_ref()
+                    .map(|h| h.suppressed_servers.as_slice())
+                    .unwrap_or(&[]);
+                cfg.validate(suppressed).map_err(|msg| {
                     (
                         None,
                         ContractError {
                             code: nexus_contracts::codes::INVALID_PARAMS,
-                            message: format!("load launch config snapshot for {session}: {e}"),
+                            message: msg,
                         },
                     )
-                })?
+                })?;
+            }
+            loaded
         } else {
             None
         };

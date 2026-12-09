@@ -8,6 +8,31 @@ fn is_passive_test_program(program: &str) -> bool {
 }
 
 impl AppState {
+    async fn apply_optional_launch_config_for_row(
+        &self,
+        row: &nexus_store::repos::SessionRow,
+        launch_config: Option<&nexus_contracts::LaunchConfig>,
+    ) -> Result<
+        Option<crate::daemon::launch_config::LaunchConfigSnapshotGuard>,
+        nexus_contracts::ContractError,
+    > {
+        let Some(cfg) = launch_config else {
+            return Ok(None);
+        };
+        let agent_id = row
+            .agent_id
+            .as_deref()
+            .unwrap_or(row.session_id.0.as_str());
+        let guard = crate::daemon::launch_config::apply_launch_config_before_spawn(
+            std::path::Path::new(&self.nexus_home),
+            &row.session_id,
+            agent_id,
+            cfg,
+        )
+        .await?;
+        Ok(Some(guard))
+    }
+
     pub(super) async fn launch_agent_inner(
         &self,
         mut req: SpawnRequest,
@@ -42,7 +67,16 @@ impl AppState {
                             if req.initial_prompt.is_some() {
                                 return Err(Self::initial_prompt_not_fresh_error());
                             }
+                            let mut launch_cfg_guard = self
+                                .apply_optional_launch_config_for_row(
+                                    &row,
+                                    req.launch_config.as_ref(),
+                                )
+                                .await?;
                             let session = self.explicit_resume_codex_row(row, thread_id).await?;
+                            if let Some(ref mut guard) = launch_cfg_guard {
+                                guard.commit();
+                            }
                             return Ok(SpawnResponse {
                                 session_id: session,
                             });
@@ -64,9 +98,18 @@ impl AppState {
                         ));
                     }
                     if !req.headless {
+                        let mut launch_cfg_guard = self
+                            .apply_optional_launch_config_for_row(
+                                &owner,
+                                req.launch_config.as_ref(),
+                            )
+                            .await?;
                         let session = self
                             .explicit_resume_codex_appserver_row(owner, thread_id)
                             .await?;
+                        if let Some(ref mut guard) = launch_cfg_guard {
+                            guard.commit();
+                        }
                         return Ok(SpawnResponse {
                             session_id: session,
                         });
@@ -111,9 +154,15 @@ impl AppState {
                             });
                         }
                     }
+                    let mut launch_cfg_guard = self
+                        .apply_optional_launch_config_for_row(&row, req.launch_config.as_ref())
+                        .await?;
                     let session = self
                         .explicit_resume_row(row, effective_requested_key.as_deref())
                         .await?;
+                    if let Some(ref mut guard) = launch_cfg_guard {
+                        guard.commit();
+                    }
                     return Ok(SpawnResponse {
                         session_id: session,
                     });
@@ -124,9 +173,15 @@ impl AppState {
             }
         }
         if let Some(row) = self.same_identity_resume_row(&req, &project).await? {
+            let mut launch_cfg_guard = self
+                .apply_optional_launch_config_for_row(&row, req.launch_config.as_ref())
+                .await?;
             let session = self
                 .explicit_resume_row(row, effective_requested_key.as_deref())
                 .await?;
+            if let Some(ref mut guard) = launch_cfg_guard {
+                guard.commit();
+            }
             return Ok(SpawnResponse {
                 session_id: session,
             });
@@ -176,15 +231,19 @@ impl AppState {
         req.name = identity.name.clone();
         req.project = Some(identity.project.clone());
         let launch_label = identity.launch_label().to_string();
-        if let Some(cfg) = req.launch_config.as_ref() {
-            crate::daemon::launch_config::apply_launch_config_before_spawn(
-                std::path::Path::new(&self.nexus_home),
-                &session,
-                &identity.agent_id,
-                cfg,
+        let mut launch_cfg_guard = if let Some(cfg) = req.launch_config.as_ref() {
+            Some(
+                crate::daemon::launch_config::apply_launch_config_before_spawn(
+                    std::path::Path::new(&self.nexus_home),
+                    &session,
+                    &identity.agent_id,
+                    cfg,
+                )
+                .await?,
             )
-            .await?;
-        }
+        } else {
+            None
+        };
 
         let prepared_adapter = agent.prepare_adapter(&req.kind)?;
         let mut observation = self.reserve_adapter_observation(
@@ -318,6 +377,9 @@ impl AppState {
                 // Addressable is not Ready. Do not wake delivery or replay an initial prompt.
                 // Pending auth owns the open session and teardown will revoke its token.
                 hub_guard.disarm();
+                if let Some(ref mut guard) = launch_cfg_guard {
+                    guard.commit();
+                }
                 return Ok(SpawnResponse {
                     session_id: session,
                 });
@@ -385,6 +447,9 @@ impl AppState {
             .await;
         if result.is_ok() {
             hub_guard.disarm();
+            if let Some(ref mut guard) = launch_cfg_guard {
+                guard.commit();
+            }
         }
         result
     }
@@ -427,9 +492,15 @@ impl AppState {
                     .await?
                 {
                     if let Some(row) = self.codex_resume_session_row(&identity).await? {
+                        let mut resume_cfg_guard = self
+                            .apply_optional_launch_config_for_row(&row, req.launch_config.as_ref())
+                            .await?;
                         let session = self
                             .explicit_resume_codex_appserver_row(row, thread_id)
                             .await?;
+                        if let Some(ref mut guard) = resume_cfg_guard {
+                            guard.commit();
+                        }
                         return Ok(SpawnResponse {
                             session_id: session,
                         });
@@ -447,9 +518,15 @@ impl AppState {
                             &owner,
                         ));
                     }
+                    let mut resume_cfg_guard = self
+                        .apply_optional_launch_config_for_row(&owner, req.launch_config.as_ref())
+                        .await?;
                     let session = self
                         .explicit_resume_codex_appserver_row(owner, thread_id)
                         .await?;
+                    if let Some(ref mut guard) = resume_cfg_guard {
+                        guard.commit();
+                    }
                     return Ok(SpawnResponse {
                         session_id: session,
                     });
@@ -463,15 +540,19 @@ impl AppState {
                 .await
                 .map_err(|e| e.to_contract_error())?,
         };
-        if let Some(cfg) = req.launch_config.as_ref() {
-            crate::daemon::launch_config::apply_launch_config_before_spawn(
-                std::path::Path::new(&self.nexus_home),
-                &session,
-                &identity.agent_id,
-                cfg,
+        let mut launch_cfg_guard = if let Some(cfg) = req.launch_config.as_ref() {
+            Some(
+                crate::daemon::launch_config::apply_launch_config_before_spawn(
+                    std::path::Path::new(&self.nexus_home),
+                    &session,
+                    &identity.agent_id,
+                    cfg,
+                )
+                .await?,
             )
-            .await?;
-        }
+        } else {
+            None
+        };
 
         let name = identity.name.clone();
         let project = identity.project.clone();
@@ -527,7 +608,13 @@ impl AppState {
                     }
                     // Durable ownership survives a stopped process or daemon restart. Reuse
                     // the owner identity only after its actual transport has been restored.
+                    let mut resume_cfg_guard = self
+                        .apply_optional_launch_config_for_row(&owner, req.launch_config.as_ref())
+                        .await?;
                     let session = self.explicit_resume_row(owner, Some(native_key)).await?;
+                    if let Some(ref mut guard) = resume_cfg_guard {
+                        guard.commit();
+                    }
                     return Ok(SpawnResponse {
                         session_id: session,
                     });
@@ -730,6 +817,9 @@ impl AppState {
                 .await;
             if result.is_ok() {
                 hub_guard.disarm();
+                if let Some(ref mut guard) = launch_cfg_guard {
+                    guard.commit();
+                }
             }
             return result;
         }
@@ -906,6 +996,9 @@ impl AppState {
                 .await;
             if result.is_ok() {
                 hub_guard.disarm();
+                if let Some(ref mut guard) = launch_cfg_guard {
+                    guard.commit();
+                }
             }
             return result;
         }
@@ -1180,6 +1273,9 @@ impl AppState {
             .await;
         if result.is_ok() {
             hub_guard.disarm();
+            if let Some(ref mut guard) = launch_cfg_guard {
+                guard.commit();
+            }
         }
         result
     }

@@ -183,8 +183,8 @@ fn spawn_req() -> SpawnRequest {
         headless: false,
         backend: None,
         auto_reply: None,
-    },
-    launch_config: None,
+        launch_config: None,
+    }
 }
 
 #[tokio::test]

@@ -1736,6 +1736,56 @@ describe("public API — EXTENDED surface dispatches to command ingress", () => 
     expect(res.body).toMatchObject({ sessionId: expect.any(String) });
   });
 
+  it("POST /api/v1/agents returns 403 when devicePrincipal supplies launchConfig (T-1103)", async () => {
+    const commands = makeCommandSpy();
+    const res = await handle(
+      req({
+        method: "POST",
+        path: "/api/v1/agents",
+        body: {
+          kind: "claude",
+          name: "worker-1",
+          launchConfig: { version: 1, settings: { promptSuggestionEnabled: false } },
+        },
+        caller: {
+          ...API_CALLER,
+          devicePrincipal: {
+            deviceId: "dev_test_1",
+            ownerId: "owner_1",
+            grants: [],
+          },
+        } as unknown as typeof API_CALLER,
+      }),
+      deps(undefined, commands),
+    );
+    expect(res.status).toBe(403);
+    expect(commands.calls).toHaveLength(0);
+  });
+
+  it("POST /api/v1/agents forwards validated launchConfig for owner operator (T-1103)", async () => {
+    const commands = makeCommandSpy();
+    const launchConfig = {
+      version: 1,
+      settings: { promptSuggestionEnabled: false },
+    };
+    const res = await handle(
+      req({
+        method: "POST",
+        path: "/api/v1/agents",
+        body: { kind: "claude", name: "worker-1", launchConfig },
+      }),
+      deps(undefined, commands),
+    );
+    expect([200, 201]).toContain(res.status);
+    expect(commands.calls).toEqual([
+      {
+        kind: COMMAND_KINDS.adminSpawn,
+        req: { kind: "claude", name: "worker-1", launchConfig },
+        caller: API_CALLER,
+      },
+    ]);
+  });
+
   it.each(
     ["claude", "codex", "opencode", "hermes"].flatMap((kind) =>
       [false, true].map((headless) => ({ kind, headless })),
