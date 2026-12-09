@@ -1625,7 +1625,8 @@ async function lifecycleTargetOwned(deps: ApiDeps, agentId: string, sessionId: s
   const row = deps.canonicalDb
     ? await canonicalAgentRuntimesFor(await deps.canonicalDb(), agentId, { includeStopped: true })
     : await agentRuntimesFor(await deps.db(), { id: agentId, includeStopped: true });
-  return row?.agentId === agentId && row.runtimes.some((r) => r.runtimeId === sessionId);
+  // A projected remote agent is never a local lifecycle target (T-1084 forwards those).
+  return row?.agentId === agentId && row.runtimes.some((r) => !r.remote && r.runtimeId === sessionId);
 }
 
 function lifecycleIdempotencyKey(raw: string | undefined): string | undefined {

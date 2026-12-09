@@ -583,7 +583,7 @@ export function makeDispatch(deps: DispatchDeps) {
           isTunneled
           || isCredentialManagementRoute(apiReq) || isSessionAcpRoute(apiReq) || isRelayAdminRoute(apiReq)
           || isDeviceAdminRoute(apiReq.path) || isDeviceAuthRoute(apiReq.path)
-          || isRemoteAccessSettingsRoute(apiReq.path),
+          || isRemoteAccessSettingsRoute(apiReq.path) || isAgentLifecyclePath(apiReq.path),
         requireIdentity:
           !isBearerRefreshRoute(apiReq)
           && !isDeviceAuthRoute(apiReq.path)
