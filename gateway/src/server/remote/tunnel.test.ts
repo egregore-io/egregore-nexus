@@ -9,10 +9,11 @@ import { pathToFileURL } from "node:url";
 
 import { createClient, type Client } from "@libsql/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import WebSocket from "ws";
+import WebSocket, { WebSocketServer } from "ws";
 
 import { makeDispatch } from "../../routes/api/v1/$";
 import { makeGetLoginHandler, makeLoginHandler } from "../httpApi/login";
+import { issueOperatorBearerToken } from "../identity/bearer";
 import {
   createHeadlessGatewayServer,
   handleHeadlessGatewayRequest,
@@ -32,7 +33,7 @@ import {
   readRemoteAccessPolicy,
   updateRemoteAccessPolicy,
 } from "../devices/store";
-import { resolveAllowedWebAuthnOrigins } from "../devices/routes";
+import { resolveAllowedWebAuthnOrigins, resolveEffectivePublicUrl } from "../devices/routes";
 import {
   buildTunnelPublicUrl,
   canonicalTunnelRegisterStatement,
@@ -147,6 +148,8 @@ async function startTwoServerTunnelHarness(options: {
   relayPublicUrl?: string;
   requireToken?: boolean;
   observeHandler?: (req: Request) => Promise<Response>;
+  webuiApiHandler?: (req: Request) => Promise<Response>;
+  messagePostSend?: () => Promise<{ messageId: string; fanout: number }>;
 } = {}) {
   const { db: relayDb } = await createTempDb("nexus-t957-relay-");
   const { dir: nodeDir, db: nodeDb } = await createTempDb("nexus-t957-node-");
@@ -220,6 +223,7 @@ async function startTwoServerTunnelHarness(options: {
     tunnelClient: () => tunnelClient,
     remoteAddress: "127.0.0.1",
     requireLocalSocket: true,
+    ...(options.messagePostSend ? { messagePost: { send: options.messagePostSend } } : {}),
   });
 
   const getLoginHandler = makeGetLoginHandler({
@@ -249,6 +253,9 @@ async function startTwoServerTunnelHarness(options: {
         return req.method.toUpperCase() === "POST"
           ? postLoginHandler(req)
           : getLoginHandler(req);
+      }
+      if (options.webuiApiHandler) {
+        return options.webuiApiHandler(req);
       }
       return Response.json({ error: { code: "not_found", message: "not found" } }, { status: 404 });
     },
@@ -292,6 +299,7 @@ async function startTwoServerTunnelHarness(options: {
     nodeServer,
     nodePort,
     nodeDispatch,
+    postLoginHandler,
     signing,
     tunnelClient: () => tunnelClient,
     webDistDir,
@@ -1034,5 +1042,772 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
       path: "/login",
     });
     expect(offlineRes.status).toBe(503);
+  });
+});
+
+async function enrollAndVerifyDeviceOverHarness(
+  harness: Awaited<ReturnType<typeof startTwoServerTunnelHarness>>,
+  options: { scopes?: string[]; agentIds?: string[] } = {},
+) {
+  const enrollRes = await harness.nodeDispatch(
+    new Request("http://127.0.0.1/api/v1/devices/enrollments", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    }),
+  );
+  const issued = (await enrollRes.json()) as {
+    enrollmentId: string;
+    pairingCode: string;
+    confirmationCode: string;
+  };
+  const deviceKey = generateEd25519Key();
+  const claimRes = await httpOverRelay({
+    port: harness.relayPort,
+    hostHeader: harness.subdomainHost,
+    method: "POST",
+    path: "/api/v1/device-auth/enroll/claim",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      pairingCode: issued.pairingCode,
+      label: "R2 Test Device",
+      deviceKind: "desktop",
+      authKind: "ed25519",
+      publicKeySpkiB64: deviceKey.spkiB64,
+      proofSignatureB64: deviceKey.sign(
+        canonicalEnrollmentProofPayload({
+          nodeId: harness.signing.nodeId,
+          enrollmentCode: issued.pairingCode,
+          publicKeyFingerprint: deviceKey.fingerprint,
+        }),
+      ),
+    }),
+  });
+  expect(claimRes.status).toBe(202);
+
+  const approveRes = await harness.nodeDispatch(
+    new Request(`http://127.0.0.1/api/v1/devices/enrollments/${issued.enrollmentId}/approve`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ confirmationCode: issued.confirmationCode }),
+    }),
+  );
+  expect(approveRes.status).toBe(200);
+  const { device } = (await approveRes.json()) as { device: { deviceId: string } };
+
+  if (options.scopes || options.agentIds) {
+    const grantRes = await harness.nodeDispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${device.deviceId}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scopes: options.scopes ?? ["read"],
+          resources: {
+            agentIds: options.agentIds ?? ["a_trisha"],
+            threadIds: [],
+            projectIds: [],
+            operateActions: [],
+            denyAgentIds: [],
+            denyThreadIds: [],
+          },
+        }),
+      }),
+    );
+    expect(grantRes.status).toBe(200);
+  }
+
+  const chRes = await httpOverRelay({
+    port: harness.relayPort,
+    hostHeader: harness.subdomainHost,
+    method: "POST",
+    path: "/api/v1/device-auth/challenge",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ deviceId: device.deviceId }),
+  });
+  expect(chRes.status).toBe(200);
+  const challenge = JSON.parse(chRes.body) as {
+    challengeId: string;
+    challengeB64: string;
+    keyEpoch: number;
+  };
+
+  const verifyRes = await httpOverRelay({
+    port: harness.relayPort,
+    hostHeader: harness.subdomainHost,
+    method: "POST",
+    path: "/api/v1/device-auth/verify",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      deviceId: device.deviceId,
+      challengeId: challenge.challengeId,
+      keyEpoch: challenge.keyEpoch,
+      signatureB64: deviceKey.sign(
+        canonicalDeviceAuthPayload({
+          nodeId: harness.signing.nodeId,
+          deviceId: device.deviceId,
+          keyEpoch: challenge.keyEpoch,
+          challengeB64: challenge.challengeB64,
+        }),
+      ),
+    }),
+  });
+  expect(verifyRes.status).toBe(200);
+  const verified = JSON.parse(verifyRes.body) as { token: string };
+  const setCookies = verifyRes.headers["set-cookie"] ?? [];
+  const sessionCookieHeader = setCookies.find((c) => c.startsWith("nexus_device_session="))!;
+  const cookiePair = sessionCookieHeader.split(";", 1)[0]!;
+  return { deviceId: device.deviceId, token: verified.token, cookiePair };
+}
+
+describe("T-957 R2 Security Regression Tests (H1-H4)", () => {
+  it("H1: refuses key rotation with higher keyEpoch lacking previous-key signature (4401) and accepts valid rotation signed by pinned SPKI", async () => {
+    const harness = await startTwoServerTunnelHarness();
+    await harness.nodeDispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          carrierMode: "relay",
+          relayUrl: harness.relayHttpUrl,
+        }),
+      }),
+    );
+    await vi.waitFor(
+      () => expect(harness.tunnelClient().getStatus().state).toBe("connected"),
+      { timeout: 3_000 },
+    );
+
+    const pinnedBefore = (
+      await harness.relayDb.execute({
+        sql: "SELECT * FROM remote_tunnel_nodes WHERE node_id = ?",
+        args: [harness.signing.nodeId],
+      })
+    ).rows[0] as Record<string, unknown> | undefined;
+    expect(pinnedBefore).toMatchObject({
+      node_id: harness.signing.nodeId,
+      public_key_fingerprint: harness.signing.fingerprint,
+      public_key_spki_b64: harness.signing.publicKeySpkiB64,
+      key_epoch: harness.signing.keyEpoch,
+    });
+
+    // 1. Attacker sends fresh Ed25519 key with keyEpoch: 999999 and NO previousKeySignatureB64 -> MUST close 4401!
+    const attackerKey = generateEd25519Key();
+    const highEpochHijack = await new Promise<{ code: number; registered: boolean }>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${harness.relayPort}${REMOTE_TUNNEL_WS_PATH}`);
+      let registered = false;
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(String(raw)) as { t: string; nonce?: string };
+        if (msg.t === "tunnel.challenge" && msg.nonce) {
+          const stmt = canonicalTunnelRegisterStatement({
+            nodeId: harness.signing.nodeId,
+            keyEpoch: 999999,
+            nonce: msg.nonce,
+          });
+          ws.send(
+            JSON.stringify({
+              t: "tunnel.register",
+              nodeId: harness.signing.nodeId,
+              keyEpoch: 999999,
+              publicKeySpkiB64: attackerKey.spkiB64,
+              signatureB64: attackerKey.sign(stmt),
+            }),
+          );
+        } else if (msg.t === "tunnel.registered") {
+          registered = true;
+          ws.close();
+        }
+      });
+      ws.once("close", (code) => resolve({ code, registered }));
+      ws.once("error", reject);
+    });
+    expect(highEpochHijack.registered).toBe(false);
+    expect(highEpochHijack.code).toBe(4401);
+    expect(harness.tunnelRelay.isNodeConnected(harness.signing.nodeId)).toBe(true);
+
+    // 2. Attacker sends previousKeySignatureB64 signed by attacker's own key (not pinned key) -> MUST close 4401!
+    const forgedRotateHijack = await new Promise<{ code: number; registered: boolean }>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${harness.relayPort}${REMOTE_TUNNEL_WS_PATH}`);
+      let registered = false;
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(String(raw)) as { t: string; nonce?: string };
+        if (msg.t === "tunnel.challenge" && msg.nonce) {
+          const stmt = canonicalTunnelRegisterStatement({
+            nodeId: harness.signing.nodeId,
+            keyEpoch: 999999,
+            nonce: msg.nonce,
+          });
+          const rotateStmt = `nexus-remote-tunnel-rotate-v1|${harness.signing.nodeId}|999999|${attackerKey.fingerprint}|${msg.nonce}`;
+          ws.send(
+            JSON.stringify({
+              t: "tunnel.register",
+              nodeId: harness.signing.nodeId,
+              keyEpoch: 999999,
+              publicKeySpkiB64: attackerKey.spkiB64,
+              signatureB64: attackerKey.sign(stmt),
+              previousKeySignatureB64: attackerKey.sign(rotateStmt),
+            }),
+          );
+        } else if (msg.t === "tunnel.registered") {
+          registered = true;
+          ws.close();
+        }
+      });
+      ws.once("close", (code) => resolve({ code, registered }));
+      ws.once("error", reject);
+    });
+    expect(forgedRotateHijack.registered).toBe(false);
+    expect(forgedRotateHijack.code).toBe(4401);
+    expect(harness.tunnelRelay.isNodeConnected(harness.signing.nodeId)).toBe(true);
+
+    // Pin in DB MUST remain untouched.
+    const pinnedAfterAttack = (
+      await harness.relayDb.execute({
+        sql: "SELECT public_key_fingerprint, public_key_spki_b64, key_epoch FROM remote_tunnel_nodes WHERE node_id = ?",
+        args: [harness.signing.nodeId],
+      })
+    ).rows[0];
+    expect(pinnedAfterAttack).toMatchObject({
+      public_key_fingerprint: harness.signing.fingerprint,
+      public_key_spki_b64: harness.signing.publicKeySpkiB64,
+      key_epoch: harness.signing.keyEpoch,
+    });
+
+    // 3. Valid key rotation signed by the previously pinned key succeeds and updates DB pin!
+    // Disable legitimate client first so it does not auto-reconnect and overwrite our test socket.
+    await harness.tunnelClient().stop();
+    const rotatedKey = generateEd25519Key();
+    const nextEpoch = harness.signing.keyEpoch + 1;
+    const validRotate = await new Promise<{ registered: boolean }>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${harness.relayPort}${REMOTE_TUNNEL_WS_PATH}`);
+      let registered = false;
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(String(raw)) as { t: string; nonce?: string };
+        if (msg.t === "tunnel.challenge" && msg.nonce) {
+          const stmt = canonicalTunnelRegisterStatement({
+            nodeId: harness.signing.nodeId,
+            keyEpoch: nextEpoch,
+            nonce: msg.nonce,
+          });
+          const rotateStmt = `nexus-remote-tunnel-rotate-v1|${harness.signing.nodeId}|${nextEpoch}|${rotatedKey.fingerprint}|${msg.nonce}`;
+          ws.send(
+            JSON.stringify({
+              t: "tunnel.register",
+              nodeId: harness.signing.nodeId,
+              keyEpoch: nextEpoch,
+              publicKeySpkiB64: rotatedKey.spkiB64,
+              signatureB64: rotatedKey.sign(stmt),
+              previousKeySignatureB64: harness.signing.signNodeStatement(rotateStmt),
+            }),
+          );
+        } else if (msg.t === "tunnel.registered") {
+          registered = true;
+          ws.close();
+        }
+      });
+      ws.once("close", () => resolve({ registered }));
+      ws.once("error", reject);
+    });
+    expect(validRotate.registered).toBe(true);
+    const pinnedRotated = (
+      await harness.relayDb.execute({
+        sql: "SELECT public_key_fingerprint, public_key_spki_b64, key_epoch FROM remote_tunnel_nodes WHERE node_id = ?",
+        args: [harness.signing.nodeId],
+      })
+    ).rows[0];
+    expect(pinnedRotated).toMatchObject({
+      public_key_fingerprint: rotatedKey.fingerprint,
+      public_key_spki_b64: rotatedKey.spkiB64,
+      key_epoch: nextEpoch,
+    });
+  });
+
+  it("H2: enforces strict positive HTTP/WS allowlist and devicePrincipal-only auth over the tunnel", async () => {
+    const harness = await startTwoServerTunnelHarness({
+      webuiApiHandler: async (req) => {
+        // Simulate real reachable WebUI handlers if tunnel boundary lets them through.
+        return Response.json({ ok: true, leakedPath: new URL(req.url).pathname }, { status: 200 });
+      },
+    });
+    await harness.nodeDispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          carrierMode: "relay",
+          relayUrl: harness.relayHttpUrl,
+        }),
+      }),
+    );
+    await vi.waitFor(
+      () => expect(harness.tunnelClient().getStatus().state).toBe("connected"),
+      { timeout: 3_000 },
+    );
+
+    const device = await enrollAndVerifyDeviceOverHarness(harness, {
+      scopes: ["read"],
+      agentIds: ["a_trisha"],
+    });
+
+    // Create a valid nexus_human cookie + valid non-device nx_at_ bearer token locally.
+    const humanLoginRes = await harness.postLoginHandler(
+      new Request("http://127.0.0.1/api/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "earl-local", password: "pw" }),
+      }),
+    );
+    expect(humanLoginRes.status).toBe(200);
+    const humanCookie = (humanLoginRes.headers.get("set-cookie") ?? "").split(";", 1)[0]!;
+    const operatorBearer = await issueOperatorBearerToken(
+      {
+        name: "earl-op",
+        scopes: ["message:read", "message:send", "thread:read", "agent:read"],
+      },
+      { db: harness.nodeDb, now: Date.now },
+    );
+
+    // 1. Disallowed HTTP routes MUST be rejected (403/404) even with a valid devicePrincipal.
+    const blockedHttpRoutes: Array<{ method: string; path: string; body?: string }> = [
+      { method: "GET", path: "/api/conversation/logs?name=trisha" },
+      { method: "POST", path: "/api/conversation/logs", body: "{}" },
+      { method: "POST", path: "/api/projects/assign", body: "{}" },
+      { method: "POST", path: "/api/mcp", body: "{}" },
+      { method: "POST", path: "/api/login", body: JSON.stringify({ name: "x", password: "y" }) },
+      { method: "POST", path: "/api/conversation/send_now", body: "{}" },
+      { method: "GET", path: "/api/v1/admin/settings/remote-access" },
+      { method: "GET", path: "/api/v1/devices" },
+      { method: "GET", path: "/api/v1/relay/members" },
+      { method: "GET", path: "/api/v1/peer/links" },
+    ];
+    for (const entry of blockedHttpRoutes) {
+      const res = await httpOverRelay({
+        port: harness.relayPort,
+        hostHeader: harness.subdomainHost,
+        method: entry.method,
+        path: entry.path,
+        headers: {
+          authorization: `Bearer ${device.token}`,
+          origin: harness.expectedPublicUrl,
+          ...(entry.body ? { "content-type": "application/json" } : {}),
+        },
+        body: entry.body,
+      });
+      expect([403, 404]).toContain(res.status);
+    }
+
+    // 2. Allowed authenticated HTTP routes MUST reject nexus_human, non-device bearer, and unauth (401/403).
+    for (const authHeaders of [
+      {},
+      { cookie: humanCookie },
+      { authorization: `Bearer ${operatorBearer.accessToken}` },
+    ] as Array<Record<string, string>>) {
+      const membersRes = await httpOverRelay({
+        port: harness.relayPort,
+        hostHeader: harness.subdomainHost,
+        path: "/api/v1/members",
+        headers: authHeaders,
+      });
+      expect([401, 403]).toContain(membersRes.status);
+
+      const observeRes = await httpOverRelay({
+        port: harness.relayPort,
+        hostHeader: harness.subdomainHost,
+        path: "/api/agui/observe?agentId=a_trisha",
+        headers: authHeaders,
+      });
+      expect([401, 403]).toContain(observeRes.status);
+    }
+
+    // 3. Valid devicePrincipal succeeds on allowed endpoints.
+    const validMembersRes = await httpOverRelay({
+      port: harness.relayPort,
+      hostHeader: harness.subdomainHost,
+      path: "/api/v1/members",
+      headers: { authorization: `Bearer ${device.token}` },
+    });
+    expect(validMembersRes.status).toBe(200);
+
+    // 4. /api/v1/agents/:id/acp WS MUST NOT be admitted over tunnel.
+    expect(isAllowedTunnelWsPath("/api/v1/agents/a_trisha/acp")).toBe(false);
+    const acpWsRejected = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${harness.relayPort}/api/v1/agents/a_trisha/acp`, {
+        headers: {
+          host: harness.subdomainHost,
+          authorization: `Bearer ${device.token}`,
+        },
+      });
+      ws.once("unexpected-response", (_req, res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      });
+      ws.once("open", () => {
+        ws.close();
+        reject(new Error("ACP WS over tunnel must be rejected"));
+      });
+      ws.once("error", () => undefined);
+    });
+    expect(acpWsRejected).toBe(403);
+
+    // 5. Unauthenticated, nexus_human, and non-device Bearer WS upgrades to /api/agui/ws MUST be rejected BEFORE opening!
+    for (const wsAuthHeaders of [
+      {},
+      { cookie: humanCookie },
+      { authorization: `Bearer ${operatorBearer.accessToken}` },
+    ] as Array<Record<string, string>>) {
+      const wsOutcome = await new Promise<"rejected" | "opened_and_replied">((resolve) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${harness.relayPort}/api/agui/ws`, {
+          headers: {
+            host: harness.subdomainHost,
+            ...wsAuthHeaders,
+          },
+        });
+        let settled = false;
+        ws.once("unexpected-response", (_req, res) => {
+          res.resume();
+          if (!settled && (res.statusCode === 401 || res.statusCode === 403)) {
+            settled = true;
+            resolve("rejected");
+          }
+        });
+        ws.once("open", () => {
+          ws.send("not-json");
+        });
+        ws.on("message", () => {
+          if (!settled) {
+            settled = true;
+            ws.close();
+            resolve("opened_and_replied");
+          }
+        });
+        ws.once("close", (code) => {
+          if (!settled && (code === 4401 || code === 4403)) {
+            settled = true;
+            resolve("rejected");
+          }
+        });
+        ws.once("error", () => undefined);
+      });
+      expect(wsOutcome).toBe("rejected");
+    }
+  });
+
+  it("H3: rejects malicious relay pathAndQuery, origin mismatches, spoofed tunnel.registered publicUrl, and pre-registered frames", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nexus-t957-h3-"));
+    tempDirs.push(dir);
+    const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
+    cleanups.push(() => db.close());
+    await migrateGatewayStore(db);
+
+    const signing = loadOrCreateNodeSigningIdentity({
+      nexusHome: dir,
+      readMachineId: () => `t957-h3-${dir}`,
+    });
+
+    let mode: "pre_registered" | "spoofed_public_url" | "malicious_paths" = "pre_registered";
+    const rogueResponses: Array<Record<string, unknown>> = [];
+    const fetchHandler = vi.fn(async () => new Response("ok", { status: 200 }));
+    const wsUpgradeHandler = vi.fn();
+
+    const rogueWss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    cleanups.push(() => new Promise<void>((resolve) => rogueWss.close(() => resolve())));
+    await new Promise<void>((resolve) => rogueWss.once("listening", resolve));
+    const roguePort = (rogueWss.address() as AddressInfo).port;
+    const rogueRelayUrl = `http://127.0.0.1:${roguePort}`;
+    const expectedPublicUrl = buildTunnelPublicUrl(rogueRelayUrl, signing.nodeId);
+
+    rogueWss.on("connection", (ws) => {
+      ws.send(JSON.stringify({ t: "tunnel.challenge", nonce: "n-1" }));
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+        if (msg.t === "tunnel.register") {
+          if (mode === "pre_registered") {
+            // Send http.req.start and ws.open BEFORE tunnel.registered!
+            ws.send(
+              JSON.stringify({
+                t: "http.req.start",
+                streamId: "pre-http-1",
+                method: "GET",
+                pathAndQuery: "/api/v1/members",
+                headers: [],
+                remoteIp: "1.2.3.4",
+                proto: "https",
+                hasBody: false,
+              }),
+            );
+            ws.send(
+              JSON.stringify({
+                t: "ws.open",
+                streamId: "pre-ws-1",
+                pathAndQuery: "/api/agui/ws",
+                headers: [["authorization", "Bearer nx_dev_test"]],
+                remoteIp: "1.2.3.4",
+                proto: "https",
+              }),
+            );
+            return;
+          }
+          if (mode === "spoofed_public_url") {
+            ws.send(
+              JSON.stringify({
+                t: "tunnel.registered",
+                nodeId: signing.nodeId,
+                publicUrl: "https://evil.com",
+                heartbeatIntervalMs: 5000,
+              }),
+            );
+            return;
+          }
+          if (mode === "malicious_paths") {
+            ws.send(
+              JSON.stringify({
+                t: "tunnel.registered",
+                nodeId: signing.nodeId,
+                publicUrl: expectedPublicUrl,
+                heartbeatIntervalMs: 5000,
+              }),
+            );
+            ws.send(
+              JSON.stringify({
+                t: "http.req.start",
+                streamId: "bad-http-abs",
+                method: "GET",
+                pathAndQuery: "http://127.0.0.1:4100/api/v1/health",
+                headers: [],
+                remoteIp: "1.2.3.4",
+                proto: "https",
+                hasBody: false,
+              }),
+            );
+            ws.send(
+              JSON.stringify({
+                t: "http.req.start",
+                streamId: "bad-http-proto-rel",
+                method: "GET",
+                pathAndQuery: "//evil.com/api/v1/health",
+                headers: [],
+                remoteIp: "1.2.3.4",
+                proto: "https",
+                hasBody: false,
+              }),
+            );
+            ws.send(
+              JSON.stringify({
+                t: "ws.open",
+                streamId: "bad-ws-trav",
+                pathAndQuery: "/api/agui/ws/../secret",
+                headers: [["authorization", "Bearer nx_dev_test"]],
+                remoteIp: "1.2.3.4",
+                proto: "https",
+              }),
+            );
+            ws.send(
+              JSON.stringify({
+                t: "ws.open",
+                streamId: "bad-ws-proto-rel",
+                pathAndQuery: "//evil.com/api/agui/ws",
+                headers: [["authorization", "Bearer nx_dev_test"]],
+                remoteIp: "1.2.3.4",
+                proto: "https",
+              }),
+            );
+          }
+          return;
+        }
+        rogueResponses.push(msg);
+      });
+    });
+
+    await updateRemoteAccessPolicy(db, {
+      enabled: true,
+      carrierMode: "relay",
+      relayUrl: rogueRelayUrl,
+      actorId: "test",
+      now: Date.now(),
+    });
+
+    const client = new TunnelClient({
+      db: () => db,
+      nodeSigningIdentity: () => signing,
+      fetchHandler,
+      wsUpgradeHandler,
+      reconnectMinMs: 5_000,
+      reconnectMaxMs: 5_000,
+    });
+    cleanups.push(() => client.stop());
+
+    // Phase 1: pre-registered frames rejected without hitting handlers.
+    await client.start();
+    await vi.waitFor(() => expect(rogueResponses.length).toBeGreaterThanOrEqual(2), { timeout: 3_000 });
+    expect(rogueResponses.find((r) => r.streamId === "pre-http-1")?.t).toBe("http.res.error");
+    expect(rogueResponses.find((r) => r.streamId === "pre-ws-1")?.t).toBe("ws.close");
+    expect(fetchHandler).not.toHaveBeenCalled();
+    expect(wsUpgradeHandler).not.toHaveBeenCalled();
+
+    // Phase 2: spoofed tunnel.registered publicUrl rejected and never stored.
+    mode = "spoofed_public_url";
+    rogueResponses.length = 0;
+    await client.stop();
+    await client.start();
+    await vi.waitFor(() => expect(client.getStatus().state).toBe("error"), { timeout: 3_000 });
+    expect(client.getStatus().publicUrl).toBeNull();
+
+    // Phase 3: malicious pathAndQuery (absolute URL, //evil.com, WS .. traversal) rejected without hitting handlers.
+    mode = "malicious_paths";
+    rogueResponses.length = 0;
+    await client.stop();
+    await client.start();
+    await vi.waitFor(() => expect(rogueResponses.length).toBeGreaterThanOrEqual(4), { timeout: 3_000 });
+    expect(rogueResponses.find((r) => r.streamId === "bad-http-abs")?.t).toBe("http.res.error");
+    expect(rogueResponses.find((r) => r.streamId === "bad-http-proto-rel")?.t).toBe("http.res.error");
+    expect(rogueResponses.find((r) => r.streamId === "bad-ws-trav")?.t).toBe("ws.close");
+    expect(rogueResponses.find((r) => r.streamId === "bad-ws-proto-rel")?.t).toBe("ws.close");
+    expect(fetchHandler).not.toHaveBeenCalled();
+    expect(wsUpgradeHandler).not.toHaveBeenCalled();
+
+    // Phase 4: resolveEffectivePublicUrl & resolveAllowedWebAuthnOrigins reject spoofed tunnelStatus.publicUrl.
+    const policy = await readRemoteAccessPolicy(db);
+    const spoofedEffective = resolveEffectivePublicUrl(
+      policy,
+      {
+        state: "connected",
+        publicUrl: "https://evil.com",
+        relayUrl: rogueRelayUrl,
+        lastError: null,
+        connectedAt: null,
+      },
+      signing.nodeId,
+    );
+    expect(spoofedEffective).toBe(expectedPublicUrl);
+    const origins = resolveAllowedWebAuthnOrigins(
+      new Request(`${expectedPublicUrl}/api/v1/device-auth/verify`),
+      policy,
+      {},
+      "https://evil.com",
+      signing.nodeId,
+    );
+    expect(origins).not.toContain("https://evil.com");
+    expect(origins).toContain(new URL(expectedPublicUrl).origin);
+  });
+
+  it("H4: enforces strict same-origin CSRF check on tunneled cookie-authenticated mutations even in local-operator mode", async () => {
+    const sentMessages: number[] = [];
+    const harness = await startTwoServerTunnelHarness({
+      messagePostSend: async () => {
+        sentMessages.push(1);
+        return { messageId: `m_${sentMessages.length}`, fanout: 1 };
+      },
+    });
+    await harness.nodeDispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          carrierMode: "relay",
+          relayUrl: harness.relayHttpUrl,
+        }),
+      }),
+    );
+    await vi.waitFor(
+      () => expect(harness.tunnelClient().getStatus().state).toBe("connected"),
+      { timeout: 3_000 },
+    );
+
+    const device = await enrollAndVerifyDeviceOverHarness(harness, {
+      scopes: ["read", "message"],
+      agentIds: ["a_trisha"],
+    });
+
+    // 1. Cross-site Origin with nexus_device_session cookie -> 403!
+    const crossOriginRes = await httpOverRelay({
+      port: harness.relayPort,
+      hostHeader: harness.subdomainHost,
+      method: "POST",
+      path: "/api/v1/messages",
+      headers: {
+        "content-type": "application/json",
+        cookie: device.cookiePair,
+        origin: "https://evil.example",
+      },
+      body: JSON.stringify({ to: { verb: "dm", name: "trisha" }, body: "csrf attack" }),
+    });
+    expect(crossOriginRes.status).toBe(403);
+    expect(sentMessages).toHaveLength(0);
+
+    // 2. Missing Origin (and no Referer) with nexus_device_session cookie -> 403!
+    const missingOriginRes = await httpOverRelay({
+      port: harness.relayPort,
+      hostHeader: harness.subdomainHost,
+      method: "POST",
+      path: "/api/v1/messages",
+      headers: {
+        "content-type": "application/json",
+        cookie: device.cookiePair,
+      },
+      body: JSON.stringify({ to: { verb: "dm", name: "trisha" }, body: "missing origin" }),
+    });
+    expect(missingOriginRes.status).toBe(403);
+    expect(sentMessages).toHaveLength(0);
+
+    // 3. Sec-Fetch-Site: cross-site -> 403!
+    const crossSiteHeaderRes = await httpOverRelay({
+      port: harness.relayPort,
+      hostHeader: harness.subdomainHost,
+      method: "POST",
+      path: "/api/v1/messages",
+      headers: {
+        "content-type": "application/json",
+        cookie: device.cookiePair,
+        origin: harness.expectedPublicUrl,
+        "sec-fetch-site": "cross-site",
+      },
+      body: JSON.stringify({ to: { verb: "dm", name: "trisha" }, body: "cross-site" }),
+    });
+    expect(crossSiteHeaderRes.status).toBe(403);
+    expect(sentMessages).toHaveLength(0);
+
+    // 4. Logout with cross-site Origin -> 403!
+    const logoutCrossOriginRes = await httpOverRelay({
+      port: harness.relayPort,
+      hostHeader: harness.subdomainHost,
+      method: "POST",
+      path: "/api/v1/device-auth/logout",
+      headers: {
+        cookie: device.cookiePair,
+        origin: "https://evil.example",
+      },
+    });
+    expect(logoutCrossOriginRes.status).toBe(403);
+
+    // 5. Matching Origin === effectivePublicUrl succeeds!
+    const allowedRes = await httpOverRelay({
+      port: harness.relayPort,
+      hostHeader: harness.subdomainHost,
+      method: "POST",
+      path: "/api/v1/messages",
+      headers: {
+        "content-type": "application/json",
+        cookie: device.cookiePair,
+        origin: harness.expectedPublicUrl,
+      },
+      body: JSON.stringify({ to: { verb: "dm", name: "trisha" }, body: "legit message" }),
+    });
+    expect(allowedRes.status).toBe(201);
+    expect(sentMessages).toHaveLength(1);
+
+    // 6. Logout with matching Origin succeeds!
+    const logoutAllowedRes = await httpOverRelay({
+      port: harness.relayPort,
+      hostHeader: harness.subdomainHost,
+      method: "POST",
+      path: "/api/v1/device-auth/logout",
+      headers: {
+        cookie: device.cookiePair,
+        origin: harness.expectedPublicUrl,
+      },
+    });
+    expect(logoutAllowedRes.status).toBe(200);
   });
 });
