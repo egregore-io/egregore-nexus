@@ -12,9 +12,10 @@ The peer relay lets two NATed Nexus nodes connect their Remote Talk peer links t
   NEXUS_PEER_RELAY=1
   NEXUS_NODE_NAME=egregore
   NEXUS_PUBLIC_URL=https://node.egregorelabs.io
+  NEXUS_REMOTE_TUNNEL_SNI_PORT=4443
   HOST=0.0.0.0
   ```
-  Bind `HOST=0.0.0.0` only on the internal Docker network; never expose port `4100` directly to the public internet.
+  Bind `HOST=0.0.0.0` only on the internal Docker network; never expose port `4100` or `4443` directly to the public internet.
 
 ## Traefik Routing Rule
 
@@ -25,7 +26,32 @@ Host(`node.egregorelabs.io`) && (Path(`/api/v1/peer/relay`) || Path(`/api/v1/rem
 HostRegexp(`^[0-9a-f]{8}-[0-9a-f]{4}-[45][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.node\.egregorelabs\.io$`)
 ```
 
-For HTTPS across `*.node.egregorelabs.io`, configure Traefik ACME DNS-01 wildcard certificates for `node.egregorelabs.io` + `*.node.egregorelabs.io` alongside a wildcard DNS A/AAAA record (`*.node.egregorelabs.io -> <VPS IP>`).
+### Relay-Blind Path 2: Traefik TCP SNI Passthrough (`tls.passthrough: true`)
+
+To make the VPS relay cryptographically blind to tunneled HTTP/WS traffic, configure Traefik's `websecure` (`:443`) entrypoint with a **TCP router** (`tls.passthrough: true`) for `*.node.egregorelabs.io` forwarding raw TLS bytes directly to `nexus-relay:4443` (`NEXUS_REMOTE_TUNNEL_SNI_PORT=4443`), while keeping the HTTP router on `node.egregorelabs.io` for `/api/v1/peer/relay` and `/api/v1/remote/tunnel`:
+
+```yaml
+tcp:
+  routers:
+    nexus-tunnel-sni:
+      entryPoints: ["websecure"]
+      rule: "HostSNIRegexp(`^[0-9a-f]{8}-[0-9a-f]{4}-[45][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\.node\\.egregorelabs\\.io$`)"
+      tls:
+        passthrough: true
+      service: nexus-relay-sni
+  services:
+    nexus-relay-sni:
+      loadBalancer:
+        servers:
+          - address: "nexus-relay:4443"
+```
+
+When `NEXUS_REMOTE_TUNNEL_SNI_PORT` is active:
+- `TunnelRelay` inspects only the unencrypted TLS ClientHello SNI header (`parseTlsClientHello`), never decrypts TLS, and pipes raw ciphertext frames (`tcp.open` / `tcp.data` / `tcp.close`) to the target node.
+- `TunnelRelay` sets `relayBlind: true` on `tunnel.registered`. `TunnelClient` refuses plaintext `http.req.start` (`503 relay_blind_required`) and `ws.open` (`1008 relay_blind_required`) frames to prevent relay downgrade attacks.
+- Each home node provisions its own per-node leaf certificate via RFC 8555 ACME `TLS-ALPN-01` (`acme-tls/1`, `NEXUS_REMOTE_ACME_DIRECTORY_URL`, stored `0600` under `${NEXUS_HOME}/remote-tls/<nodeId>/`), terminating HTTPS and WSS inside the node itself.
+
+For HTTPS on the apex `node.egregorelabs.io` control endpoint (or legacy HTTP-terminated fallback when `NEXUS_REMOTE_TUNNEL_SNI_PORT` is unset), configure Traefik ACME DNS-01 certificates alongside wildcard DNS (`*.node.egregorelabs.io -> <VPS IP>`).
 
 All admin routes (`/api/v1/relay/members`, `/api/v1/relay/status`, etc.) remain internal-only and are rejected at the Gateway edge if any `x-forwarded-*` / `forwarded` / `via` proxy headers or non-loopback sockets are present. Furthermore, inbound tunneled HTTP requests to `/api/v1/relay/*` or `/api/v1/remote/tunnel` are refused with `403`, and tunneled WebSocket upgrades are restricted to `/api/agui/ws`, `/api/v1/agent-sessions/:id/events`, and `/api/v1/agents/:id/acp`.
 

@@ -1,11 +1,14 @@
-import { createServer, type IncomingMessage } from "node:http";
-import { Duplex } from "node:stream";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { Duplex, Readable } from "node:stream";
+import * as tls from "node:tls";
 import type { Client } from "@libsql/client";
 import WebSocket, { type RawData } from "ws";
 
 import { runWithSocketLocality, type SocketLocalityContext } from "../auth/requestIdentity";
 import { readRemoteAccessPolicy, type RemoteAccessPolicyState } from "../devices/store";
 import type { NodeSigningIdentity } from "../peer/nodeIdentity";
+import { NodeTlsCertManager } from "./acmeTlsAlpn01";
+import { MAX_CLIENT_HELLO_BYTES, parseTlsClientHello } from "./tlsSni";
 import {
   buildTunnelPublicUrl,
   canonicalTunnelRegisterStatement,
@@ -18,6 +21,7 @@ import {
   MAX_CONCURRENT_STREAMS,
   MAX_REQ_BODY_BYTES,
   MAX_STREAM_BUFFER_BYTES,
+  MAX_TCP_TUNNEL_CHUNK_BYTES,
   MAX_TUNNEL_CHUNK_BYTES,
   MAX_TUNNEL_FRAME_BYTES,
   parseTunnelFrame,
@@ -44,7 +48,7 @@ export type TunneledWsUpgradeHandler = (
   req: IncomingMessage,
   socket: Duplex,
   head: Buffer,
-  options?: { publicOrigin?: string },
+  options?: { publicOrigin?: string; fromTunnel?: boolean },
 ) => void;
 
 export interface TunnelClientOptions {
@@ -53,6 +57,9 @@ export interface TunnelClientOptions {
   fetchHandler: (request: Request) => Promise<Response>;
   wsUpgradeHandler?: TunneledWsUpgradeHandler;
   relayToken?: string;
+  tlsCertManager?: NodeTlsCertManager;
+  acmeDirectoryUrl?: string;
+  tlsStorageDir?: string;
   /** @internal Test hook for dialing a local relay port while keeping logical `relayUrl` intact. */
   resolveControlWsUrl?: (relayUrl: string) => string;
   now?: () => number;
@@ -78,7 +85,20 @@ interface ActiveWsStream {
   ended: boolean;
 }
 
-type ActiveClientStream = ActiveHttpStream | ActiveWsStream;
+interface ActiveTcpStream {
+  kind: "tcp";
+  streamId: string;
+  expectedHost: string;
+  remoteIp: string;
+  peekChunks: Buffer[];
+  peekBytes: number;
+  handshakeStarted: boolean;
+  rawDuplex?: Duplex;
+  tlsSocket?: tls.TLSSocket;
+  ended: boolean;
+}
+
+type ActiveClientStream = ActiveHttpStream | ActiveWsStream | ActiveTcpStream;
 
 export class TunnelClient {
   private readonly getDb: () => Promise<Client> | Client;
@@ -86,6 +106,8 @@ export class TunnelClient {
   private readonly fetchHandler: (request: Request) => Promise<Response>;
   private readonly wsUpgradeHandler?: TunneledWsUpgradeHandler;
   private readonly relayToken?: string;
+  private readonly tlsCertManager?: NodeTlsCertManager;
+  private readonly ownsTlsCertManager: boolean;
   private readonly resolveControlWsUrlFn: (relayUrl: string) => string;
   private readonly now: () => number;
   private readonly reconnectMinMs: number;
@@ -107,6 +129,7 @@ export class TunnelClient {
   private activeRelayUrl: string | null = null;
   private lastError: string | null = null;
   private connectedAt: string | null = null;
+  private relayBlindNegotiated = false;
 
   private ws?: WebSocket;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
@@ -115,6 +138,11 @@ export class TunnelClient {
   private generation = 0;
   private readonly streams = new Map<string, ActiveClientStream>();
   private readonly localHttpServer = createServer();
+  private readonly localTlsHttpServer = createServer();
+  private readonly tlsSocketContexts = new WeakMap<
+    object,
+    { locality: SocketLocalityContext; publicOrigin: string; expectedHost: string }
+  >();
 
   constructor(options: TunnelClientOptions) {
     this.getDb = options.db;
@@ -126,19 +154,53 @@ export class TunnelClient {
       (process.env.NEXUS_REMOTE_TUNNEL_TOKEN?.trim() ||
         process.env.NEXUS_PEER_RELAY_TOKEN?.trim() ||
         undefined);
+    if (options.tlsCertManager) {
+      this.tlsCertManager = options.tlsCertManager;
+      this.ownsTlsCertManager = false;
+    } else if (options.tlsStorageDir?.trim()) {
+      this.tlsCertManager = new NodeTlsCertManager({
+        storageDir: options.tlsStorageDir.trim(),
+        nodeId: options.nodeSigningIdentity().nodeId,
+        directoryUrl: options.acmeDirectoryUrl,
+        now: options.now,
+      });
+      this.ownsTlsCertManager = true;
+    } else {
+      this.ownsTlsCertManager = false;
+    }
     this.resolveControlWsUrlFn = options.resolveControlWsUrl ?? resolveTunnelControlWsUrl;
     this.now = options.now ?? Date.now;
     this.reconnectMinMs = Math.max(25, options.reconnectMinMs ?? 250);
     this.reconnectMaxMs = Math.max(this.reconnectMinMs, options.reconnectMaxMs ?? 15_000);
+
+    this.localTlsHttpServer.on("request", (req, res) => {
+      void this.handleLocalTlsHttpRequest(req, res);
+    });
+    this.localTlsHttpServer.on("upgrade", (req, socket, head) => {
+      this.handleLocalTlsUpgrade(req, socket, head);
+    });
   }
 
   getStatus(): TunnelStatusSnapshot {
+    let expectedHost: string | null = null;
+    if (this.registeredPublicUrl) {
+      try {
+        expectedHost = new URL(this.registeredPublicUrl).hostname;
+      } catch {
+        expectedHost = null;
+      }
+    }
+    const relayBlind =
+      this.state === "connected" &&
+      this.relayBlindNegotiated &&
+      Boolean(expectedHost && this.tlsCertManager?.hasValidLeafCert(expectedHost));
     return {
       state: this.state,
       publicUrl: this.registeredPublicUrl,
       relayUrl: this.activeRelayUrl,
       lastError: this.lastError,
       connectedAt: this.connectedAt,
+      relayBlind,
     };
   }
 
@@ -160,6 +222,12 @@ export class TunnelClient {
     this.teardownActiveConnection("disabled", null);
     this.localHttpServer.removeAllListeners("upgrade");
     this.localHttpServer.close();
+    this.localTlsHttpServer.removeAllListeners("request");
+    this.localTlsHttpServer.removeAllListeners("upgrade");
+    this.localTlsHttpServer.close();
+    if (this.ownsTlsCertManager) {
+      this.tlsCertManager?.close();
+    }
   }
 
   syncPolicy(policy: RemoteAccessPolicyState): void {
@@ -250,6 +318,7 @@ export class TunnelClient {
 
     this.state = nextState;
     this.registeredPublicUrl = null;
+    this.relayBlindNegotiated = false;
     this.connectedAt = null;
     this.lastError = errorMessage;
     if (nextState === "disabled") {
@@ -311,6 +380,7 @@ export class TunnelClient {
       this.streams.clear();
 
       this.registeredPublicUrl = null;
+      this.relayBlindNegotiated = false;
       this.connectedAt = null;
       const reason = reasonBuf.toString("utf8");
       this.lastError = reason || `tunnel closed (${code})`;
@@ -412,8 +482,19 @@ export class TunnelClient {
       this.reconnectAttempt = 0;
       this.state = "connected";
       this.registeredPublicUrl = validatedPublicUrl;
+      this.relayBlindNegotiated = frame.relayBlind === true;
       this.lastError = null;
       this.connectedAt = new Date(this.now()).toISOString();
+
+      if (this.relayBlindNegotiated && this.tlsCertManager) {
+        const expectedHost = new URL(validatedPublicUrl).hostname;
+        void this.tlsCertManager.ensureCertificate(expectedHost).catch((error) => {
+          if (gen === this.generation && !this.stopped) {
+            this.lastError =
+              error instanceof Error ? error.message : "failed to provision node TLS certificate";
+          }
+        });
+      }
 
       if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
       const interval = Math.max(250, frame.heartbeatIntervalMs || 15_000);
@@ -454,6 +535,34 @@ export class TunnelClient {
           code: 1008,
           reason: "tunnel is not registered",
         });
+      } else if (frame.t === "tcp.open") {
+        sendFrame(ws, {
+          t: "tcp.close",
+          streamId: frame.streamId,
+          reason: "tunnel is not registered",
+        });
+      }
+      return;
+    }
+
+    if (frame.t === "tcp.open") {
+      this.handleTcpOpen(ws, gen, frame);
+      return;
+    }
+    if (frame.t === "tcp.data") {
+      this.handleTcpData(ws, gen, frame);
+      return;
+    }
+    if (frame.t === "tcp.close") {
+      const stream = this.streams.get(frame.streamId);
+      if (stream && stream.kind === "tcp") {
+        this.streams.delete(frame.streamId);
+        if (stream.rawDuplex && !stream.rawDuplex.destroyed) {
+          stream.ended = true;
+          stream.rawDuplex.push(null);
+        } else {
+          this.abortClientStream(stream, frame.reason ?? "tcp_closed");
+        }
       }
       return;
     }
@@ -547,6 +656,16 @@ export class TunnelClient {
     gen: number,
     frame: Extract<TunnelFrame, { t: "http.req.start" }>,
   ): void {
+    if (this.relayBlindNegotiated) {
+      sendFrame(ws, {
+        t: "http.res.error",
+        streamId: frame.streamId,
+        status: 503,
+        code: "relay_blind_required",
+        message: "plaintext http tunnel frames are refused when relayBlind is active",
+      });
+      return;
+    }
     if (
       this.state !== "connected" ||
       !this.registeredPublicUrl ||
@@ -790,6 +909,15 @@ export class TunnelClient {
     gen: number,
     frame: Extract<TunnelFrame, { t: "ws.open" }>,
   ): void {
+    if (this.relayBlindNegotiated) {
+      sendFrame(ws, {
+        t: "ws.close",
+        streamId: frame.streamId,
+        code: 1008,
+        reason: "relay_blind_required",
+      });
+      return;
+    }
     if (
       this.state !== "connected" ||
       !this.registeredPublicUrl ||
@@ -1023,9 +1151,539 @@ export class TunnelClient {
     });
   }
 
+  private handleTcpOpen(
+    ws: WebSocket,
+    _gen: number,
+    frame: Extract<TunnelFrame, { t: "tcp.open" }>,
+  ): void {
+    if (
+      this.state !== "connected" ||
+      !this.relayBlindNegotiated ||
+      !this.registeredPublicUrl ||
+      !this.policy.enabled ||
+      this.policy.carrierMode !== "relay"
+    ) {
+      sendFrame(ws, {
+        t: "tcp.close",
+        streamId: frame.streamId,
+        reason: "tunnel_not_registered",
+      });
+      return;
+    }
+
+    const expectedHost = new URL(this.registeredPublicUrl).hostname.toLowerCase();
+    const sni = typeof frame.sni === "string" ? frame.sni.trim().toLowerCase() : "";
+    if (!sni || sni !== expectedHost) {
+      sendFrame(ws, {
+        t: "tcp.close",
+        streamId: frame.streamId,
+        reason: "sni_mismatch",
+      });
+      return;
+    }
+
+    if (this.streams.size >= MAX_CONCURRENT_STREAMS) {
+      sendFrame(ws, {
+        t: "tcp.close",
+        streamId: frame.streamId,
+        reason: "too_many_streams",
+      });
+      return;
+    }
+
+    const stream: ActiveTcpStream = {
+      kind: "tcp",
+      streamId: frame.streamId,
+      expectedHost,
+      remoteIp: frame.remoteIp,
+      peekChunks: [],
+      peekBytes: 0,
+      handshakeStarted: false,
+      ended: false,
+    };
+    this.streams.set(frame.streamId, stream);
+  }
+
+  private handleTcpData(
+    ws: WebSocket,
+    gen: number,
+    frame: Extract<TunnelFrame, { t: "tcp.data" }>,
+  ): void {
+    const stream = this.streams.get(frame.streamId);
+    if (!stream || stream.kind !== "tcp" || stream.ended) return;
+
+    const chunk = Buffer.from(frame.chunkB64, "base64");
+    if (!stream.handshakeStarted) {
+      stream.peekChunks.push(chunk);
+      stream.peekBytes += chunk.length;
+      if (stream.peekBytes > MAX_CLIENT_HELLO_BYTES) {
+        this.closeTcpStream(ws, stream, "client_hello_too_large");
+        return;
+      }
+
+      const combined =
+        stream.peekChunks.length === 1 ? stream.peekChunks[0]! : Buffer.concat(stream.peekChunks);
+      const parsed = parseTlsClientHello(combined);
+      if (parsed.status === "need_more") {
+        return;
+      }
+      if (parsed.status === "invalid") {
+        this.closeTcpStream(ws, stream, parsed.reason);
+        return;
+      }
+      if (!parsed.sni || parsed.sni.toLowerCase() !== stream.expectedHost) {
+        this.closeTcpStream(ws, stream, "sni_mismatch");
+        return;
+      }
+
+      stream.handshakeStarted = true;
+      stream.peekChunks.length = 0;
+
+      const isAcmeAlpn = parsed.alpnProtocols.includes("acme-tls/1");
+      if (isAcmeAlpn) {
+        const challengeCtx = this.tlsCertManager?.getAlpnChallengeContext(stream.expectedHost);
+        if (!challengeCtx) {
+          this.closeTcpStream(ws, stream, "no_active_acme_challenge");
+          return;
+        }
+        const rawDuplex = this.createTcpTunnelDuplex(ws, gen, stream);
+        stream.rawDuplex = rawDuplex;
+        rawDuplex.push(combined);
+
+        const tlsSocket = new tls.TLSSocket(rawDuplex, {
+          isServer: true,
+          secureContext: challengeCtx,
+          ALPNProtocols: ["acme-tls/1"],
+        });
+        stream.tlsSocket = tlsSocket;
+        tlsSocket.once("secure", () => {
+          if (!tlsSocket.destroyed) {
+            tlsSocket.end();
+          }
+        });
+        tlsSocket.on("error", () => {
+          this.closeTcpStream(ws, stream, "acme_tls_error");
+        });
+        tlsSocket.once("close", () => {
+          this.closeTcpStream(ws, stream, "acme_tls_closed");
+        });
+        return;
+      }
+
+      const leafCtx = this.tlsCertManager?.getLeafSecureContext(stream.expectedHost);
+      if (!leafCtx) {
+        this.closeTcpStream(ws, stream, "no_leaf_tls_cert");
+        return;
+      }
+
+      const rawDuplex = this.createTcpTunnelDuplex(ws, gen, stream);
+      stream.rawDuplex = rawDuplex;
+      rawDuplex.push(combined);
+
+      const tlsSocket = new tls.TLSSocket(rawDuplex, {
+        isServer: true,
+        secureContext: leafCtx,
+        ALPNProtocols: ["http/1.1"],
+      });
+      stream.tlsSocket = tlsSocket;
+
+      const publicOrigin = new URL(this.registeredPublicUrl!).origin;
+      const locality: SocketLocalityContext = {
+        remoteAddress: `tunnel:${stream.remoteIp}`,
+        forwarded: true,
+        tunnelPublicOrigin: publicOrigin,
+      };
+      this.tlsSocketContexts.set(tlsSocket, {
+        locality,
+        publicOrigin,
+        expectedHost: stream.expectedHost,
+      });
+
+      tlsSocket.on("error", () => {
+        this.closeTcpStream(ws, stream, "tls_socket_error");
+      });
+      tlsSocket.once("close", () => {
+        this.closeTcpStream(ws, stream, "tls_socket_closed");
+      });
+
+      this.localTlsHttpServer.emit("connection", tlsSocket);
+      return;
+    }
+
+    if (!stream.rawDuplex || stream.rawDuplex.destroyed) return;
+    if (stream.rawDuplex.readableLength + chunk.length > MAX_STREAM_BUFFER_BYTES) {
+      this.closeTcpStream(ws, stream, "stream_buffer_overflow");
+      return;
+    }
+    stream.rawDuplex.push(chunk);
+  }
+
+  private createTcpTunnelDuplex(ws: WebSocket, gen: number, stream: ActiveTcpStream): Duplex {
+    const duplex = new Duplex({
+      read() {},
+      write: (chunk: Buffer | string, _enc, cb) => {
+        if (stream.ended || gen !== this.generation || ws.readyState !== WebSocket.OPEN) {
+          cb();
+          return;
+        }
+        const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+        if (ws.bufferedAmount > MAX_STREAM_BUFFER_BYTES) {
+          this.closeTcpStream(ws, stream, "stream_buffer_overflow");
+          cb(new Error("stream buffer overflow"));
+          return;
+        }
+        for (let offset = 0; offset < buf.length; offset += MAX_TCP_TUNNEL_CHUNK_BYTES) {
+          const slice = buf.subarray(offset, offset + MAX_TCP_TUNNEL_CHUNK_BYTES);
+          sendFrame(ws, {
+            t: "tcp.data",
+            streamId: stream.streamId,
+            chunkB64: slice.toString("base64"),
+          });
+        }
+        cb();
+      },
+      final: (cb) => {
+        if (!stream.ended && gen === this.generation && ws.readyState === WebSocket.OPEN) {
+          sendFrame(ws, {
+            t: "tcp.close",
+            streamId: stream.streamId,
+            reason: "upstream_end",
+          });
+        }
+        stream.ended = true;
+        this.streams.delete(stream.streamId);
+        cb();
+      },
+    });
+    patchInMemorySocket(duplex);
+    return duplex;
+  }
+
+  private closeTcpStream(ws: WebSocket, stream: ActiveTcpStream, reason: string): void {
+    if (stream.ended) return;
+    stream.ended = true;
+    this.streams.delete(stream.streamId);
+    if (ws.readyState === WebSocket.OPEN) {
+      sendFrame(ws, {
+        t: "tcp.close",
+        streamId: stream.streamId,
+        reason,
+      });
+    }
+    if (stream.tlsSocket && !stream.tlsSocket.destroyed) {
+      stream.tlsSocket.destroy();
+    }
+    if (stream.rawDuplex && !stream.rawDuplex.destroyed) {
+      stream.rawDuplex.destroy();
+    }
+  }
+
+  private async handleLocalTlsHttpRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> {
+    const ctx = this.tlsSocketContexts.get(req.socket);
+    if (!ctx) {
+      res.statusCode = 500;
+      res.end();
+      return;
+    }
+
+    const sendJsonError = (
+      status: number,
+      code: string,
+      message: string,
+      closeConnection = false,
+    ) => {
+      if (res.destroyed || res.headersSent) return;
+      res.statusCode = status;
+      res.setHeader("content-type", "application/json");
+      if (closeConnection) {
+        req.pause();
+        res.setHeader("connection", "close");
+        res.end(JSON.stringify({ error: { code, message } }), () => {
+          if (!req.destroyed) req.destroy();
+        });
+        return;
+      }
+      res.end(JSON.stringify({ error: { code, message } }));
+    };
+
+    const rawUrl = req.url ?? "/";
+    if (!isValidTunnelPathAndQuery(rawUrl) || hasRawPathTraversal(rawUrl)) {
+      sendJsonError(403, "forbidden", "path traversal or invalid path refused");
+      return;
+    }
+
+    const expectedOrigin = new URL(ctx.publicOrigin).origin;
+    let requestUrl: URL;
+    try {
+      requestUrl = new URL(rawUrl, expectedOrigin);
+    } catch {
+      sendJsonError(400, "bad_request", "invalid request URL");
+      return;
+    }
+
+    if (requestUrl.origin !== expectedOrigin) {
+      sendJsonError(403, "forbidden", "tunneled request origin mismatch");
+      return;
+    }
+
+    const method = (req.method ?? "GET").toUpperCase();
+    const routeClass = classifyTunnelHttpRoute(method, requestUrl.pathname);
+    if (routeClass === "denied") {
+      sendJsonError(403, "forbidden", "route is not reachable over remote tunnel");
+      return;
+    }
+
+    if (routeClass === "device_auth") {
+      const authCheck = inspectTunnelAuthHeaders(
+        req.headers as Record<string, string | string[] | undefined>,
+      );
+      if (authCheck.hasDisallowedAuth) {
+        sendJsonError(
+          403,
+          "forbidden",
+          "only owner device credentials are permitted over remote tunnel",
+        );
+        return;
+      }
+      if (!authCheck.hasDeviceCred) {
+        sendJsonError(
+          401,
+          "unauthorized",
+          "owner device authentication required over remote tunnel",
+        );
+        return;
+      }
+    }
+
+    const rawContentLength = req.headers["content-length"];
+    const contentLengthStr = Array.isArray(rawContentLength)
+      ? rawContentLength[0]
+      : rawContentLength;
+    if (contentLengthStr !== undefined) {
+      const parsedLength = Number(contentLengthStr.trim());
+      if (Number.isFinite(parsedLength) && parsedLength > MAX_REQ_BODY_BYTES) {
+        sendJsonError(
+          413,
+          "payload_too_large",
+          "request body exceeds maximum allowed size",
+          true,
+        );
+        return;
+      }
+    }
+
+    const abortController = new AbortController();
+    const onAborted = () => abortController.abort("client_aborted");
+    const onClose = () => {
+      if (!res.writableFinished) abortController.abort("client_disconnected");
+    };
+    req.once("aborted", onAborted);
+    res.once("close", onClose);
+
+    try {
+      const hasBody = method !== "GET" && method !== "HEAD";
+      const bodyResult = hasBody
+        ? await readLimitedIncomingBody(req, MAX_REQ_BODY_BYTES, abortController.signal)
+        : ({ ok: true, body: undefined } as const);
+      if (!bodyResult.ok) {
+        if (bodyResult.reason === "too_large") {
+          sendJsonError(
+            413,
+            "payload_too_large",
+            "request body exceeds maximum allowed size",
+            true,
+          );
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
+        return;
+      }
+
+      if (abortController.signal.aborted || res.destroyed) {
+        return;
+      }
+
+      const headers = buildSanitizedHeaders(
+        req.headers as Record<string, string | string[] | undefined>,
+        requestUrl.host,
+      );
+      const request = new Request(requestUrl, {
+        method,
+        headers,
+        signal: abortController.signal,
+        ...(bodyResult.body !== undefined ? { body: new Uint8Array(bodyResult.body) } : {}),
+      });
+
+      const response = await runWithSocketLocality(ctx.locality, () =>
+        this.fetchHandler(request),
+      );
+      if (abortController.signal.aborted || res.destroyed) {
+        await response.body?.cancel?.().catch(() => undefined);
+        return;
+      }
+
+      res.statusCode = response.status;
+      const setCookies =
+        (response.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
+      response.headers.forEach((value, key) => {
+        const lower = key.toLowerCase();
+        if (lower === "set-cookie" || isHopByHopHeader(lower)) return;
+        res.setHeader(key, value);
+      });
+      if (setCookies.length > 0) {
+        res.setHeader("set-cookie", setCookies);
+      }
+
+      if (!response.body) {
+        res.end();
+        return;
+      }
+
+      const nodeBody = Readable.fromWeb(
+        response.body as Parameters<typeof Readable.fromWeb>[0],
+      );
+      nodeBody.on("error", () => {
+        if (!res.destroyed) res.destroy();
+      });
+      nodeBody.pipe(res);
+    } catch (error) {
+      if (!res.destroyed && !res.headersSent) {
+        sendJsonError(
+          502,
+          "tunnel_upstream_error",
+          error instanceof Error ? error.message : "gateway request failed",
+        );
+      } else if (!res.destroyed) {
+        res.destroy();
+      }
+    } finally {
+      req.removeListener("aborted", onAborted);
+      res.removeListener("close", onClose);
+    }
+  }
+
+  private handleLocalTlsUpgrade(
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+  ): void {
+    const ctx = this.tlsSocketContexts.get(socket);
+    if (!ctx || !this.wsUpgradeHandler) {
+      socket.destroy();
+      return;
+    }
+
+    const rejectUpgrade = (status: 401 | 403) => {
+      if (socket.destroyed) return;
+      const statusText = status === 401 ? "Unauthorized" : "Forbidden";
+      socket.write(
+        `HTTP/1.1 ${status} ${statusText}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+        () => {
+          if (!socket.destroyed) socket.destroy();
+        },
+      );
+    };
+
+    const rawUrl = req.url ?? "/";
+    if (!isValidTunnelPathAndQuery(rawUrl) || hasRawPathTraversal(rawUrl)) {
+      rejectUpgrade(403);
+      return;
+    }
+
+    const expectedOrigin = new URL(ctx.publicOrigin).origin;
+    let targetUrl: URL;
+    try {
+      targetUrl = new URL(rawUrl, expectedOrigin);
+    } catch {
+      rejectUpgrade(403);
+      return;
+    }
+
+    if (targetUrl.origin !== expectedOrigin) {
+      rejectUpgrade(403);
+      return;
+    }
+
+    if (!isAllowedTunnelWsPath(targetUrl.pathname)) {
+      rejectUpgrade(403);
+      return;
+    }
+
+    const authCheck = inspectTunnelAuthHeaders(
+      req.headers as Record<string, string | string[] | undefined>,
+    );
+    if (authCheck.hasDisallowedAuth) {
+      rejectUpgrade(403);
+      return;
+    }
+    if (!authCheck.hasDeviceCred) {
+      rejectUpgrade(401);
+      return;
+    }
+
+    const sanitizedPairs = sanitizeTunneledRequestHeaders(
+      req.headers as Record<string, string | string[] | undefined>,
+      { isWebSocket: true },
+    );
+    const headerRecord: Record<string, string | string[]> = {};
+    for (const [k, v] of sanitizedPairs) {
+      if (k === "host") continue;
+      const existing = headerRecord[k];
+      if (existing === undefined) {
+        headerRecord[k] = v;
+      } else if (Array.isArray(existing)) {
+        existing.push(v);
+      } else {
+        headerRecord[k] = [existing, v];
+      }
+    }
+    headerRecord.host = targetUrl.host;
+    // Preserve only RFC 6455 handshake headers parsed on the TLS upgrade socket for wsUpgradeHandler.
+    for (const wsHdr of [
+      "upgrade",
+      "connection",
+      "sec-websocket-key",
+      "sec-websocket-version",
+      "sec-websocket-extensions",
+      "sec-websocket-protocol",
+    ] as const) {
+      const val = req.headers[wsHdr];
+      if (val !== undefined) {
+        headerRecord[wsHdr] = val;
+      }
+    }
+
+    const sanitizedReq = new Proxy(req, {
+      get(target, prop) {
+        if (prop === "headers") return headerRecord;
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    runWithSocketLocality(ctx.locality, () => {
+      this.wsUpgradeHandler!(sanitizedReq, socket, head, {
+        publicOrigin: expectedOrigin,
+        fromTunnel: true,
+      });
+    });
+  }
+
   private abortClientStream(stream: ActiveClientStream, reason: string): void {
     if (stream.ended) return;
     stream.ended = true;
+    if (stream.kind === "tcp") {
+      if (stream.tlsSocket && !stream.tlsSocket.destroyed) {
+        stream.tlsSocket.destroy();
+      }
+      if (stream.rawDuplex && !stream.rawDuplex.destroyed) {
+        stream.rawDuplex.destroy();
+      }
+      return;
+    }
     if (stream.kind === "http") {
       if (!stream.bodyClosed) {
         stream.bodyClosed = true;
@@ -1077,7 +1735,82 @@ export function resolveTunnelControlWsUrl(relayUrl: string): string {
   return parsed.toString();
 }
 
-function buildSanitizedHeaders(pairs: ReadonlyArray<TunnelHeaderPair>, host: string): Headers {
+function readLimitedIncomingBody(
+  req: IncomingMessage,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<{ ok: true; body: Buffer } | { ok: false; reason: "too_large" | "aborted" | "error" }> {
+  if (signal.aborted || req.destroyed) {
+    return Promise.resolve({ ok: false, reason: "aborted" });
+  }
+  if (req.readableEnded) {
+    return Promise.resolve({ ok: true, body: Buffer.alloc(0) });
+  }
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      req.removeListener("data", onData);
+      req.removeListener("end", onEnd);
+      req.removeListener("aborted", onAborted);
+      req.removeListener("close", onClose);
+      req.removeListener("error", onError);
+      signal.removeEventListener("abort", onAborted);
+    };
+
+    const finish = (
+      result: { ok: true; body: Buffer } | { ok: false; reason: "too_large" | "aborted" | "error" },
+    ) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        req.pause();
+        finish({ ok: false, reason: "too_large" });
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      finish({ ok: true, body: chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks) });
+    };
+
+    const onAborted = () => {
+      finish({ ok: false, reason: "aborted" });
+    };
+
+    const onClose = () => {
+      if (!req.complete) {
+        finish({ ok: false, reason: "aborted" });
+      }
+    };
+
+    const onError = () => {
+      finish({ ok: false, reason: "error" });
+    };
+
+    req.on("data", onData);
+    req.once("end", onEnd);
+    req.once("aborted", onAborted);
+    req.once("close", onClose);
+    req.once("error", onError);
+    signal.addEventListener("abort", onAborted, { once: true });
+  });
+}
+
+function buildSanitizedHeaders(
+  pairs: ReadonlyArray<TunnelHeaderPair> | Headers | Record<string, string | string[] | undefined>,
+  host: string,
+): Headers {
   const headers = new Headers();
   const cleanPairs = sanitizeTunneledRequestHeaders(pairs);
   for (const [k, v] of cleanPairs) {
@@ -1086,6 +1819,23 @@ function buildSanitizedHeaders(pairs: ReadonlyArray<TunnelHeaderPair>, host: str
   }
   headers.set("host", host);
   return headers;
+}
+
+function patchInMemorySocket(sock: Duplex): void {
+  const s = sock as Duplex & {
+    setNoDelay?: () => Duplex;
+    setTimeout?: () => Duplex;
+    setKeepAlive?: () => Duplex;
+    destroySoon?: () => void;
+    ref?: () => Duplex;
+    unref?: () => Duplex;
+  };
+  s.setNoDelay = () => sock;
+  s.setTimeout = () => sock;
+  s.setKeepAlive = () => sock;
+  s.destroySoon = () => sock.destroy();
+  s.ref = () => sock;
+  s.unref = () => sock;
 }
 
 function createInMemoryDuplexPair(locality: SocketLocalityContext): [Duplex, Duplex] {
