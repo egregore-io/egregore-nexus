@@ -1022,6 +1022,11 @@ struct TurnActivity {
     /// assistant text or reasoning block. Reset on turn start, turn end, error, cancel, and prompt
     /// promotion boundaries.
     block_ids: Mutex<nexus_acp_stream::AcpBlockIdTracker>,
+    /// Slash-command names the live session last advertised through ACP
+    /// `available_commands_update`. `None` until the first advertisement on this connection.
+    /// Native commands such as `/compact` are sent only when advertised, so they never reach a
+    /// harness that would read them as ordinary model text.
+    advertised_commands: Mutex<Option<std::collections::BTreeSet<String>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1092,7 +1097,21 @@ impl TurnActivity {
             notify: tokio::sync::Notify::new(),
             live: Mutex::new(LiveRelay::default()),
             block_ids: Mutex::new(nexus_acp_stream::AcpBlockIdTracker::new()),
+            advertised_commands: Mutex::new(None),
         }
+    }
+
+    /// `None` until the session has advertised its commands; then whether `name` is among them.
+    fn advertises_command(&self, name: &str) -> Option<bool> {
+        self.advertised_commands
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|names| names.contains(name))
+    }
+
+    fn reset_advertised_commands(&self) {
+        *self.advertised_commands.lock().unwrap() = None;
     }
 
     fn reset_block_ids(&self) {
@@ -1137,6 +1156,15 @@ impl TurnActivity {
     /// counted as activity. This replaces the old AgentMessageChunk-only capture: no variant is
     /// dropped from the relayed stream now.
     fn ingest(&self, update: &SessionUpdate) {
+        if let SessionUpdate::AvailableCommandsUpdate(commands) = update {
+            *self.advertised_commands.lock().unwrap() = Some(
+                commands
+                    .available_commands
+                    .iter()
+                    .map(|command| command.name.clone())
+                    .collect(),
+            );
+        }
         if let SessionUpdate::UserMessageChunk(chunk) = update {
             self.reset_block_ids();
             if let ContentBlock::Text(text) = &chunk.content {
@@ -2779,6 +2807,7 @@ impl AcpEngine {
         }
         self.steering_unsupported
             .store(false, std::sync::atomic::Ordering::Release);
+        self.updates.reset_advertised_commands();
 
         let harness_label = self
             .harness
@@ -3374,6 +3403,31 @@ impl AcpEngine {
     /// model update but leaves `session/prompt` unanswered, model-output quiescence is accepted as
     /// recipient-side delivery evidence. A hard [`turn_timeout`] ceiling prevents either path from
     /// wedging the caller.
+    /// Transport-native context compaction for harnesses whose ACP session advertises a `compact`
+    /// command (agy, claude-agent-acp and OpenCode do). Waits briefly for the first
+    /// `available_commands_update` after session start, then sends `/compact` as that advertised
+    /// command. Fails closed when the session does not advertise it, so `/compact` is never
+    /// delivered as ordinary model text.
+    pub async fn compact_via_advertised_command(&self) -> Result<(), AdapterInjectError> {
+        const ADVERTISEMENT_WAIT: Duration = Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + ADVERTISEMENT_WAIT;
+        let advertised = loop {
+            let notified = self.updates.notify.notified();
+            if let Some(advertised) = self.updates.advertises_command("compact") {
+                break advertised;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                break self.updates.advertises_command("compact").unwrap_or(false);
+            }
+        };
+        if !advertised {
+            return Err(AdapterInjectError::Contract(NexusError::Adapter(
+                "this harness session does not advertise an ACP compact command".into(),
+            )));
+        }
+        self.inject("/compact".to_string()).await
+    }
+
     pub async fn inject(&self, prompt: String) -> Result<(), AdapterInjectError> {
         self.inject_with_accepted_event(prompt, None).await
     }
