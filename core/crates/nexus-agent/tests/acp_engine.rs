@@ -3210,3 +3210,20 @@ async fn t1085_live_streaming_turn_outlives_turn_timeout_while_silent_turn_times
     );
     silent_engine.kill().await;
 }
+
+// T-1050: OpenCode 2.4.1 advertises `compact` after `session/new`; headless compact sends that
+// advertised command instead of failing closed.
+#[tokio::test]
+async fn opencode_compact_sends_the_advertised_acp_compact_command() {
+    let adapter = OpenCodeAdapter::with_command(HarnessCommand {
+        env: vec![("FAKE_ACP_ADVERTISE_COMMANDS".to_string(), "1".to_string())],
+        ..fake_command()
+    });
+    adapter.open_session().await.expect("open_session");
+
+    adapter.compact().await.expect("advertised compact");
+
+    let chunks = reply_chunks(adapter.stream_updates().await.expect("stream_updates"));
+    assert_eq!(chunks, vec!["echo: ".to_string(), "/compact".to_string()]);
+    adapter.kill().await;
+}

@@ -43,6 +43,8 @@
 //! - `FAKE_ACP_FAIL_INIT=1` — make `initialize` never respond (the client's handshake then times
 //!   out / sees the pipe close), which drives the adapter's init-failure path.
 //! - `FAKE_ACP_FAIL_SESSION_NEW=1` — make `session/new` never respond after initialization.
+//! - `FAKE_ACP_ADVERTISE_COMMANDS=1` — advertise `compact`/`clear` via `available_commands_update`
+//!   right after `session/new`, as real harnesses do.
 //! - `FAKE_ACP_FAIL_SESSION_LOAD=1` — make `session/load` never respond after initialization.
 //! - `FAKE_ACP_NO_TURN_END=1` — on `session/prompt`, stream the full turn's chunks as usual but
 //!   then **never respond** to the prompt request (no `PromptResponse`/turn-end). This reproduces
@@ -529,11 +531,20 @@ async fn main() -> Result<()> {
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |_req: NewSessionRequest, responder, _cx| {
+            async move |_req: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
                 if std::env::var("FAKE_ACP_FAIL_SESSION_NEW").is_ok() {
                     return Ok(());
                 }
-                responder.respond(NewSessionResponse::new(FAKE_SESSION_ID))
+                let result = responder.respond(NewSessionResponse::new(FAKE_SESSION_ID));
+                // Real harnesses (agy, claude-agent-acp, OpenCode) advertise their slash commands
+                // right after `session/new`, before any prompt.
+                if std::env::var("FAKE_ACP_ADVERTISE_COMMANDS").as_deref() == Ok("1") {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        let _ = cx.send_notification(available_commands_update(SessionId::new(FAKE_SESSION_ID)));
+                    });
+                }
+                result
             },
             agent_client_protocol::on_receive_request!(),
         )

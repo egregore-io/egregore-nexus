@@ -981,3 +981,41 @@ for raw in sys.stdin:
     adapter_plan.kill().await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+fn text_chunks(events: Vec<nexus_agent::StreamEvent>) -> Vec<String> {
+    events
+        .into_iter()
+        .filter(|e| e.kind == AgentUpdateKind::Text)
+        .filter_map(|e| e.data.get("text").and_then(|v| v.as_str()).map(str::to_owned))
+        .collect()
+}
+
+// T-1050: agy 1.5.27 advertises `compact` through ACP `available_commands_update` right after
+// `session/new`. Headless compact must send that advertised command, not fail closed.
+#[tokio::test]
+async fn agy_compact_sends_the_advertised_acp_compact_command() {
+    let adapter = AntigravityAdapter::with_command(fake_command(vec![(
+        "FAKE_ACP_ADVERTISE_COMMANDS".into(),
+        "1".into(),
+    )]));
+    adapter.open_session().await.expect("open_session");
+
+    adapter.compact().await.expect("advertised compact");
+
+    let chunks = text_chunks(adapter.stream_updates().await.expect("stream_updates"));
+    assert_eq!(chunks, vec!["echo: ".to_string(), "/compact".to_string()]);
+    adapter.kill().await;
+}
+
+// Without an advertised `compact`, compact fails closed and nothing reaches the model.
+#[tokio::test]
+async fn agy_compact_fails_closed_when_the_session_does_not_advertise_compact() {
+    let adapter = AntigravityAdapter::with_command(fake_command(vec![]));
+    adapter.open_session().await.expect("open_session");
+
+    assert!(adapter.compact().await.is_err(), "unadvertised compact must fail closed");
+
+    let chunks = text_chunks(adapter.stream_updates().await.expect("stream_updates"));
+    assert!(chunks.iter().all(|c| !c.contains("/compact")), "{chunks:?}");
+    adapter.kill().await;
+}
