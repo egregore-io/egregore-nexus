@@ -65,6 +65,36 @@ impl AppState {
         &self,
         req: nexus_contracts::SwitchModeRequest,
     ) -> Result<nexus_contracts::SwitchModeResponse, ContractError> {
+        self.switch_runtime_mode_inner(req, false).await
+    }
+
+    /// Operator restart (`harness.restart`): the mode-switch path targeting the runtime's current
+    /// mode with `force_cycle`, so a live runtime is waited to idle, torn down under the same
+    /// guards and respawned under its exact session. A stopped runtime is revived like a
+    /// same-mode switch (`switched: false`).
+    pub(crate) async fn restart_runtime(
+        &self,
+        session: &SessionId,
+    ) -> Result<nexus_contracts::SwitchModeResponse, ContractError> {
+        let row = Sessions::new(&self.store)
+            .find_by_session_id(session)
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .ok_or_else(|| {
+                NexusError::NotFound(format!("switch target session {session}")).to_contract_error()
+            })?;
+        let req = nexus_contracts::SwitchModeRequest {
+            session_id: session.clone(),
+            headless: row.transport.as_deref() == Some("acp"),
+        };
+        self.switch_runtime_mode_inner(req, true).await
+    }
+
+    async fn switch_runtime_mode_inner(
+        &self,
+        req: nexus_contracts::SwitchModeRequest,
+        force_cycle: bool,
+    ) -> Result<nexus_contracts::SwitchModeResponse, ContractError> {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum SwitchableHarness {
             Agy,
@@ -364,7 +394,7 @@ impl AppState {
                     "invalid Antigravity conversation id {pre_native_key:?}"
                 )));
             }
-            if pre_headless == req.headless && pre_live {
+            if pre_headless == req.headless && pre_live && !force_cycle {
                 return Ok(nexus_contracts::SwitchModeResponse {
                     session_id: session.clone(),
                     agent_id: nexus_contracts::AgentId(initial_agent_id),
@@ -537,7 +567,7 @@ impl AppState {
             .unwrap_or_default();
 
         let same_mode_stopped = currently_headless == req.headless && !currently_live;
-        if currently_headless == req.headless && currently_live {
+        if currently_headless == req.headless && currently_live && !force_cycle {
             return Ok(nexus_contracts::SwitchModeResponse {
                 session_id: session.clone(),
                 agent_id: nexus_contracts::AgentId(initial_agent_id),
@@ -686,7 +716,7 @@ impl AppState {
         if let Some(w) = &self.loop_wiring {
             w.teardown_session_transports(session);
         }
-        if req.headless {
+        if !currently_headless {
             if let Some(sup) = &self.pty {
                 // When we just stopped our own live headed mux-host, allow a bounded grace
                 // window for mux-host to finish unlinking its socket/manifest after child exit.
@@ -773,7 +803,7 @@ impl AppState {
         // session dir, sidecar launch_cwd, and row.cwd) so headless `agy acp` loads only its ACP
         // `mcpServers` `"nexus-bus"` server and never loads a stale headed `nx-<hash>_nexus-bus`
         // plugin or headed hooks (T-1178).
-        if req.headless && matches!(harness, SwitchableHarness::Agy) {
+        if req.headless && !currently_headless && matches!(harness, SwitchableHarness::Agy) {
             self.cleanup_antigravity_managed_plugins(&fresh_row, None)
                 .await;
         }
@@ -781,7 +811,7 @@ impl AppState {
         // When returning from headless -> headed, advance any pre-existing sidecar hook/transcript
         // cursors to current EOF so turns already streamed over ACP while headless are never
         // replayed by the headed native forwarder, and preserve headless OpenCode DB paths.
-        if !req.headless {
+        if !req.headless && currently_headless {
             match harness {
                 SwitchableHarness::Agy => {
                     let state_dir = std::path::PathBuf::from(&self.nexus_home);
@@ -850,18 +880,23 @@ impl AppState {
         }
 
         use nexus_store::repos::TransportModeSwitchOutcome;
-        let forward_outcome = AgentRuntimes::new(&self.store)
-            .switch_transport_mode(
-                &session.0,
-                &initial_agent_id,
-                harness.as_str(),
-                target_transport,
-                target_mode,
-                target_backend,
-                &native_key,
-            )
-            .await
-            .map_err(|error| error.to_contract_error())?;
+        let forward_outcome = if currently_headless == req.headless {
+            // Restart keeps the durable transport tuple; nothing to convert.
+            TransportModeSwitchOutcome::Committed
+        } else {
+            AgentRuntimes::new(&self.store)
+                .switch_transport_mode(
+                    &session.0,
+                    &initial_agent_id,
+                    harness.as_str(),
+                    target_transport,
+                    target_mode,
+                    target_backend,
+                    &native_key,
+                )
+                .await
+                .map_err(|error| error.to_contract_error())?
+        };
         match forward_outcome {
             TransportModeSwitchOutcome::Committed => {}
             TransportModeSwitchOutcome::IdentityUnchanged => {
@@ -976,13 +1011,15 @@ impl AppState {
                         "mode switch revive returned a different canonical session",
                     ));
                 }
-                self.append_agent_lifecycle_best_effort(
-                    &display_name,
-                    session,
-                    "mode_switched",
-                    "harness.switch_mode",
-                )
-                .await;
+                if currently_headless != req.headless {
+                    self.append_agent_lifecycle_best_effort(
+                        &display_name,
+                        session,
+                        "mode_switched",
+                        "harness.switch_mode",
+                    )
+                    .await;
+                }
                 Ok(nexus_contracts::SwitchModeResponse {
                     session_id: session.clone(),
                     agent_id: nexus_contracts::AgentId(initial_agent_id),
@@ -1000,7 +1037,7 @@ impl AppState {
                 // silently discard rollback/projection errors.
                 let _rollback_lease = self.acquire_revive_gate(&initial_row).await;
                 let target_bound = is_runtime_live(harness, req.headless);
-                if !target_bound {
+                if !target_bound && currently_headless != req.headless {
                     match AgentRuntimes::new(&self.store)
                         .switch_transport_mode(
                             &session.0,

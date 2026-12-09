@@ -717,6 +717,8 @@ pub(crate) async fn route_request_with_sender_kind(
         "launch" | "admin.spawn" => Box::pin(route_launch(state, &caller, &req)).await,
         "revive" => Box::pin(route_revive(state, &caller, &req)).await,
         "switchMode" => Box::pin(route_switch_mode(state, &caller, &req)).await,
+        "restart" => Box::pin(route_restart(state, &caller, &req)).await,
+        "stop" => Box::pin(route_stop(state, &caller, &req)).await,
         "prompt" => Box::pin(route_prompt(state, &caller, &req, attempt)).await,
         "steer" => Box::pin(route_steer(state, &caller, &req, attempt)).await,
         "interrupt" => Box::pin(route_interrupt(state, &caller, &req)).await,
@@ -835,7 +837,9 @@ async fn route_switch_mode(
         || (caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
             && !is_local_operator_caller(caller))
     {
-        return Err(unauthorized("mode switch requires a verified human operator"));
+        return Err(unauthorized(
+            "mode switch requires a verified human operator",
+        ));
     }
     let kind = authenticated_caller_kind(state, caller).await?;
     if !matches!(
@@ -849,6 +853,64 @@ async fn route_switch_mode(
     let request: nexus_contracts::SwitchModeRequest = parse(&req.params)?;
     let response = state
         .switch_runtime_mode(request)
+        .await
+        .map_err(|error| contract_to_rpc(&error))?;
+    Ok(serde_json::to_value(response).unwrap())
+}
+
+/// Operator lifecycle controls (restart, stop) admit only a verified human admin, before
+/// payload parsing or target lookup.
+async fn require_human_operator<'a>(
+    state: &AppState,
+    caller: &'a Option<Caller>,
+    action: &str,
+) -> Result<&'a Caller, RpcError> {
+    let caller = require_admin(caller)?;
+    if caller.agent_id.is_some()
+        || (caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
+            && !is_local_operator_caller(caller))
+    {
+        return Err(unauthorized(format!(
+            "{action} requires a verified human operator"
+        )));
+    }
+    let kind = authenticated_caller_kind(state, caller).await?;
+    if !matches!(
+        nexus_contracts::entity_kind::parse(&kind),
+        Some((_, nexus_contracts::Kind::Human))
+    ) {
+        return Err(unauthorized(format!(
+            "{action} is an operator control; a human admin is required"
+        )));
+    }
+    Ok(caller)
+}
+
+/// Exact-session operator restart: the mode-switch machinery forced to cycle in the current mode.
+async fn route_restart(
+    state: &AppState,
+    caller: &Option<Caller>,
+    req: &Request,
+) -> Result<Value, RpcError> {
+    require_human_operator(state, caller, "restart").await?;
+    let request: nexus_contracts::RestartRequest = parse(&req.params)?;
+    let response = state
+        .restart_runtime(&request.session_id)
+        .await
+        .map_err(|error| contract_to_rpc(&error))?;
+    Ok(serde_json::to_value(response).unwrap())
+}
+
+/// Exact-session operator stop: `admin.remove --kill` teardown that keeps grants and identity.
+async fn route_stop(
+    state: &AppState,
+    caller: &Option<Caller>,
+    req: &Request,
+) -> Result<Value, RpcError> {
+    let caller = require_human_operator(state, caller, "stop").await?;
+    let request: nexus_contracts::StopRequest = parse(&req.params)?;
+    let response = state
+        .stop_agent_session(caller, &request.session_id)
         .await
         .map_err(|error| contract_to_rpc(&error))?;
     Ok(serde_json::to_value(response).unwrap())

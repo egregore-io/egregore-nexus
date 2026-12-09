@@ -115,6 +115,9 @@ import {
   MCP_ACL_AGENT_ID_PATTERN,
   MCP_ACL_PRINCIPAL_ID_PATTERN,
   mcpAclResourceKind,
+  agentLifecycleSchema,
+  agentLifecycleStatusQuerySchema,
+  lifecycleExactIdSchema,
 } from "./schemas";
 import {
   listThreads,
@@ -140,7 +143,7 @@ import {
   entityMetadata,
   type MetadataEntityKind,
 } from "@server/read/metadata";
-import { COMMAND_KINDS } from "@server/command/ingress";
+import { assertLifecycleOperator, COMMAND_KINDS } from "@server/command/ingress";
 import {
   canonicalAgentAccessGrantsByAgentId,
   canonicalDmChangeKeys,
@@ -177,7 +180,10 @@ import {
   Tier,
   type Ack,
   type NotifySendRequest,
+  type RestartRequest,
+  type ReviveRequest,
   type RuntimeSubagentSummary,
+  type StopRequest,
   type SendRequest,
 } from "@shared/types";
 import { dottedEntityKind } from "@server/identity/entityKind";
@@ -564,6 +570,8 @@ export const getWhoami: Handler = async ({ req }) => {
     tier: caller.tier ?? Tier.Agent,
     project: caller.project,
     presence: "online",
+    // Exact authenticated grants; absent legacy grants are []. Never inferred from tier.
+    scopes: [...(caller.scopes ?? [])],
   });
 };
 
@@ -1595,6 +1603,125 @@ export const postAgent: Handler = async ({ deps, ...rest }) => {
 function agentCommandTarget(id: string): { name: string; agentId?: string } {
   return id.startsWith("a_") ? { name: id, agentId: id } : { name: id };
 }
+
+// --- operator runtime lifecycle (POST/GET /agents/:id/lifecycle) ---
+
+const LIFECYCLE_KIND_BY_ACTION = {
+  stop: COMMAND_KINDS.harnessStop,
+  restart: COMMAND_KINDS.harnessRestart,
+  resume: COMMAND_KINDS.harnessRevive,
+} as const;
+type LifecycleAction = keyof typeof LIFECYCLE_KIND_BY_ACTION;
+const LIFECYCLE_ACTION_BY_KIND: Record<string, LifecycleAction> = Object.fromEntries(
+  Object.entries(LIFECYCLE_KIND_BY_ACTION).map(([action, kind]) => [kind, action as LifecycleAction]),
+);
+/** Daemon error reasons forwarded as typed lifecycle reasons; anything else is omitted. */
+const LIFECYCLE_REASONS = new Set([
+  "busy", "draft_present", "subagents", "approval_pending", "not_running", "wait_timed_out",
+]);
+
+/** True when `sessionId` is a (live or retained) runtime of exactly `agentId`. */
+async function lifecycleTargetOwned(deps: ApiDeps, agentId: string, sessionId: string): Promise<boolean> {
+  const row = deps.canonicalDb
+    ? await canonicalAgentRuntimesFor(await deps.canonicalDb(), agentId, { includeStopped: true })
+    : await agentRuntimesFor(await deps.db(), { id: agentId, includeStopped: true });
+  // A projected remote agent is never a local lifecycle target (T-1084 forwards those).
+  return row?.agentId === agentId && row.runtimes.some((r) => !r.remote && r.runtimeId === sessionId);
+}
+
+function lifecycleIdempotencyKey(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  if (!lifecycleExactIdSchema.safeParse(raw).success) {
+    throw new GatewayError(400, "Idempotency-Key must be nonempty, at most 256 characters and contain no controls");
+  }
+  return raw;
+}
+
+export const postAgentLifecycle: Handler = async (ctx) => {
+  assertLifecycleOperator(ctx.req.caller);
+  const agentId = ctx.params.id!;
+  const idempotencyKey = lifecycleIdempotencyKey(ctx.req.headers["idempotency-key"]);
+  const body = parseBody(ctx, agentLifecycleSchema);
+  if (!(await lifecycleTargetOwned(ctx.deps, agentId, body.sessionId))) {
+    return fail(404, `session ${body.sessionId} is not a runtime of agent ${agentId}`, "not_found");
+  }
+  const commands = requireCommands(ctx.deps);
+  if (!commands.enqueue) return fail(503, "durable lifecycle command ingress unavailable");
+  const request: StopRequest | RestartRequest | ReviveRequest = { sessionId: body.sessionId };
+  const receipt = await commands.enqueue(
+    LIFECYCLE_KIND_BY_ACTION[body.action],
+    request,
+    ctx.req.caller,
+    idempotencyKey === undefined ? {} : { idempotencyKey },
+  );
+  return ok({ ...receipt, sessionId: body.sessionId }, 202);
+};
+
+/** Row shape returned by the daemon `local.lifecycle.status` query (T-795). */
+type LifecycleCommandRow = {
+  commandId: string;
+  kind: string;
+  status: string;
+  sessionId: unknown;
+  error: unknown;
+  revision: number;
+};
+
+function lifecyclePhase(action: LifecycleAction, status: string): string {
+  switch (status) {
+    case "pending": return "queued";
+    case "claimed": return action === "resume" ? "resuming" : "stopping";
+    case "done": return action === "stop" ? "stopped" : "resumed";
+    case "error": return "failed";
+    default: return status.startsWith("cancel") ? "cancelled" : "unknown";
+  }
+}
+
+export const getAgentLifecycleStatus: Handler = async ({ deps, params, req }) => {
+  assertLifecycleOperator(req.caller);
+  const query = agentLifecycleStatusQuerySchema.safeParse(req.query);
+  if (!query.success) return fail(400, "lifecycle status requires one exact sessionId query");
+  const agentId = params.id!;
+  const commandId = params.commandId!;
+  const { sessionId } = query.data;
+  // command_intents is daemon-owned. `local.store.read` is refused under split store authority
+  // (every production daemon), so read the exact lifecycle command through its dedicated query.
+  if (!deps.daemonQuery) throw new GatewayError(503, "daemon IPC query is unavailable");
+  let fetched: { command: LifecycleCommandRow | null };
+  try {
+    fetched = await deps.daemonQuery<{ command: LifecycleCommandRow | null }>(
+      "local.lifecycle.status",
+      { commandId },
+    );
+  } catch (err) {
+    throw mapDaemonQueryError(err);
+  }
+  const row = fetched?.command ?? undefined;
+  const action = row ? LIFECYCLE_ACTION_BY_KIND[String(row.kind)] : undefined;
+  if (
+    !row || !action
+    || row.sessionId !== sessionId
+    || !(await lifecycleTargetOwned(deps, agentId, sessionId))
+  ) {
+    return fail(404, `lifecycle command not found: ${commandId}`, "not_found");
+  }
+  const status = String(row.status ?? "");
+  const error = status === "error" && row.error && typeof row.error === "object"
+    ? row.error as Record<string, unknown>
+    : undefined;
+  const reason = typeof error?.reason === "string" && LIFECYCLE_REASONS.has(error.reason)
+    ? error.reason
+    : undefined;
+  return ok({
+    commandId,
+    agentId,
+    sessionId,
+    action,
+    phase: lifecyclePhase(action, status),
+    ...(reason ? { reason } : {}),
+    revision: Number(row.revision ?? 1),
+  });
+};
 
 export const deleteAgent: Handler = async ({ deps, params, req }) => {
   const id = params.id!;

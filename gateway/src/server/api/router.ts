@@ -165,6 +165,7 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: "/threads/:name/metadata", projection: { read: "metadata.get" }, handler: h.getThreadMetadata },
   { method: "GET", pattern: "/agents/:id/metadata", projection: { read: "metadata.get" }, handler: h.getAgentMetadata },
   { method: "GET", pattern: "/agents/:id", projection: { read: "agent.show" }, handler: h.getAgent },
+  { method: "GET", pattern: "/agents/:id/lifecycle/:commandId", projection: { read: "agent.lifecycle.status" }, handler: h.getAgentLifecycleStatus },
   { method: "GET", pattern: "/agents/:id/runtimes", projection: { read: "agent.runtimes" }, handler: h.getAgentRuntimes },
   { method: "GET", pattern: "/runtimes", projection: { read: "agent.runtimes" }, handler: h.getRuntimes },
   { method: "GET", pattern: "/hooks", projection: { read: "hooks.list" }, handler: h.getHooks },
@@ -181,6 +182,7 @@ const ROUTES: Route[] = [
   { method: "PATCH", pattern: "/agents/:id/metadata", projection: { command: COMMAND_KINDS.metadataSet }, handler: h.patchAgentMetadata },
 
   { method: "POST", pattern: "/agents", projection: { command: COMMAND_KINDS.adminSpawn, status: 201 }, handler: h.postAgent },
+  { method: "POST", pattern: "/agents/:id/lifecycle", projection: { commands: [COMMAND_KINDS.harnessStop, COMMAND_KINDS.harnessRestart, COMMAND_KINDS.harnessRevive], status: 202 }, handler: h.postAgentLifecycle },
   { method: "POST", pattern: "/agents/:id/credentials", projection: { command: COMMAND_KINDS.agentCredentialCreate, status: 201 }, handler: h.postAgentCredential },
   { method: "DELETE", pattern: "/agents/:id/credentials/:credentialId", projection: { command: COMMAND_KINDS.agentCredentialRevoke }, handler: h.deleteAgentCredential },
   { method: "DELETE", pattern: "/agents/:id", projection: { commands: [COMMAND_KINDS.adminRemove, COMMAND_KINDS.adminEvict, COMMAND_KINDS.adminDelete] }, handler: h.deleteAgent },

@@ -22,6 +22,7 @@ import {
   type PrincipalScope,
   type SourceRegistryReader,
 } from "@server/api/http";
+import { GatewayError } from "@server/api/http";
 import { createReadDb, type ReadDb } from "@drizzle/client";
 import {
   BearerTokenError,
@@ -63,6 +64,7 @@ import {
 } from "@server/messagePost/commandIngress";
 import {
   COMMAND_KINDS,
+  assertLifecycleOperator,
   createCommandIngressSubmitter,
   daemonQueryCaller,
   type CommandIngressOptions,
@@ -194,7 +196,13 @@ import { inspectTunnelAuthHeaders } from "@server/remote/tunnelProtocol";
 /** Methods that may carry a JSON body. */
 const BODY_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const MAX_ACP_RESPOND_BODY_BYTES = 48 * 1024;
+const MAX_AGENT_LIFECYCLE_BODY_BYTES = 4 * 1024;
 const ALLOWED_ELICITATION_ACTIONS = new Set(["accept", "decline", "cancel"]);
+
+/** Operator lifecycle submit/status; identity is checked before the body or target is read. */
+function isAgentLifecyclePath(path: string): boolean {
+  return /^\/api\/v1\/agents\/[^/]+\/lifecycle(?:\/[^/]+)?$/.test(path.replace(/\/+$/, ""));
+}
 
 function isAcpRequestRespondPath(path: string, method: string): boolean {
   return (
@@ -215,6 +223,10 @@ async function toApiRequest(
   if (url.searchParams.getAll("expectedThreadId").length > 1) {
     // Reject duplicate conditional delete fences instead of silently keeping the last value.
     query.expectedThreadId = "";
+  }
+  if (isAgentLifecyclePath(url.pathname) && url.searchParams.getAll("sessionId").length > 1) {
+    // Reject a duplicated exact-session status fence instead of keeping the last value.
+    query.sessionId = "";
   }
   if (url.searchParams.getAll("node").length > 1) {
     // Reject duplicate remote node selectors instead of silently keeping the last value.
@@ -561,7 +573,8 @@ export function makeDispatch(deps: DispatchDeps) {
       });
       if (csrfFailure) return csrfFailure;
     }
-    const skipBody = isAcpRequestRespondPath(canonicalPath, request.method);
+    const skipBody = isAcpRequestRespondPath(canonicalPath, request.method)
+      || isAgentLifecyclePath(canonicalPath);
     const apiReq = await toApiRequest(request, { skipBody });
     apiReq.path = canonicalPath;
 
@@ -607,7 +620,7 @@ export function makeDispatch(deps: DispatchDeps) {
           isTunneled
           || isCredentialManagementRoute(apiReq) || isSessionAcpRoute(apiReq) || isRelayAdminRoute(apiReq)
           || isDeviceAdminRoute(apiReq.path) || isDeviceAuthRoute(apiReq.path)
-          || isRemoteAccessSettingsRoute(apiReq.path),
+          || isRemoteAccessSettingsRoute(apiReq.path) || isAgentLifecyclePath(apiReq.path),
         requireIdentity:
           !isBearerRefreshRoute(apiReq)
           && !isDeviceAuthRoute(apiReq.path)
@@ -671,6 +684,17 @@ export function makeDispatch(deps: DispatchDeps) {
         );
       }
 
+      // Operator lifecycle: an explicit human admin, before any body or target state is read.
+      if (isAgentLifecyclePath(apiReq.path)) {
+        try {
+          assertLifecycleOperator(apiReq.caller);
+        } catch (error) {
+          const status = error instanceof GatewayError ? error.code : 403;
+          return json({ error: { code: status === 401 ? "unauthorized" : "forbidden",
+            message: error instanceof Error ? error.message : "agent lifecycle refused" } }, status);
+        }
+      }
+
       const policy = routePolicyFor(apiReq);
       if (policy.tier && !principalMeetsTier(apiReq.caller, policy.tier)) {
         return json(
@@ -728,6 +752,18 @@ export function makeDispatch(deps: DispatchDeps) {
             503,
           );
         }
+      }
+    }
+
+    if (isAgentLifecyclePath(apiReq.path) && apiReq.method.toUpperCase() === "POST") {
+      const bounded = await readBoundedUtf8Body(request, MAX_AGENT_LIFECYCLE_BODY_BYTES);
+      if (bounded.tooLarge) {
+        return json({ error: { code: "payload_too_large", message: "lifecycle payload exceeds 4 KiB" } }, 413);
+      }
+      try {
+        apiReq.body = JSON.parse(bounded.text);
+      } catch {
+        return json({ error: { code: "bad_request", message: "invalid JSON lifecycle body" } }, 400);
       }
     }
 
@@ -2296,6 +2332,10 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
   }
   if (method === "POST" && path === "/api/v1/agents") {
     return { scope: AGENT_LAUNCH_SCOPE, tier: Tier.Admin };
+  }
+  if (isAgentLifecyclePath(path)) {
+    // Operator restart/stop/resume submit and status; same narrow scope as DELETE /agents/:id.
+    return { scope: AGENT_LIFECYCLE_SCOPE, tier: Tier.Admin };
   }
   if (method === "DELETE" && /^\/api\/v1\/agents\/[^/]+$/.test(path)) {
     // Kill / evict / delete one agent. A narrow scope so an operator control

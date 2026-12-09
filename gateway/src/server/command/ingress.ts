@@ -4,6 +4,7 @@
 // endpoint. A direct Client can be injected only by focused unit tests exercising
 // the legacy row/receipt algorithms without opening the canonical store.
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import type { Client } from "@libsql/client";
 
@@ -61,6 +62,8 @@ export const COMMAND_KINDS = {
   harnessSwitchMode: "harness.switch_mode",
   harnessRevive: "harness.revive",
   harnessRemove: "harness.remove",
+  harnessRestart: "harness.restart",
+  harnessStop: "harness.stop",
   adminSpawn: "admin.spawn",
   adminRemove: "admin.remove",
   adminEvict: "admin.evict",
@@ -179,7 +182,25 @@ export function createCommandIngressSubmitter(
   return {
     submit: (kind, req, caller, submitOpts) =>
       submitCommandIntent(kind, req, caller, opts, submitOpts?.idempotencyKey),
+    enqueue: (kind, req, caller, enqueueOpts) =>
+      enqueueCommandIntent(kind, req, caller, opts, enqueueOpts?.idempotencyKey),
   };
+}
+
+/** Operator runtime lifecycle kinds (POST /agents/:id/lifecycle); one shared idempotency domain. */
+export const LIFECYCLE_COMMAND_KINDS: ReadonlySet<string> = new Set([
+  COMMAND_KINDS.harnessStop, COMMAND_KINDS.harnessRestart, COMMAND_KINDS.harnessRevive,
+]);
+
+/** Operator lifecycle needs an explicit human admin; an absent kind is never human authority. */
+export function assertLifecycleOperator(
+  caller: GatewayCallerIdentity | undefined,
+): asserts caller is GatewayCallerIdentity {
+  if (!caller) throw new GatewayError(401, "agent lifecycle requires an authenticated operator");
+  if (caller.kind !== Kind.Human || caller.tier !== Tier.Admin || caller.agentId !== undefined
+    || caller.devicePrincipal) {
+    throw new GatewayError(403, "agent lifecycle requires a human admin operator");
+  }
 }
 
 /**
@@ -479,6 +500,12 @@ async function submitThroughGatewayIngress<T>(input: GatewayIngressSubmission<T>
     now: input.now(),
   });
   if (!begun.created) {
+    if (LIFECYCLE_COMMAND_KINDS.has(input.kind)) {
+      const previous = begun.row.request as { kind?: unknown; params?: unknown } | null;
+      if (previous?.kind !== input.kind || !isDeepStrictEqual(previous.params, input.req)) {
+        throw new GatewayError(409, "Idempotency-Key is already bound to a different lifecycle request");
+      }
+    }
     if (begun.row.status === "accepted") return begun.row.result as T;
     if (begun.row.status === "rejected") throwIngressError(begun.row);
   }
@@ -509,7 +536,9 @@ async function submitThroughGatewayIngress<T>(input: GatewayIngressSubmission<T>
 function ingressScope(input: GatewayIngressSubmission<unknown>): string {
   const principal = input.caller.principalId ?? input.caller.clientKey ?? input.caller.sessionId ??
     input.caller.agentId ?? input.caller.name;
-  return `${input.kind}:${principal}:${input.idempotencyKey}`;
+  // Lifecycle actions share one key domain so a reused key cannot accept a different action.
+  const domain = LIFECYCLE_COMMAND_KINDS.has(input.kind) ? "harness.lifecycle" : input.kind;
+  return `${domain}:${principal}:${input.idempotencyKey}`;
 }
 
 function gatewayCallerEvidence(caller: CommandCallerRow): Record<string, unknown> {
@@ -965,9 +994,11 @@ function lifecycleActionForCommand(kind: string, req: unknown): AgentLifecycleAc
       return record?.kill === true ? "kill" : "stop";
     case "admin.stop":
     case "agent.stop":
+    case COMMAND_KINDS.harnessStop:
       return "stop";
     case "admin.restart":
     case "agent.restart":
+    case COMMAND_KINDS.harnessRestart:
       return "restart";
     case "admin.kill":
     case "agent.kill":

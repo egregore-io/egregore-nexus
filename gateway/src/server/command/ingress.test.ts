@@ -826,3 +826,29 @@ describe("submitCommandIntent", () => {
     });
   });
 });
+
+describe("operator lifecycle idempotency", () => {
+  it("replays the same lifecycle request and refuses a reused key for another action or target", async () => {
+    const ingressDb = createClient({ url: ":memory:" });
+    await migrateGatewayStore(ingressDb);
+    let calls = 0;
+    const options: CommandIngressOptions = {
+      ingressDb,
+      genCommandId: () => `cmd_lc_${calls}`,
+      now: () => 1_000,
+      daemonEnqueue: async (_kind, _req, _caller, opts) => {
+        calls += 1;
+        return { commandId: opts.commandId, status: "pending", createdAt: 1_000, revision: 1, seq: 0 };
+      },
+    };
+    const caller = localOperatorCaller();
+    const first = await enqueueCommandIntent(COMMAND_KINDS.harnessStop, { sessionId: "s_a" }, caller, options, "lc-key");
+    const replay = await enqueueCommandIntent(COMMAND_KINDS.harnessStop, { sessionId: "s_a" }, caller, options, "lc-key");
+    expect(replay).toEqual(first);
+    await expect(enqueueCommandIntent(COMMAND_KINDS.harnessRestart, { sessionId: "s_a" }, caller, options, "lc-key"))
+      .rejects.toMatchObject({ code: 409 });
+    await expect(enqueueCommandIntent(COMMAND_KINDS.harnessStop, { sessionId: "s_b" }, caller, options, "lc-key"))
+      .rejects.toMatchObject({ code: 409 });
+    expect(calls).toBe(1);
+  });
+});

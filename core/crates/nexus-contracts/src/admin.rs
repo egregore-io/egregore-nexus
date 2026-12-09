@@ -122,6 +122,26 @@ pub struct SwitchModeRequest {
     pub headless: bool,
 }
 
+/// Restart one registered canonical Nexus agent runtime in its current mode (`harness.restart`):
+/// the same idle-wait, teardown guards and exact-session respawn as a mode switch, forced to cycle.
+/// Returns [`SwitchModeResponse`].
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RestartRequest {
+    pub session_id: SessionId,
+}
+
+/// Stop one registered canonical Nexus agent runtime by exact session (`harness.stop`): records
+/// the operator stop and tears the runtime down, keeping access grants and identity. Returns
+/// [`RemoveResponse`] with status `"stopped"`.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StopRequest {
+    pub session_id: SessionId,
+}
+
 /// Result of a canonical runtime mode switch (`harness.switch_mode`).
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

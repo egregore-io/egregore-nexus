@@ -104,6 +104,22 @@ export const spawnSchema = z.object({
   autoReply: z.nativeEnum(AutoReplyMode).optional(),
 }).strict();
 
+/** Exact opaque lifecycle identifier: no surrounding space, separators or control characters. */
+export const lifecycleExactIdSchema = z.string().min(1).max(256)
+  .refine((value) => value !== "." && value !== ".." && value.trim() === value
+    && !/[\s/\\\u0000-\u001f\u007f-\u009f]/.test(value), "invalid exact lifecycle identifier");
+
+/** POST /agents/:id/lifecycle → harness.stop | harness.restart | harness.revive. */
+export const agentLifecycleSchema = z.object({
+  sessionId: lifecycleExactIdSchema,
+  action: z.enum(["restart", "stop", "resume"]),
+}).strict();
+
+/** GET /agents/:id/lifecycle/:commandId?sessionId= */
+export const agentLifecycleStatusQuerySchema = z.object({
+  sessionId: lifecycleExactIdSchema,
+}).strict();
+
 /** POST /agents/:id/tier → admin.grantTier (name comes from the path param). */
 export const grantTierSchema = z.object({
   tier: tierSchema,
