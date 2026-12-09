@@ -10,18 +10,24 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import select
+import subprocess
 import sys
+import time
 from typing import Any
 
 # Absolute imports also support the SDK's runpy-loaded packaged callback script.
 from nexus_pact_recorder.gap_codec import validate_gap
-from nexus_pact_recorder.hook_codec import PROTOCOL, recording_identity, validate_event
+from nexus_pact_recorder.hook_codec import (
+    PROTOCOL, agent_recording_identity, validate_event,
+)
 from nexus_pact_recorder.hook_storage import (
-    DEFAULT_MAX_SEGMENT_BYTES, DEFAULT_MAX_SEGMENTS, HookRecorder,
+    AgentHookRecorder, DEFAULT_MAX_SEGMENT_BYTES, DEFAULT_MAX_SEGMENTS,
 )
 from nexus_pact_recorder.pipeline_codec import _token, validate_binding
 from nexus_pact_recorder.protocol import (
@@ -35,6 +41,15 @@ DEFAULT_MAX_OPEN_LANES = 24
 MIN_CLI_OPEN_LANES = 16
 MAX_CLI_OPEN_LANES = 32
 
+DEFAULT_MAINTENANCE_ENABLED = True
+DEFAULT_MAINTENANCE_MIN_COMMITS = 16
+DEFAULT_MAINTENANCE_IDLE_SECS = 5.0
+DEFAULT_MAINTENANCE_MIN_INTERVAL_SECS = 60.0
+DEFAULT_MAINTENANCE_TIMEOUT_SECS = 300.0
+DEFAULT_MAINTENANCE_POLL_INTERVAL_SECS = 1.0
+_MAX_TRACKED_MAINTENANCE_AGENTS = 4096
+_MAX_MAINTENANCE_STDOUT_BYTES = 65_536
+
 
 def _plain(value):
     if isinstance(value, Mapping):
@@ -44,8 +59,233 @@ def _plain(value):
     return value
 
 
+def _terminate_and_wait(proc: Any, *, grace_secs: float = 0.5) -> None:
+    """Stop an off-path maintenance subprocess and await its exit before returning."""
+    try:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=grace_secs)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                proc.wait()
+        else:
+            proc.wait()
+    finally:
+        stdout = getattr(proc, "stdout", None)
+        if stdout is not None:
+            try:
+                stdout.close()
+            except OSError:
+                pass
+
+
+@dataclass
+class _AgentMaintenanceState:
+    commits: int = 0
+    last_write_ts: float = 0.0
+    last_run_ts: float | None = None
+
+
+@dataclass
+class _ActiveMaintenance:
+    agent_id: str
+    recording_id: str
+    proc: Any
+    started_ts: float
+
+
+def _default_spawn_maintenance(cmd: list[str]) -> subprocess.Popen[bytes]:
+    # Stay in hook_runner's process group (no start_new_session) so Gateway's
+    # group-kill shutdown also reaps any in-flight maintenance subprocess.
+    return subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+
+
+class OffPathMaintenanceManager:
+    """Worker-internal scheduler that runs PACT `maintain()` in a separate child process.
+
+    Never executes compaction synchronously on the live write path and never blocks
+    `hook_runner`'s stdin loop. Tracks per-agent commits in memory, releases only the
+    selected idle agent's writer, spawns `nexus_pact_recorder.hook_maintenance` with
+    global concurrency 1, and only resets the agent's commit counter when the child
+    exits 0 with `status == "maintained"`.
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        gateway: str,
+        *,
+        enabled: bool = DEFAULT_MAINTENANCE_ENABLED,
+        min_commits: int = DEFAULT_MAINTENANCE_MIN_COMMITS,
+        idle_secs: float = DEFAULT_MAINTENANCE_IDLE_SECS,
+        min_interval_secs: float = DEFAULT_MAINTENANCE_MIN_INTERVAL_SECS,
+        timeout_secs: float = DEFAULT_MAINTENANCE_TIMEOUT_SECS,
+        clock: Callable[[], float] = time.monotonic,
+        spawn: Callable[[list[str]], Any] = _default_spawn_maintenance,
+    ):
+        require(type(enabled) is bool)
+        require(type(min_commits) is int and min_commits >= 1)
+        require(isinstance(idle_secs, (int, float)) and not isinstance(idle_secs, bool) and idle_secs >= 0)
+        require(
+            isinstance(min_interval_secs, (int, float))
+            and not isinstance(min_interval_secs, bool)
+            and min_interval_secs >= 0
+        )
+        require(isinstance(timeout_secs, (int, float)) and not isinstance(timeout_secs, bool) and timeout_secs > 0)
+        self.root = root
+        self.gateway = gateway
+        self.enabled = enabled
+        self.min_commits = min_commits
+        self.idle_secs = float(idle_secs)
+        self.min_interval_secs = float(min_interval_secs)
+        self.timeout_secs = float(timeout_secs)
+        self._clock = clock
+        self._spawn = spawn
+        self._states: dict[str, _AgentMaintenanceState] = {}
+        self._active: _ActiveMaintenance | None = None
+        self._closed = False
+
+    @property
+    def maintaining_agent_id(self) -> str | None:
+        return self._active.agent_id if self._active is not None else None
+
+    def note_commit(self, agent_id: str) -> None:
+        now = self._clock()
+        state = self._states.get(agent_id)
+        if state is None:
+            if len(self._states) >= _MAX_TRACKED_MAINTENANCE_AGENTS:
+                evict_key = min(self._states, key=lambda key: (self._states[key].commits > 0, self._states[key].last_write_ts))
+                if self._active is None or evict_key != self._active.agent_id:
+                    self._states.pop(evict_key, None)
+            state = _AgentMaintenanceState()
+            self._states[agent_id] = state
+        state.commits += 1
+        state.last_write_ts = now
+
+    def note_activity(self, agent_id: str) -> None:
+        state = self._states.get(agent_id)
+        if state is not None:
+            state.last_write_ts = self._clock()
+
+    def _read_child_status(self, proc: Any, returncode: int) -> str | None:
+        raw = b""
+        stdout = getattr(proc, "stdout", None)
+        if stdout is not None:
+            try:
+                raw = stdout.read(_MAX_MAINTENANCE_STDOUT_BYTES) or b""
+            except OSError:
+                raw = b""
+            finally:
+                try:
+                    stdout.close()
+                except OSError:
+                    pass
+        if returncode != 0 or not raw:
+            return None
+        try:
+            parsed = json.loads(raw.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if type(parsed) is not dict:
+            return None
+        status = parsed.get("status")
+        return status if type(status) is str else None
+
+    def poll(self) -> dict[str, str] | None:
+        active = self._active
+        if active is None:
+            return None
+        returncode = active.proc.poll()
+        now = self._clock()
+        if returncode is None:
+            if now - active.started_ts >= self.timeout_secs:
+                _terminate_and_wait(active.proc)
+                state = self._states.get(active.agent_id)
+                if state is not None:
+                    state.last_run_ts = self._clock()
+                self._active = None
+                return {"agent_id": active.agent_id, "status": "timeout"}
+            return None
+        active.proc.wait()
+        status = self._read_child_status(active.proc, returncode)
+        state = self._states.get(active.agent_id)
+        if state is not None:
+            state.last_run_ts = now
+            if returncode == 0 and status == "maintained":
+                state.commits = 0
+        self._active = None
+        return {"agent_id": active.agent_id, "status": status or "error"}
+
+    def maybe_schedule(self, release_agent: Callable[[str], bool]) -> str | None:
+        if not self.enabled or self._closed:
+            return None
+        self.poll()
+        if self._active is not None:
+            return None
+        now = self._clock()
+        eligible: list[tuple[float, str]] = []
+        for agent_id, state in self._states.items():
+            if state.commits < self.min_commits:
+                continue
+            if now - state.last_write_ts < self.idle_secs:
+                continue
+            if state.last_run_ts is not None and (now - state.last_run_ts) < self.min_interval_secs:
+                continue
+            eligible.append((state.last_write_ts, agent_id))
+        if not eligible:
+            return None
+        eligible.sort()
+        agent_id = eligible[0][1]
+        recording_id = agent_recording_identity(self.gateway, agent_id)
+        release_agent(agent_id)
+        py_flag = "-I" if sys.flags.isolated else "-B"
+        cmd = [
+            sys.executable,
+            py_flag,
+            "-m",
+            "nexus_pact_recorder.hook_maintenance",
+            "--root",
+            str(self.root),
+            "--recording-id",
+            recording_id,
+        ]
+        try:
+            proc = self._spawn(cmd)
+        except OSError:
+            state = self._states.get(agent_id)
+            if state is not None:
+                state.last_run_ts = now
+            return None
+        self._active = _ActiveMaintenance(
+            agent_id=agent_id,
+            recording_id=recording_id,
+            proc=proc,
+            started_ts=now,
+        )
+        return agent_id
+
+    def close(self) -> None:
+        self._closed = True
+        active, self._active = self._active, None
+        if active is not None:
+            _terminate_and_wait(active.proc)
+
+
 class HookLaneRecorder:
-    """Single-threaded LRU pool of open per-lane HookRecorders (default 24, bounded 16-32)."""
+    """Single-threaded LRU pool of open per-agent AgentHookRecorders (default 24, bounded 16-32)."""
 
     def __init__(
         self,
@@ -56,6 +296,13 @@ class HookLaneRecorder:
         max_open_lanes: int = DEFAULT_MAX_OPEN_LANES,
         max_segment_bytes: int | None = DEFAULT_MAX_SEGMENT_BYTES,
         max_segments: int | None = DEFAULT_MAX_SEGMENTS,
+        maintenance_enabled: bool = DEFAULT_MAINTENANCE_ENABLED,
+        maintenance_min_commits: int = DEFAULT_MAINTENANCE_MIN_COMMITS,
+        maintenance_idle_secs: float = DEFAULT_MAINTENANCE_IDLE_SECS,
+        maintenance_min_interval_secs: float = DEFAULT_MAINTENANCE_MIN_INTERVAL_SECS,
+        maintenance_timeout_secs: float = DEFAULT_MAINTENANCE_TIMEOUT_SECS,
+        maintenance_clock: Callable[[], float] = time.monotonic,
+        maintenance_spawn: Callable[[list[str]], Any] = _default_spawn_maintenance,
     ):
         require(root.is_absolute() and ".." not in root.parts, "unsafe_path")
         validate_binding({"gateway": gateway, "agentId": "configuration", "sessionId": "configuration"})
@@ -67,15 +314,23 @@ class HookLaneRecorder:
         self.max_open_lanes = max_open_lanes
         self.max_segment_bytes = max_segment_bytes
         self.max_segments = max_segments
-        self._lanes: OrderedDict[tuple[str, str], HookRecorder] = OrderedDict()
-        self._segment_index_cache: OrderedDict[
-            tuple[str, str, str, int], tuple[dict[str, int], list[str]]
-        ] = OrderedDict()
+        self._lanes: OrderedDict[str, AgentHookRecorder] = OrderedDict()
+        self._maintenance = OffPathMaintenanceManager(
+            root,
+            gateway,
+            enabled=maintenance_enabled,
+            min_commits=maintenance_min_commits,
+            idle_secs=maintenance_idle_secs,
+            min_interval_secs=maintenance_min_interval_secs,
+            timeout_secs=maintenance_timeout_secs,
+            clock=maintenance_clock,
+            spawn=maintenance_spawn,
+        )
         self.closed = False
 
     @property
-    def lane(self) -> HookRecorder | None:
-        """Most recently used open lane writer, or None when no lanes are open."""
+    def lane(self) -> AgentHookRecorder | None:
+        """Most recently used open agent writer, or None when no agents are open."""
         if not self._lanes:
             return None
         return next(reversed(self._lanes.values()))
@@ -84,20 +339,38 @@ class HookLaneRecorder:
     def open_lane_count(self) -> int:
         return len(self._lanes)
 
-    def _lane_key(self, binding: dict) -> tuple[str, str]:
-        return (binding["agentId"], binding["sessionId"])
+    def poll_maintenance(self) -> dict[str, str] | None:
+        return self._maintenance.poll()
 
-    def _close_writer(self, writer: HookRecorder) -> None:
+    def maybe_schedule_maintenance(self) -> str | None:
+        if self.closed:
+            return None
+        return self._maintenance.maybe_schedule(self.release_agent)
+
+    def _lane_key(self, binding: dict) -> str:
+        return binding["agentId"]
+
+    def _close_writer(self, writer: AgentHookRecorder) -> None:
         try:
             writer.close()
         except BaseException:
             self.closed = True  # An unjoined writer can never authorize another lane.
             raise
 
-    def _release_lane(self, key: tuple[str, str]) -> None:
+    def _release_lane(self, key: str) -> None:
         writer = self._lanes.pop(key, None)
         if writer is not None:
             self._close_writer(writer)
+
+    def release_agent(self, agent_id: str) -> bool:
+        """Close and release one open per-agent writer so off-path maintenance can run."""
+        require(not self.closed, "closed")
+        _token(agent_id)
+        writer = self._lanes.pop(agent_id, None)
+        if writer is None:
+            return False
+        self._close_writer(writer)
+        return True
 
     def _release_all(self) -> None:
         first_error: BaseException | None = None
@@ -112,8 +385,11 @@ class HookLaneRecorder:
         if first_error is not None:
             raise first_error
 
-    def _acquire(self, binding: dict) -> tuple[tuple[str, str], HookRecorder]:
+    def _acquire(self, binding: dict) -> tuple[str, AgentHookRecorder]:
         key = self._lane_key(binding)
+        self._maintenance.poll()
+        if self._maintenance.maintaining_agent_id == key:
+            raise RecorderError("recording_locked")
         cached = self._lanes.get(key)
         if cached is not None:
             self._lanes.move_to_end(key)
@@ -121,17 +397,15 @@ class HookLaneRecorder:
         if len(self._lanes) >= self.max_open_lanes:
             _, evicted = self._lanes.popitem(last=False)
             self._close_writer(evicted)
-        target = self.root / recording_identity(binding)
-        # EvidenceRecorder reconciles its own frozen pending batch before
+        target = self.root / agent_recording_identity(self.gateway, binding["agentId"])
+        # AgentEvidenceRecorder reconciles its own frozen pending batch before
         # admitting this event. No external cursor, queue or replay exists.
-        writer = HookRecorder.open(
+        writer = AgentHookRecorder.open(
             self.root,
-            binding,
+            self.gateway,
+            binding["agentId"],
             self.generation,
             create=not target.exists() and not target.is_symlink(),
-            max_segment_bytes=self.max_segment_bytes,
-            max_segments=self.max_segments,
-            segment_index_cache=self._segment_index_cache,
         )
         self._lanes[key] = writer
         return key, writer
@@ -152,12 +426,16 @@ class HookLaneRecorder:
         key = self._lane_key(binding)
         try:
             _, writer = self._acquire(binding)
-            result = writer.record(observed)
+            result = writer.record(binding, observed)
             validate_receipt(result["receipt"])
             require(result["status"] in ("committed", "already_committed"), "receipt_mismatch")
         except BaseException:
             self._release_lane(key)
             raise  # SDK returns a bounded failure, never an implicit continue.
+        if result["status"] == "committed":
+            self._maintenance.note_commit(key)
+        else:
+            self._maintenance.note_activity(key)
         return hook.continue_()
 
     def observe_batch(self, hooks: list, *, checkpoint: str | None = None) -> dict:
@@ -177,12 +455,16 @@ class HookLaneRecorder:
         key = self._lane_key(binding)
         try:
             _, writer = self._acquire(binding)
-            result = writer.record_batch(observed_events, checkpoint=checkpoint)
+            result = writer.record_batch(binding, observed_events, checkpoint=checkpoint)
             validate_receipt(result["receipt"])
             require(result["status"] in ("committed", "already_committed"), "receipt_mismatch")
         except BaseException:
             self._release_lane(key)
             raise
+        if result["status"] == "committed":
+            self._maintenance.note_commit(key)
+        else:
+            self._maintenance.note_activity(key)
         return {"action": "continue", "count": len(hooks)}
 
     def record_gap(self, binding: dict, gap: dict, *, checkpoint: str | None = None) -> dict:
@@ -199,12 +481,16 @@ class HookLaneRecorder:
         key = self._lane_key(full_binding)
         try:
             _, writer = self._acquire(full_binding)
-            result = writer.record_gap(normalized_gap, checkpoint=checkpoint)
+            result = writer.record_gap(full_binding, normalized_gap, checkpoint=checkpoint)
             validate_receipt(result["receipt"])
             require(result["status"] in ("committed", "already_committed"), "receipt_mismatch")
         except BaseException:
             self._release_lane(key)
             raise
+        if result["status"] == "committed":
+            self._maintenance.note_commit(key)
+        else:
+            self._maintenance.note_activity(key)
         return {
             "action": "continue",
             "status": result["status"],
@@ -236,12 +522,13 @@ class HookLaneRecorder:
             _token(native_session_id)
         key = self._lane_key(full_binding)
         if key not in self._lanes:
-            target = self.root / recording_identity(full_binding)
+            target = self.root / agent_recording_identity(self.gateway, full_binding["agentId"])
             if not target.exists() and not target.is_symlink():
                 raise RecorderError("gap_not_found")
         try:
             _, writer = self._acquire(full_binding)
             result = writer.refill_gap(
+                full_binding,
                 gap_id,
                 harness=harness,
                 transcript_path=transcript_path,
@@ -254,6 +541,10 @@ class HookLaneRecorder:
         except BaseException:
             self._release_lane(key)
             raise
+        if result["refilled"] and result["status"] == "committed":
+            self._maintenance.note_commit(key)
+        else:
+            self._maintenance.note_activity(key)
         return {
             "action": "continue",
             "status": result["status"],
@@ -266,7 +557,16 @@ class HookLaneRecorder:
 
     def close(self):
         self.closed = True
-        self._release_all()
+        maint_error: BaseException | None = None
+        try:
+            self._maintenance.close()
+        except BaseException as error:
+            maint_error = error
+        try:
+            self._release_all()
+        finally:
+            if maint_error is not None:
+                raise maint_error
 
 
 _owner: HookLaneRecorder | None = None
@@ -433,37 +733,73 @@ def _handle_gap_refill(request: dict, generation: str, owner: HookLaneRecorder) 
     return response
 
 
-def _serve(generation: str, protocol_fd: int, owner: HookLaneRecorder) -> int:
+def _serve(
+    generation: str,
+    protocol_fd: int,
+    owner: HookLaneRecorder,
+    *,
+    stdin_fd: int | None = None,
+    poll_interval: float = DEFAULT_MAINTENANCE_POLL_INTERVAL_SECS,
+) -> int:
     from egregore_nexus.hooks.events import MAX_FRAME_BYTES, encode_frame
     from egregore_nexus.hooks.runner import _integer, _pairs
 
+    fd = sys.stdin.fileno() if stdin_fd is None else stdin_fd
+    buf = bytearray()
+    last_maint_check = time.monotonic()
+
     while True:
-        frame = sys.stdin.buffer.readline(MAX_FRAME_BYTES + 1)
-        if not frame:
-            return 0
-        if len(frame) > MAX_FRAME_BYTES or not frame.endswith(b"\n"):
+        newline = buf.find(b"\n")
+        if newline != -1:
+            frame = bytes(buf[:newline + 1])
+            del buf[:newline + 1]
+            if len(frame) > MAX_FRAME_BYTES:
+                return 1
+            try:
+                request = json.loads(
+                    frame.decode("utf-8", errors="strict"),
+                    object_pairs_hook=_pairs,
+                    parse_int=_integer,
+                    parse_constant=lambda _: (_ for _ in ()).throw(ValueError("invalid JSON")),
+                )
+                if type(request) is not dict:
+                    return 1
+                proto = request.get("protocol")
+                if proto == BATCH_PROTOCOL:
+                    response = _handle_batch(request, generation, owner)
+                elif proto == GAP_PROTOCOL:
+                    response = _handle_gap(request, generation, owner)
+                elif proto == GAP_REFILL_PROTOCOL:
+                    response = _handle_gap_refill(request, generation, owner)
+                else:
+                    response = _handle_single(request, generation, owner)
+                output = encode_frame(response)
+            except (ValueError, TypeError, OverflowError, RecursionError):
+                return 1
+            _write_all(protocol_fd, output)
+            now = time.monotonic()
+            if now - last_maint_check >= poll_interval:
+                owner.maybe_schedule_maintenance()
+                last_maint_check = now
+            continue
+
+        if len(buf) > MAX_FRAME_BYTES:
             return 1
         try:
-            request = json.loads(
-                frame.decode("utf-8", errors="strict"),
-                object_pairs_hook=_pairs,
-                parse_int=_integer,
-                parse_constant=lambda _: (_ for _ in ()).throw(ValueError("invalid JSON")),
-            )
-            if type(request) is not dict:
-                return 1
-            if request.get("protocol") == BATCH_PROTOCOL:
-                response = _handle_batch(request, generation, owner)
-            elif request.get("protocol") == GAP_PROTOCOL:
-                response = _handle_gap(request, generation, owner)
-            elif request.get("protocol") == GAP_REFILL_PROTOCOL:
-                response = _handle_gap_refill(request, generation, owner)
-            else:
-                response = _handle_single(request, generation, owner)
-            output = encode_frame(response)
-        except (ValueError, TypeError, OverflowError, RecursionError):
-            return 1
-        _write_all(protocol_fd, output)
+            readable, _, _ = select.select([fd], [], [], poll_interval)
+        except InterruptedError:
+            continue
+        if not readable:
+            owner.maybe_schedule_maintenance()
+            last_maint_check = time.monotonic()
+            continue
+        try:
+            chunk = os.read(fd, 65_536)
+        except InterruptedError:
+            continue
+        if not chunk:
+            return 1 if buf else 0
+        buf.extend(chunk)
 
 
 def main() -> int:
@@ -474,13 +810,25 @@ def main() -> int:
     parser.add_argument("--max-open-lanes", type=int, default=DEFAULT_MAX_OPEN_LANES)
     parser.add_argument("--max-segment-bytes", type=int, default=DEFAULT_MAX_SEGMENT_BYTES)
     parser.add_argument("--max-segments", type=int, default=DEFAULT_MAX_SEGMENTS)
+    parser.add_argument("--no-maintenance", action="store_true")
+    parser.add_argument("--maintenance-min-commits", type=int, default=DEFAULT_MAINTENANCE_MIN_COMMITS)
+    parser.add_argument("--maintenance-idle-secs", type=float, default=DEFAULT_MAINTENANCE_IDLE_SECS)
+    parser.add_argument("--maintenance-min-interval-secs", type=float, default=DEFAULT_MAINTENANCE_MIN_INTERVAL_SECS)
+    parser.add_argument("--maintenance-timeout-secs", type=float, default=DEFAULT_MAINTENANCE_TIMEOUT_SECS)
+    parser.add_argument("--maintenance-poll-interval", type=float, default=DEFAULT_MAINTENANCE_POLL_INTERVAL_SECS)
     args = parser.parse_args()
     if not (MIN_CLI_OPEN_LANES <= args.max_open_lanes <= MAX_CLI_OPEN_LANES):
         parser.error(f"--max-open-lanes must be between {MIN_CLI_OPEN_LANES} and {MAX_CLI_OPEN_LANES}")
-    if args.max_segment_bytes < 1024:
+    if args.max_segment_bytes is not None and args.max_segment_bytes < 1024:
         parser.error("--max-segment-bytes must be >= 1024")
     if args.max_segments is not None and args.max_segments < 1:
         parser.error("--max-segments must be >= 1")
+    if args.maintenance_min_commits < 1:
+        parser.error("--maintenance-min-commits must be >= 1")
+    if args.maintenance_idle_secs < 0 or args.maintenance_min_interval_secs < 0:
+        parser.error("--maintenance-idle-secs and --maintenance-min-interval-secs must be >= 0")
+    if args.maintenance_timeout_secs <= 0 or args.maintenance_poll_interval <= 0:
+        parser.error("--maintenance-timeout-secs and --maintenance-poll-interval must be > 0")
 
     from nexus_pact_recorder import hook_runner as configured
     # Preserve an independent protocol fd before any native code runs.
@@ -497,8 +845,18 @@ def main() -> int:
             max_open_lanes=args.max_open_lanes,
             max_segment_bytes=args.max_segment_bytes,
             max_segments=args.max_segments,
+            maintenance_enabled=not args.no_maintenance,
+            maintenance_min_commits=args.maintenance_min_commits,
+            maintenance_idle_secs=args.maintenance_idle_secs,
+            maintenance_min_interval_secs=args.maintenance_min_interval_secs,
+            maintenance_timeout_secs=args.maintenance_timeout_secs,
         )
-        exit_code = _serve(args.generation, protocol_fd, configured._owner)
+        exit_code = _serve(
+            args.generation,
+            protocol_fd,
+            configured._owner,
+            poll_interval=args.maintenance_poll_interval,
+        )
     except BaseException:
         sys.stderr.write("hook recorder unavailable\n")
         exit_code = 1
