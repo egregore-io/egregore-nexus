@@ -311,6 +311,53 @@ describe("Gateway projection service", () => {
     await service.close();
   });
 
+  // batch7 live freeze (19:00:20): a frame past the cursor was recorded as a sequence gap and then
+  // dropped with no ACK and no resync. The daemon's projection window waits for an ACK that never
+  // comes, so both sides went idle with health "ok". A gap must request a replay, never end silently.
+  it("requests a daemon resync on a sequence gap and stays degraded until the replay closes it", async () => {
+    const db = await testDb();
+    let receive!: (frame: ProjectionFrame) => void;
+    const acks: number[] = [];
+    let resyncs = 0;
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(), close() {},
+      subscribeProjections(handlers) { receive = handlers.onFrame; return () => {}; },
+      ackProjection({ throughSeq }) { acks.push(throughSeq); },
+      resyncProjections() {
+        resyncs += 1;
+        // The daemon replays its unacknowledged backlog from the last ACK (2) on reconnect.
+        queueMicrotask(() => { receive(messageFrame(3)); receive(messageFrame(4)); });
+      },
+    }));
+    await service.start();
+    receive(messageFrame(1));
+    receive(messageFrame(2));
+    await waitFor(() => acks.includes(2));
+    receive(messageFrame(4)); // seq 3 never arrived: a sequence gap
+    await waitFor(() => resyncs > 0);
+    await waitFor(() => acks.includes(4));
+    expect(resyncs).toBe(1);
+    expect(service.status()).toMatchObject({ status: "ok", throughSeq: 4 });
+    expect((await db.execute("SELECT through_seq FROM projection_cursors")).rows[0]?.through_seq).toBe(4);
+  });
+
+  it("reports degraded while a sequence gap is unresolved", async () => {
+    const db = await testDb();
+    let receive!: (frame: ProjectionFrame) => void;
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(), close() {},
+      subscribeProjections(handlers) { receive = handlers.onFrame; return () => {}; },
+      ackProjection() {},
+      resyncProjections() {}, // replay has not arrived yet
+    }));
+    await service.start();
+    receive(messageFrame(1));
+    await waitFor(() => service.status().throughSeq === 1);
+    receive(messageFrame(3));
+    await waitFor(() => service.status().status === "degraded");
+    expect(service.status()).toMatchObject({ status: "degraded", throughSeq: 1 });
+  });
+
   it("triggers resyncProjections when degraded queue overflows and replays from cursor with zero gaps", async () => {
     const db = await testDb();
     let onFrame: ((frame: ProjectionFrame) => void) | undefined;
