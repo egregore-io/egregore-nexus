@@ -209,7 +209,10 @@ fn t1109_mcp_hub_service_unit_uses_fixed_port_and_outlives_daemon() {
         chrome_devtools: true,
         ..spec.clone()
     };
-    assert!(chrome_spec.args().iter().any(|arg| arg == "--chrome-devtools"));
+    assert!(chrome_spec
+        .args()
+        .iter()
+        .any(|arg| arg == "--chrome-devtools"));
 
     let unit = systemd_unit(&spec);
     assert!(unit.contains("After=nexus-daemon.service"));
