@@ -216,16 +216,18 @@ impl HeadedClaudeTeardownGuard {
         }
         match self.completion.observe_turn().state {
             nexus_contracts::TurnState::VerifiedIdle => {}
+            nexus_contracts::TurnState::Unknown if self.completion.bus_idle() => {}
             nexus_contracts::TurnState::NativeOpen => {
                 return Err(
                     "an active native turn started before teardown; wait until the agent is idle"
                         .into(),
                 );
             }
-            nexus_contracts::TurnState::Unknown | nexus_contracts::TurnState::Unavailable => {
-                return Err(
-                    "native Claude turn state became unknown or unavailable before teardown".into(),
-                );
+            nexus_contracts::TurnState::Unknown => {
+                return Err("native Claude turn state became unknown before teardown".into());
+            }
+            nexus_contracts::TurnState::Unavailable => {
+                return Err("native Claude turn state became unavailable before teardown".into());
             }
         }
         let current = self.screen.human_input_snapshot();
@@ -8844,15 +8846,21 @@ impl PtySupervisor {
         }
         match completion.observe_turn().state {
             nexus_contracts::TurnState::VerifiedIdle => {}
+            nexus_contracts::TurnState::Unknown if completion.bus_idle() => {}
             nexus_contracts::TurnState::NativeOpen => {
                 return Err(
                     "an active native turn is in flight; wait until the agent is idle".into(),
                 );
             }
-            nexus_contracts::TurnState::Unknown | nexus_contracts::TurnState::Unavailable => {
+            nexus_contracts::TurnState::Unknown => {
                 return Err(
-                    "native Claude turn state is unknown or unavailable; refusing mode switch without verified idle evidence"
+                    "native Claude turn state is unknown; refusing mode switch without verified idle evidence"
                         .into(),
+                );
+            }
+            nexus_contracts::TurnState::Unavailable => {
+                return Err(
+                    "native Claude turn state is unavailable; refusing mode switch".into(),
                 );
             }
         }

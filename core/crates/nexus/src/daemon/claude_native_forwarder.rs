@@ -536,10 +536,14 @@ fn classify_adopted_hook(value: &Value, root: &str) -> Boundary {
         {
             Boundary::Resume
         }
+        Some("SessionStart") if value["payload"]["source"].as_str() == Some("compact") => {
+            Boundary::Activity
+        }
         Some("SubagentStop") => Boundary::SubagentStop,
         Some(
             "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionRequest"
-            | "Notification" | "SubagentStart",
+            | "Notification" | "SubagentStart" | "PreCompact" | "PostCompact"
+            | "PostModelSwitch",
         ) => Boundary::Activity,
         _ => Boundary::Uncertain,
     }
@@ -2714,7 +2718,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                 apply_subagent_hook_actions(&tracker, subagent_actions);
             }
         }
-        if (resumed || saw_subagent_stop) && complete {
+        if (resumed || saw_subagent_stop || saw_stop_interrupt) && complete {
             let source = self.hook_log.lock().unwrap().clone();
             if let (Some(path), Some(len)) = (source, file_len) {
                 self.capture_adopted_idle(&path, Some(len));
