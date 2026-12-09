@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
-import { HookRecordingHealth } from "./hookService";
+import { HookRecordingHealth, isPactRecordingLaneKey } from "./hookService";
+import { HotCacheStore } from "./hotCacheSqlite";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
@@ -141,4 +142,73 @@ it("isolates onCommitted observer errors from durable commit success and health 
     seq: 1,
   });
   expect(state.status(binding)).toEqual({ binding, state: "active", error: null });
+});
+
+it("T-1169: emits durable HotCache row.seq (not small admittedSeq) on contiguous PACT commits and batches", async () => {
+  const root = await mkdtemp(join(tmpdir(), "t1169-hotcache-seq-"));
+  const store = new HotCacheStore({ rootDir: root });
+  try {
+    await store.registerConsumer({
+      id: "pact-recorder",
+      blocking: false,
+      lanes: isPactRecordingLaneKey,
+    });
+    // Advance the shared HotCacheStore seq via non-PACT fanout rows (just like production Gateway).
+    for (let i = 0; i < 20; i++) {
+      store.append({
+        laneKey: `fanout:${binding.sessionId}`,
+        eventKind: "text",
+        invocationId: `fanout_${i}`,
+        payload: Buffer.from(JSON.stringify({ seq: i }), "utf8"),
+      });
+    }
+    expect(store.currentSeq).toBe(20);
+
+    const committed: Array<{ agentId: string; sessionId: string; seq: number }> = [];
+    const health = new HookRecordingHealth(gateway, async () => {}, {
+      hotCacheStore: store,
+      consumerId: "pact-recorder",
+      laneFilter: isPactRecordingLaneKey,
+      flushIntervalMs: 750,
+      recordBatch: async () => {},
+      onCommitted: (c) => committed.push(c),
+    });
+    health.ready();
+    health.resumePending();
+
+    // Event 1 (text) arrives after non-PACT fanout rows -> refillFromStore() -> row.seq = 21.
+    health.enqueue({ ...event, invocationId: "t1169_text_1" });
+    // Event 2 (turn_end) arrives contiguously (loadedUpToSeq === 21 === notice.seq - 1 -> canLoadNow = true)
+    // and triggers immediate flush of [text(21), turn_end(22)].
+    health.enqueue({
+      ...event,
+      invocationId: "t1169_turn_end_1",
+      document: { kind: "turn_end", data: {} },
+    });
+    await vi.waitFor(() => expect(committed.length).toBeGreaterThanOrEqual(1));
+    expect(committed.at(-1)).toEqual({
+      agentId: binding.agentId,
+      sessionId: binding.sessionId,
+      seq: 22,
+    });
+
+    // Event 3 (turn_end) also arrives contiguously -> row.seq = 23 (must strictly advance!).
+    const prevCount = committed.length;
+    health.enqueue({
+      ...event,
+      invocationId: "t1169_turn_end_2",
+      document: { kind: "turn_end", data: {} },
+    });
+    await vi.waitFor(() => expect(committed.length).toBeGreaterThan(prevCount));
+    expect(committed.at(-1)).toEqual({
+      agentId: binding.agentId,
+      sessionId: binding.sessionId,
+      seq: 23,
+    });
+
+    await health.close(async () => {});
+  } finally {
+    await store.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });
