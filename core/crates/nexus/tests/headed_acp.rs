@@ -336,6 +336,68 @@ async fn cancel_interrupts_and_reports_cancelled_only_on_native_turn_end() {
     );
 }
 
+/// T-1050 (Nexus 7.3 real binary): an interrupted headed Claude turn has no `Stop` hook and so no
+/// `TurnEnd`; its native evidence is the transcript's structured interrupted record, which the
+/// daemon settles through `TurnAcceptanceObserver::input_interrupted`. The ACP prompt must resolve
+/// `cancelled` from that evidence instead of hanging forever.
+#[tokio::test]
+async fn cancel_settles_cancelled_on_native_interrupted_record_without_turn_end() {
+    let mut rig = rig();
+    rig.send(PROMPT).await;
+    rig.next().await;
+    let observer = rig.observer().await;
+    observer.accepted().await;
+    rig.next().await;
+    rig.send(r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"primary"}}"#)
+        .await;
+    for _ in 0..200 {
+        if rig.fake.interrupts.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(rig.fake.interrupts.load(Ordering::SeqCst), 1);
+    rig.quiet().await;
+    observer
+        .input_interrupted("prompt interrupted before reply", true)
+        .await
+        .unwrap();
+    let result = rig.next().await;
+    assert_eq!(result.value()["result"]["stopReason"], "cancelled");
+    assert_eq!(
+        result.value()["result"]["_meta"]["nexus"]["evidence"],
+        "native-interrupted-record"
+    );
+    // A late TurnEnd (or a repeated settlement) never produces a second result.
+    update(&rig.tx, "s_headed", AgentUpdateKind::TurnEnd, json!({}));
+    observer
+        .input_interrupted("prompt interrupted before reply", true)
+        .await
+        .unwrap();
+    rig.quiet().await;
+}
+
+/// An interrupt that did not come through ACP (Esc in the terminal, Lens Stop) still ends this
+/// prompt: the turn is over and the client must not wait forever.
+#[tokio::test]
+async fn native_interrupt_without_acp_cancel_settles_the_prompt_cancelled() {
+    let mut rig = rig();
+    rig.send(PROMPT).await;
+    rig.next().await;
+    let observer = rig.observer().await;
+    observer.accepted().await;
+    rig.next().await;
+    observer
+        .input_interrupted("prompt interrupted before reply", true)
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.next().await.value()["result"]["stopReason"],
+        "cancelled"
+    );
+    assert_eq!(rig.fake.interrupts.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn send_queued_now_reports_sent_not_sent_and_failure() {
     let mut rig = rig();
