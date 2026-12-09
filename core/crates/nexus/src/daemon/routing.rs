@@ -640,6 +640,12 @@ async fn authenticated_caller_kind(state: &AppState, caller: &Caller) -> Result<
             nexus_contracts::Kind::Human,
         ));
     }
+    if super::device_authority::is_verified_gateway_owner_caller(caller) {
+        return Ok(nexus_contracts::entity_kind::dotted(
+            caller.locality,
+            nexus_contracts::Kind::Human,
+        ));
+    }
     if super::device_authority::is_verified_device_caller(caller) {
         return Ok(nexus_contracts::entity_kind::dotted(
             nexus_contracts::Locality::External,

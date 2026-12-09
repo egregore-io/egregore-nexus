@@ -41,6 +41,84 @@ use crate::operator_provenance::{
 pub const MAX_DAEMON_IPC_FRAME_LEN: usize = 16 * 1024 * 1024;
 const MAX_PENDING_SESSION_PROMPTS: i64 = 100;
 const ENDPOINT_MANIFEST: &str = "daemon-ipc-endpoint.json";
+const OPERATOR_SECRET_PREFIX: &str = "nx_op_";
+
+#[derive(Clone)]
+struct DaemonIpcBootSecrets {
+    daemon_boot_id: String,
+    operator_secret: String,
+}
+
+fn generate_operator_secret() -> String {
+    let mut bytes = [0u8; 32];
+    fill_csprng_bytes(&mut bytes);
+    format!("{OPERATOR_SECRET_PREFIX}{}", encode_base64url_nopad(&bytes))
+}
+
+fn fill_csprng_bytes(out: &mut [u8]) {
+    #[cfg(target_os = "linux")]
+    {
+        let mut filled = 0;
+        while filled < out.len() {
+            // SAFETY: `SYS_getrandom` writes into `out[filled..]` up to `out.len() - filled`.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_getrandom,
+                    out[filled..].as_mut_ptr(),
+                    out.len() - filled,
+                    0u32,
+                )
+            };
+            if rc > 0 {
+                filled += rc as usize;
+                continue;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if filled == out.len() {
+            return;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        if let Ok(mut urandom) = std::fs::File::open("/dev/urandom") {
+            if urandom.read_exact(out).is_ok() {
+                return;
+            }
+        }
+    }
+    // Cross-platform CSPRNG fallback (Uuid::new_v4 is backed by OS getrandom).
+    for chunk in out.chunks_mut(16) {
+        let u = Uuid::new_v4();
+        let raw = u.as_bytes();
+        chunk.copy_from_slice(&raw[..chunk.len()]);
+    }
+}
+
+fn encode_base64url_nopad(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(TABLE[((triple >> 18) & 0x3f) as usize]));
+        out.push(char::from(TABLE[((triple >> 12) & 0x3f) as usize]));
+        if chunk.len() > 1 {
+            out.push(char::from(TABLE[((triple >> 6) & 0x3f) as usize]));
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(TABLE[(triple & 0x3f) as usize]));
+        }
+    }
+    out
+}
 
 /// Boot-scoped local endpoint published for CLI, MCP, and gateway producers.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -175,8 +253,29 @@ pub fn spawn_daemon_ipc_with_provenance_probe(
         created_at: now(),
         node_id,
     };
+    let operator_secret = generate_operator_secret();
+    match nexus_common::publish_session_operator_secret(nexus_home, &operator_secret) {
+        Ok(true) => {
+            tracing::debug!("published per-boot operator secret to @s session keyring");
+        }
+        Ok(false) => {
+            tracing::debug!(
+                "session keyring unavailable or restricted; local.operator.token IPC remains active"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "failed to publish operator secret to @s session keyring; local.operator.token IPC remains active"
+            );
+        }
+    }
+    let boot_secrets = Arc::new(DaemonIpcBootSecrets {
+        daemon_boot_id: endpoint.daemon_boot_id.clone(),
+        operator_secret,
+    });
     cleanup_socket_path(&endpoint.path);
-    let task = spawn_socket_listener(endpoint.clone(), state.clone(), probe)?;
+    let task = spawn_socket_listener(endpoint.clone(), state.clone(), probe, boot_secrets)?;
     let manifest_path = daemon_ipc_endpoint_manifest_path(nexus_home);
     if let Err(error) = write_daemon_ipc_endpoint(&manifest_path, &endpoint) {
         task.abort();
@@ -313,6 +412,7 @@ fn spawn_socket_listener(
     endpoint: DaemonIpcEndpoint,
     state: AppState,
     probe: Arc<dyn ProcessProvenanceProbe>,
+    boot_secrets: Arc<DaemonIpcBootSecrets>,
 ) -> std::io::Result<JoinHandle<()>> {
     let listener = UnixListener::bind(&endpoint.path)?;
     use std::os::unix::fs::PermissionsExt as _;
@@ -338,9 +438,17 @@ fn spawn_socket_listener(
             let state = state.clone();
             let token = endpoint.token.clone();
             let probe = probe.clone();
+            let boot_secrets = boot_secrets.clone();
             connections.spawn(async move {
-                if let Err(error) =
-                    serve_connection_with_provenance(stream, state, token, provenance, probe).await
+                if let Err(error) = serve_connection_with_boot_secrets(
+                    stream,
+                    state,
+                    token,
+                    provenance,
+                    probe,
+                    Some(boot_secrets),
+                )
+                .await
                 {
                     tracing::debug!(%error, "daemon IPC connection closed with error");
                 }
@@ -355,6 +463,7 @@ fn spawn_socket_listener(
     endpoint: DaemonIpcEndpoint,
     state: AppState,
     probe: Arc<dyn ProcessProvenanceProbe>,
+    boot_secrets: Arc<DaemonIpcBootSecrets>,
 ) -> std::io::Result<JoinHandle<()>> {
     use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
     let name = endpoint.path.to_string_lossy().into_owned();
@@ -381,13 +490,15 @@ fn spawn_socket_listener(
             let state = state.clone();
             let token = endpoint.token.clone();
             let probe = probe.clone();
+            let boot_secrets = boot_secrets.clone();
             connections.spawn(async move {
-                if let Err(error) = serve_connection_with_provenance(
+                if let Err(error) = serve_connection_with_boot_secrets(
                     connected,
                     state,
                     token,
                     PeerProvenance::Unknown,
                     probe,
+                    Some(boot_secrets),
                 )
                 .await
                 {
@@ -406,6 +517,7 @@ fn spawn_socket_listener(
     _endpoint: DaemonIpcEndpoint,
     _state: AppState,
     _probe: Arc<dyn ProcessProvenanceProbe>,
+    _boot_secrets: Arc<DaemonIpcBootSecrets>,
 ) -> std::io::Result<JoinHandle<()>> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -445,11 +557,25 @@ where
 
 /// Serve one request/response exchange with verified socket/pipe peer provenance.
 pub async fn serve_connection_with_provenance<S>(
+    stream: S,
+    state: AppState,
+    expected_token: String,
+    provenance: PeerProvenance,
+    probe: Arc<dyn ProcessProvenanceProbe>,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_connection_with_boot_secrets(stream, state, expected_token, provenance, probe, None).await
+}
+
+async fn serve_connection_with_boot_secrets<S>(
     mut stream: S,
     state: AppState,
     expected_token: String,
     provenance: PeerProvenance,
     probe: Arc<dyn ProcessProvenanceProbe>,
+    boot_secrets: Option<Arc<DaemonIpcBootSecrets>>,
 ) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -461,17 +587,22 @@ where
     if matches!(&request.call,DaemonIpcCall::Query {method,..} if method=="agent.acp.channel.open")
     {
         if request.version != DAEMON_IPC_PROTOCOL_VERSION || request.token != expected_token {
-            let response = handle_request_with_provenance(
+            let response = handle_request_inner(
                 &state,
                 &expected_token,
                 request,
                 &provenance,
                 probe.as_ref(),
+                boot_secrets.as_deref(),
             )
             .await;
             return write_connection_response(&mut stream, &state, &response).await;
         }
-        if request.caller.as_ref().is_some_and(is_local_operator) {
+        if request
+            .caller
+            .as_ref()
+            .is_some_and(is_local_operator_or_gateway_owner)
+        {
             if let Err(denial) = verify_operator_provenance_with_probe(&provenance, probe.as_ref())
             {
                 let response = failure(request.request_id, codes::UNAUTHORIZED, denial.message());
@@ -510,7 +641,7 @@ where
     let shutdown = matches!(&request.call, DaemonIpcCall::Query { method, .. }
         if method == "local.daemon.shutdown");
     let response = tokio::select! {
-        response=handle_request_with_provenance(&state,&expected_token,request,&provenance,probe.as_ref())=>response,
+        response=handle_request_inner(&state,&expected_token,request,&provenance,probe.as_ref(),boot_secrets.as_deref())=>response,
         _=state.acp_channel_shutdown.cancelled()=>return Ok(()),
     };
     let written = tokio::select! {
@@ -638,6 +769,17 @@ pub async fn handle_request_with_provenance(
     provenance: &PeerProvenance,
     probe: &dyn ProcessProvenanceProbe,
 ) -> DaemonIpcResponse {
+    handle_request_inner(state, expected_token, request, provenance, probe, None).await
+}
+
+async fn handle_request_inner(
+    state: &AppState,
+    expected_token: &str,
+    request: DaemonIpcRequest,
+    provenance: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe,
+    boot_secrets: Option<&DaemonIpcBootSecrets>,
+) -> DaemonIpcResponse {
     let request_id = request.request_id.clone();
     if request.version != DAEMON_IPC_PROTOCOL_VERSION {
         return failure(
@@ -656,7 +798,11 @@ pub async fn handle_request_with_provenance(
             "stale or invalid daemon IPC token",
         );
     }
-    if request.caller.as_ref().is_some_and(is_local_operator) {
+    if request
+        .caller
+        .as_ref()
+        .is_some_and(is_local_operator_or_gateway_owner)
+    {
         if let Err(denial) = verify_operator_provenance_with_probe(provenance, probe) {
             return failure(request_id, codes::UNAUTHORIZED, denial.message());
         }
@@ -700,7 +846,8 @@ pub async fn handle_request_with_provenance(
             .await
         }
         DaemonIpcCall::Query { method, params } => {
-            handle_query_boxed(state, request_id, request.caller, method, params).await
+            handle_query_boxed(state, request_id, request.caller, method, params, boot_secrets)
+                .await
         }
     }
 }
@@ -760,8 +907,16 @@ fn handle_query_boxed<'a>(
     caller: Option<DaemonIpcCaller>,
     method: String,
     params: Value,
+    boot_secrets: Option<&'a DaemonIpcBootSecrets>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = DaemonIpcResponse> + Send + 'a>> {
-    Box::pin(handle_query(state, request_id, caller, method, params))
+    Box::pin(handle_query(
+        state,
+        request_id,
+        caller,
+        method,
+        params,
+        boot_secrets,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -832,7 +987,39 @@ async fn handle_query(
     caller: Option<DaemonIpcCaller>,
     method: String,
     params: Value,
+    boot_secrets: Option<&DaemonIpcBootSecrets>,
 ) -> DaemonIpcResponse {
+    if method == "local.operator.token" {
+        if !caller.as_ref().is_some_and(is_local_operator) {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                "local.operator.token requires local operator authority",
+            );
+        }
+        let Some(secrets) = boot_secrets else {
+            return failure(
+                request_id,
+                codes::INTERNAL_ERROR,
+                "daemon operator token is unavailable outside daemon IPC listener",
+            );
+        };
+        let caller = caller.expect("checked above");
+        let project = if caller.project.trim().is_empty() {
+            state.project.clone()
+        } else {
+            caller.project
+        };
+        return DaemonIpcResponse::success(
+            request_id,
+            json!({
+                "token": secrets.operator_secret,
+                "daemonBootId": secrets.daemon_boot_id,
+                "name": local_operator_display_name(),
+                "project": project,
+            }),
+        );
+    }
     if method == "local.peerVisibility.resolveGroup" {
         return peer_visibility_group::handle_query(state, request_id, caller, params).await;
     }
@@ -940,14 +1127,23 @@ async fn handle_query(
     ) {
         return handle_local_terminal_query(state, request_id, caller, &method, &params).await;
     }
-    if method == "whoami" && caller.as_ref().is_some_and(is_local_operator) {
+    if method == "whoami" && caller.as_ref().is_some_and(is_local_operator_or_gateway_owner) {
         let caller = caller.expect("checked above");
+        let (session_id, name) =
+            if let Some(owner) = super::device_authority::gateway_owner_caller_from_ipc(&caller) {
+                (owner.session, Some(owner.name))
+            } else {
+                (
+                    SessionId(LOCAL_OPERATOR_SESSION_ID.into()),
+                    Some(local_operator_display_name()),
+                )
+            };
         return DaemonIpcResponse::success(
             request_id,
             serde_json::to_value(Whoami {
                 agent_id: None,
-                name: Some(local_operator_display_name()),
-                session_id: SessionId(LOCAL_OPERATOR_SESSION_ID.into()),
+                name,
+                session_id,
                 role: None,
                 tier: Tier::Admin,
                 project: caller.project,
@@ -971,6 +1167,14 @@ async fn handle_query(
             }),
             None,
         ),
+        Some(evidence)
+            if super::device_authority::is_verified_gateway_owner_ipc_caller(&evidence) =>
+        {
+            (
+                super::device_authority::gateway_owner_caller_from_ipc(&evidence),
+                None,
+            )
+        }
         Some(evidence) if evidence.device_authority.is_some() => {
             match super::device_authority::verify_remote_device_authority(
                 &state.store,
@@ -1498,7 +1702,10 @@ async fn handle_local_session_queue_read(
         {
             return store_failure(request_id, error);
         }
-    } else if !caller.as_ref().is_some_and(is_local_operator) {
+    } else if !caller
+        .as_ref()
+        .is_some_and(is_local_operator_or_gateway_owner)
+    {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
@@ -1537,13 +1744,20 @@ async fn handle_local_session_queue_read(
     }
     let requester = if is_device_caller {
         caller.clone()
-    } else {
+    } else if request.requester.is_some() {
         resolve_queue_requester(
             state,
             request.project.as_deref(),
             request.requester.as_ref(),
         )
         .await
+    } else if caller
+        .as_ref()
+        .is_some_and(super::device_authority::is_verified_gateway_owner_ipc_caller)
+    {
+        resolve_queue_requester(state, request.project.as_deref(), caller.as_ref()).await
+    } else {
+        None
     };
     let result: Result<Value, ContractError> = match request.events_after {
         Some(after_seq) if after_seq >= 0 => queue
@@ -1661,7 +1875,7 @@ async fn resolve_queue_requester(
     if project != Some(evidence.project.as_str()) {
         return None;
     }
-    if is_local_operator(evidence) {
+    if is_local_operator_or_gateway_owner(evidence) {
         return Some(evidence.clone());
     }
     if evidence.kind != Kind::Human
@@ -1718,7 +1932,7 @@ async fn handle_local_session_queue_mutation(
         {
             return store_failure(request_id, error);
         }
-    } else if caller.filter(is_local_operator).is_none() {
+    } else if caller.filter(is_local_operator_or_gateway_owner).is_none() {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
@@ -2057,7 +2271,7 @@ async fn handle_local_terminal_query(
     method: &str,
     params: &Value,
 ) -> DaemonIpcResponse {
-    let Some(caller) = caller.filter(is_local_operator) else {
+    let Some(caller) = caller.filter(is_local_operator_or_gateway_owner) else {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
@@ -2154,6 +2368,8 @@ pub(crate) async fn resolve_acp_channel_caller(
             access: None,
             principal_id: None,
         })
+    } else if let Some(owner) = super::device_authority::gateway_owner_caller_from_ipc(evidence) {
+        Ok(owner)
     } else {
         resolve_registered_query_caller(state, evidence).await
     }
@@ -2368,6 +2584,15 @@ async fn handle_local_reply_target_query(
                 principal_id: None,
             }
         }
+    } else if super::device_authority::is_verified_gateway_owner_ipc_caller(&evidence) {
+        if request.client_key.is_some() || request.caller.is_some() {
+            return failure(
+                request_id,
+                codes::UNAUTHORIZED,
+                "only local operator may resolve another caller's reply target",
+            );
+        }
+        super::device_authority::gateway_owner_caller_from_ipc(&evidence).expect("checked above")
     } else {
         if request.client_key.is_some() || request.caller.is_some() {
             return failure(
@@ -2616,6 +2841,11 @@ fn is_local_operator(caller: &DaemonIpcCaller) -> bool {
         && caller.client_key.is_none()
         && caller.kind == Kind::Human
         && caller.tier == Tier::Admin
+}
+
+fn is_local_operator_or_gateway_owner(caller: &DaemonIpcCaller) -> bool {
+    is_local_operator(caller)
+        || super::device_authority::is_verified_gateway_owner_ipc_caller(caller)
 }
 
 async fn handle_local_device_authority_query(
@@ -3001,6 +3231,7 @@ async fn command_row_for_acceptance(
     }
     if !command_requires_registered_caller(&kind)
         || is_local_operator(&evidence)
+        || super::device_authority::is_verified_gateway_owner_ipc_caller(&evidence)
         || is_source_push_caller(&kind, &evidence)
         || is_gateway_transport_external_principal(&kind, &evidence)
         || is_gateway_local_bus_bridge_principal(&kind, &evidence)

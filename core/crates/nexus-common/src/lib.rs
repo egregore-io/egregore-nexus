@@ -46,7 +46,10 @@ pub use error::NexusError;
 pub use ids::{
     new_binding_id, new_message_id, new_project_id, new_session_id, new_source_token, new_thread_id,
 };
-pub use keyring::isolate_child_session_keyring_for_pre_exec;
+pub use keyring::{
+    isolate_child_session_keyring_for_pre_exec, operator_secret_key_desc,
+    publish_session_operator_secret, read_session_operator_secret,
+};
 #[cfg(target_os = "linux")]
 pub use keyring::join_anonymous_session_keyring;
 pub use log::init_tracing;

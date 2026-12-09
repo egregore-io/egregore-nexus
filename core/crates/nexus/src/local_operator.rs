@@ -15,6 +15,24 @@ pub(crate) fn display_name() -> String {
         .unwrap_or_else(|| LEGACY_LOCAL_OPERATOR_NAME.to_string())
 }
 
+/// Construct the canonical local-operator [`nexus_contracts::DaemonIpcCaller`] envelope.
+pub(crate) fn local_operator_ipc_caller(project: &str) -> nexus_contracts::DaemonIpcCaller {
+    nexus_contracts::DaemonIpcCaller {
+        name: Some(display_name()),
+        project: project.to_string(),
+        session_id: Some(LOCAL_OPERATOR_SESSION_ID.into()),
+        agent_id: None,
+        runtime_id: Some(LOCAL_OPERATOR_SESSION_ID.into()),
+        client_key: None,
+        kind: nexus_contracts::Kind::Human,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+        tier: nexus_contracts::Tier::Admin,
+        device_authority: None,
+    }
+}
+
 fn operator_config_name() -> Option<String> {
     let raw = std::fs::read_to_string(nexus_home()?.join("operator.json")).ok()?;
     let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;

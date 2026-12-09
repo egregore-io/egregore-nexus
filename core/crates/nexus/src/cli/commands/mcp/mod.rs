@@ -34,8 +34,8 @@ use tokio::sync::{watch, Mutex};
 
 use nexus_common::now;
 use nexus_contracts::{
-    codes, ContractError, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, HarnessId, Kind,
-    RegisterRequest, RegisterResponse, Tier, DAEMON_IPC_PROTOCOL_VERSION,
+    codes, ContractError, DaemonIpcCall, DaemonIpcRequest, HarnessId, Kind, RegisterRequest,
+    RegisterResponse, Tier, DAEMON_IPC_PROTOCOL_VERSION,
 };
 use nexus_store::Store;
 
@@ -155,20 +155,7 @@ async fn resolve_mcp_identity(args: &McpArgs) -> RegisterRequest {
             version: DAEMON_IPC_PROTOCOL_VERSION,
             token: String::new(),
             request_id: format!("mcp-identity-{}", uuid::Uuid::new_v4()),
-            caller: Some(DaemonIpcCaller {
-                name: Some(crate::local_operator::display_name()),
-                project: args.project.clone(),
-                session_id: Some(crate::local_operator::LOCAL_OPERATOR_SESSION_ID.into()),
-                agent_id: None,
-                runtime_id: Some(crate::local_operator::LOCAL_OPERATOR_SESSION_ID.into()),
-                client_key: None,
-                kind: Kind::Human,
-                locality: Default::default(),
-                access: None,
-                principal_id: None,
-                tier: Tier::Admin,
-                device_authority: None,
-            }),
+            caller: Some(crate::local_operator::local_operator_ipc_caller(&args.project)),
             call: DaemonIpcCall::Query {
                 method: "local.mcp.resolveIdentity".into(),
                 params: serde_json::to_value(LegacyMcpIdentityRequest {

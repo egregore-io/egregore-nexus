@@ -323,9 +323,10 @@ async fn non_agent_operator_gets_ephemeral_token_and_boot_id_from_local_operator
     ipc.shutdown().await;
 
     // A new daemon boot must mint a distinct per-boot secret.
+    let state2 = test_state().await;
     let temp2 = tempfile::tempdir().unwrap();
     let ipc2 = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
-        state,
+        state2,
         "boot-t1108-b-op-2".into(),
         temp2.path(),
         clean_terminal_probe(),
@@ -346,12 +347,11 @@ async fn non_agent_operator_gets_ephemeral_token_and_boot_id_from_local_operator
 
 #[tokio::test]
 async fn agent_and_non_operator_callers_are_denied_on_local_operator_token_and_child_keyring_isolated() {
-    let state = test_state().await;
-    let (_, _) = register_headed_agent(&state, "ada", "ck_ada_t1108b").await;
     let my_pid = std::process::id();
     let my_uid = unsafe { libc::geteuid() };
 
     // 1. Agent cgroup scope claiming local-operator is refused before handle_query.
+    let scope_state = test_state().await;
     let scope_temp = tempfile::tempdir().unwrap();
     let scope_probe = Arc::new(SyntheticPeerProbe {
         peer_pid: my_pid,
@@ -365,7 +365,7 @@ async fn agent_and_non_operator_callers_are_denied_on_local_operator_token_and_c
         ],
     });
     let scope_ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
-        state.clone(),
+        scope_state,
         "boot-t1108-b-scope".into(),
         scope_temp.path(),
         scope_probe,
@@ -384,6 +384,7 @@ async fn agent_and_non_operator_callers_are_denied_on_local_operator_token_and_c
     scope_ipc.shutdown().await;
 
     // 2. Harness ancestor claiming local-operator is refused before handle_query.
+    let harness_state = test_state().await;
     let harness_temp = tempfile::tempdir().unwrap();
     let harness_probe = Arc::new(SyntheticPeerProbe {
         peer_pid: my_pid,
@@ -398,7 +399,7 @@ async fn agent_and_non_operator_callers_are_denied_on_local_operator_token_and_c
         ],
     });
     let harness_ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
-        state.clone(),
+        harness_state,
         "boot-t1108-b-harness".into(),
         harness_temp.path(),
         harness_probe,
@@ -417,9 +418,11 @@ async fn agent_and_non_operator_callers_are_denied_on_local_operator_token_and_c
     harness_ipc.shutdown().await;
 
     // 3. Non-operator callers (None, registered agent, device, peer, owner-passkey) get FORBIDDEN.
+    let state = test_state().await;
+    let (_, _) = register_headed_agent(&state, "ada", "ck_ada_t1108b").await;
     let clean_temp = tempfile::tempdir().unwrap();
     let clean_ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
-        state.clone(),
+        state,
         "boot-t1108-b-nonop".into(),
         clean_temp.path(),
         clean_terminal_probe(),
@@ -459,32 +462,16 @@ async fn agent_and_non_operator_callers_are_denied_on_local_operator_token_and_c
         assert_eq!(err.0, codes::FORBIDDEN, "caller={bad_caller:?} err={err:?}");
     }
 
-    // 4. Keyring isolation check: if kernel allows @s, an isolated pre_exec child gets distinct _ses.
+    // 4. Keyring isolation check: if daemon published to @s, parent can read it and an isolated
+    //    child spawned with `isolate_child_session_keyring_for_pre_exec` gets `None` + distinct _ses.
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt as _;
         const KEYCTL_GET_KEYRING_ID: libc::c_long = 0;
         const KEY_SPEC_SESSION_KEYRING: libc::c_long = -3;
-        let parent_rc = unsafe {
-            libc::syscall(
-                libc::SYS_keyctl,
-                KEYCTL_GET_KEYRING_ID,
-                KEY_SPEC_SESSION_KEYRING,
-                1i32,
-                0usize,
-                0usize,
-            )
-        };
-        if parent_rc >= 0 {
-            let parent_ses = parent_rc as i32;
-            let mut cmd = std::process::Command::new("/bin/sh");
-            cmd.args(["-c", "exit 0"]);
-            unsafe {
-                cmd.pre_exec(nexus_common::isolate_child_session_keyring_for_pre_exec);
-            }
-            let status = cmd.status().unwrap();
-            assert!(status.success());
-            let still_parent = unsafe {
+        if let Some(secret) = nexus_common::read_session_operator_secret(clean_temp.path()) {
+            assert!(secret.starts_with("nx_op_"));
+            let parent_ses = unsafe {
                 libc::syscall(
                     libc::SYS_keyctl,
                     KEYCTL_GET_KEYRING_ID,
@@ -494,11 +481,49 @@ async fn agent_and_non_operator_callers_are_denied_on_local_operator_token_and_c
                     0usize,
                 )
             };
-            assert_eq!(still_parent as i32, parent_ses);
+            let exe = std::env::current_exe().unwrap();
+            let out_file = clean_temp.path().join("isolated-keyring-check.txt");
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(["t1108b_isolated_keyring_child_probe", "--exact", "--nocapture"]);
+            cmd.env("NEXUS_T1108B_HOME", clean_temp.path());
+            cmd.env("NEXUS_T1108B_OUT", &out_file);
+            unsafe {
+                cmd.pre_exec(nexus_common::isolate_child_session_keyring_for_pre_exec);
+            }
+            let status = cmd.status().unwrap();
+            assert!(status.success());
+            let observed = std::fs::read_to_string(&out_file).unwrap();
+            let (child_ses, child_read) = observed.split_once(':').expect("child probe format");
+            assert_ne!(child_ses, parent_ses.to_string(), "child must have distinct _ses keyring");
+            assert_eq!(child_read, "NONE", "isolated child must not read parent @s secret");
         }
     }
 
     clean_ipc.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn t1108b_isolated_keyring_child_probe() {
+    let Ok(home) = std::env::var("NEXUS_T1108B_HOME") else {
+        return;
+    };
+    let out_file = std::env::var("NEXUS_T1108B_OUT").unwrap();
+    const KEYCTL_GET_KEYRING_ID: libc::c_long = 0;
+    const KEY_SPEC_SESSION_KEYRING: libc::c_long = -3;
+    let child_ses = unsafe {
+        libc::syscall(
+            libc::SYS_keyctl,
+            KEYCTL_GET_KEYRING_ID,
+            KEY_SPEC_SESSION_KEYRING,
+            0i32,
+            0usize,
+            0usize,
+        )
+    };
+    let secret = nexus_common::read_session_operator_secret(Path::new(&home))
+        .unwrap_or_else(|| "NONE".into());
+    std::fs::write(out_file, format!("{child_ses}:{secret}")).unwrap();
 }
 
 #[tokio::test]
@@ -601,6 +626,7 @@ async fn gateway_owner_passkey_is_accepted_on_ipc_and_admin_while_device_peer_ta
             "project": "default",
             "requester": owner_ipc.clone(),
             "name": "ada",
+            "agentId": _ada_id,
             "expectedSessionId": ada_session,
         }),
     )
@@ -813,25 +839,26 @@ async fn gateway_read_client_attaches_operator_token_when_eligible_and_omits_in_
     let home_str = temp.path().to_str().unwrap().to_string();
 
     // 1. Eligible operator environment (no NEXUS_REST_TOKEN, no agent markers).
-    with_test_env_vars(
-        &[
-            ("NEXUS_HOME", Some(&home_str)),
-            ("NEXUS_REST_TOKEN", None),
-            ("NEXUS_NAME", None),
-            ("NEXUS_AGENT_ID", None),
-            ("NEXUS_CLIENT_KEY", None),
-            ("NEXUS_SESSION_ID", None),
-            ("NEXUS_AGENT", None),
-            ("NEXUS_MCP_TOKEN", None),
-            ("CLAUDECODE", None),
-            ("CODEX_THREAD_ID", None),
-            ("OPENCODE_SESSION_ID", None),
-            ("ANTIGRAVITY_AGENT", None),
-            ("GEMINI_CLI_SESSION_ID", None),
-            ("HERMES_SESSION_ID", None),
-        ],
-        || {
-            std::thread::spawn(|| {
+    let home_for_eligible = home_str.clone();
+    tokio::task::spawn_blocking(move || {
+        with_test_env_vars(
+            &[
+                ("NEXUS_HOME", Some(&home_for_eligible)),
+                ("NEXUS_REST_TOKEN", None),
+                ("NEXUS_NAME", None),
+                ("NEXUS_AGENT_ID", None),
+                ("NEXUS_CLIENT_KEY", None),
+                ("NEXUS_SESSION_ID", None),
+                ("NEXUS_AGENT", None),
+                ("NEXUS_MCP_TOKEN", None),
+                ("CLAUDECODE", None),
+                ("CODEX_THREAD_ID", None),
+                ("OPENCODE_SESSION_ID", None),
+                ("ANTIGRAVITY_AGENT", None),
+                ("GEMINI_CLI_SESSION_ID", None),
+                ("HERMES_SESSION_ID", None),
+            ],
+            || {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -844,11 +871,11 @@ async fn gateway_read_client_attaches_operator_token_when_eligible_and_omits_in_
                     let rc3 = gateway::run(GatewayCmd::Hooks(GatewayHooksCmd::List), true).await;
                     assert_eq!(rc3, std::process::ExitCode::SUCCESS);
                 });
-            })
-            .join()
-            .unwrap();
-        },
-    );
+            },
+        );
+    })
+    .await
+    .unwrap();
 
     {
         let tokens = captured.operator_tokens.lock().unwrap();
@@ -869,18 +896,19 @@ async fn gateway_read_client_attaches_operator_token_when_eligible_and_omits_in_
         ("NEXUS_CLIENT_KEY", "ck_agent_1"),
         ("NEXUS_REST_TOKEN", "bearer_explicit"),
     ] {
-        with_test_env_vars(
-            &[
-                ("NEXUS_HOME", Some(&home_str)),
-                ("NEXUS_REST_TOKEN", None),
-                ("NEXUS_NAME", None),
-                ("NEXUS_AGENT_ID", None),
-                ("NEXUS_CLIENT_KEY", None),
-                ("CLAUDECODE", None),
-                (marker_key, Some(marker_val)),
-            ],
-            || {
-                std::thread::spawn(|| {
+        let home_for_ineligible = home_str.clone();
+        tokio::task::spawn_blocking(move || {
+            with_test_env_vars(
+                &[
+                    ("NEXUS_HOME", Some(&home_for_ineligible)),
+                    ("NEXUS_REST_TOKEN", None),
+                    ("NEXUS_NAME", None),
+                    ("NEXUS_AGENT_ID", None),
+                    ("NEXUS_CLIENT_KEY", None),
+                    ("CLAUDECODE", None),
+                    (marker_key, Some(marker_val)),
+                ],
+                || {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -888,11 +916,11 @@ async fn gateway_read_client_attaches_operator_token_when_eligible_and_omits_in_
                     rt.block_on(async {
                         let _ = device::run(DeviceCmd::List, true).await;
                     });
-                })
-                .join()
-                .unwrap();
-            },
-        );
+                },
+            );
+        })
+        .await
+        .unwrap();
     }
 
     {

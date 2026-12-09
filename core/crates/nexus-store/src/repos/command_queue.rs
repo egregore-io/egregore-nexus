@@ -769,6 +769,24 @@ async fn correlation_owned(
                 .is_some_and(|id| !id.is_empty())
             && caller.caller_principal_id == requester.principal_id);
     }
+    if requester.tier == Tier::Admin
+        && requester.access.as_deref() == Some("owner")
+        && requester.locality != nexus_contracts::Locality::Local
+        && requester.agent_id.is_none()
+        && requester
+            .session_id
+            .as_deref()
+            .is_some_and(|s| s.starts_with("dvs_") && s.len() > 4)
+        && requester
+            .principal_id
+            .as_deref()
+            .is_some_and(|p| p.starts_with("owner:") && p.len() > 6)
+    {
+        return Ok(caller.caller_session_id == requester.session_id
+            && caller.caller_runtime_id == requester.runtime_id
+            && caller.caller_principal_id == requester.principal_id
+            && caller.caller_client_key.is_none());
+    }
     Ok(requester.tier == Tier::Admin
         && requester.session_id.as_deref() == Some("local-operator")
         && matches!(
