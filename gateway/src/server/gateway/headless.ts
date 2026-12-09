@@ -326,6 +326,7 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
       nodeSigningIdentity: () => loadOrCreateNodeSigningIdentity(),
       fetchHandler,
       wsUpgradeHandler,
+      tlsStorageDir: join(resolveNexusHome(), "remote-tls"),
     });
     await client.start();
     return client;

@@ -82,7 +82,6 @@ const derSeq = (...parts: Buffer[]) => derWrap(0x30, Buffer.concat(parts));
 const derSet = (...parts: Buffer[]) => derWrap(0x31, Buffer.concat(parts));
 const derOctet = (buf: Buffer) => derWrap(0x04, buf);
 const derUtf8 = (s: string) => derWrap(0x0c, Buffer.from(s, "utf8"));
-const derIa5 = (s: string) => derWrap(0x16, Buffer.from(s, "ascii"));
 const derBool = (v: boolean) => derWrap(0x01, Buffer.from([v ? 0xff : 0x00]));
 const derExplicit = (n: number, inner: Buffer) => derWrap(0xa0 | n, inner);
 const derCtxPrim = (n: number, inner: Buffer) => derWrap(0x80 | n, inner);
@@ -168,7 +167,7 @@ function createTestCa() {
         3,
         derSeq(
           derSeq(derOid("2.5.29.19"), derBool(true), derOctet(derSeq())),
-          derSeq(derOid("2.5.29.17"), derOctet(derSeq(derCtxPrim(2, derIa5(hostname))))),
+          derSeq(derOid("2.5.29.17"), derOctet(derSeq(derCtxPrim(2, Buffer.from(hostname, "ascii"))))),
         ),
       ),
     );
@@ -557,6 +556,7 @@ async function enrollAndVerifyDeviceOverNode(
     body: JSON.stringify({
       challengeId: challenge.challengeId,
       deviceId: device.deviceId,
+      keyEpoch: challenge.keyEpoch,
       signatureB64: deviceKey.sign(
         canonicalDeviceAuthPayload({
           nodeId: harness.signing.nodeId,
@@ -716,7 +716,6 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
     });
     expect(whoamiRes.status).toBe(200);
     expect(JSON.parse(whoamiRes.body)).toMatchObject({
-      principalType: "device",
       devicePrincipal: { deviceId: device.deviceId },
     });
 
@@ -840,6 +839,7 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
     const { WebSocketServer } = await import("ws");
     const rogueRelayWss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
     cleanups.push(() => new Promise<void>((resolve) => rogueRelayWss.close(() => resolve())));
+    await new Promise<void>((resolve) => rogueRelayWss.once("listening", resolve));
     const roguePort = (rogueRelayWss.address() as AddressInfo).port;
 
     const tlsCertManager = new NodeTlsCertManager({

@@ -1,11 +1,18 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import {
+  createServer as createNetServer,
+  type AddressInfo,
+  type Server as NetServer,
+  type Socket as NetSocket,
+} from "node:net";
 import type { Duplex } from "node:stream";
 import type { Client } from "@libsql/client";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
 
 import { computeSpkiFingerprint, verifyNodeStatement } from "../peer/nodeIdentity";
 import { authenticatePeerRelayMember } from "../peer/store";
+import { MAX_CLIENT_HELLO_BYTES, parseTlsClientHello } from "./tlsSni";
 import {
   buildTunnelPublicUrl,
   canonicalTunnelRegisterStatement,
@@ -24,6 +31,7 @@ import {
   MAX_CONCURRENT_STREAMS,
   MAX_REQ_BODY_BYTES,
   MAX_STREAM_BUFFER_BYTES,
+  MAX_TCP_TUNNEL_CHUNK_BYTES,
   MAX_TUNNEL_CHUNK_BYTES,
   MAX_TUNNEL_FRAME_BYTES,
   parseTunnelFrame,
@@ -42,12 +50,16 @@ import {
   type TunnelHeaderPair,
 } from "./tunnelProtocol";
 
+const SNI_PEEK_TIMEOUT_MS = 5_000;
+
 export interface TunnelRelayOptions {
   db: () => Promise<Client> | Client;
   enabled?: boolean;
   requireToken?: boolean;
   publicUrl?: string;
   relayBaseHost?: string;
+  sniListenPort?: number;
+  sniListenHost?: string;
   now?: () => number;
   heartbeatIntervalMs?: number;
   idleTimeoutMs?: number;
@@ -75,7 +87,15 @@ interface PendingWsStream {
   earlyBufferedBytes: number;
 }
 
-type TunnelStream = PendingHttpStream | PendingWsStream;
+interface PendingTcpStream {
+  kind: "tcp";
+  streamId: string;
+  socket: NetSocket;
+  ended: boolean;
+  cleanupListeners: () => void;
+}
+
+type TunnelStream = PendingHttpStream | PendingWsStream | PendingTcpStream;
 
 interface ActiveTunnel {
   nodeId: string;
@@ -100,6 +120,10 @@ export class TunnelRelay {
 
   private readonly tunnelWss?: WebSocketServer;
   private readonly clientWss?: WebSocketServer;
+  private readonly sniListenPort?: number;
+  private readonly sniListenHost: string;
+  private sniServer?: NetServer;
+  private readonly pendingSniSockets = new Set<NetSocket>();
   private readonly tunnels = new Map<string, ActiveTunnel>();
   private readonly pendingAuthSockets = new Set<WebSocket>();
   private sweepTimer?: ReturnType<typeof setInterval>;
@@ -120,6 +144,12 @@ export class TunnelRelay {
       undefined;
     this.publicUrl = configuredPublic;
     this.relayBaseHost = resolveRelayBaseHost(options.relayBaseHost, configuredPublic);
+    this.sniListenPort =
+      options.sniListenPort ?? parseOptionalSniPort(process.env.NEXUS_REMOTE_TUNNEL_SNI_PORT);
+    this.sniListenHost =
+      options.sniListenHost?.trim() ||
+      process.env.NEXUS_REMOTE_TUNNEL_SNI_HOST?.trim() ||
+      "0.0.0.0";
     this.heartbeatIntervalMs = Math.max(
       100,
       options.heartbeatIntervalMs ?? DEFAULT_TUNNEL_HEARTBEAT_INTERVAL_MS,
@@ -143,6 +173,26 @@ export class TunnelRelay {
     if (!this.enabled) return;
     this.stopped = false;
     this.ensureSweepTimer();
+    if (this.sniListenPort !== undefined && !this.sniServer) {
+      const server = createNetServer((socket) => {
+        this.onSniConnection(socket);
+      });
+      this.sniServer = server;
+      await new Promise<void>((resolve, reject) => {
+        const onErr = (err: Error) => {
+          server.removeListener("listening", onListening);
+          this.sniServer = undefined;
+          reject(err);
+        };
+        const onListening = () => {
+          server.removeListener("error", onErr);
+          resolve();
+        };
+        server.once("error", onErr);
+        server.once("listening", onListening);
+        server.listen(this.sniListenPort, this.sniListenHost);
+      });
+    }
   }
 
   async stop(): Promise<void> {
@@ -153,6 +203,11 @@ export class TunnelRelay {
     }
     if (!this.enabled) return;
 
+    for (const sock of [...this.pendingSniSockets]) {
+      this.pendingSniSockets.delete(sock);
+      if (!sock.destroyed) sock.destroy();
+    }
+
     const closers: Promise<void>[] = [];
     for (const ws of [...this.pendingAuthSockets]) {
       this.pendingAuthSockets.delete(ws);
@@ -162,7 +217,12 @@ export class TunnelRelay {
       this.teardownTunnel(tunnel, 1001, "relay shutdown", closers);
     }
     await Promise.allSettled(closers);
+    const activeSniServer = this.sniServer;
+    this.sniServer = undefined;
     await Promise.allSettled([
+      activeSniServer
+        ? new Promise<void>((resolve) => activeSniServer.close(() => resolve()))
+        : Promise.resolve(),
       this.tunnelWss
         ? new Promise<void>((resolve) => this.tunnelWss!.close(() => resolve()))
         : Promise.resolve(),
@@ -170,6 +230,17 @@ export class TunnelRelay {
         ? new Promise<void>((resolve) => this.clientWss!.close(() => resolve()))
         : Promise.resolve(),
     ]);
+  }
+
+  sniListenAddress(): { host: string; port: number } | null {
+    if (!this.sniServer || !this.sniServer.listening) return null;
+    const addr = this.sniServer.address();
+    if (!addr || typeof addr === "string") return null;
+    return { host: addr.address, port: addr.port };
+  }
+
+  isRelayBlindEnabled(): boolean {
+    return Boolean(this.enabled && !this.stopped && this.sniServer?.listening);
   }
 
   getConnectedNodeIds(): string[] {
@@ -723,6 +794,7 @@ export class TunnelRelay {
       nodeId,
       publicUrl: assignedPublicUrl,
       heartbeatIntervalMs: this.heartbeatIntervalMs,
+      ...(this.isRelayBlindEnabled() ? { relayBlind: true } : {}),
     });
 
     return tunnel;
@@ -839,8 +911,229 @@ export class TunnelRelay {
       this.handleHttpTunnelFrame(tunnel, stream, frame);
       return;
     }
+    if (stream.kind === "tcp") {
+      this.handleTcpTunnelFrame(tunnel, stream, frame);
+      return;
+    }
 
     this.handleWsTunnelFrame(tunnel, stream, frame);
+  }
+
+  private onSniConnection(socket: NetSocket): void {
+    if (!this.enabled || this.stopped) {
+      socket.destroy();
+      return;
+    }
+    this.pendingSniSockets.add(socket);
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const peekTimer = setTimeout(() => {
+      failPeek();
+    }, SNI_PEEK_TIMEOUT_MS);
+    peekTimer.unref?.();
+
+    const cleanupPeek = () => {
+      clearTimeout(peekTimer);
+      this.pendingSniSockets.delete(socket);
+      socket.removeListener("data", onPeekData);
+      socket.removeListener("error", failPeek);
+      socket.removeListener("close", failPeek);
+    };
+
+    const failPeek = () => {
+      if (settled) return;
+      settled = true;
+      cleanupPeek();
+      if (!socket.destroyed) socket.destroy();
+    };
+
+    const onPeekData = (chunk: Buffer) => {
+      if (settled || this.stopped) {
+        failPeek();
+        return;
+      }
+      chunks.push(chunk);
+      totalBytes += chunk.length;
+      const combined = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
+      const parsed = parseTlsClientHello(combined);
+      if (parsed.status === "need_more") {
+        if (totalBytes >= MAX_CLIENT_HELLO_BYTES) {
+          failPeek();
+        }
+        return;
+      }
+      if (parsed.status === "invalid" || !parsed.sni) {
+        failPeek();
+        return;
+      }
+
+      const nodeId = extractTunnelNodeIdFromHost(parsed.sni, this.relayBaseHost);
+      if (typeof nodeId !== "string") {
+        failPeek();
+        return;
+      }
+
+      const tunnel = this.tunnels.get(nodeId);
+      if (!tunnel || tunnel.closed || tunnel.ws.readyState !== WebSocket.OPEN) {
+        failPeek();
+        return;
+      }
+      if (tunnel.streams.size >= MAX_CONCURRENT_STREAMS) {
+        failPeek();
+        return;
+      }
+
+      settled = true;
+      cleanupPeek();
+
+      const streamId = randomUUID();
+      const remoteIp = socket.remoteAddress ?? "unknown";
+      let drainTimer: ReturnType<typeof setInterval> | undefined;
+
+      const sendTcpCloseAndDestroy = (reason: string) => {
+        if (stream.ended) return;
+        stream.ended = true;
+        stream.cleanupListeners();
+        tunnel.streams.delete(streamId);
+        if (!tunnel.closed && tunnel.ws.readyState === WebSocket.OPEN) {
+          sendTunnelFrame(tunnel.ws, {
+            t: "tcp.close",
+            streamId,
+            reason,
+          });
+        }
+        if (!socket.destroyed) socket.destroy();
+      };
+
+      const onData = (data: Buffer) => {
+        if (stream.ended || tunnel.closed || tunnel.ws.readyState !== WebSocket.OPEN) {
+          sendTcpCloseAndDestroy("tunnel_unavailable");
+          return;
+        }
+        if (tunnel.ws.bufferedAmount > MAX_STREAM_BUFFER_BYTES) {
+          sendTcpCloseAndDestroy("tcp_outbound_overflow");
+          return;
+        }
+        for (let offset = 0; offset < data.length; offset += MAX_TCP_TUNNEL_CHUNK_BYTES) {
+          const slice = data.subarray(offset, offset + MAX_TCP_TUNNEL_CHUNK_BYTES);
+          sendTunnelFrame(tunnel.ws, {
+            t: "tcp.data",
+            streamId,
+            chunkB64: slice.toString("base64"),
+          });
+        }
+        if (tunnel.ws.bufferedAmount > MAX_STREAM_BUFFER_BYTES / 2 && !socket.isPaused()) {
+          socket.pause();
+          if (!drainTimer) {
+            drainTimer = setInterval(() => {
+              if (stream.ended || tunnel.closed || socket.destroyed) {
+                if (drainTimer) {
+                  clearInterval(drainTimer);
+                  drainTimer = undefined;
+                }
+                return;
+              }
+              if (tunnel.ws.bufferedAmount <= MAX_STREAM_BUFFER_BYTES / 4) {
+                clearInterval(drainTimer);
+                drainTimer = undefined;
+                socket.resume();
+              }
+            }, 20);
+            drainTimer.unref?.();
+          }
+        }
+      };
+
+      const onClose = () => {
+        sendTcpCloseAndDestroy("client_closed");
+      };
+      const onError = () => {
+        sendTcpCloseAndDestroy("client_socket_error");
+      };
+
+      const stream: PendingTcpStream = {
+        kind: "tcp",
+        streamId,
+        socket,
+        ended: false,
+        cleanupListeners: () => {
+          if (drainTimer) {
+            clearInterval(drainTimer);
+            drainTimer = undefined;
+          }
+          socket.removeListener("data", onData);
+          socket.removeListener("close", onClose);
+          socket.removeListener("error", onError);
+        },
+      };
+
+      tunnel.streams.set(streamId, stream);
+      socket.on("data", onData);
+      socket.once("close", onClose);
+      socket.on("error", onError);
+
+      sendTunnelFrame(tunnel.ws, {
+        t: "tcp.open",
+        streamId,
+        sni: parsed.sni,
+        remoteIp,
+      });
+
+      for (let offset = 0; offset < combined.length; offset += MAX_TCP_TUNNEL_CHUNK_BYTES) {
+        const slice = combined.subarray(offset, offset + MAX_TCP_TUNNEL_CHUNK_BYTES);
+        sendTunnelFrame(tunnel.ws, {
+          t: "tcp.data",
+          streamId,
+          chunkB64: slice.toString("base64"),
+        });
+      }
+    };
+
+    socket.on("data", onPeekData);
+    socket.on("error", failPeek);
+    socket.once("close", failPeek);
+  }
+
+  private handleTcpTunnelFrame(
+    tunnel: ActiveTunnel,
+    stream: PendingTcpStream,
+    frame: TunnelFrame,
+  ): void {
+    if (frame.t === "tcp.data") {
+      if (stream.socket.destroyed || !stream.socket.writable) return;
+      const chunk = Buffer.from(frame.chunkB64, "base64");
+      if (stream.socket.writableLength + chunk.length > MAX_STREAM_BUFFER_BYTES) {
+        stream.ended = true;
+        stream.cleanupListeners();
+        tunnel.streams.delete(stream.streamId);
+        sendTunnelFrame(tunnel.ws, {
+          t: "tcp.close",
+          streamId: stream.streamId,
+          reason: "tcp_buffer_overflow",
+        });
+        stream.socket.destroy();
+        return;
+      }
+      stream.socket.write(chunk);
+      return;
+    }
+
+    if (frame.t === "tcp.close") {
+      stream.ended = true;
+      stream.cleanupListeners();
+      tunnel.streams.delete(stream.streamId);
+      if (!stream.socket.destroyed) {
+        stream.socket.end();
+        const timer = setTimeout(() => {
+          if (!stream.socket.destroyed) stream.socket.destroy();
+        }, 1_000);
+        timer.unref?.();
+        stream.socket.once("close", () => clearTimeout(timer));
+      }
+    }
   }
 
   private handleHttpTunnelFrame(
@@ -995,6 +1288,11 @@ export class TunnelRelay {
         } else if (!stream.res.destroyed) {
           stream.res.destroy();
         }
+      } else if (stream.kind === "tcp") {
+        stream.cleanupListeners();
+        if (!stream.socket.destroyed) {
+          stream.socket.destroy();
+        }
       } else {
         const c = closeWsQuietly(stream.ws, sanitizeWsCloseCode(code, 1001), reason);
         if (closers) closers.push(c);
@@ -1049,6 +1347,16 @@ export class TunnelRelay {
     const proto = this.resolveRequestProto(upgradeReq);
     return `${proto}://${host}`;
   }
+}
+
+function parseOptionalSniPort(raw: string | undefined): number | undefined {
+  const cleaned = raw?.trim();
+  if (!cleaned) return undefined;
+  const port = Number(cleaned);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`invalid NEXUS_REMOTE_TUNNEL_SNI_PORT: ${raw}`);
+  }
+  return port;
 }
 
 function resolveRelayBaseHost(
