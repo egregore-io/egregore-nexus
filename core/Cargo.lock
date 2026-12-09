@@ -2009,6 +2009,7 @@ dependencies = [
  "nexus-contracts",
  "nexus-harness-claude",
  "nexus-harness-codex",
+ "nexus-harness-core",
  "nexus-mux",
  "portable-pty",
  "serde_json",

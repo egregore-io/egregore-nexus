@@ -919,3 +919,93 @@ fn t1038_red_claude_v2_1_334_ctrl_x_ctrl_s_queued_chrome_recognized() {
         "Claude v2.1.334 ctrl+x ctrl+s queued chrome must be recognized by native_queue_entries"
     );
 }
+
+#[test]
+fn queued_status_parses_v21334_ctrl_x_ctrl_s_and_legacy_ctrl_enter_strictly() {
+    use nexus_harness_claude::native::input_recovery::{
+        is_queue_edit_hint, native_queue_entries, QUEUED_STATUS, QUEUED_STATUS_LEGACY,
+        QUEUE_EDIT_HINT,
+    };
+
+    assert_eq!(QUEUED_STATUS, "⎿  Queued · ctrl+x ctrl+s to send now");
+    assert_eq!(QUEUED_STATUS_LEGACY, "⎿  Queued · ctrl+enter to send now");
+
+    let screen_v21334 = format!(
+        "\
+ ▐▛███▛█   Claude Code v2.1.334
+
+❯ running tool turn
+
+❯ queued prompt A
+  {QUEUED_STATUS}
+
+✶ Caramelizing…
+  ⎿ \u{a0}Tip: Start small, ask Claude for a plan, and check its edits
+
+────────────────────────────────────────────────────────────────
+❯\u{a0}{QUEUE_EDIT_HINT}
+────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt"
+    );
+    assert_eq!(
+        native_queue_entries(&screen_v21334),
+        vec!["queued prompt A"]
+    );
+    let lines_v21334: Vec<&str> = screen_v21334.lines().collect();
+    let prompt_idx = lines_v21334
+        .iter()
+        .position(|line| line.starts_with("❯\u{a0}Press"))
+        .unwrap();
+    assert!(is_queue_edit_hint(
+        &screen_v21334,
+        prompt_idx,
+        prompt_idx + 1
+    ));
+
+    // Legacy v2.1.328 and mixed queues + todo activity chrome continue to parse.
+    let screen_mixed = format!(
+        "\
+❯ first legacy
+  {QUEUED_STATUS_LEGACY}
+❯ second v21334
+  {QUEUED_STATUS}
+
+✶ Caramelizing… (esc to interrupt · ctrl+t to hide todos)
+  ⎿  ☐ Check build
+     ☒ Write tests
+
+────────────────────────────────────────────────────────────────
+❯\u{a0}{QUEUE_EDIT_HINT}
+────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt"
+    );
+    assert_eq!(
+        native_queue_entries(&screen_mixed),
+        vec!["first legacy", "second v21334"]
+    );
+    let lines_mixed: Vec<&str> = screen_mixed.lines().collect();
+    let prompt_mixed = lines_mixed
+        .iter()
+        .position(|line| line.starts_with("❯\u{a0}Press"))
+        .unwrap();
+    assert!(is_queue_edit_hint(
+        &screen_mixed,
+        prompt_mixed,
+        prompt_mixed + 1
+    ));
+
+    // Negative controls: arbitrary prose, missing ⎿ chrome, or non-matching shortcut must NOT match.
+    for non_chrome in [
+        "❯ fake\n  Queued · ctrl+x ctrl+s to send now\n────────\n❯ \n────────",
+        "❯ fake\n  ● Queued · ctrl+x ctrl+s to send now\n────────\n❯ \n────────",
+        "❯ fake\n  ⎿  Queued · alt+enter to send now\n────────\n❯ \n────────",
+        "❯ fake\n  ⎿  Queued · ctrl+x ctrl+s to send later\n────────\n❯ \n────────",
+        "● Quoted transcript:\n❯ quoted\n  ⎿  Queued · ctrl+x ctrl+s to send now\n● reply\n────────\n❯ \n────────",
+        "❯ orphan without composer\n  ⎿  Queued · ctrl+x ctrl+s to send now",
+    ] {
+        assert!(
+            native_queue_entries(non_chrome).is_empty(),
+            "non-chrome input must not parse as native queue: {non_chrome}"
+        );
+    }
+}

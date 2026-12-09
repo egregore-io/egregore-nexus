@@ -298,6 +298,25 @@ pub(super) struct PendingAcceptedInput {
     /// Original un-accepted queue receipt linked to this redelivery attempt so its settlement
     /// resolves when this redelivery reaches acceptance or fails uncertainly.
     pub(super) linked_orig: Option<(u64, Arc<Mutex<Option<Result<(), String>>>>)>,
+    /// A Stop continuation gets one native key attempt, retaining the original receipt.
+    pub(super) stop_release_attempted: bool,
+    /// Preserve the paste-time key fence after Enter; an identical human replacement must not
+    /// borrow this still-retained receipt at a later Stop.
+    pub(super) stop_queue_keyed: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    pub(super) stop_queue_entered: bool,
+    pub(super) stop_queue_row: Option<String>,
+}
+
+/// Immutable identity of one retained native queue input and the foreground turn stopped.
+pub(crate) struct ClaudeStopQueueInput {
+    id: u64,
+    owner: uuid::Uuid,
+    native_session: String,
+    revision: u64,
+    terminal_generation: u64,
+    submission_generation: u64,
+    pub(crate) text: String,
+    pub(crate) queue_row: String,
 }
 
 impl PendingAcceptedInput {
@@ -429,6 +448,7 @@ impl ClaudeAcceptedInputRegistration {
         bus: bool,
     ) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
         use nexus_contracts::OperatorPromptAdmission;
+        let queue_row = self.completion.stop_queue_admission_row(self.id);
         let mut state = self.completion.activity.lock().unwrap();
         let mut inputs = self.completion.accepted_inputs.lock().unwrap();
         let pending = inputs.iter_mut().find(|pending| {
@@ -446,6 +466,7 @@ impl ClaudeAcceptedInputRegistration {
         pending.retained_after_queue_admission = true;
         pending.bus_queue = bus;
         pending.redelivering = false;
+        pending.stop_queue_row = queue_row;
         state.interrupted.mark_delivered_to_tui(self.id, true);
         self.remove_on_drop = false;
         Ok(OperatorPromptAdmission::NativeQueued)
@@ -794,6 +815,159 @@ impl ClaudeTurnCompletion {
             prefix,
             pending.map(|pending| pending.text.as_str()),
         )
+    }
+
+    /// Bind the native admission's single queue row to its original owned paste/Enter. The
+    /// driver already proved queue growth for this input; this additional witness never grants
+    /// authority to a merely visible row. Read screen/key probes outside the registry lock.
+    fn stop_queue_admission_row(&self, id: u64) -> Option<String> {
+        let (text, kind, keyed) = {
+            let inputs = self.accepted_inputs.lock().unwrap();
+            let mut unresolved = inputs.iter().filter(|pending| {
+                pending.receipt.is_none()
+                    && !pending.accepting
+                    && !pending.transcript_credited
+                    && !pending.accepted.load(Ordering::SeqCst)
+            });
+            let pending = unresolved.next()?;
+            if unresolved.next().is_some() || pending.id != id || !pending.stop_queue_entered {
+                return None;
+            }
+            (
+                pending.text.clone(),
+                pending.receipt_kind.clone(),
+                pending.stop_queue_keyed.clone()?,
+            )
+        };
+        if keyed() {
+            return None;
+        }
+        let rows = self.native_queue_rows()?;
+        let [row] = rows.as_slice() else {
+            return None;
+        };
+        (nexus_harness_claude::native::input_recovery::queue_entry_shows_with_kind(
+            row, &text, &kind,
+        ) || queue_preview_prefix(&text, row).is_some())
+        .then(|| row.clone())
+    }
+
+    /// Stop captures an unchanged receipt-bound native admission, including an opaque paste
+    /// row. Opaque rows authorize only the native chord; returned composer Enter stays literal.
+    pub(crate) fn capture_stop_queue_input(&self, row: &str) -> Option<ClaudeStopQueueInput> {
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner || state.unknown || state.ambiguous || state.open.is_none() {
+            return None;
+        }
+        let native_session = state.native_session.clone()?;
+        let inputs = self.accepted_inputs.lock().unwrap();
+        let mut candidates = inputs.iter().filter(|pending| {
+            pending.receipt.is_none()
+                && !pending.accepting
+                && !pending.accepted.load(Ordering::SeqCst)
+                && !pending.transcript_credited
+        });
+        let pending = candidates.next()?;
+        if candidates.next().is_some()
+            || pending.owner != self.owner
+            || pending.native_session.as_deref() != Some(native_session.as_str())
+            || !pending.retained_after_queue_admission
+            || pending.stop_release_attempted
+            || !pending
+                .stop_queue_keyed
+                .as_ref()
+                .is_some_and(|keyed| !keyed())
+            || pending.stop_queue_row.as_deref() != Some(row)
+        {
+            return None;
+        }
+        Some(ClaudeStopQueueInput {
+            id: pending.id,
+            owner: self.owner,
+            native_session,
+            revision: state.revision,
+            terminal_generation: self.snapshot(),
+            submission_generation: self.submission_snapshot(),
+            text: pending.text.clone(),
+            queue_row: row.to_owned(),
+        })
+    }
+
+    pub(crate) fn stop_queue_input_pending(&self, captured: &ClaudeStopQueueInput) -> bool {
+        let state = self.activity.lock().unwrap();
+        state.valid_owner
+            && !state.unknown
+            && !state.ambiguous
+            && captured.owner == self.owner
+            && state.native_session.as_deref() == Some(captured.native_session.as_str())
+            && self.submission_snapshot() == captured.submission_generation
+            && self.accepted_inputs.lock().unwrap().iter().any(|pending| {
+                pending.id == captured.id
+                    && pending.owner == captured.owner
+                    && pending.text == captured.text
+                    && pending.retained_after_queue_admission
+                    && !pending.stop_release_attempted
+                    && pending.receipt.is_none()
+                    && !pending.accepting
+                    && !pending.transcript_credited
+                    && !pending.accepted.load(Ordering::SeqCst)
+            })
+    }
+
+    /// Called under the raw/key/input-generation fences. Native fact ingestion cannot move
+    /// this owner to a successor between the terminal check and enqueueing the one allowed key.
+    /// `generation` advances only on a matched native terminal, while every successor submit
+    /// advances `submission_generation`; a later unrelated idle fact cannot authorize this key.
+    pub(crate) fn with_stopped_queue_input<T>(
+        &self,
+        captured: &ClaudeStopQueueInput,
+        write: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner
+            || state.unknown
+            || state.ambiguous
+            || state.open.is_some()
+            || captured.owner != self.owner
+            || state.native_session.as_deref() != Some(captured.native_session.as_str())
+            || state.revision <= captured.revision
+            || self.snapshot() <= captured.terminal_generation
+            || self.submission_snapshot() != captured.submission_generation
+            || state.model_switch.blocks_prompt()
+            || state.model_switch.blocked_by_old_command()
+            || state.model_switch.check_composer
+        {
+            return None;
+        }
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        if inputs
+            .iter()
+            .filter(|pending| {
+                pending.text == captured.text
+                    && pending.receipt.is_none()
+                    && !pending.accepting
+                    && !pending.transcript_credited
+                    && !pending.accepted.load(Ordering::SeqCst)
+            })
+            .count()
+            != 1
+        {
+            return None;
+        }
+        let pending = inputs.iter_mut().find(|pending| {
+            pending.id == captured.id
+                && pending.owner == captured.owner
+                && pending.text == captured.text
+                && pending.retained_after_queue_admission
+                && !pending.stop_release_attempted
+                && pending.receipt.is_none()
+                && !pending.accepting
+                && !pending.transcript_credited
+                && !pending.accepted.load(Ordering::SeqCst)
+        })?;
+        let written = write()?;
+        pending.stop_release_attempted = true;
+        Some(written)
     }
 
     pub(crate) fn set_composer_probe(&self, probe: Arc<dyn Fn(&str) -> bool + Send + Sync>) {
@@ -1770,6 +1944,10 @@ impl ClaudeTurnCompletion {
             superseded_by_redelivery: false,
             settlement_override: settlement_override.clone(),
             linked_orig: None,
+            stop_release_attempted: false,
+            stop_queue_keyed: None,
+            stop_queue_entered: false,
+            stop_queue_row: None,
         });
         let native_session = state.native_session.clone();
         state.interrupted.push_tracked(
@@ -1801,7 +1979,12 @@ impl ClaudeTurnCompletion {
         written: &str,
         keyed: Arc<dyn Fn() -> bool + Send + Sync>,
     ) {
-        self.with_driven_input(written, |pending| pending.awaiting_enter = Some(keyed));
+        self.with_driven_input(written, |pending| {
+            pending
+                .stop_queue_keyed
+                .get_or_insert_with(|| keyed.clone());
+            pending.awaiting_enter = Some(keyed);
+        });
     }
 
     /// The composer driver is about to press its first Enter for `written`: from now on a
@@ -1822,6 +2005,7 @@ impl ClaudeTurnCompletion {
         self.with_driven_input(written, |pending| {
             driven_id = Some(pending.id);
             if pending.awaiting_enter.take().is_some() {
+                pending.stop_queue_entered = true;
                 pending.after_offset = pending.after_offset.max(offset);
                 pending.registered_at_ns = pending.registered_at_ns.max(now_ns);
             }
@@ -1834,7 +2018,11 @@ impl ClaudeTurnCompletion {
 
     /// The newest pending registration the composer driver is delivering as `written` (not yet
     /// receipted, not a retained queue receipt). Prefers an actively re-delivering bus entry.
-    fn with_driven_input(&self, written: &str, change: impl FnOnce(&mut PendingAcceptedInput)) {
+    pub(super) fn with_driven_input(
+        &self,
+        written: &str,
+        change: impl FnOnce(&mut PendingAcceptedInput),
+    ) {
         let mut inputs = self.accepted_inputs.lock().unwrap();
         let matches_candidate = |pending: &PendingAcceptedInput| {
             pending.owner == self.owner

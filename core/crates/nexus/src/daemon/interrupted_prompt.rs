@@ -1284,6 +1284,10 @@ impl ClaudeTurnCompletion {
             superseded_by_redelivery: false,
             settlement_override,
             linked_orig: linked_orig_pair,
+            stop_release_attempted: false,
+            stop_queue_keyed: None,
+            stop_queue_entered: false,
+            stop_queue_row: None,
         });
         let native_session = state.native_session.clone();
         state.interrupted.push_tracked(

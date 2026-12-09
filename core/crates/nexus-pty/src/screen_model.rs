@@ -774,6 +774,56 @@ impl ScreenModelBackend {
         .flatten()
     }
 
+    /// Capture focused composer facts for a harness-owned queue admission policy.
+    /// Receipt identity and permission to emit a key remain with the caller.
+    pub fn stop_queue_admission_screen(
+        &self,
+        strategy: TuiSubmitStrategy,
+    ) -> Option<nexus_harness_core::stop_queue::StopQueueScreen<'_>> {
+        use nexus_harness_core::stop_queue::{StopQueueDraft, StopQueueScreen};
+        let (full, non_dim) = self.composer_panes_for_input(strategy)?;
+        let draft = match strategy.inspect_composer_draft(&full, &non_dim) {
+            crate::ComposerDraftState::Empty => StopQueueDraft::Empty,
+            crate::ComposerDraftState::Readable(text) => StopQueueDraft::Readable(text),
+            crate::ComposerDraftState::Uncertain(_) => StopQueueDraft::Uncertain,
+        };
+        Some(StopQueueScreen {
+            output_coherent: true,
+            blocking_dialog: strategy.blocking_dialog(&full).is_some(),
+            prompt_rendered: strategy.prompt_rendered(&full),
+            full,
+            draft,
+            // composer_panes_for_input already captured this exact admission evidence.
+            composer_has_focus: Box::new(|| true),
+            owns_text: false,
+        })
+    }
+
+    /// Read-only continuation facts; focus is checked lazily by the native policy after its
+    /// queue/draft predicates, under the caller's existing key and generation fences.
+    pub fn stop_queue_continuation_screen(
+        &self,
+        strategy: TuiSubmitStrategy,
+        text: &str,
+    ) -> nexus_harness_core::stop_queue::StopQueueScreen<'_> {
+        use nexus_harness_core::stop_queue::{StopQueueDraft, StopQueueScreen};
+        let view = self.paste_view(strategy);
+        let draft = match strategy.inspect_composer_draft(&view.full, &view.non_dim) {
+            crate::ComposerDraftState::Empty => StopQueueDraft::Empty,
+            crate::ComposerDraftState::Readable(text) => StopQueueDraft::Readable(text),
+            crate::ComposerDraftState::Uncertain(_) => StopQueueDraft::Uncertain,
+        };
+        StopQueueScreen {
+            output_coherent: view.output_coherent,
+            blocking_dialog: strategy.blocking_dialog(&view.full).is_some(),
+            prompt_rendered: strategy.prompt_rendered(&view.full),
+            draft,
+            composer_has_focus: Box::new(move || self.composer_has_focus(strategy)),
+            owns_text: strategy.owned_bus_paste(&view, text).is_some(),
+            full: view.full,
+        }
+    }
+
     /// Coherent read-only evidence for owned paste recovery, including the cursor and exact
     /// dimensions. A redraw/resize cannot tear the text and cursor into different snapshots.
     pub fn paste_view(&self, strategy: TuiSubmitStrategy) -> crate::bus_paste::PasteView {

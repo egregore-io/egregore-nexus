@@ -1009,8 +1009,60 @@ async fn route_prompt(
         .ok()
         .filter(|epoch| !epoch.is_empty());
     use nexus_contracts::OperatorPromptAdmission as Admission;
+    let stop_fence_tripped = {
+        let stop_fence = state.stop_fence().clone();
+        let fence_claim = attempt.and_then(|attempt| attempt.stop_fence().cloned());
+        move || {
+            fence_claim.as_ref().is_some_and(|(session_id, epoch)| {
+                stop_fence.was_interrupted_since(session_id, *epoch)
+            })
+        }
+    };
+    if stop_fence_tripped() {
+        settle_tracked_interrupted(&tracked, &session, &prompt_client_message_id)
+            .await
+            .map_err(|error| {
+                contract_to_rpc(&ContractError {
+                    code: nexus_contracts::codes::INTERNAL_ERROR,
+                    message: format!("failed to persist interrupted prompt settlement: {error}"),
+                })
+            })?;
+        if let Some(attempt) = attempt {
+            attempt.mark_interrupted_settled();
+        }
+        if let Some(timing) = timing.as_ref() {
+            timing.finish_and_log("interrupted");
+        }
+        return Err(contract_to_rpc(&ContractError {
+            code: -32004,
+            message: "prompt interrupted before reply".into(),
+        }));
+    }
+    if attempt.is_some()
+        && !state.agent.admits_operator_prompt_while_busy(&session)
+        && state.agent.active_turn_sessions().contains(&session)
+    {
+        if let Some(attempt) = attempt {
+            attempt.mark_busy_deferred();
+        }
+        if let Some(timing) = timing.as_ref() {
+            timing.finish_and_log("busy_deferred");
+        }
+        return Err(contract_to_rpc(&ContractError {
+            code: nexus_contracts::codes::INTERNAL_ERROR,
+            message: nexus_pty::headed_pre_entry_deferred_error(
+                "native turn is active; operator prompt deferred",
+            ),
+        }));
+    }
     let admission = state
         .prompt_entry_before_shutdown(attempt, async {
+            if stop_fence_tripped() {
+                return Err(ContractError {
+                    code: -32004,
+                    message: crate::daemon::input_priority::PRE_WRITE_INTERRUPTED_ERROR.into(),
+                });
+            }
             if let Some(tracked) = tracked.as_ref().filter(|tracked| tracked.is_armed()) {
                 tracked
                     .pending
@@ -1064,8 +1116,38 @@ async fn route_prompt(
             }
             None
         }
-        Err(error) if tracked.as_ref().is_some_and(|tracked| tracked.was_interrupted()) => {
-            return Err(contract_to_rpc(&error));
+        Err(error)
+            if error.message == crate::daemon::input_priority::PRE_WRITE_INTERRUPTED_ERROR
+                || tracked
+                    .as_ref()
+                    .is_some_and(|tracked| tracked.was_interrupted())
+                || attempt.is_some_and(|attempt| attempt.was_interrupted_settled()) =>
+        {
+            if !tracked
+                .as_ref()
+                .is_some_and(|tracked| tracked.was_interrupted())
+            {
+                settle_tracked_interrupted(&tracked, &session, &prompt_client_message_id)
+                    .await
+                    .map_err(|err| {
+                        contract_to_rpc(&ContractError {
+                            code: nexus_contracts::codes::INTERNAL_ERROR,
+                            message: format!(
+                                "failed to persist interrupted prompt settlement: {err}"
+                            ),
+                        })
+                    })?;
+                if let Some(attempt) = attempt {
+                    attempt.mark_interrupted_settled();
+                }
+            }
+            if let Some(timing) = timing.as_ref() {
+                timing.finish_and_log("interrupted");
+            }
+            return Err(contract_to_rpc(&ContractError {
+                code: -32004,
+                message: "prompt interrupted before reply".into(),
+            }));
         }
         Err(error)
             if tracked_command.is_some()
@@ -1110,6 +1192,30 @@ async fn route_prompt(
         session_id: Some(session),
     })
     .unwrap())
+}
+
+async fn settle_tracked_interrupted(
+    tracked: &Option<std::sync::Arc<PromptDeliveryEvents>>,
+    session: &nexus_contracts::SessionId,
+    client_message_id: &str,
+) -> Result<(), String> {
+    let Some(tracked) = tracked.as_ref() else {
+        return Ok(());
+    };
+    tracked
+        .settle_pre_write_interrupted(
+            WsEvent::AgentUpdate {
+                session_id: session.clone(),
+                kind: AgentUpdateKind::TurnEnd,
+                data: json!({
+                    "status": "interrupted",
+                    "reason": "interrupted",
+                    "clientMessageId": client_message_id,
+                }),
+            },
+            "prompt interrupted before reply",
+        )
+        .await
 }
 
 #[inline(never)]
@@ -1209,6 +1315,16 @@ async fn route_interrupt(
             .unwrap_or(&request_fallback),
     );
     diagnostic.record("stop.dispatch");
+    let cancelled_now = nexus_common::now();
+    let _stop_guard = {
+        let _claim_and_ingress_fence = state.store.write_lock().lock_owned().await;
+        let guard = state.begin_session_stop(&session.0);
+        nexus_store::repos::CommandIntents::new(&state.store)
+            .cancel_pending_prompts_for_session_under_write_lock(&session.0, cancelled_now)
+            .await
+            .map_err(|error| contract_to_rpc(&error.to_contract_error()))?;
+        guard
+    };
     let obs = state.agent.observe_turn(&session);
     if obs.state == nexus_contracts::TurnState::VerifiedIdle {
         diagnostic.record("stop.already_idle");
@@ -1235,10 +1351,24 @@ async fn route_interrupt(
     use tracing::Instrument;
     if let Err(error) = super::app::stop_observation::with_stop_diagnostic(
         diagnostic.clone(),
-        state.agent.interrupt_active_turn(&session).instrument(span),
+        // Keep native queued-input keys under the existing send-now operator policy.
+        // Every Stop still uses native settlement; non-operator callers gain no key.
+        state
+            .agent
+            .stop_active_turn(
+                &session,
+                if is_local_operator_caller(c) {
+                    nexus_contracts::ports::StopMode::DeliverQueued
+                } else {
+                    nexus_contracts::ports::StopMode::InterruptOnly
+                },
+            )
+            .instrument(span),
     )
     .await
     {
+        // Not sent (a model switch holds the lane, the binding moved): Stop can be
+        // pressed again at once.
         state.refund_interrupt(&session);
         return Err(contract_to_rpc(&error));
     }
@@ -2245,11 +2375,44 @@ impl nexus_contracts::EventSink for PromptDeliveryEvents {
         reason: &str,
         delivered: bool,
     ) -> Result<(), String> {
+        self.settle_interrupted_with_accepted(event, reason, delivered, true)
+            .await?;
+        Ok(())
+    }
+}
+
+impl PromptDeliveryEvents {
+    pub(super) async fn settle_pre_write_interrupted(
+        &self,
+        event: WsEvent,
+        reason: &str,
+    ) -> Result<(), String> {
+        let updated = self
+            .settle_interrupted_with_accepted(event, reason, false, false)
+            .await?;
+        if !updated && !self.was_interrupted() {
+            return Err("interrupted prompt settlement did not match an active claim".into());
+        }
+        Ok(())
+    }
+
+    async fn settle_interrupted_with_accepted(
+        &self,
+        event: WsEvent,
+        reason: &str,
+        delivered: bool,
+        accepted: bool,
+    ) -> Result<bool, String> {
         let _guard = self.settlement_lock.lock().await;
-        self.interrupted
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let updated = self.mark_interrupted(reason, delivered).await?;
+        if self.was_interrupted() {
+            return Ok(true);
+        }
+        let updated = self
+            .mark_interrupted_with_accepted(reason, delivered, accepted)
+            .await?;
         if updated {
+            self.interrupted
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(timing) = &self.timing {
                 timing.finish_and_log("interrupted");
             }
@@ -2258,11 +2421,8 @@ impl nexus_contracts::EventSink for PromptDeliveryEvents {
                 self.clear_pending().await;
             }
         }
-        Ok(())
+        Ok(updated)
     }
-}
-
-impl PromptDeliveryEvents {
     pub(super) fn is_armed(&self) -> bool {
         self.arm_pending
     }
@@ -2295,7 +2455,19 @@ impl PromptDeliveryEvents {
         reason: &str,
         native_recorded: bool,
     ) -> Result<bool, String> {
-        let result_json = self.interrupted_receipt(native_recorded).to_string();
+        self.mark_interrupted_with_accepted(reason, native_recorded, true)
+            .await
+    }
+
+    async fn mark_interrupted_with_accepted(
+        &self,
+        reason: &str,
+        native_recorded: bool,
+        accepted: bool,
+    ) -> Result<bool, String> {
+        let result_json = self
+            .interrupted_receipt_with_accepted(native_recorded, accepted)
+            .to_string();
         let error_json = json!({
             "code": -32004,
             "reason": "interrupted",
@@ -2323,10 +2495,13 @@ impl PromptDeliveryEvents {
     }
 
     pub(super) fn interrupted_receipt(&self, native_recorded: bool) -> Value {
-        let delivered =
-            self.delivered.load(std::sync::atomic::Ordering::SeqCst) || native_recorded;
+        self.interrupted_receipt_with_accepted(native_recorded, true)
+    }
+
+    fn interrupted_receipt_with_accepted(&self, native_recorded: bool, accepted: bool) -> Value {
+        let delivered = self.delivered.load(std::sync::atomic::Ordering::SeqCst) || native_recorded;
         let mut receipt = json!({
-            "accepted": true,
+            "accepted": accepted,
             "delivered": delivered,
             "interrupted": true,
             "answered": false,

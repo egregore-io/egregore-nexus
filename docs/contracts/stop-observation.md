@@ -1,4 +1,4 @@
-# Explicit Stop: native terminal observation (T-937)
+# Explicit Stop: native terminal observation and queued input (T-937, T-963)
 
 Stop interrupts the exact bound session. Its command acknowledgment proves only that the
 adapter accepted the interrupt operation. It never proves that a native turn ended.
@@ -52,6 +52,46 @@ guard code without terminal text, tool data, or credentials. An explicit Stop
 at an unproved boundary may retire an entirely unwritten selection only while
 holding the input lane. Stop during a known open turn preserves the queued
 selection, and Stop still cannot overtake a staged or partially sent switch.
+## Queued work after explicit Stop
+
+The existing `interrupt` request and response are unchanged. The internal
+`AgentTurnExecutionPort::stop_active_turn` port separates explicit Stop from legacy
+interrupt-and-send. A verified local operator may authorize `StopMode::DeliverQueued`,
+using the same authority check as explicit native send-now. Other callers retain
+`InterruptOnly`; a peer or agent caller does not gain keyboard promotion authority.
+Neither mode changes ordinary mail's non-interrupting dispatch policy.
+
+A newer same-owner `verifiedIdle` observation wakes both existing durable command and
+bus delivery workers, including when no Gateway listener exists. The two-second fast
+watch only notifies them; it never copies input, bypasses admission, changes queue order
+or treats an acknowledgment as delivery. Each worker rechecks its own current authority.
+
+| Adapter | Stop and queued-input continuation | Evidence limits |
+| --- | --- | --- |
+| Headless ACP (Claude, Codex, agy, OpenCode, Hermes) | Send cancel for the exact captured native prompt without locally releasing its turn lock. The original acceptance fence wakes queued work only after the matched native terminal. | Retains actual serialization through local timeout, quiescence and caller abort, including raw ACP attachments. Unknown response, disconnect, replacement, old response or unresolved older prompt cannot release it. Legacy interrupt-and-send retains its separate behavior. |
+| Headed Claude | Capture one original retained receipt and its native queue row before Escape. After a matched native terminal, submit an exact returned readable composer with CR, or use Claude's existing queued-input chord for the unchanged captured queue. | Same native root, owner, submission generation, viewer-input sequence and original admission witness required. An opaque pasted-text queue row permits the native queue key only; a collapsed composer never permits CR. No repaste or new receipt. |
+| Headed agy | Independently capture its typed offered queue row and original receipt. After matched native Stop, use agy's offered Alt+M, or its own CR submit path for exact readable returned owned text. | A new root/submission, user edit, question, placeholder or unreadable composer blocks promotion. A native foreground Stop can be terminal while children remain live; child count is not the main-turn gate. |
+| Codex app-server | Interrupt the exact active native turn and wake authoritative workers after `turn/completed`. | Already-admitted native steer is not replayed. An unresolved native start without an active turn ID is not promoted by this change. |
+| Legacy or unclassified TUI | Existing interrupt path; ordinary queued work retries through existing admission. | No guessed queued-input key or synthetic native completion. |
+
+Queue-row parsing and continuation decisions belong to each native harness behind
+`nexus-harness-core::stop_queue::NativeStopQueuePolicy`. The PTY supplies terminal facts
+without choosing a native queue key; the daemon retains the original receipt, native terminal
+proof, lock order, deadlines and final fenced write. A policy result alone grants no write authority.
+
+Headed continuation is bounded to fifteen seconds, polling at 25 ms. Missing or
+incoherent redraw frames and empty queue/composer frames wait within that bound;
+changed drafts, explicit dialogs or changed nonempty queue rows retire it permanently.
+It is one-shot under the original receipt, raw-write fence and input generation. Unknown key outcomes
+are not retried. Owner invalidation fences writes before shutdown detaches the terminal.
+A refusal or timeout leaves the original receipt pending rather than claiming delivery.
+
+This slice handles one positively owned native queue candidate. Multiple or ambiguous
+rows remain held: current admission records do not map each native row to an ordered
+receipt, and agy's offered Alt+M targets the newest row. Claude multi-row consumption
+order is not established. FIFO multi-row promotion and peer-operator promotion need
+separate authority and native evidence; neither is claimed here. Source fixtures do not
+qualify real provider behavior or subagent survival after an explicit interrupt.
 
 ## Timing diagnostics and evidence limits
 

@@ -1343,6 +1343,13 @@ fn is_queue_backed_harness(harness: Option<&HarnessId>) -> bool {
     harness.is_some_and(|h| h.as_str() == "hermes")
 }
 
+/// Exact native request captured at explicit Stop admission.
+struct NativeStopFence {
+    connection: String,
+    owner: String,
+    request: serde_json::Value,
+}
+
 /// Bounded evidence independent of caller lifetime, reply buffers and local turn locks.
 /// A newer request over unresolved work permanently loses single-request completion authority
 /// for this binding; no request registry or guessed native start state is maintained.
@@ -1352,8 +1359,15 @@ struct PromptEvidence {
     revision: u64,
     state: TurnState,
     current_request: Option<serde_json::Value>,
+    // Retain the native request's durable wake even when a compatibility caller exits first.
+    current_release_notify: Option<Arc<dyn nexus_contracts::ports::PromptAcceptanceFence>>,
     older_unresolved: bool,
     queue_ack: bool,
+    // Explicit Stop survives local cancellation, timeout, quiescence and binding replacement.
+    // Only the exact native terminal below can settle this admission obligation.
+    native_stop: Option<NativeStopFence>,
+    engine_turn_owned: bool,
+    native_stop_released: Arc<tokio::sync::Notify>,
 }
 
 impl PromptEvidence {
@@ -1364,8 +1378,12 @@ impl PromptEvidence {
             revision: 0,
             state: TurnState::Unavailable,
             current_request: None,
+            current_release_notify: None,
             older_unresolved: false,
             queue_ack: false,
+            native_stop: None,
+            engine_turn_owned: false,
+            native_stop_released: Arc::default(),
         }
     }
 
@@ -1376,6 +1394,7 @@ impl PromptEvidence {
             self.state = TurnState::Unknown;
         }
         self.current_request = None;
+        self.current_release_notify = None;
         self.older_unresolved = false;
         self.queue_ack = false;
     }
@@ -1383,6 +1402,7 @@ impl PromptEvidence {
     fn submitted(&mut self, id: serde_json::Value) {
         self.older_unresolved |= self.current_request.is_some();
         self.current_request = Some(id);
+        self.current_release_notify = None;
         self.queue_ack = false;
         self.state = TurnState::Unknown;
         self.revision += 1;
@@ -1429,8 +1449,17 @@ impl PromptEvidence {
         // in the harness's in-process queue.
         if resolved {
             self.current_request = None;
+            self.current_release_notify = None;
         }
         if completed {
+            if self.native_stop.as_ref().is_some_and(|stop| {
+                stop.connection == self.connection
+                    && stop.owner == self.owner
+                    && &stop.request == id
+            }) {
+                self.native_stop = None;
+                self.native_stop_released.notify_waiters();
+            }
             self.state = if self.older_unresolved {
                 TurnState::Unknown
             } else {
@@ -1535,6 +1564,82 @@ impl ActiveTurnSteersGuard {
 impl Drop for ActiveTurnSteersGuard {
     fn drop(&mut self) {
         *self.steers.lock().unwrap() = None;
+    }
+}
+
+impl Drop for PromptEvidence {
+    fn drop(&mut self) {
+        // A settlement waiter holds Weak evidence, so engine retirement cannot orphan it.
+        // This teardown wake carries no terminal proof or delivery notification.
+        self.native_stop_released.notify_waiters();
+    }
+}
+
+/// Preserve actual turn serialization when a local caller exits before Stop's native terminal.
+/// This also fences public ACP attachments, which share this mutex with engine turns.
+struct NativeTurnGuard {
+    turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+    evidence: Arc<Mutex<PromptEvidence>>,
+    release_notify: Option<Arc<dyn nexus_contracts::ports::PromptAcceptanceFence>>,
+}
+
+impl NativeTurnGuard {
+    fn new(turn: tokio::sync::OwnedMutexGuard<()>, evidence: Arc<Mutex<PromptEvidence>>) -> Self {
+        evidence.lock().unwrap().engine_turn_owned = true;
+        Self {
+            turn: Some(turn),
+            evidence,
+            release_notify: None,
+        }
+    }
+}
+
+impl Drop for NativeTurnGuard {
+    fn drop(&mut self) {
+        let mut facts = self.evidence.lock().unwrap();
+        if facts.native_stop.is_none() {
+            facts.engine_turn_owned = false;
+            // Release while still excluding Stop's capture/claim. Otherwise Stop could see this
+            // mutex busy after our check but before field Drop, and miss retaining the guard.
+            drop(self.turn.take());
+            drop(facts);
+            if let Some(notify) = self.release_notify.take() {
+                notify.notify_turn_released();
+            }
+            return;
+        }
+        let released = facts.native_stop_released.clone();
+        let evidence = Arc::downgrade(&self.evidence);
+        let turn = self.turn.take().expect("owned turn guard");
+        let release_notify = self.release_notify.take();
+        // Move the guard without unlocking: queued turns and raw attachments cannot race a
+        // reacquisition. No timer, caller completion or connection loss can release this lock.
+        tokio::spawn(async move {
+            let _turn = turn;
+            loop {
+                let notified = released.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let Some(evidence) = evidence.upgrade() else {
+                    return;
+                };
+                {
+                    let mut facts = evidence.lock().unwrap();
+                    if facts.native_stop.is_none() {
+                        facts.engine_turn_owned = false;
+                        // As in the synchronous Drop path, release under capture exclusion.
+                        drop(_turn);
+                        drop(facts);
+                        if let Some(notify) = release_notify {
+                            notify.notify_turn_released();
+                        }
+                        return;
+                    }
+                }
+                drop(evidence);
+                notified.await;
+            }
+        });
     }
 }
 
@@ -2494,7 +2599,7 @@ impl AcpEngine {
     }
 
     /// Nonblocking busy check over `turn_lock`, covering both internal and public ACP turns.
-    async fn lock_turn(&self, operator: bool) -> tokio::sync::MutexGuard<'_, ()> {
+    async fn lock_turn(&self, operator: bool) -> NativeTurnGuard {
         use std::sync::atomic::Ordering;
         if operator {
             struct Ticket<'a>(&'a AcpEngine);
@@ -2506,7 +2611,10 @@ impl AcpEngine {
             }
             self.operator_waiting.fetch_add(1, Ordering::SeqCst);
             let ticket = Ticket(self);
-            let guard = self.turn_lock.lock().await;
+            let guard = NativeTurnGuard::new(
+                self.turn_lock.clone().lock_owned().await,
+                self.evidence.clone(),
+            );
             drop(ticket);
             return guard;
         }
@@ -2520,7 +2628,10 @@ impl AcpEngine {
                 }
                 released.await;
             }
-            let guard = self.turn_lock.lock().await;
+            let guard = NativeTurnGuard::new(
+                self.turn_lock.clone().lock_owned().await,
+                self.evidence.clone(),
+            );
             if self.operator_waiting.load(Ordering::SeqCst) == 0 {
                 return guard;
             }
@@ -2656,6 +2767,87 @@ impl AcpEngine {
             let wait_budget = self.cancel_settle_grace + Duration::from_millis(500);
             let _ = tokio::time::timeout(wait_budget, self.turn_lock.lock()).await;
         }
+        Ok(())
+    }
+
+    /// Explicit operator Stop: acknowledge native cancellation admission promptly while retaining
+    /// the exact native prompt's serialization until its correlated terminal response arrives.
+    /// Legacy interrupt-and-send intentionally retains `cancel_active_turn`'s local release.
+    pub async fn stop_active_turn_native(&self) -> Result<(), NexusError> {
+        let conn = self.conn.lock().await;
+        let live = conn
+            .as_ref()
+            .ok_or_else(|| NexusError::Adapter("acp engine not connected".into()))?;
+        let session_id = live
+            .session_id
+            .clone()
+            .ok_or_else(|| NexusError::Adapter("no active session".into()))?;
+        let mut metadata = self.model_metadata.lock().unwrap();
+        let mut facts = self.evidence.lock().unwrap();
+        if facts.connection != live.model_connection_owner
+            || facts.state == TurnState::Unavailable
+            || facts.older_unresolved
+        {
+            return Err(NexusError::Adapter(
+                "ACP Stop requires an unambiguous live native prompt".into(),
+            ));
+        }
+        let request = facts.current_request.clone().ok_or_else(|| {
+            NexusError::Adapter("ACP Stop requires an active native prompt request".into())
+        })?;
+        if let Some(stop) = facts.native_stop.as_ref() {
+            return if stop.connection == facts.connection
+                && stop.owner == facts.owner
+                && stop.request == request
+            {
+                Ok(())
+            } else {
+                Err(NexusError::Adapter(
+                    "ACP Stop remains unresolved for an earlier native binding".into(),
+                ))
+            };
+        }
+        // If the parent already quiesced, claim the free mutex BEFORE enqueueing cancel. If it
+        // still owns the mutex, NativeTurnGuard transfers that same guard on local completion.
+        let retained_turn = self.turn_lock.clone().try_lock_owned().ok();
+        if retained_turn.is_none() && !facts.engine_turn_owned {
+            return Err(NexusError::Adapter(
+                "ACP Stop cannot identify the current native turn owner".into(),
+            ));
+        }
+        live.protocol
+            .send_legacy_notification(
+                &live.connection,
+                CancelNotification::new(session_id.clone()),
+            )
+            .map_err(|error| NexusError::Adapter(format!("session/cancel failed: {error}")))?;
+        let request_id_hash = nexus_common::input_receipt::sha256_hex_parts(&[
+            "acp-session-prompt",
+            &request.to_string(),
+        ]);
+        info!(
+            phase = "stop.acp_cancel_enqueued",
+            at_ms = nexus_common::now(),
+            observation_owner = %facts.owner,
+            observation_revision = facts.revision,
+            %request_id_hash,
+            native_settlement_required = true,
+            "Explicit ACP Stop enqueued; exact native turn admission remains held"
+        );
+        facts.native_stop = Some(NativeStopFence {
+            connection: facts.connection.clone(),
+            owner: facts.owner.clone(),
+            request,
+        });
+        metadata.cancel_prompt(&live.model_connection_owner, &session_id.0);
+        let release_notify = facts.current_release_notify.take();
+        drop(facts);
+        if let Some(turn) = retained_turn {
+            let mut retained = NativeTurnGuard::new(turn, self.evidence.clone());
+            retained.release_notify = release_notify;
+            drop(retained);
+        }
+        // No cancel_generation change: notification admission is never terminal evidence.
         Ok(())
     }
 
@@ -2882,7 +3074,13 @@ impl AcpEngine {
 
         let connection_owner = {
             let mut evidence = self.evidence.lock().unwrap();
+            let native_stop = evidence.native_stop.take();
+            let released = evidence.native_stop_released.clone();
+            let engine_turn_owned = evidence.engine_turn_owned;
             *evidence = PromptEvidence::new();
+            evidence.native_stop = native_stop;
+            evidence.engine_turn_owned = engine_turn_owned;
+            evidence.native_stop_released = released;
             evidence.state = TurnState::Unknown;
             evidence.connection.clone()
         };
@@ -3490,6 +3688,12 @@ impl AcpEngine {
             // Match raw dispatch lock order: metadata before prompt evidence; no await here.
             let mut metadata = self.model_metadata.lock().unwrap();
             let mut evidence = self.evidence.lock().unwrap();
+            if evidence.native_stop.is_some() {
+                return Err(NexusError::Adapter(
+                    "ACP native Stop settlement is pending; prompt was not submitted".into(),
+                )
+                .into());
+            }
             let sent = protocol
                 .send_legacy_request(
                     &connection,
@@ -3930,6 +4134,11 @@ impl AcpEngine {
             return PromptAcceptanceOutcome::BusyDeferred;
         };
 
+        let turn_guard = NativeTurnGuard::new(turn_guard, self.evidence.clone());
+        if self.evidence.lock().unwrap().native_stop.is_some() {
+            return PromptAcceptanceOutcome::BusyDeferred;
+        }
+
         // 2. Acquire store.write_lock and check shutdown fence.
         let fence_guard = match fence.acquire_before_shutdown().await {
             PromptFenceDecision::DeferredForShutdown => {
@@ -3997,6 +4206,12 @@ impl AcpEngine {
             // 5. Acquire remaining synchronous locks in strict global order; Bridge.state is true leaf.
             let mut metadata = self.model_metadata.lock().unwrap();
             let mut evidence = self.evidence.lock().unwrap();
+            if evidence.native_stop.is_some() {
+                return Err(ContractError {
+                    code: codes::INTERNAL_ERROR,
+                    message: "ACP native Stop settlement is pending; prompt was not submitted".into(),
+                });
+            }
             let evidence_owner = evidence.owner.clone();
             let mut live_relay = self.updates.live.lock().unwrap();
             let mut buffer = self.updates.buffer.lock().unwrap();
@@ -4040,6 +4255,7 @@ impl AcpEngine {
             let prompt_req_id = prompt_turn.id();
             if evidence.owner == evidence_owner && evidence.state != TurnState::Unavailable {
                 evidence.submitted(prompt_req_id.clone());
+                evidence.current_release_notify = Some(fence.clone());
             }
             let req_id = serde_json::to_value(&prompt_req_id).expect("SDK request id serializes");
             metadata.register_prompt(&model_owner, req_id.clone(), &acp_session);
@@ -4064,7 +4280,8 @@ impl AcpEngine {
             );
 
             // Spawn the owned Native Turn Supervisor right here before dropping locks!
-            let supervisor_turn_guard = turn_guard.take().expect("turn_guard once");
+            let mut supervisor_turn_guard = turn_guard.take().expect("turn_guard once");
+            supervisor_turn_guard.release_notify = Some(fence.clone());
             let supervisor_accept_tx = accept_pub_tx.take().expect("accept_pub_tx once");
             let supervisor_proj_cmd_tx = proj_cmd_tx.take().expect("proj_cmd_tx once");
             let supervisor_native_done_tx = native_done_tx.take().expect("native_done_tx once");
@@ -4081,7 +4298,6 @@ impl AcpEngine {
             let timeout = self.turn_timeout_override.unwrap_or_else(turn_timeout);
             let cancel_settle_grace = self.cancel_settle_grace;
             let quiescence = quiescence_window();
-            let fence_for_supervisor = Arc::clone(&fence);
 
             tokio::spawn(async move {
                 let _turn_guard = supervisor_turn_guard;
@@ -4136,9 +4352,8 @@ impl AcpEngine {
                         );
                         drop(relay_guard);
                         drop(_pending_metadata);
-                        drop(_turn_guard);
                         drop(_active_turn);
-                        fence_for_supervisor.notify_turn_released();
+                        drop(_turn_guard);
                         return;
                     }
                     Err(_) => {
@@ -4168,9 +4383,8 @@ impl AcpEngine {
                         );
                         drop(relay_guard);
                         drop(_pending_metadata);
-                        drop(_turn_guard);
                         drop(_active_turn);
-                        fence_for_supervisor.notify_turn_released();
+                        drop(_turn_guard);
                         return;
                     }
                 }
@@ -4350,9 +4564,8 @@ impl AcpEngine {
                 drop(relay_guard);
                 let _ = supervisor_native_done_tx.send(terminal);
                 drop(_pending_metadata);
-                drop(_turn_guard);
                 drop(_active_turn);
-                fence_for_supervisor.notify_turn_released();
+                drop(_turn_guard);
             });
 
             Ok(())

@@ -76,13 +76,14 @@ for raw in sys.stdin:
             "result": {"sessionId": "py-session-1"}
         })
     elif method == "session/cancel":
-        wait_gate("cancel")
+        if mode != "stop_terminal_gate":
+            wait_gate("cancel")
     elif method == "session/prompt":
         turn_idx += 1
         sid = params.get("sessionId", "py-session-1")
         blocks = params.get("prompt") or []
         text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict))
-        if mode == "gate_each_turn":
+        if mode == "gate_each_turn" or (mode == "stop_terminal_gate" and turn_idx == 1):
             wait_gate(f"turn{turn_idx}")
         if mode == "error_native":
             send({
@@ -181,7 +182,7 @@ for raw in sys.stdin:
         send({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {"stopReason": "end_turn"}
+            "result": {"stopReason": "cancelled" if mode == "stop_terminal_gate" and turn_idx == 1 else "end_turn"}
         })
 "#;
 
@@ -496,6 +497,9 @@ impl Adapter for DirectEngineAdapter {
     }
     async fn interrupt_active_turn(&self) -> Result<(), nexus_common::NexusError> {
         self.engine.cancel_active_turn().await
+    }
+    async fn stop_active_turn(&self) -> Result<(), nexus_common::NexusError> {
+        self.engine.stop_active_turn_native().await
     }
     fn install_live(
         &self,
@@ -2786,4 +2790,181 @@ async fn t1178_submit_prompt_for_acceptance_marks_turn_native_open_immediately_b
     );
 
     adapter.kill().await;
+}
+
+/// T-963: Stop admission and supervisor timeout cannot release acceptance serialization. Only
+/// the matching native terminal wakes the durable command worker, even after the parent exited.
+#[tokio::test]
+async fn explicit_stop_native_terminal_releases_acceptance_fence_after_parent_timeout() {
+    for stop_after_parent in [false, true] {
+        let tmp = TempDir::new("t963-stop-native-terminal");
+        let log = tmp.path().join("frames.jsonl");
+        let gate = tmp.path().join("gate");
+        let adapter = DirectEngineAdapter::new(
+            py_acp_command(tmp.path(), "stop_terminal_gate", &log, Some(&gate)),
+            AcpEngine::new().with_turn_timeout(Duration::from_millis(120)),
+        );
+        adapter.open_session().await.unwrap();
+        let sink = Arc::new(RecordingSink::default());
+        let agent = Agent::new(
+            AdapterRegistry::default(),
+            Arc::new(StubIdentity),
+            sink.clone(),
+        );
+        let sid = SessionId("s_t963_stop".into());
+        agent.bind_session(sid.clone(), "a", "p", adapter.clone(), false);
+        // An unsent start has no request identity: fail before writing any cancellation.
+        assert!(agent
+            .stop_active_turn(&sid, nexus_contracts::ports::StopMode::DeliverQueued)
+            .await
+            .is_err());
+        assert!(!std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("session/cancel"));
+        let fence = TestFence::new();
+        let PromptAcceptanceOutcome::Submitted(receipt) = agent
+            .submit_prompt_for_acceptance(
+                &sid,
+                "A".into(),
+                sink.clone(),
+                user_input_event(&sid, "A", "cm_stop_a"),
+                fence.clone(),
+            )
+            .await
+        else {
+            panic!("expected A admission")
+        };
+        assert_eq!(
+            receipt.wait().await,
+            PromptTransportReceipt::AcceptedWritten
+        );
+        wait_for_file(&PathBuf::from(format!("{}.turn1.entered", gate.display()))).await;
+        if stop_after_parent {
+            sink.wait_for_count(2).await;
+            assert_eq!(
+                summarize_events(&sink.snapshot()),
+                vec![
+                    (AgentUpdateKind::UserInput, "A".into()),
+                    (AgentUpdateKind::TurnEnd, "error:timeout".into()),
+                ],
+                "the local supervisor must time out while A's native terminal is still gated"
+            );
+            // With no Stop pending yet, the supervisor's exact release callback proves its
+            // local guards have retired. Stop must subsequently reclaim native admission.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while fence.released_count.load(Ordering::Acquire) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(fence.released_count.load(Ordering::Acquire), 1);
+            assert!(!agent.active_turn_sessions().contains(&sid));
+        }
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            agent.stop_active_turn(&sid, nexus_contracts::ports::StopMode::DeliverQueued),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let deferred = agent
+            .submit_prompt_for_acceptance(
+                &sid,
+                "B".into(),
+                sink.clone(),
+                user_input_event(&sid, "B", "cm_stop_b"),
+                TestFence::new(),
+            )
+            .await;
+        assert!(matches!(deferred, PromptAcceptanceOutcome::BusyDeferred));
+        sink.wait_for_count(2).await;
+        // This exact projection is the causal local-supervisor timeout witness. Aggregate
+        // activity also includes adapter.is_turn_busy(), so it must remain active while
+        // explicit Stop retains the unresolved native request's admission mutex.
+        assert_eq!(
+            summarize_events(&sink.snapshot()),
+            vec![
+                (AgentUpdateKind::UserInput, "A".into()),
+                (AgentUpdateKind::TurnEnd, "error:timeout".into()),
+            ],
+            "local timeout must be observed independently of native Stop settlement"
+        );
+        let deferred_after_timeout = agent
+            .submit_prompt_for_acceptance(
+                &sid,
+                "B".into(),
+                sink.clone(),
+                user_input_event(&sid, "B", "cm_stop_b"),
+                TestFence::new(),
+            )
+            .await;
+        assert!(
+            matches!(
+                deferred_after_timeout,
+                PromptAcceptanceOutcome::BusyDeferred
+            ),
+            "local supervisor timeout cannot admit B before A's native terminal"
+        );
+        let held_count = logged_prompt_frames(&log).len();
+        let held_busy = adapter.is_turn_busy();
+        let held_active = agent.active_turn_sessions().contains(&sid);
+        let held_state = adapter.engine.observe_turn().state;
+        let held_notifications = fence.released_count.load(Ordering::Acquire);
+        std::fs::write(format!("{}.turn1.release", gate.display()), b"go").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while fence.released_count.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while fence.released_count.load(Ordering::Acquire) == usize::from(stop_after_parent) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let terminal_notifications = fence.released_count.load(Ordering::Acquire);
+        let PromptAcceptanceOutcome::Submitted(receipt) = agent
+            .submit_prompt_for_acceptance(
+                &sid,
+                "B".into(),
+                sink.clone(),
+                user_input_event(&sid, "B", "cm_stop_b"),
+                TestFence::new(),
+            )
+            .await
+        else {
+            panic!("native terminal must admit B")
+        };
+        assert_eq!(
+            receipt.wait().await,
+            PromptTransportReceipt::AcceptedWritten
+        );
+        agent.wait_for_turn_completion(&sid).await.unwrap();
+        let final_count = logged_prompt_frames(&log).len();
+        let final_state = adapter.engine.observe_turn().state;
+        adapter.kill().await;
+        assert_eq!(held_count, 1);
+        assert!(held_busy);
+        assert!(
+            held_active,
+            "native Stop admission must keep aggregate activity present"
+        );
+        assert_eq!(held_state, nexus_contracts::TurnState::Unknown);
+        assert_eq!(
+            held_notifications,
+            usize::from(stop_after_parent),
+            "pending Stop cannot publish a release on local timeout"
+        );
+        assert_eq!(
+            terminal_notifications,
+            usize::from(stop_after_parent) + 1,
+            "actual native settlement wakes durable work after either parent order"
+        );
+        assert_eq!(final_count, 2);
+        assert_eq!(final_state, nexus_contracts::TurnState::VerifiedIdle);
+    }
 }

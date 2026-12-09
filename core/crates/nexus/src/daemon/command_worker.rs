@@ -84,9 +84,11 @@ struct PromptAttemptState {
     allows_transport_acceptance: bool,
     accepted_by_transport: AtomicBool,
     busy_deferred: AtomicBool,
+    interrupted_settled: AtomicBool,
     deadline: tokio::time::Instant,
     tagged_input: std::sync::Mutex<Option<Arc<routing::PromptDeliveryEvents>>>,
     command_claim: std::sync::OnceLock<(String, i64)>,
+    stop_fence: std::sync::OnceLock<(String, u64)>,
 }
 
 impl PromptAttempt {
@@ -109,14 +111,32 @@ impl PromptAttempt {
             allows_transport_acceptance,
             accepted_by_transport: AtomicBool::new(false),
             busy_deferred: AtomicBool::new(false),
+            interrupted_settled: AtomicBool::new(false),
             deadline,
             tagged_input: Default::default(),
             command_claim: Default::default(),
+            stop_fence: Default::default(),
         }))
     }
 
     pub(super) fn command_claim(&self) -> Option<&(String, i64)> {
         self.0.command_claim.get()
+    }
+
+    pub(super) fn set_stop_fence(&self, session_id: String, epoch: u64) {
+        let _ = self.0.stop_fence.set((session_id, epoch));
+    }
+
+    pub(crate) fn stop_fence(&self) -> Option<&(String, u64)> {
+        self.0.stop_fence.get()
+    }
+
+    pub(crate) fn mark_interrupted_settled(&self) {
+        self.0.interrupted_settled.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn was_interrupted_settled(&self) -> bool {
+        self.0.interrupted_settled.load(Ordering::Acquire)
     }
 
     pub(super) fn entered(&self) -> bool {
@@ -312,7 +332,21 @@ fn complete_claimed_row_boxed<'a>(
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<ClaimedRowDisposition, NexusError>> + Send + 'a>,
 > {
-    Box::pin(complete_claimed_row(state, row, lane))
+    Box::pin(complete_claimed_row_with_fence(state, row, lane, None))
+}
+
+#[inline(never)]
+fn complete_claimed_row_with_fence_boxed<'a>(
+    state: &'a AppState,
+    row: CommandIntentRow,
+    lane: WorkerLane,
+    stop_fence: Option<(String, u64)>,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<ClaimedRowDisposition, NexusError>> + Send + 'a>,
+> {
+    Box::pin(complete_claimed_row_with_fence(
+        state, row, lane, stop_fence,
+    ))
 }
 
 #[inline(never)]
@@ -320,6 +354,7 @@ fn execute_prompt_attempt_boxed<'a>(
     state: &'a AppState,
     row: CommandIntentRow,
     started_at: i64,
+    stop_fence: Option<(String, u64)>,
 ) -> std::pin::Pin<
     Box<
         dyn std::future::Future<
@@ -331,7 +366,7 @@ fn execute_prompt_attempt_boxed<'a>(
             + 'a,
     >,
 > {
-    Box::pin(execute_prompt_attempt(state, row, started_at))
+    Box::pin(execute_prompt_attempt(state, row, started_at, stop_fence))
 }
 
 #[inline(never)]
@@ -543,12 +578,18 @@ async fn run_harness_prompt_worker_loop(state: AppState) {
         let idle_epoch = state.store.command_intents_epoch();
         let actor_sessions = actors.active_sessions();
         match claim_next_harness_prompt_serialized(&state, &actor_sessions).await {
-            Ok(Some(row)) => match resolve_harness_prompt_target_session(&state, &row).await {
-                Ok(Some(session_id)) => {
-                    if let Err(row) = actors.spawn(state.clone(), session_id, row) {
-                        if let Err(err) =
-                            complete_claimed_row_boxed(&state, row, WorkerLane::HarnessPrompt)
-                                .await
+            Ok(Some((row, stop_fence))) => match stop_fence.as_ref().map(|(sid, _)| sid.clone()) {
+                Some(session_id) => {
+                    if let Err((row, stop_fence)) =
+                        actors.spawn(state.clone(), session_id, row, stop_fence)
+                    {
+                        if let Err(err) = complete_claimed_row_with_fence_boxed(
+                            &state,
+                            row,
+                            WorkerLane::HarnessPrompt,
+                            stop_fence,
+                        )
+                        .await
                         {
                             tracing::warn!(
                                 error = %err,
@@ -557,22 +598,7 @@ async fn run_harness_prompt_worker_loop(state: AppState) {
                         }
                     }
                 }
-                Ok(None) => {
-                    if let Err(err) =
-                        complete_claimed_row_boxed(&state, row, WorkerLane::HarnessPrompt).await
-                    {
-                        tracing::warn!(
-                            error = %err,
-                            "harness prompt worker execution task failed"
-                        );
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        command_id = %row.command_id,
-                        "failed to resolve harness prompt target session"
-                    );
+                None => {
                     if let Err(err) =
                         complete_claimed_row_boxed(&state, row, WorkerLane::HarnessPrompt).await
                     {
@@ -645,18 +671,25 @@ impl PromptActorSet {
         state: AppState,
         session_id: String,
         row: CommandIntentRow,
-    ) -> Result<(), CommandIntentRow> {
+        stop_fence: Option<(String, u64)>,
+    ) -> Result<(), (CommandIntentRow, Option<(String, u64)>)> {
         if self.handles.contains_key(&session_id) {
             tracing::warn!(
                 session_id = %session_id,
                 command_id = %row.command_id,
                 "harness prompt session actor already active for claimed row"
             );
-            return Err(row);
+            return Err((row, stop_fence));
         }
         let actor_session_id = session_id.clone();
         let handle = tokio::spawn(async move {
-            Box::pin(run_harness_prompt_session_actor(state, actor_session_id, row)).await;
+            Box::pin(run_harness_prompt_session_actor_with_fence(
+                state,
+                actor_session_id,
+                row,
+                stop_fence,
+            ))
+            .await;
         });
         self.handles.insert(session_id, handle);
         Ok(())
@@ -676,14 +709,23 @@ async fn run_harness_prompt_session_actor(
     session_id: String,
     first_row: CommandIntentRow,
 ) {
-    let mut next_row = Some(first_row);
+    run_harness_prompt_session_actor_with_fence(state, session_id, first_row, None).await;
+}
+
+async fn run_harness_prompt_session_actor_with_fence(
+    state: AppState,
+    session_id: String,
+    first_row: CommandIntentRow,
+    first_stop_fence: Option<(String, u64)>,
+) {
+    let mut next = Some((first_row, first_stop_fence));
     loop {
-        let row = match next_row.take() {
-            Some(row) => row,
+        let (row, stop_fence) = match next.take() {
+            Some(pair) => pair,
             None => {
                 if !state
                     .agent
-                    .accepts_prompt_while_busy(&SessionId(session_id.clone()))
+                    .admits_operator_prompt_while_busy(&SessionId(session_id.clone()))
                     && state
                         .agent
                         .active_turn_sessions()
@@ -693,7 +735,7 @@ async fn run_harness_prompt_session_actor(
                     return;
                 }
                 match claim_next_harness_prompt_for_session(&state, &session_id).await {
-                    Ok(Some(row)) => row,
+                    Ok(Some(pair)) => pair,
                     Ok(None) => return,
                     Err(err) => {
                         tracing::warn!(
@@ -707,7 +749,9 @@ async fn run_harness_prompt_session_actor(
             }
         };
 
-        match complete_claimed_row(&state, row, WorkerLane::HarnessPrompt).await {
+        match complete_claimed_row_with_fence(&state, row, WorkerLane::HarnessPrompt, stop_fence)
+            .await
+        {
             Ok(ClaimedRowDisposition::Continue) => {}
             Ok(ClaimedRowDisposition::ExitActor) => return,
             Err(err) => {
@@ -788,17 +832,27 @@ async fn wait_for_command_intent_or_poll_with(
 }
 
 async fn process_next_for_lane(state: &AppState, lane: WorkerLane) -> Result<bool, NexusError> {
-    let Some(row) = claim_next_for_lane(state, lane).await? else {
+    let Some((row, stop_fence)) = claim_next_for_lane_with_fence(state, lane).await? else {
         return Ok(false);
     };
-    complete_claimed_row_boxed(state, row, lane).await?;
+    complete_claimed_row_with_fence_boxed(state, row, lane, stop_fence).await?;
     Ok(true)
 }
 
+#[allow(dead_code)]
 async fn claim_next_for_lane(
     state: &AppState,
     lane: WorkerLane,
 ) -> Result<Option<CommandIntentRow>, NexusError> {
+    Ok(claim_next_for_lane_with_fence(state, lane)
+        .await?
+        .map(|(row, _)| row))
+}
+
+async fn claim_next_for_lane_with_fence(
+    state: &AppState,
+    lane: WorkerLane,
+) -> Result<Option<(CommandIntentRow, Option<(String, u64)>)>, NexusError> {
     // Every claim is an UPDATE ... RETURNING statement. The worker lanes execute harness work
     // independently, but claims still serialize through the daemon's one embedded writer. Hold
     // the store's durable-write gate only while selecting/claiming a row; it is released
@@ -899,7 +953,36 @@ async fn claim_next_for_lane(
             .await?
         }
     };
-    Ok(row)
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let stop_fence = if row.kind == command_kinds::harness::PROMPT {
+        resolve_claimed_prompt_stop_fence(state, &row).await
+    } else {
+        None
+    };
+    Ok(Some((row, stop_fence)))
+}
+
+async fn resolve_claimed_prompt_stop_fence(
+    state: &AppState,
+    row: &CommandIntentRow,
+) -> Option<(String, u64)> {
+    match resolve_harness_prompt_target_session(state, row).await {
+        Ok(Some(session_id)) => {
+            let epoch = state.stop_fence().epoch(&session_id);
+            Some((session_id, epoch))
+        }
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!(
+                command_id = %row.command_id,
+                %error,
+                "could not resolve target session for claimed harness.prompt; proceeding without stop fence so claim settles"
+            );
+            None
+        }
+    }
 }
 
 async fn claim_next_harness_prompt(
@@ -913,11 +996,12 @@ async fn claim_next_harness_prompt(
         .agent
         .active_turn_sessions()
         .into_iter()
-        .filter(|session| !state.agent.accepts_prompt_while_busy(session))
+        .filter(|session| !state.agent.admits_operator_prompt_while_busy(session))
         .map(|session| session.0)
         .chain(actor_sessions.iter().cloned())
         // A retried Lens prompt waits out its backoff, and nothing for its session overtakes it.
         .chain(state.prompt_retry_held_sessions())
+        .chain(state.stop_fence().in_flight_sessions())
         .collect::<Vec<_>>();
     busy_sessions.sort();
     busy_sessions.dedup();
@@ -934,17 +1018,35 @@ async fn claim_next_harness_prompt(
 async fn claim_next_harness_prompt_serialized(
     state: &AppState,
     actor_sessions: &[String],
-) -> Result<Option<CommandIntentRow>, NexusError> {
+) -> Result<Option<(CommandIntentRow, Option<(String, u64)>)>, NexusError> {
     let _claim_guard = state.store.write_lock().lock_owned().await;
-    claim_next_harness_prompt(state, actor_sessions).await
+    let Some(row) = claim_next_harness_prompt(state, actor_sessions).await? else {
+        return Ok(None);
+    };
+    let stop_fence = resolve_claimed_prompt_stop_fence(state, &row).await;
+    Ok(Some((row, stop_fence)))
 }
 
 async fn claim_next_harness_prompt_for_session(
     state: &AppState,
     session_id: &str,
-) -> Result<Option<CommandIntentRow>, NexusError> {
+) -> Result<Option<(CommandIntentRow, Option<(String, u64)>)>, NexusError> {
     let _claim_guard = state.store.write_lock().lock_owned().await;
     if state.command_worker_is_shutting_down() {
+        return Ok(None);
+    }
+    let Some(stop_epoch) = state.stop_fence().epoch_if_idle(session_id) else {
+        return Ok(None);
+    };
+    if !state
+        .agent
+        .admits_operator_prompt_while_busy(&SessionId(session_id.to_owned()))
+        && state
+            .agent
+            .active_turn_sessions()
+            .iter()
+            .any(|active| active.0 == session_id)
+    {
         return Ok(None);
     }
     if state
@@ -955,7 +1057,7 @@ async fn claim_next_harness_prompt_for_session(
         // Its retried Lens prompt is backing off: the global claim picks the session up again.
         return Ok(None);
     }
-    CommandIntents::new(&state.store)
+    let row = CommandIntents::new(&state.store)
         .claim_next_ready_harness_prompt_for_session_with_native_queue(
             now(),
             HARNESS_PROMPT_LEASE_MS,
@@ -964,7 +1066,8 @@ async fn claim_next_harness_prompt_for_session(
                 .agent
                 .accepts_prompt_while_busy(&SessionId(session_id.to_owned())),
         )
-        .await
+        .await?;
+    Ok(row.map(|row| (row, Some((session_id.to_owned(), stop_epoch)))))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -973,10 +1076,20 @@ enum ClaimedRowDisposition {
     ExitActor,
 }
 
+#[allow(dead_code)]
 async fn complete_claimed_row(
     state: &AppState,
     row: CommandIntentRow,
+    lane: WorkerLane,
+) -> Result<ClaimedRowDisposition, NexusError> {
+    complete_claimed_row_with_fence(state, row, lane, None).await
+}
+
+async fn complete_claimed_row_with_fence(
+    state: &AppState,
+    row: CommandIntentRow,
     _lane: WorkerLane,
+    stop_fence: Option<(String, u64)>,
 ) -> Result<ClaimedRowDisposition, NexusError> {
     let repo = CommandIntents::new(&state.store);
     let command_id = row.command_id.clone();
@@ -985,6 +1098,32 @@ async fn complete_claimed_row(
         row.kind.as_str(),
         command_kinds::harness::PROMPT | command_kinds::harness::STEER
     ) {
+        if row.kind == command_kinds::harness::PROMPT {
+            if let Some((ref session_id, claimed_epoch)) = stop_fence {
+                if state
+                    .stop_fence()
+                    .was_interrupted_since(session_id, claimed_epoch)
+                {
+                    let error_json =
+                        nexus_store::repos::command_intents::interrupted_prompt_error_json();
+                    let result_json =
+                        nexus_store::repos::command_intents::interrupted_prompt_result_json(
+                            session_id,
+                            &row.request_json,
+                            false,
+                        );
+                    repo.mark_prompt_interrupted(
+                        &row.command_id,
+                        row.attempts,
+                        &result_json,
+                        &error_json,
+                        now(),
+                    )
+                    .await?;
+                    return Ok(ClaimedRowDisposition::ExitActor);
+                }
+            }
+        }
         let started_at = now();
         if !repo.mark_prompt_started_for_claim(&row, started_at).await? {
             return Ok(ClaimedRowDisposition::Continue);
@@ -1009,7 +1148,7 @@ async fn complete_claimed_row(
         }
         let mut disposition = ClaimedRowDisposition::Continue;
         let (outcome, tracked_delivery) =
-            execute_prompt_attempt_boxed(state, row.clone(), started_at).await;
+            execute_prompt_attempt_boxed(state, row.clone(), started_at, stop_fence).await;
         let settled_delivery_track = matches!(
             outcome,
             PromptAttemptOutcome::Completed(_) | PromptAttemptOutcome::AcceptedByTransport(_)
@@ -1641,6 +1780,7 @@ async fn execute_prompt_attempt(
     state: &AppState,
     row: CommandIntentRow,
     started_at: i64,
+    stop_fence: Option<(String, u64)>,
 ) -> (
     PromptAttemptOutcome,
     Option<Arc<routing::PromptDeliveryEvents>>,
@@ -1672,6 +1812,18 @@ async fn execute_prompt_attempt(
         .0
         .command_claim
         .set((command_id.clone(), row.attempts));
+    let stop_fence_guard = if !is_steer {
+        stop_fence.map(|(session_id, claimed_epoch)| {
+            attempt.set_stop_fence(session_id.clone(), claimed_epoch);
+            crate::daemon::input_priority::OperatorStopFence::new(
+                state.stop_fence().clone(),
+                session_id,
+                claimed_epoch,
+            )
+        })
+    } else {
+        None
+    };
     let owned_attempt = attempt.clone();
     let owned_state = state.clone();
     let owned_timing = timing.clone();
@@ -1689,11 +1841,18 @@ async fn execute_prompt_attempt(
             owned_timing,
             execute(&owned_state, row, Some(&owned_attempt)),
         );
-        match operator_attempt {
-            Some(operator) => {
+        match (operator_attempt, stop_fence_guard) {
+            (Some(operator), Some(stop_fence)) => {
+                crate::daemon::input_priority::with_operator_attempt(
+                    operator,
+                    crate::daemon::input_priority::with_operator_stop_fence(stop_fence, run),
+                )
+                .await
+            }
+            (Some(operator), None) => {
                 crate::daemon::input_priority::with_operator_attempt(operator, run).await
             }
-            None => run.await,
+            (None, _) => run.await,
         }
     });
     let outcome = match tokio::time::timeout_at(deadline, exec_task).await {
@@ -1705,6 +1864,7 @@ async fn execute_prompt_attempt(
             if attempt
                 .tracked_delivery()
                 .is_some_and(|tracked| tracked.was_interrupted())
+                || attempt.was_interrupted_settled()
             {
                 return (
                     PromptAttemptOutcome::Interrupted,
@@ -1725,6 +1885,14 @@ async fn execute_prompt_attempt(
                     } else {
                         PromptAttemptOutcome::Completed(value)
                     }
+                }
+                Err(error)
+                    if error
+                        .message
+                        .starts_with("failed to persist interrupted prompt settlement:") =>
+                {
+                    timing.finish_and_log("error");
+                    PromptAttemptOutcome::Uncertain
                 }
                 Err(error) if attempt.close_before_entry() => {
                     timing.finish_and_log("rejected");

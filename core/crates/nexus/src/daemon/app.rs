@@ -249,6 +249,97 @@ pub(crate) struct PreparedInitialPrompt {
 }
 
 /// The wired application state — `Arc` handles to every port + the shared store + the event sink.
+#[derive(Default)]
+pub(crate) struct SessionStopFence {
+    pub(crate) sessions: Mutex<HashMap<String, SessionStopState>>,
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct SessionStopState {
+    epoch: u64,
+    in_flight: usize,
+}
+
+impl SessionStopFence {
+    pub(crate) fn epoch(&self, session_id: &str) -> u64 {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map_or(0, |state| state.epoch)
+    }
+
+    pub(crate) fn epoch_if_idle(&self, session_id: &str) -> Option<u64> {
+        let sessions = self.sessions.lock().unwrap();
+        match sessions.get(session_id) {
+            Some(state) if state.in_flight > 0 => None,
+            Some(state) => Some(state.epoch),
+            None => Some(0),
+        }
+    }
+
+    pub(crate) fn in_flight_sessions(&self) -> Vec<String> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(session_id, state)| (state.in_flight > 0).then(|| session_id.clone()))
+            .collect()
+    }
+
+    pub(crate) fn was_interrupted_since(&self, session_id: &str, claimed_epoch: u64) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|state| state.in_flight > 0 || state.epoch != claimed_epoch)
+    }
+
+    pub(crate) fn with_idle_since<T>(
+        &self,
+        session_id: &str,
+        claimed_epoch: u64,
+        f: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let sessions = self.sessions.lock().unwrap();
+        let interrupted = sessions
+            .get(session_id)
+            .is_some_and(|state| state.in_flight > 0 || state.epoch != claimed_epoch);
+        if interrupted {
+            None
+        } else {
+            Some(f())
+        }
+    }
+
+    fn begin(&self, session_id: &str) {
+        let mut sessions = self.sessions.lock().unwrap();
+        let entry = sessions.entry(session_id.to_string()).or_default();
+        entry.epoch = entry.epoch.saturating_add(1);
+        entry.in_flight += 1;
+    }
+
+    fn finish(&self, session_id: &str) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(entry) = sessions.get_mut(session_id) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+        }
+    }
+}
+
+pub(crate) struct StopFenceGuard {
+    fence: Arc<SessionStopFence>,
+    session_id: String,
+    store: Arc<Store>,
+}
+
+impl Drop for StopFenceGuard {
+    fn drop(&mut self) {
+        self.fence.finish(&self.session_id);
+        self.store.notify_command_intent_inserted();
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     /// The durable store (sole writer); also used directly for the `read` registry method.
@@ -336,6 +427,8 @@ pub struct AppState {
     setup_screen_active: Arc<Mutex<HashSet<SessionId>>>,
     /// Sessions currently surfaced as `not_responding` due to `'delivery stuck'`.
     delivery_stuck_active: Arc<Mutex<HashSet<SessionId>>>,
+    /// Per-session Stop epoch and in-flight Stop count fencing `command_worker` claims against Stop.
+    stop_fence: Arc<SessionStopFence>,
     /// Optional per-state override for prompt execution budget (used by integration tests).
     pub(crate) prompt_execution_timeout: Option<std::time::Duration>,
     /// The concrete agent service (present only on the [`AppState::wire`] path). The daemon's launch
@@ -478,6 +571,7 @@ impl AppState {
             setup_monitor_kick: Arc::new(tokio::sync::Notify::new()),
             setup_screen_active: Arc::new(Mutex::new(HashSet::new())),
             delivery_stuck_active: Arc::new(Mutex::new(HashSet::new())),
+            stop_fence: Arc::default(),
             prompt_execution_timeout: None,
             agent_concrete: None,
             pty: None,
@@ -930,6 +1024,19 @@ impl AppState {
         self.pty
             .as_ref()
             .is_none_or(|pty| pty.allow_interrupt_now(session))
+    }
+
+    pub(crate) fn stop_fence(&self) -> &Arc<SessionStopFence> {
+        &self.stop_fence
+    }
+
+    pub(crate) fn begin_session_stop(&self, session_id: &str) -> StopFenceGuard {
+        self.stop_fence.begin(session_id);
+        StopFenceGuard {
+            fence: self.stop_fence.clone(),
+            session_id: session_id.to_string(),
+            store: self.store.clone(),
+        }
     }
 
     /// A retried Lens prompt for `session` is claimed no sooner than `until` (never shortened).

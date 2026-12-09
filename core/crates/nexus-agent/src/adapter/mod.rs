@@ -682,6 +682,12 @@ pub trait Adapter: Send + Sync {
         Err(NativeSteerError::Unsupported)
     }
 
+    /// Explicit operator Stop. ACP implementations retain native turn admission until the
+    /// matching terminal response; adapters without a distinct seam keep native interrupt behavior.
+    async fn stop_active_turn(&self) -> Result<(), NexusError> {
+        self.interrupt_active_turn().await
+    }
+
     /// Trigger transport-native context compaction for the current session. Adapters must
     /// override this only when their protocol exposes a real compact operation; the default
     /// fails closed so `/compact` is never injected as ordinary model text by accident.
