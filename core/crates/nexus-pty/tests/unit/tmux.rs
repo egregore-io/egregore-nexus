@@ -173,4 +173,80 @@ fn t1030_dim_only_non_placeholder_and_agy_scrollback_classification() {
     ));
 }
 
+#[test]
+fn t1165_claude_titled_top_border_full_width_owned_bus_paste_and_queue_hint() {
+    let top_border = format!("{} Egregore lens (2) ──", "─".repeat(59));
+    assert_eq!(top_border.chars().count(), 80);
+    let bottom_border = "─".repeat(80);
+
+    // 1. has_full_width_composer accepts a titled Claude top border reaching the right margin.
+    let frame = format!(
+        "\x1b[2J\x1b[H● reply mentioning permission request\r\n{top_border}\r\n❯ \r\n{bottom_border}\r\n  ⏵⏵ bypass permissions on"
+    );
+    let mut screen = nexus_mux::MuxScreen::new(80, 24, 0);
+    let _ = screen.feed(frame.as_bytes());
+    assert!(
+        TuiSubmitStrategy::Claude.has_full_width_composer(&screen),
+        "titled Claude top border ending in ── at the right margin must satisfy has_full_width_composer"
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Claude.blocking_dialog(&screen.full_text()),
+        None
+    );
+
+    // 2. observe_owned_bus_paste accepts an exact bus paste under a titled Claude top border.
+    let bus_pane = format!(
+        "● normal reply\n{top_border}\n❯ hello bus\n{bottom_border}\n  ⏵⏵ bypass permissions on"
+    );
+    let view = crate::bus_paste::PasteView {
+        output_coherent: true,
+        full: bus_pane.clone(),
+        non_dim: bus_pane,
+        cols: 80,
+        rows: 24,
+        cursor_row: 2,
+        cursor_col: 11,
+    };
+    assert!(
+        TuiSubmitStrategy::Claude
+            .observe_owned_bus_paste(&view, "hello bus")
+            .is_some(),
+        "observe_owned_bus_paste must recognize a titled Claude top border"
+    );
+
+    // 3. inspect_composer_draft classifies Claude's queue-edit hint as Empty under a titled top border.
+    let queued_pane = format!(
+        "❯ queued prompt\n  ⎿  Queued · ctrl+enter to send now\n\n✶ Working…\n{top_border}\n❯ Press up to edit queued messages\n{} esc to interrupt ───────────\n  ⏵⏵ bypass permissions on",
+        "─".repeat(50)
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Claude.inspect_composer_draft(&queued_pane, &queued_pane),
+        ComposerDraftState::Empty
+    );
+
+    // 4. Focused SGR 7 + SGR 2 contextual suggestion under a titled top border must still
+    //    return mode_hint_row == Some(2) and classify as Empty (never a fake 1-char draft).
+    let suggestion_frame = format!(
+        "\x1b[2J\x1b[H● reply\r\n{top_border}\r\n❯ \x1b[7mT\x1b[27m\x1b[2mry \"refactor tests\"\x1b[22m\r\n{bottom_border}\r\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\r\n"
+    );
+    let mut suggestion_screen = nexus_mux::MuxScreen::new(80, 24, 0);
+    let _ = suggestion_screen.feed(suggestion_frame.as_bytes());
+    assert_eq!(
+        TuiSubmitStrategy::Claude.mode_hint_row(&suggestion_screen),
+        Some(2),
+        "claude_suggestion_hint_row must recognize a titled Claude top border"
+    );
+    let (full_sugg, filtered_sugg) = crate::screen_model::captured_draft_panes(
+        suggestion_frame.as_bytes(),
+        80,
+        24,
+        Some(TuiSubmitStrategy::Claude),
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Claude.inspect_composer_draft(&full_sugg, &filtered_sugg),
+        ComposerDraftState::Empty,
+        "focused SGR 7 + SGR 2 suggestion under titled top border must not become a 1-char draft"
+    );
+}
+
 include!("owned_bus_paste.rs");

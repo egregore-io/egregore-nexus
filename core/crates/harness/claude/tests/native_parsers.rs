@@ -635,3 +635,77 @@ fn api_request_snapshot_records_are_not_conversation() {
         "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}}});
     assert!(parse_transcript_line(&wrapped.to_string()).is_none());
 }
+
+#[test]
+fn t1165_titled_composer_top_border_masks_reply_dialog_markers_and_preserves_native_queue() {
+    use nexus_harness_claude::native::input_recovery::{
+        blocking_dialog, is_queue_edit_hint, native_queue_entries,
+    };
+    use nexus_harness_claude::native::model_catalog::{command_surface, CommandSurface};
+
+    // Exact Claude Code 2.1.334 named-session layout: session title painted inside top border,
+    // with the assistant reply above containing a DIALOG_MARKERS phrase ("permission request").
+    let idle_titled_screen = "\
+  2. Ask @Pliny to run ls /home/earldennison/Downloads/temp. It should run, and any permission request should appear in Lens.
+  3. Optional: ! nexus switch Pliny --headed
+
+✽ Crunched for 7s · done 10:35 AM
+────────────────────────────────────────────────────────── Egregore lens (2) ──
+❯ 
+───────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+
+    assert_eq!(
+        blocking_dialog(idle_titled_screen),
+        None,
+        "reply prose above a live titled Claude composer must not trigger blocking_dialog"
+    );
+    assert_eq!(command_surface(idle_titled_screen), CommandSurface::EmptyComposer);
+
+    // Real dialog chrome BELOW the titled composer must still block.
+    let real_dialog_below = format!("{idle_titled_screen}\nEnter to select");
+    assert!(blocking_dialog(&real_dialog_below).is_some());
+
+    // Mid-turn queued prompt directly above a titled composer top border must be detected by
+    // native_queue_entries and is_queue_edit_hint must classify the queue-edit hint as empty.
+    let queued_titled_screen = "\
+❯ so the steps if pliny is dead?
+  ⎿  Queued · ctrl+enter to send now
+
+✶ Caramelizing…
+────────────────────────────────────────────────────────── Egregore lens (2) ──
+❯ Press up to edit queued messages
+────────────────────────────────────────────────── esc to interrupt ───────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+
+    assert_eq!(
+        blocking_dialog(queued_titled_screen),
+        None,
+        "mid-turn queued prompt above titled composer must not trigger blocking_dialog"
+    );
+    assert_eq!(
+        native_queue_entries(queued_titled_screen),
+        vec!["so the steps if pliny is dead?"]
+    );
+    assert!(is_queue_edit_hint(queued_titled_screen, 5, 6));
+}
+
+#[test]
+fn t1165_is_composer_top_border_accepts_rules_and_titles_only() {
+    use nexus_harness_claude::native::input_recovery::is_composer_top_border;
+
+    assert!(is_composer_top_border("────────"));
+    assert!(is_composer_top_border(
+        "────────────────────────────────────────────────────────── Egregore lens (2) ──"
+    ));
+    assert!(is_composer_top_border("────── my session ──"));
+
+    // Rejects overflow borders, malformed rules, boxed tables, prompt glyphs, and dialog headers.
+    assert!(!is_composer_top_border("─── ↑ 3 more ───"));
+    assert!(!is_composer_top_border("────────Egregore──"));
+    assert!(!is_composer_top_border("──────── Egregore"));
+    assert!(!is_composer_top_border("─── x ──"));
+    assert!(!is_composer_top_border("────── │ title │ ──"));
+    assert!(!is_composer_top_border("────── ❯ hi ──"));
+    assert!(!is_composer_top_border("────── Permission request ──"));
+}

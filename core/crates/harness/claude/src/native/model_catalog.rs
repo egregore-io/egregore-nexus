@@ -823,8 +823,7 @@ fn composer_draft(screen: &str) -> Option<&str> {
     let bottom = lines.iter().rposition(|line| has_rule(line))?;
     let inline_footer = lines[bottom].trim_start_matches('─').trim_start();
     if bottom < 2
-        || !has_rule(lines[bottom - 2])
-        || !lines[bottom - 2].chars().all(|ch| ch == '─')
+        || !crate::native::input_recovery::is_composer_top_border(lines[bottom - 2])
         || (!inline_footer.is_empty() && !is_footer(inline_footer))
         || !lines[bottom + 1..].iter().all(|line| is_footer(line))
     {
