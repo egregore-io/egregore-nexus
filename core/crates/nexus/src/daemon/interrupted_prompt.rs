@@ -207,6 +207,27 @@ impl InterruptedPromptTracker {
         }
     }
 
+    /// A native receipt proves this prompt reached Claude no later than the receipt's own time;
+    /// never stamp delivery later than that (an interruption recorded after the receipt but
+    /// observed after it must still be attributable to this prompt).
+    pub(crate) fn stamp_native_receipt(&mut self, pending_id: u64, native_at_ms: Option<u64>) {
+        let Some(native_at_ms) = native_at_ms else {
+            return;
+        };
+        if let Some(tracked) = self
+            .prompts
+            .iter_mut()
+            .rev()
+            .find(|tracked| tracked.pending_id == pending_id)
+        {
+            tracked.delivered_at_ms = Some(
+                tracked
+                    .delivered_at_ms
+                    .map_or(native_at_ms, |stamped| stamped.min(native_at_ms)),
+            );
+        }
+    }
+
     pub(crate) fn mark_transcript_credited(&mut self, pending_id: u64) {
         if let Some(tracked) = self
             .prompts
