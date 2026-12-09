@@ -124,6 +124,17 @@ impl AntigravityAdapter {
                 .push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "1".into()));
         }
         command.env.extend(ctx.env.iter().cloned());
+        if let Some(hub) = ctx.mcp_hub.as_ref() {
+            let has_mcp_token = command
+                .env
+                .iter()
+                .any(|(key, _)| key == nexus_common::NEXUS_MCP_TOKEN_ENV);
+            if !has_mcp_token {
+                command
+                    .env
+                    .push((nexus_common::NEXUS_MCP_TOKEN_ENV.into(), hub.token.clone()));
+            }
+        }
         append_extra_workspace_dirs(&mut command, &ctx);
         // `agy acp` does not accept `--settings` (flags provided but not defined: -settings), and
         // `agy` rejects unknown top-level `"mcp"` settings. ACP sessions receive the single hub
@@ -491,6 +502,10 @@ impl Adapter for AntigravityAdapter {
 
     fn is_idle_for_teardown(&self) -> bool {
         self.engine.is_idle_for_teardown()
+    }
+
+    fn relay_mid_turn_user_input(&self, event: StreamEvent) -> bool {
+        self.engine.relay_mid_turn_user_input(event)
     }
 
     async fn wait_for_turn_idle(&self) {

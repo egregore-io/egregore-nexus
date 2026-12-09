@@ -2643,7 +2643,7 @@ impl AgentTurnExecutionPort for Agent {
     ) -> Result<nexus_contracts::BusPromptAdmission, ContractError> {
         use crate::adapter::{NativeSteerError, NativeSteerOutcome};
 
-        stream_event_from_observed_update(accepted_event.clone())?;
+        let accepted_stream = stream_event_from_observed_update(accepted_event.clone())?;
         let adapter = self.adapter_for(recipient).map_err(to_contract)?;
         if adapter.steer_capability() != SteerCapability::NativeSteer {
             return Err(ContractError {
@@ -2653,7 +2653,9 @@ impl AgentTurnExecutionPort for Agent {
         }
         match adapter.steer_active_turn(text).await {
             Ok(NativeSteerOutcome::Injected | NativeSteerOutcome::StartedNewTurn) => {
-                events.emit(accepted_event).await;
+                if !adapter.relay_mid_turn_user_input(accepted_stream) {
+                    events.emit(accepted_event).await;
+                }
                 Ok(nexus_contracts::BusPromptAdmission::Submitted)
             }
             Ok(NativeSteerOutcome::PromptRequired) => Err(ContractError {
@@ -2686,7 +2688,9 @@ impl AgentTurnExecutionPort for Agent {
         if adapter.steer_capability() == SteerCapability::NativeSteer {
             match adapter.steer_active_turn(text.clone()).await {
                 Ok(NativeSteerOutcome::Injected | NativeSteerOutcome::StartedNewTurn) => {
-                    events.emit(accepted_event).await;
+                    if !adapter.relay_mid_turn_user_input(accepted_stream) {
+                        events.emit(accepted_event).await;
+                    }
                     return Ok(SteerResponse {
                         session_id: Some(recipient.clone()),
                         accepted: true,

@@ -620,6 +620,10 @@ impl Adapter for OpenCodeAdapter {
         SteerCapability::InterruptAndSend
     }
 
+    fn relay_mid_turn_user_input(&self, event: StreamEvent) -> bool {
+        self.engine.relay_mid_turn_user_input(event)
+    }
+
     fn observe_turn(&self) -> nexus_contracts::TurnObservation {
         nexus_contracts::TurnObservation {
             steer_capability: self.steer_capability(),

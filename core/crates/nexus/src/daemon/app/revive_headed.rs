@@ -1093,6 +1093,8 @@ impl AppState {
                     }
                 }
                 let (extra_workspace_dirs, initial_session_mode) = if fresh_kind.as_str() == "agy" {
+                    self.cleanup_antigravity_managed_plugins(&fresh_row, cwd.as_deref())
+                        .await;
                     let (_, dirs, mode) = self
                         .antigravity_sidecar_revive_spec(&fresh_row.session_id)
                         .await
@@ -2396,6 +2398,50 @@ impl AppState {
             .clone()
             .unwrap_or_else(|| default_agent_cwd_for(row.agent_id.as_deref(), name));
         (cwd, row.cwd.is_none(), Vec::new())
+    }
+
+    pub(super) async fn cleanup_antigravity_managed_plugins(
+        &self,
+        row: &SessionRow,
+        extra_cwd: Option<&str>,
+    ) {
+        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+        for candidate in [row.cwd.as_deref(), extra_cwd].into_iter().flatten() {
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty() {
+                let path = std::path::PathBuf::from(trimmed);
+                if !dirs.contains(&path) {
+                    dirs.push(path);
+                }
+            }
+        }
+        let kind = HarnessId::new("agy").expect("agy is a valid HarnessId");
+        let name = row.name.as_deref().unwrap_or(&row.session_id.0);
+        let (headed_cwd, _, _) = self.resolve_headed_revive_cwd_and_extra_args(&kind, row, name);
+        let headed_trimmed = headed_cwd.trim();
+        if !headed_trimmed.is_empty() {
+            let path = std::path::PathBuf::from(headed_trimmed);
+            if !dirs.contains(&path) {
+                dirs.push(path);
+            }
+        }
+        if let Ok(Some(state)) =
+            nexus_harness_antigravity::storage::AntigravityRuntimeStateRepo::new(&self.store)
+                .find_by_runtime_id(&row.session_id)
+                .await
+        {
+            if let Some(launch_cwd) = state.launch_cwd {
+                if !launch_cwd.as_os_str().is_empty() && !dirs.contains(&launch_cwd) {
+                    dirs.push(launch_cwd);
+                }
+            }
+        }
+        for dir in dirs {
+            let _ = nexus_harness_antigravity::native::bridge::remove_managed_plugins_for_session(
+                &dir,
+                Some(&row.session_id),
+            );
+        }
     }
 
     pub(super) async fn antigravity_sidecar_revive_spec(

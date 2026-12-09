@@ -648,6 +648,15 @@ pub trait Adapter: Send + Sync {
         SteerCapability::None
     }
 
+    /// Forward an accepted mid-turn `UserInput` event into the active turn's live relay channel
+    /// (resetting the adapter's streaming block-id tracker atomically) so any coalesced pre-steer
+    /// assistant text flushes BEFORE the user message and post-steer chunks rotate to a fresh
+    /// `itemId`. Returns `true` when relayed into the live turn channel, `false` when no live
+    /// relay is active (caller falls back to direct sink emission).
+    fn relay_mid_turn_user_input(&self, _event: StreamEvent) -> bool {
+        false
+    }
+
     /// Native turn evidence only; legacy adapters do not manufacture an idle stamp.
     fn observe_turn(&self) -> nexus_contracts::TurnObservation {
         nexus_contracts::TurnObservation {
