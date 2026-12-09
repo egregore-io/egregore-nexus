@@ -1231,7 +1231,7 @@ export class TunnelClient {
         this.closeTcpStream(ws, stream, parsed.reason);
         return;
       }
-      if (parsed.sni && parsed.sni.toLowerCase() !== stream.expectedHost) {
+      if (!parsed.sni || parsed.sni.toLowerCase() !== stream.expectedHost) {
         this.closeTcpStream(ws, stream, "sni_mismatch");
         return;
       }
@@ -1389,35 +1389,90 @@ export class TunnelClient {
       return;
     }
 
+    const sendJsonError = (
+      status: number,
+      code: string,
+      message: string,
+      closeConnection = false,
+    ) => {
+      if (res.destroyed || res.headersSent) return;
+      res.statusCode = status;
+      res.setHeader("content-type", "application/json");
+      if (closeConnection) {
+        req.pause();
+        res.setHeader("connection", "close");
+        res.end(JSON.stringify({ error: { code, message } }), () => {
+          if (!req.destroyed) req.destroy();
+        });
+        return;
+      }
+      res.end(JSON.stringify({ error: { code, message } }));
+    };
+
     const rawUrl = req.url ?? "/";
     if (!isValidTunnelPathAndQuery(rawUrl) || hasRawPathTraversal(rawUrl)) {
-      res.statusCode = 403;
-      res.setHeader("content-type", "application/json");
-      res.end(
-        JSON.stringify({
-          error: { code: "forbidden", message: "path traversal or invalid path refused" },
-        }),
-      );
+      sendJsonError(403, "forbidden", "path traversal or invalid path refused");
       return;
     }
 
+    const expectedOrigin = new URL(ctx.publicOrigin).origin;
     let requestUrl: URL;
     try {
-      requestUrl = new URL(rawUrl, ctx.publicOrigin);
+      requestUrl = new URL(rawUrl, expectedOrigin);
     } catch {
-      res.statusCode = 400;
-      res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ error: { code: "bad_request", message: "invalid request URL" } }));
+      sendJsonError(400, "bad_request", "invalid request URL");
       return;
     }
 
-    if (requestUrl.origin !== ctx.publicOrigin) {
-      res.statusCode = 403;
-      res.setHeader("content-type", "application/json");
-      res.end(
-        JSON.stringify({ error: { code: "forbidden", message: "tunneled request origin mismatch" } }),
-      );
+    if (requestUrl.origin !== expectedOrigin) {
+      sendJsonError(403, "forbidden", "tunneled request origin mismatch");
       return;
+    }
+
+    const method = (req.method ?? "GET").toUpperCase();
+    const routeClass = classifyTunnelHttpRoute(method, requestUrl.pathname);
+    if (routeClass === "denied") {
+      sendJsonError(403, "forbidden", "route is not reachable over remote tunnel");
+      return;
+    }
+
+    if (routeClass === "device_auth") {
+      const authCheck = inspectTunnelAuthHeaders(
+        req.headers as Record<string, string | string[] | undefined>,
+      );
+      if (authCheck.hasDisallowedAuth) {
+        sendJsonError(
+          403,
+          "forbidden",
+          "only owner device credentials are permitted over remote tunnel",
+        );
+        return;
+      }
+      if (!authCheck.hasDeviceCred) {
+        sendJsonError(
+          401,
+          "unauthorized",
+          "owner device authentication required over remote tunnel",
+        );
+        return;
+      }
+    }
+
+    const rawContentLength = req.headers["content-length"];
+    const contentLengthStr = Array.isArray(rawContentLength)
+      ? rawContentLength[0]
+      : rawContentLength;
+    if (contentLengthStr !== undefined) {
+      const parsedLength = Number(contentLengthStr.trim());
+      if (Number.isFinite(parsedLength) && parsedLength > MAX_REQ_BODY_BYTES) {
+        sendJsonError(
+          413,
+          "payload_too_large",
+          "request body exceeds maximum allowed size",
+          true,
+        );
+        return;
+      }
     }
 
     const abortController = new AbortController();
@@ -1429,15 +1484,38 @@ export class TunnelClient {
     res.once("close", onClose);
 
     try {
-      const headers = buildSanitizedHeaders(req.headers as Record<string, string | string[] | undefined>, requestUrl.host);
-      const method = (req.method ?? "GET").toUpperCase();
       const hasBody = method !== "GET" && method !== "HEAD";
+      const bodyResult = hasBody
+        ? await readLimitedIncomingBody(req, MAX_REQ_BODY_BYTES, abortController.signal)
+        : ({ ok: true, body: undefined } as const);
+      if (!bodyResult.ok) {
+        if (bodyResult.reason === "too_large") {
+          sendJsonError(
+            413,
+            "payload_too_large",
+            "request body exceeds maximum allowed size",
+            true,
+          );
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
+        return;
+      }
+
+      if (abortController.signal.aborted || res.destroyed) {
+        return;
+      }
+
+      const headers = buildSanitizedHeaders(
+        req.headers as Record<string, string | string[] | undefined>,
+        requestUrl.host,
+      );
       const request = new Request(requestUrl, {
         method,
         headers,
         signal: abortController.signal,
-        ...(hasBody ? { body: req, duplex: "half" } : {}),
-      } as RequestInit & { duplex?: "half" });
+        ...(bodyResult.body !== undefined ? { body: new Uint8Array(bodyResult.body) } : {}),
+      });
 
       const response = await runWithSocketLocality(ctx.locality, () =>
         this.fetchHandler(request),
@@ -1473,15 +1551,10 @@ export class TunnelClient {
       nodeBody.pipe(res);
     } catch (error) {
       if (!res.destroyed && !res.headersSent) {
-        res.statusCode = 502;
-        res.setHeader("content-type", "application/json");
-        res.end(
-          JSON.stringify({
-            error: {
-              code: "tunnel_upstream_error",
-              message: error instanceof Error ? error.message : "gateway request failed",
-            },
-          }),
+        sendJsonError(
+          502,
+          "tunnel_upstream_error",
+          error instanceof Error ? error.message : "gateway request failed",
         );
       } else if (!res.destroyed) {
         res.destroy();
@@ -1502,9 +1575,98 @@ export class TunnelClient {
       socket.destroy();
       return;
     }
+
+    const rejectUpgrade = (status: 401 | 403) => {
+      if (socket.destroyed) return;
+      const statusText = status === 401 ? "Unauthorized" : "Forbidden";
+      socket.write(
+        `HTTP/1.1 ${status} ${statusText}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+        () => {
+          if (!socket.destroyed) socket.destroy();
+        },
+      );
+    };
+
+    const rawUrl = req.url ?? "/";
+    if (!isValidTunnelPathAndQuery(rawUrl) || hasRawPathTraversal(rawUrl)) {
+      rejectUpgrade(403);
+      return;
+    }
+
+    const expectedOrigin = new URL(ctx.publicOrigin).origin;
+    let targetUrl: URL;
+    try {
+      targetUrl = new URL(rawUrl, expectedOrigin);
+    } catch {
+      rejectUpgrade(403);
+      return;
+    }
+
+    if (targetUrl.origin !== expectedOrigin) {
+      rejectUpgrade(403);
+      return;
+    }
+
+    if (!isAllowedTunnelWsPath(targetUrl.pathname)) {
+      rejectUpgrade(403);
+      return;
+    }
+
+    const authCheck = inspectTunnelAuthHeaders(
+      req.headers as Record<string, string | string[] | undefined>,
+    );
+    if (authCheck.hasDisallowedAuth) {
+      rejectUpgrade(403);
+      return;
+    }
+    if (!authCheck.hasDeviceCred) {
+      rejectUpgrade(401);
+      return;
+    }
+
+    const sanitizedPairs = sanitizeTunneledRequestHeaders(
+      req.headers as Record<string, string | string[] | undefined>,
+      { isWebSocket: true },
+    );
+    const headerRecord: Record<string, string | string[]> = {};
+    for (const [k, v] of sanitizedPairs) {
+      if (k === "host") continue;
+      const existing = headerRecord[k];
+      if (existing === undefined) {
+        headerRecord[k] = v;
+      } else if (Array.isArray(existing)) {
+        existing.push(v);
+      } else {
+        headerRecord[k] = [existing, v];
+      }
+    }
+    headerRecord.host = targetUrl.host;
+    // Preserve only RFC 6455 handshake headers parsed on the TLS upgrade socket for wsUpgradeHandler.
+    for (const wsHdr of [
+      "upgrade",
+      "connection",
+      "sec-websocket-key",
+      "sec-websocket-version",
+      "sec-websocket-extensions",
+      "sec-websocket-protocol",
+    ] as const) {
+      const val = req.headers[wsHdr];
+      if (val !== undefined) {
+        headerRecord[wsHdr] = val;
+      }
+    }
+
+    const sanitizedReq = new Proxy(req, {
+      get(target, prop) {
+        if (prop === "headers") return headerRecord;
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
     runWithSocketLocality(ctx.locality, () => {
-      this.wsUpgradeHandler!(req, socket, head, {
-        publicOrigin: ctx.publicOrigin,
+      this.wsUpgradeHandler!(sanitizedReq, socket, head, {
+        publicOrigin: expectedOrigin,
         fromTunnel: true,
       });
     });
@@ -1571,6 +1733,78 @@ export function resolveTunnelControlWsUrl(relayUrl: string): string {
   parsed.search = "";
   parsed.hash = "";
   return parsed.toString();
+}
+
+function readLimitedIncomingBody(
+  req: IncomingMessage,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<{ ok: true; body: Buffer } | { ok: false; reason: "too_large" | "aborted" | "error" }> {
+  if (signal.aborted || req.destroyed) {
+    return Promise.resolve({ ok: false, reason: "aborted" });
+  }
+  if (req.readableEnded) {
+    return Promise.resolve({ ok: true, body: Buffer.alloc(0) });
+  }
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      req.removeListener("data", onData);
+      req.removeListener("end", onEnd);
+      req.removeListener("aborted", onAborted);
+      req.removeListener("close", onClose);
+      req.removeListener("error", onError);
+      signal.removeEventListener("abort", onAborted);
+    };
+
+    const finish = (
+      result: { ok: true; body: Buffer } | { ok: false; reason: "too_large" | "aborted" | "error" },
+    ) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        req.pause();
+        finish({ ok: false, reason: "too_large" });
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      finish({ ok: true, body: chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks) });
+    };
+
+    const onAborted = () => {
+      finish({ ok: false, reason: "aborted" });
+    };
+
+    const onClose = () => {
+      if (!req.complete) {
+        finish({ ok: false, reason: "aborted" });
+      }
+    };
+
+    const onError = () => {
+      finish({ ok: false, reason: "error" });
+    };
+
+    req.on("data", onData);
+    req.once("end", onEnd);
+    req.once("aborted", onAborted);
+    req.once("close", onClose);
+    req.once("error", onError);
+    signal.addEventListener("abort", onAborted, { once: true });
+  });
 }
 
 function buildSanitizedHeaders(

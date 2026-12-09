@@ -326,6 +326,7 @@ export class NodeTlsCertManager {
   private readonly leafCerts = new Map<string, LoadedLeafEntry>();
   private readonly inFlight = new Map<string, Promise<void>>();
   private readonly renewalTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly renewalRetryCounts = new Map<string, number>();
   private closed = false;
 
   private accountKeyPair?: { privateKey: KeyObject; publicKey: KeyObject };
@@ -428,6 +429,7 @@ export class NodeTlsCertManager {
       clearTimeout(timer);
     }
     this.renewalTimers.clear();
+    this.renewalRetryCounts.clear();
     this.alpnChallenges.clear();
   }
 
@@ -439,12 +441,40 @@ export class NodeTlsCertManager {
     const delay = Math.max(60_000, Math.min(remainingMs - THIRTY_DAYS_MS, 24 * 60 * 60 * 1000));
     const timer = setTimeout(() => {
       this.renewalTimers.delete(hostname);
-      if (!this.closed) {
-        void this.ensureCertificate(hostname).catch(() => undefined);
-      }
+      this.runScheduledRenewal(hostname);
     }, delay);
     timer.unref?.();
     this.renewalTimers.set(hostname, timer);
+  }
+
+  private scheduleRenewalRetry(hostname: string): void {
+    if (this.closed) return;
+    const prev = this.renewalTimers.get(hostname);
+    if (prev) clearTimeout(prev);
+
+    const retryDelaysMs = [15 * 60_000, 60 * 60_000, 6 * 60 * 60_000] as const;
+    const attempt = this.renewalRetryCounts.get(hostname) ?? 0;
+    this.renewalRetryCounts.set(hostname, attempt + 1);
+    const delay = retryDelaysMs[Math.min(attempt, retryDelaysMs.length - 1)]!;
+
+    const timer = setTimeout(() => {
+      this.renewalTimers.delete(hostname);
+      this.runScheduledRenewal(hostname);
+    }, delay);
+    timer.unref?.();
+    this.renewalTimers.set(hostname, timer);
+  }
+
+  private runScheduledRenewal(hostname: string): void {
+    if (this.closed) return;
+    void this.ensureCertificate(hostname).then(
+      () => {
+        this.renewalRetryCounts.delete(hostname);
+      },
+      () => {
+        this.scheduleRenewalRetry(hostname);
+      },
+    );
   }
 
   private loadPersistedLeafCert(): void {
@@ -775,6 +805,7 @@ function computeEcJwkThumbprint(jwk: {
 
 function atomicWritePrivateFile(dir: string, destPath: string, content: string): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
   const tmpPath = `${destPath}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
   chmodSync(tmpPath, 0o600);
