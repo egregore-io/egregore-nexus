@@ -226,8 +226,8 @@ export function createGatewayPushEvents() {
       };
       transcriptStates.set(cleanSession, entry);
     }
-    const nextSeq = Number.isSafeInteger(seq) && seq > 0
-      ? Math.max(entry.latestSeq, seq)
+    const nextSeq = Number.isSafeInteger(seq) && seq > entry.latestSeq
+      ? seq
       : entry.latestSeq + 1;
     entry.agentId = cleanAgent;
     entry.latestSeq = nextSeq;
@@ -236,7 +236,7 @@ export function createGatewayPushEvents() {
     entry.pending = true;
     queueMicrotask(() => {
       entry.pending = false;
-      if (entry.latestSeq <= 0 || entry.latestSeq < entry.lastEmittedSeq) return;
+      if (entry.latestSeq <= 0 || entry.latestSeq <= entry.lastEmittedSeq) return;
       entry.lastEmittedSeq = entry.latestSeq;
       const frame = {
         t: "session.transcript.updated",
