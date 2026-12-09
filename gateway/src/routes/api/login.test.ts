@@ -46,6 +46,7 @@ import {
   updateRemoteAccessPolicy,
   verifyDeviceAuthChallenge,
 } from "@server/devices/store";
+import { seedSignedUpOwner } from "../../test/ownerFixture";
 
 describe("POST /api/login", () => {
   let db: Client;
@@ -650,6 +651,7 @@ describe("GET /api/login — session check", () => {
     const canonicalDb = createClient({ url: pathToFileURL(join(tmpDir, "gateway.db")).href });
     try {
       await migrateGatewayStore(canonicalDb);
+      await seedSignedUpOwner(canonicalDb);
       const now = 1_700_000_000_000;
       await updateRemoteAccessPolicy(canonicalDb, {
         enabled: true,
@@ -745,8 +747,8 @@ describe("GET /api/login — session check", () => {
         role: "device",
         principalType: "device",
         directLoopback: false,
-        ownerEnrolled: false,
-        ownerName: null,
+        ownerEnrolled: true,
+        ownerName: "Owner",
         remoteAccessEnabled: true,
         webAuthnRpId: null,
         devicePrincipal: {
@@ -780,8 +782,8 @@ describe("GET /api/login — session check", () => {
       expect(await conflictRes.json()).toEqual({
         error: "conflicting credentials",
         directLoopback: false,
-        ownerEnrolled: false,
-        ownerName: null,
+        ownerEnrolled: true,
+        ownerName: "Owner",
         remoteAccessEnabled: true,
         webAuthnRpId: null,
         principalType: null,
@@ -806,8 +808,8 @@ describe("GET /api/login — session check", () => {
         error: "remote access is disabled on this node",
         code: "remote_access_disabled",
         directLoopback: true,
-        ownerEnrolled: false,
-        ownerName: null,
+        ownerEnrolled: true,
+        ownerName: "Owner",
         remoteAccessEnabled: false,
         webAuthnRpId: null,
         principalType: null,
@@ -833,8 +835,8 @@ describe("GET /api/login — session check", () => {
         error: "device session revoked or expired",
         code: "device_revoked",
         directLoopback: false,
-        ownerEnrolled: false,
-        ownerName: null,
+        ownerEnrolled: true,
+        ownerName: "Owner",
         remoteAccessEnabled: true,
         webAuthnRpId: null,
         principalType: null,

@@ -25,6 +25,7 @@ import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
 import { PEER_WS_PATH } from "../peer/protocol";
 import { GatewayChangeBus } from "../store/changeBus";
 import { migrateGatewayStore } from "../store/migrations";
+import { seedSignedUpOwner } from "../../test/ownerFixture";
 import { QUEUE_MODEL_SWITCH } from "../acp/session";
 import type { DeviceAuthoritySync } from "./coreSync";
 import { canonicalDeviceAuthPayload, canonicalEnrollmentProofPayload, sha256Buffer } from "./crypto";
@@ -100,6 +101,7 @@ async function setupNode() {
   const db = createClient({ url: pathToFileURL(join(folder, "gateway.db")).href });
   cleanups.push(() => db.close());
   await migrateGatewayStore(db);
+  await seedSignedUpOwner(db);
   await seedTestAgent(db);
 
   let clock = Date.now();

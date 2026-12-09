@@ -1088,6 +1088,16 @@ export async function approveDeviceEnrollment(
       throw new DeviceStoreError(403, "confirmation_code_mismatch", "confirmation code does not match");
     }
 
+    // Sign-up before pairing: with no owner, the Gateway cannot know whose device this is. The
+    // owner's own first passkey (phone QR, approved as role "owner") is the sign-up and stays open.
+    if (REQUIRE_SIGNUP_BEFORE_PAIRING && role === "device" && !(await getOwnerEnrollmentSummary(tx)).ownerEnrolled) {
+      throw new DeviceStoreError(
+        409,
+        "owner_signup_required",
+        "sign up as the owner before pairing a device",
+      );
+    }
+
     const label = String(row.label ?? "");
     const deviceKind = String(row.device_kind ?? "") as DeviceKind;
     const authKind = String(row.auth_kind ?? "") as DeviceAuthKind;

@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { makeDispatch } from "../../routes/api/v1/$";
 import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
 import { migrateGatewayStore } from "../store/migrations";
+import { seedSignedUpOwner } from "../../test/ownerFixture";
 import {
   canonicalDeviceAuthPayload,
   canonicalEnrollmentProofPayload,
@@ -121,7 +122,7 @@ describe("Device Web-UI auth & enrollment status routes", () => {
       ownerEnrolled: false,
       ownerName: null,
       firstPasskeyDefault: "owner",
-      requireSignupBeforePairing: false,
+      requireSignupBeforePairing: true,
       directLoopback: false,
       principalType: null,
     });
@@ -144,7 +145,7 @@ describe("Device Web-UI auth & enrollment status routes", () => {
       ownerEnrolled: false,
       ownerName: null,
       firstPasskeyDefault: "owner",
-      requireSignupBeforePairing: false,
+      requireSignupBeforePairing: true,
       directLoopback: false,
       principalType: null,
     });
@@ -152,6 +153,7 @@ describe("Device Web-UI auth & enrollment status routes", () => {
 
   it("handles POST /api/v1/device-auth/enroll/status across remote-off, pending, mismatch, approved, refused, and expired", async () => {
     const env = await createRoutesTestEnv();
+    await seedSignedUpOwner(env.db);
 
     // Remote access OFF -> 403 remote_access_disabled
     const disabledRes = await env.dispatch(
@@ -409,6 +411,7 @@ describe("Device Web-UI auth & enrollment status routes", () => {
 
   it("sets Secure on nexus_device_session cookie behind x-forwarded-proto: https and allows verify even with a stale revoked device cookie", async () => {
     const env = await createRoutesTestEnv();
+    await seedSignedUpOwner(env.db);
     await updateRemoteAccessPolicy(env.db, {
       enabled: true,
       carrierMode: "proxy",
@@ -545,6 +548,7 @@ describe("Device Web-UI auth & enrollment status routes", () => {
     const db = createClient({ url: pathToFileURL(join(folder, "gateway.db")).href });
     openDbs.push(db);
     await migrateGatewayStore(db);
+    await seedSignedUpOwner(db);
 
     let clock = 1_700_000_000_000;
     const signing = loadOrCreateNodeSigningIdentity({

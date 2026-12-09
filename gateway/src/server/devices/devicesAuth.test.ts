@@ -18,6 +18,7 @@ import {
 import { registerHuman } from "../identity/human";
 import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
 import { migrateGatewayStore } from "../store/migrations";
+import { seedSignedUpOwner } from "../../test/ownerFixture";
 import {
   canonicalDeviceAuthPayload,
   canonicalEnrollmentProofPayload,
@@ -112,6 +113,7 @@ async function createTestEnv() {
   const db = createClient({ url: dbUrl });
   openDbs.push(db);
   await migrateGatewayStore(db);
+  await seedSignedUpOwner(db);
 
   let clock = Date.now();
   const signing = loadOrCreateNodeSigningIdentity({
@@ -1495,6 +1497,7 @@ describe("T-956 owner devices pairing, crypto auth, anti-escalation, and persist
       const db = createClient({ url: pathToFileURL(join(folder, "gateway.db")).href });
       openDbs.push(db);
       await migrateGatewayStore(db);
+      await seedSignedUpOwner(db);
       const clock = 1_700_000_000_000;
       const signing = loadOrCreateNodeSigningIdentity({
         nexusHome: folder,

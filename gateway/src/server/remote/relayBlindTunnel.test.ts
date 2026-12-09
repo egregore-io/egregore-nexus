@@ -48,6 +48,7 @@ import {
   buildTlsAlpn01CertPem,
   NodeTlsCertManager,
 } from "./acmeTlsAlpn01";
+import { seedSignedUpOwner } from "../../test/ownerFixture";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -226,6 +227,7 @@ async function createTempDb(prefix: string): Promise<{ dir: string; db: Client }
   const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
   cleanups.push(() => db.close());
   await migrateGatewayStore(db);
+  await seedSignedUpOwner(db);
   return { dir, db };
 }
 

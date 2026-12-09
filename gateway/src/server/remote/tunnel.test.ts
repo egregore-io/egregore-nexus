@@ -45,6 +45,7 @@ import {
 } from "./tunnelProtocol";
 import { TunnelRelay } from "./tunnelRelay";
 import { TunnelClient } from "./tunnelClient";
+import { seedSignedUpOwner } from "../../test/ownerFixture";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -125,6 +126,7 @@ async function createTempDb(prefix: string): Promise<{ dir: string; db: Client }
   const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
   cleanups.push(() => db.close());
   await migrateGatewayStore(db);
+  await seedSignedUpOwner(db);
   return { dir, db };
 }
 
@@ -1572,6 +1574,7 @@ describe("T-957 R2 Security Regression Tests (H1-H4)", () => {
     const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
     cleanups.push(() => db.close());
     await migrateGatewayStore(db);
+    await seedSignedUpOwner(db);
 
     const signing = loadOrCreateNodeSigningIdentity({
       nexusHome: dir,

@@ -566,20 +566,6 @@ async function dispatchLocalDeviceAdmin(
   }
 
   if (path === "/api/v1/devices/enrollments" && method === "POST") {
-    if (REQUIRE_SIGNUP_BEFORE_PAIRING) {
-      const ownerSummary = await getOwnerEnrollmentSummary(db);
-      if (!ownerSummary.ownerEnrolled) {
-        return json(
-          {
-            error: {
-              code: "owner_signup_required",
-              message: "owner passkey signup is required before pairing devices",
-            },
-          },
-          409,
-        );
-      }
-    }
     const body = parseZod(rawBody ?? {}, createEnrollmentSchema);
     const issued = await issueDeviceEnrollment(db, {
       actorId,
