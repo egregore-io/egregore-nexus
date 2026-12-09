@@ -182,6 +182,7 @@ struct AcpSwitchLog {
     opens: usize,
     kills: usize,
     extra_workspace_dirs: Vec<Vec<String>>,
+    initial_session_modes: Vec<Option<String>>,
     cwds: Vec<Option<String>>,
 }
 
@@ -399,6 +400,9 @@ async fn t663_agy_bidirectional_switch_preserves_identity_conversation_workspace
             guard
                 .extra_workspace_dirs
                 .push(ctx.extra_workspace_dirs.clone());
+            guard
+                .initial_session_modes
+                .push(ctx.initial_session_mode.clone());
             Arc::new(RecordingAgyAcpAdapter::new(
                 log_factory.clone(),
                 fail_factory.clone(),
@@ -505,6 +509,7 @@ async fn t663_agy_bidirectional_switch_preserves_identity_conversation_workspace
         assert_eq!(guard.opens, 0, "switch must never open a fresh ACP session");
         assert_eq!(guard.resumes, vec![native_key.to_string()]);
         assert_eq!(guard.extra_workspace_dirs, vec![vec![workspace_str.clone()]]);
+        assert_eq!(guard.initial_session_modes, vec![Some("auto".into())]);
     }
     // Split-authority tables must all agree on headless ACP + preserved identity/conversation.
     let session_row = Sessions::new(&store)
@@ -2360,12 +2365,35 @@ async fn t1167_mode_switch_waits_for_busy_turn_to_reach_idle_in_both_directions(
     assert_eq!(state.agent.observe_turn(&sid).state, TurnState::Unknown);
 
     // Direction 1 (headed -> headless): invoke switch while Unknown, emit SessionStart 250ms later.
-    let state_bg = state.clone();
+    // (The headed composer screen is already verified ready above; only write the SessionStart
+    // hook here so the background task does not race the switch tearing down the headed screen.)
     let home_bg = nexus_home.clone();
     let sid_bg = sid.clone();
     let emitter = tokio::spawn(async move {
+        use std::io::Write;
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        emit_fake_agy_session_start_and_wait_idle(&state_bg, &home_bg, &sid_bg, key).await;
+        let paths = nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths::new(
+            &home_bg, &sid_bg,
+        );
+        std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&paths.hook_log_path)
+            .unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({
+                "event": "SessionStart",
+                "payload": {
+                    "hookEventName": "SessionStart",
+                    "conversationId": key
+                }
+            })
+        )
+        .unwrap();
+        file.flush().unwrap();
     });
     let to_headless = invoke_switch(
         &state,

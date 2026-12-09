@@ -475,6 +475,9 @@ impl Adapter for DirectEngineAdapter {
             .try_lock_turn_owned()
             .map(|guard| Box::new(guard) as Box<dyn std::any::Any + Send + Sync>)
     }
+    fn is_idle_for_teardown(&self) -> bool {
+        self.engine.is_idle_for_teardown()
+    }
     async fn wait_for_turn_idle(&self) {
         self.engine.wait_for_turn_idle().await
     }

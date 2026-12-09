@@ -658,6 +658,7 @@ impl Agent {
             None,
             mcp_hub,
             Vec::new(),
+            None,
         )
         .await
         .map_err(|(_, e)| e)
@@ -678,6 +679,7 @@ impl Agent {
         fallback: AcpResumeFallback,
         mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
         extra_workspace_dirs: Vec<String>,
+        initial_session_mode: Option<String>,
     ) -> Result<UnpublishedAcpSession, ContractError> {
         self.open_unpublished_raw(
             session,
@@ -693,6 +695,7 @@ impl Agent {
             None,
             mcp_hub,
             extra_workspace_dirs,
+            initial_session_mode,
         )
         .await
         .map_err(|(_, e)| e)
@@ -769,6 +772,7 @@ impl Agent {
             Some((shutdown, attempt)),
             mcp_hub,
             Vec::new(),
+            None,
         )
         .await
         .map_err(|(_, e)| e)
@@ -791,6 +795,7 @@ impl Agent {
         attempt: CancellationToken,
         mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
         extra_workspace_dirs: Vec<String>,
+        initial_session_mode: Option<String>,
     ) -> Result<UnpublishedAcpSession, ContractError> {
         self.open_unpublished_raw(
             session,
@@ -806,6 +811,7 @@ impl Agent {
             Some((shutdown, attempt)),
             mcp_hub,
             extra_workspace_dirs,
+            initial_session_mode,
         )
         .await
         .map_err(|(_, e)| e)
@@ -827,6 +833,7 @@ impl Agent {
         cancellation: Option<(CancellationToken, CancellationToken)>,
         mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
         extra_workspace_dirs: Vec<String>,
+        initial_session_mode: Option<String>,
     ) -> Result<UnpublishedAcpSession, (Option<Arc<dyn Adapter>>, ContractError)> {
         let restoring_model = resume_model.is_some();
         let host = self
@@ -849,6 +856,7 @@ impl Agent {
             env_remove: resolved_memory.unset_env,
             mcp_hub,
             extra_workspace_dirs,
+            initial_session_mode,
             ..Default::default()
         };
         let adapter = match &pending.0 {
@@ -1062,6 +1070,7 @@ impl Agent {
                 None,
                 None,
                 Vec::new(),
+                None,
             )
             .await
         {
@@ -1174,15 +1183,21 @@ impl Agent {
         }
         match adapter.observe_turn().state {
             nexus_contracts::TurnState::VerifiedIdle => {}
+            nexus_contracts::TurnState::Unknown if adapter.is_idle_for_teardown() => {}
             nexus_contracts::TurnState::NativeOpen => {
                 return Err(
                     "an active native turn is in flight; wait until the agent is idle".into(),
                 );
             }
-            nexus_contracts::TurnState::Unknown | nexus_contracts::TurnState::Unavailable => {
+            nexus_contracts::TurnState::Unknown => {
                 return Err(
-                    "ACP turn state is unknown or unavailable; refusing mode switch without verified idle evidence"
+                    "ACP turn state is unknown; refusing mode switch without verified idle evidence"
                         .into(),
+                );
+            }
+            nexus_contracts::TurnState::Unavailable => {
+                return Err(
+                    "ACP turn state is unavailable; refusing mode switch".into(),
                 );
             }
         }

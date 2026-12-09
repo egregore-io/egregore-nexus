@@ -760,5 +760,32 @@ for raw in sys.stdin:
         "auto"
     );
     adapter_resume.kill().await;
+
+    // 3. Explicit initial_session_mode (e.g. "plan") overrides the default "auto" mode.
+    let log_plan = tmp_dir.join("plan.jsonl");
+    let ctx_plan = LaunchCtx {
+        cwd: Some(tmp_dir.display().to_string()),
+        initial_session_mode: Some("plan".into()),
+        ..Default::default()
+    };
+    let adapter_plan =
+        AntigravityAdapter::with_command_and_context(mk_cmd(&log_plan), ctx_plan);
+    adapter_plan.resume(AGY_1_5_14_SESSION_ID).await.unwrap();
+    let plan_frames: Vec<Value> = std::fs::read_to_string(&log_plan)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let plan_set_modes: Vec<&Value> = plan_frames
+        .iter()
+        .filter(|m| m.get("method").and_then(Value::as_str) == Some("session/set_mode"))
+        .collect();
+    assert_eq!(plan_set_modes.len(), 1);
+    assert_eq!(plan_set_modes[0]["params"]["modeId"], "plan");
+    assert_eq!(
+        adapter_plan.acp_state().await.unwrap()["session"]["modes"]["currentModeId"],
+        "plan"
+    );
+    adapter_plan.kill().await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

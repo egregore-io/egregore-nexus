@@ -967,6 +967,9 @@ pub struct LaunchCtx {
     /// Extra workspace directories granted to the harness alongside `cwd` (for example,
     /// Antigravity `--add-dir` targets preserved across headed -> headless mode switches).
     pub extra_workspace_dirs: Vec<String>,
+    /// Optional initial ACP session/approval mode (e.g. `"auto"`, `"plan"`, `"accept-edits"`)
+    /// carried across launches, resumes, and headed <-> headless mode switches.
+    pub initial_session_mode: Option<String>,
 }
 
 /// Per-turn streaming state, shared between the SDK notification handler and [`AcpEngine::inject`].
@@ -1927,6 +1930,128 @@ impl AcpEngine {
     /// Read protocol evidence only; absence of a locally active call never proves native idle.
     pub fn observe_turn(&self) -> TurnObservation {
         self.evidence.lock().unwrap().snapshot()
+    }
+
+    /// Positive idle check for mode-switch teardown (invoked while `turn_lock` is already held).
+    /// Returns `true` for `VerifiedIdle`, OR for a freshly opened/resumed ACP session (`Unknown`)
+    /// with zero active or unresolved wire prompt requests.
+    pub fn is_idle_for_teardown(&self) -> bool {
+        let evidence = self.evidence.lock().unwrap();
+        match evidence.state {
+            TurnState::VerifiedIdle => true,
+            TurnState::Unknown => {
+                evidence.current_request.is_none() && !evidence.older_unresolved
+            }
+            TurnState::NativeOpen | TurnState::Unavailable => false,
+        }
+    }
+
+    /// Apply a desired ACP session mode (e.g. `"auto"`, `"plan"`, `"accept-edits"`) immediately
+    /// after `session/new` or `session/resume` when advertised by the server's native catalog.
+    ///
+    /// Returns `Ok(true)` if the session is already in `mode_id` or the mode setter succeeded,
+    /// `Ok(false)` if the connected server does not advertise `mode_id` or rejected the setter
+    /// (logged as a warning rather than aborting session open/resume).
+    pub async fn apply_session_mode(&self, mode_id: &str) -> Result<bool, NexusError> {
+        let mode_id = mode_id.trim();
+        if mode_id.is_empty() {
+            return Ok(false);
+        }
+        let (session_id, supports_set_mode, already_mode, mode_config_opt) = {
+            let guard = self.conn.lock().await;
+            let Some(live) = guard.as_ref() else {
+                return Ok(false);
+            };
+            let Some(sid) = live.session_id.as_ref() else {
+                return Ok(false);
+            };
+            let state = self.native_state.lock().unwrap();
+            let Some(session) = state.session.as_ref() else {
+                return Ok(false);
+            };
+            let current_mode = session["modes"]["currentModeId"].as_str();
+            let has_mode = session["modes"]["availableModes"]
+                .as_array()
+                .is_some_and(|modes| modes.iter().any(|m| m["id"].as_str() == Some(mode_id)));
+            let config_opt = session["configOptions"]
+                .as_array()
+                .and_then(|opts| {
+                    opts.iter().find(|opt| {
+                        (opt["category"].as_str() == Some("mode")
+                            || opt["id"].as_str() == Some("mode"))
+                            && opt["options"].as_array().is_some_and(|vals| {
+                                vals.iter().any(|v| v["value"].as_str() == Some(mode_id))
+                            })
+                    })
+                })
+                .and_then(|opt| {
+                    let id = opt["id"].as_str()?.to_string();
+                    let cur = opt["currentValue"].as_str().map(ToOwned::to_owned);
+                    Some((id, cur))
+                });
+            (
+                sid.0.to_string(),
+                has_mode,
+                current_mode == Some(mode_id),
+                config_opt,
+            )
+        };
+
+        if already_mode {
+            return Ok(true);
+        }
+        if supports_set_mode {
+            match self
+                .acp_call(
+                    "session/set_mode",
+                    serde_json::json!({
+                        "sessionId": session_id,
+                        "modeId": mode_id,
+                    }),
+                )
+                .await
+            {
+                Ok(_) => return Ok(true),
+                Err(err) => {
+                    warn!(
+                        target: "nexus_agent::acp",
+                        mode_id,
+                        code = err.code,
+                        message = %err.message,
+                        "ACP session/set_mode failed; checking configOptions mode fallback"
+                    );
+                }
+            }
+        }
+        if let Some((config_id, current_val)) = mode_config_opt {
+            if current_val.as_deref() == Some(mode_id) {
+                return Ok(true);
+            }
+            match self
+                .acp_call(
+                    "session/set_config_option",
+                    serde_json::json!({
+                        "sessionId": session_id,
+                        "configId": config_id,
+                        "value": mode_id,
+                    }),
+                )
+                .await
+            {
+                Ok(_) => return Ok(true),
+                Err(err) => {
+                    warn!(
+                        target: "nexus_agent::acp",
+                        mode_id,
+                        config_id,
+                        code = err.code,
+                        message = %err.message,
+                        "ACP session/set_config_option(mode) failed; keeping server default mode"
+                    );
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Override the ACP `initialize` handshake deadline for an embedded engine.

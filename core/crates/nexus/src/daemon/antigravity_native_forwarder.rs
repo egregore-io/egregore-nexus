@@ -2327,15 +2327,28 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                 }
             }
             if state.native_session != record.conversation_id {
-                if let Some(conv_id) = record.conversation_id.as_deref() {
-                    if let Some(action) = subagent_action_for_foreign_hook(conv_id, record) {
-                        subagent_actions.push(action);
+                let recognized_subagent = record
+                    .conversation_id
+                    .as_deref()
+                    .and_then(|conv_id| subagent_action_for_foreign_hook(conv_id, record));
+                if let Some(action) = recognized_subagent {
+                    subagent_actions.push(action);
+                    // Subagent hooks belong to a child conversation, not the root turn. When a
+                    // root turn is open, stay fail-closed (foreign Stop must never settle or
+                    // verify the open root turn). When root is already idle (`open.is_none()`),
+                    // do not poison the idle root into sticky `TurnState::Unknown`; subagent
+                    // liveness is tracked independently via `RuntimeSubagentRegistry`.
+                    if state.open.is_some() {
+                        state.unknown = true;
+                        state.ambiguous = true;
                     }
                 } else {
-                    record_degraded_once(&mut state, record);
+                    if record.conversation_id.is_none() {
+                        record_degraded_once(&mut state, record);
+                    }
+                    state.unknown = true;
+                    state.ambiguous |= state.open.is_some();
                 }
-                state.unknown = true;
-                state.ambiguous |= state.open.is_some();
                 continue;
             }
             record_degraded_once(&mut state, record);
