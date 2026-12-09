@@ -136,11 +136,23 @@ export function isDirectLoopbackRequest(
   return true;
 }
 
+// In-process only: the Gateway binds a sub-request it builds for a frame on a direct-loopback
+// local operator socket to the identity proven when that socket opened. Keyed by object identity,
+// so nothing arriving over the network can carry it.
+const PROVEN_SOCKET_CALLERS = new WeakMap<Request, GatewayCallerIdentity>();
+
+export function bindProvenSocketCaller(request: Request, caller: GatewayCallerIdentity): Request {
+  PROVEN_SOCKET_CALLERS.set(request, caller);
+  return request;
+}
+
 /** Shared REST/duplex credential resolution. Scope/ACL/CSRF remain caller policy. */
 export async function resolveGatewayCaller(
   request: Request, deps: GatewayIdentityDeps,
   policy: { rejectInvalidExplicit: boolean; requireIdentity: boolean; allowLocalIpc?: boolean },
 ): Promise<GatewayIdentityResult> {
+  const proven = PROVEN_SOCKET_CALLERS.get(request);
+  if (proven) return { caller: proven };
   const cookie = parseCookies(request.headers.get("cookie")).get("nexus_human");
   const bearer = bearerFromAuthorization(request.headers.get("authorization"));
   const deviceCred = extractDeviceTokenFromRequest(request);

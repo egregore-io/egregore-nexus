@@ -91,11 +91,10 @@ async function fixture(opts: {
   handleWs(socket, new Request("http://127.0.0.1:4100/api/v1/agent-sessions/s_otto/events?view=agui", { headers }), {
     observe: async () => boundSession(),
     fetchHandler,
-    db: async () => db,
     canonicalDb: () => db,
     now,
     authMode: "local-operator",
-    nowStore,
+    nowStore: nowStore as never,
     socketLocality: { remoteAddress: opts.remoteAddress, forwarded: Boolean(opts.forwarded) },
   });
   let n = 0;

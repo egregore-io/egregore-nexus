@@ -22,7 +22,16 @@ import {
   validateCommandArgs,
 } from "./commandRegistry.mjs";
 import { bindWebSocketCsrf } from "../auth/browserMutationAuth.mjs";
-import { currentSocketLocality, resolveGatewayCaller } from "../auth/requestIdentity";
+import {
+  LOCAL_CLIENT_KEY_HEADER,
+  LOCAL_IPC_TOKEN_HEADER,
+  bindProvenSocketCaller,
+  currentSocketLocality,
+  hasForwardedProxyHeaders,
+  isDirectLoopbackRequest,
+  isLoopbackSocketAddress,
+  resolveGatewayCaller,
+} from "../auth/requestIdentity";
 import { webAuthModeFromEnv } from "../auth/webAuthMode";
 import {
   handleTerminalWs,
@@ -234,6 +243,14 @@ export function handleWs(socket, request, deps = {}) {
         })
     : undefined;
 
+  const localIdentity = deviceCred.hasExplicitDeviceCredential
+    ? undefined
+    : proveLocalSocketIdentity(request, deps, () => close(4401, "local socket credential no longer proves"));
+  if (localIdentity) {
+    LOCAL_SOCKET_IDENTITY.set(request, localIdentity);
+    socket.on?.("close", localIdentity.dispose);
+    socket.on?.("error", localIdentity.dispose);
+  }
   socket.on?.("close", finish);
   socket.on?.("error", finish);
   socket.on?.("message", (data) => {
@@ -813,8 +830,17 @@ export async function attachAguiWsUpgrade(server, options = {}) {
       socket.destroy();
       return;
     }
+    const wsOptions = isTunneled
+      ? socketOptions
+      : {
+          ...socketOptions,
+          socketLocality: {
+            remoteAddress: req.socket?.remoteAddress ?? null,
+            forwarded: hasForwardedProxyHeaders(req.headers),
+          },
+        };
     wss.handleUpgrade(req, socket, head, (ws) => {
-      const handle = handleWs(ws, request, socketOptions);
+      const handle = handleWs(ws, request, wsOptions);
       handles.add(handle);
       void handle.closed.finally(() => handles.delete(handle));
     });
@@ -4749,11 +4775,85 @@ function requestWithJson(parent, path, body, idempotencyKey, method = "POST") {
   const headers = new Headers(parent.headers);
   headers.set("content-type", "application/json");
   if (idempotencyKey) headers.set("idempotency-key", idempotencyKey);
-  return new Request(url, {
+  const proven = LOCAL_SOCKET_IDENTITY.get(parent)?.current();
+  if (proven) {
+    // Never replay the connect-time credential: it may have rotated since the socket opened.
+    for (const name of ["authorization", "cookie", LOCAL_IPC_TOKEN_HEADER, LOCAL_CLIENT_KEY_HEADER]) {
+      headers.delete(name);
+    }
+  }
+  const request = new Request(url, {
     method,
     headers,
     body: JSON.stringify(body),
   });
+  return proven ? bindProvenSocketCaller(request, proven) : request;
+}
+
+/**
+ * Earl's rule: Stop (and every other frame) from the local Lens on this machine never depends on a
+ * credential that can go stale. A session socket opened over a direct loopback TCP connection (no
+ * proxy, no tunnel, no device session) by a local human admin operator acts, for its frames, as the
+ * identity proven when it opened. On an auth revision change it proves again with its connect-time
+ * credential and closes if that no longer proves, so the client reconnects with a current one.
+ * Every other socket keeps re-authenticating its connect-time credential on each frame.
+ */
+const LOCAL_SOCKET_IDENTITY = new WeakMap();
+
+function proveLocalSocketIdentity(request, deps, closeSocket) {
+  const locality = deps.socketLocality;
+  if (!locality || locality.forwarded || !isLoopbackSocketAddress(locality.remoteAddress)) return undefined;
+  if (!isDirectLoopbackRequest(request, { remoteAddress: locality.remoteAddress })) return undefined;
+  const storeOf = deps.canonicalDb;
+  if (typeof storeOf !== "function") return undefined;
+  const identityDeps = {
+    db: async () => {
+      const db = await storeOf();
+      if (!db) throw new Error("gateway store unavailable");
+      return db;
+    },
+    canonicalDb: deps.canonicalDb,
+    authMode: deps.authMode ?? webAuthModeFromEnv(process.env),
+    remoteAddress: locality.remoteAddress,
+    ...(typeof deps.now === "function" ? { now: deps.now } : {}),
+  };
+  const prove = async () => {
+    const resolved = await resolveGatewayCaller(request, identityDeps, {
+      rejectInvalidExplicit: true,
+      requireIdentity: true,
+    }).catch(() => undefined);
+    const caller = resolved && "caller" in resolved ? resolved.caller : undefined;
+    return caller
+      && !caller.devicePrincipal
+      && caller.access !== "peer"
+      && caller.agentId === undefined
+      && isAuthorizedLocalTerminalCaller(caller)
+      ? caller
+      : undefined;
+  };
+  let current;
+  let disposed = false;
+  let generation = 0;
+  const reprove = (closeIfLost) => {
+    const mine = ++generation;
+    const had = current;
+    current = undefined;
+    void prove().then((caller) => {
+      if (disposed || mine !== generation) return;
+      current = caller;
+      if (closeIfLost && had && !caller) closeSocket();
+    });
+  };
+  reprove(false);
+  const unsubscribe = deps.nowStore?.subscribeAuthInvalidations?.(() => reprove(true));
+  return {
+    current: () => current,
+    dispose: () => {
+      disposed = true;
+      current = undefined;
+      unsubscribe?.();
+    },
+  };
 }
 
 function nodeUpgradeRequestToFetch(req, publicOrigin) {

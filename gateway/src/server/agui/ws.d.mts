@@ -126,6 +126,10 @@ export interface AguiWsDeps {
   deviceDb?: () => Promise<import("@libsql/client").Client> | import("@libsql/client").Client;
   canonicalDb?: () => Promise<import("@libsql/client").Client> | import("@libsql/client").Client;
   authMode?: import("../auth/webAuthMode").WebAuthMode;
+  /** The upgrade's verified TCP locality (set by the upgrade dispatcher, never from headers).
+   *  Present only for non-tunneled upgrades; a direct-loopback local operator socket then acts
+   *  as the identity proven when it opened. */
+  socketLocality?: import("../auth/requestIdentity").SocketLocalityContext;
   nexusHome?: string;
   now?: () => number;
   resolveDevicePrincipal?: (
