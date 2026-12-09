@@ -634,13 +634,28 @@ export function resolveEffectivePublicUrl(
   if (!policy.enabled) return null;
   if (policy.publicUrl) return policy.publicUrl;
   if (policy.carrierMode === "relay") {
-    if (tunnelStatus.publicUrl) return tunnelStatus.publicUrl;
+    let expectedRelayPublicUrl: string | null = null;
     if (policy.relayUrl && nodeId) {
       try {
-        return buildTunnelPublicUrl(policy.relayUrl, nodeId);
+        expectedRelayPublicUrl = buildTunnelPublicUrl(policy.relayUrl, nodeId);
       } catch {
+        expectedRelayPublicUrl = null;
+      }
+    }
+    if (tunnelStatus.publicUrl) {
+      if (!expectedRelayPublicUrl) {
         return null;
       }
+      try {
+        if (new URL(tunnelStatus.publicUrl).origin === new URL(expectedRelayPublicUrl).origin) {
+          return expectedRelayPublicUrl;
+        }
+      } catch {
+        // Ignore invalid tunnelStatus.publicUrl.
+      }
+    }
+    if (expectedRelayPublicUrl) {
+      return expectedRelayPublicUrl;
     }
   }
   return null;
@@ -660,14 +675,25 @@ export function resolveAllowedWebAuthnOrigins(
   let computedTunnelOrigin: string | null = null;
   if (policy.enabled && policy.carrierMode === "relay" && policy.relayUrl && nodeId) {
     try {
-      computedTunnelOrigin = buildTunnelPublicUrl(policy.relayUrl, nodeId);
+      computedTunnelOrigin = new URL(buildTunnelPublicUrl(policy.relayUrl, nodeId)).origin;
     } catch {
       computedTunnelOrigin = null;
     }
   }
+  let validatedEffectivePublicUrl: string | null | undefined = effectivePublicUrl;
+  if (policy.enabled && policy.carrierMode === "relay" && !policy.publicUrl && effectivePublicUrl) {
+    try {
+      const effectiveOrigin = new URL(effectivePublicUrl.trim()).origin;
+      if (!computedTunnelOrigin || effectiveOrigin !== computedTunnelOrigin) {
+        validatedEffectivePublicUrl = null;
+      }
+    } catch {
+      validatedEffectivePublicUrl = null;
+    }
+  }
   for (const candidate of [
     policy.publicUrl,
-    effectivePublicUrl,
+    validatedEffectivePublicUrl,
     computedTunnelOrigin,
     process.env.NEXUS_WEB_PUBLIC_URL,
     process.env.NEXUS_PUBLIC_URL,

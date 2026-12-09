@@ -220,6 +220,7 @@ export function makeGetLoginHandler(deps: GetLoginHandlerDeps) {
   return async function handleGet(request: Request): Promise<Response> {
     const mode = deps.authMode ?? webAuthModeFromEnv(deps.env ?? process.env);
     const directLoopback = isDirectLoopback(request, deps);
+    const isTunneled = Boolean(currentSocketLocality()?.remoteAddress?.startsWith("tunnel:"));
     const humanToken = parseCookies(request.headers.get("cookie")).get("nexus_human");
     const deviceCred = extractDeviceTokenFromRequest(request);
 
@@ -296,6 +297,10 @@ export function makeGetLoginHandler(deps: GetLoginHandlerDeps) {
           operateExpiresAt: resolved.session.operateExpiresAt,
         },
       });
+    }
+
+    if (isTunneled) {
+      return json({ error: "not logged in", directLoopback: false }, 401);
     }
 
     const identity = humanToken

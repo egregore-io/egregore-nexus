@@ -9,10 +9,12 @@ import type { NodeSigningIdentity } from "../peer/nodeIdentity";
 import {
   buildTunnelPublicUrl,
   canonicalTunnelRegisterStatement,
+  classifyTunnelHttpRoute,
   hasRawPathTraversal,
+  inspectTunnelAuthHeaders,
   isAllowedTunnelWsPath,
-  isBlockedTunnelHttpPath,
   isHopByHopHeader,
+  isValidTunnelPathAndQuery,
   MAX_CONCURRENT_STREAMS,
   MAX_REQ_BODY_BYTES,
   MAX_STREAM_BUFFER_BYTES,
@@ -50,6 +52,8 @@ export interface TunnelClientOptions {
   fetchHandler: (request: Request) => Promise<Response>;
   wsUpgradeHandler?: TunneledWsUpgradeHandler;
   relayToken?: string;
+  /** @internal Test hook for dialing a local relay port while keeping logical `relayUrl` intact. */
+  resolveControlWsUrl?: (relayUrl: string) => string;
   now?: () => number;
   reconnectMinMs?: number;
   reconnectMaxMs?: number;
@@ -81,6 +85,7 @@ export class TunnelClient {
   private readonly fetchHandler: (request: Request) => Promise<Response>;
   private readonly wsUpgradeHandler?: TunneledWsUpgradeHandler;
   private readonly relayToken?: string;
+  private readonly resolveControlWsUrlFn: (relayUrl: string) => string;
   private readonly now: () => number;
   private readonly reconnectMinMs: number;
   private readonly reconnectMaxMs: number;
@@ -120,6 +125,7 @@ export class TunnelClient {
       (process.env.NEXUS_REMOTE_TUNNEL_TOKEN?.trim() ||
         process.env.NEXUS_PEER_RELAY_TOKEN?.trim() ||
         undefined);
+    this.resolveControlWsUrlFn = options.resolveControlWsUrl ?? resolveTunnelControlWsUrl;
     this.now = options.now ?? Date.now;
     this.reconnectMinMs = Math.max(25, options.reconnectMinMs ?? 250);
     this.reconnectMaxMs = Math.max(this.reconnectMinMs, options.reconnectMaxMs ?? 15_000);
@@ -217,8 +223,24 @@ export class TunnelClient {
       try {
         if (activeWs.readyState === WebSocket.CONNECTING) {
           activeWs.terminate();
-        } else if (activeWs.readyState === WebSocket.OPEN) {
-          activeWs.close(1000, "tunnel disabled");
+        } else if (
+          activeWs.readyState === WebSocket.OPEN ||
+          activeWs.readyState === WebSocket.CLOSING
+        ) {
+          const forceTerminateTimer = setTimeout(() => {
+            try {
+              if (activeWs.readyState !== WebSocket.CLOSED) {
+                activeWs.terminate();
+              }
+            } catch {
+              // Ignore terminate errors.
+            }
+          }, 1500);
+          forceTerminateTimer.unref?.();
+          activeWs.once("close", () => clearTimeout(forceTerminateTimer));
+          if (activeWs.readyState === WebSocket.OPEN) {
+            activeWs.close(1000, "tunnel disabled");
+          }
         }
       } catch {
         // Ignore close errors.
@@ -239,7 +261,7 @@ export class TunnelClient {
 
     let wsUrl: string;
     try {
-      wsUrl = resolveTunnelControlWsUrl(relayUrl);
+      wsUrl = this.resolveControlWsUrlFn(relayUrl);
     } catch (error) {
       this.state = "error";
       this.lastError = error instanceof Error ? error.message : "invalid relay URL";
@@ -341,9 +363,54 @@ export class TunnelClient {
     }
 
     if (frame.t === "tunnel.registered") {
+      const signing = this.getSigningIdentity();
+      let validatedPublicUrl: string | null = null;
+      try {
+        const expectedPublicUrl = buildTunnelPublicUrl(relayUrl, signing.nodeId);
+        const expectedParsed = new URL(expectedPublicUrl);
+        const claimedNodeId =
+          typeof frame.nodeId === "string" ? frame.nodeId.trim().toLowerCase() : "";
+        if (
+          claimedNodeId === signing.nodeId.toLowerCase() &&
+          typeof frame.publicUrl === "string" &&
+          frame.publicUrl.trim().length > 0
+        ) {
+          const claimedParsed = new URL(frame.publicUrl.trim());
+          if (
+            claimedParsed.origin === expectedParsed.origin &&
+            claimedParsed.pathname === "/" &&
+            !claimedParsed.search &&
+            !claimedParsed.hash &&
+            !claimedParsed.username &&
+            !claimedParsed.password
+          ) {
+            validatedPublicUrl = expectedParsed.origin;
+          }
+        }
+      } catch {
+        validatedPublicUrl = null;
+      }
+
+      if (!validatedPublicUrl) {
+        this.state = "error";
+        this.registeredPublicUrl = null;
+        this.connectedAt = null;
+        this.lastError = "relay returned mismatched publicUrl";
+        try {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.close(1008, "invalid registered publicUrl");
+          } else if (ws.readyState === WebSocket.CONNECTING) {
+            ws.terminate();
+          }
+        } catch {
+          // Ignore close errors.
+        }
+        return;
+      }
+
       this.reconnectAttempt = 0;
       this.state = "connected";
-      this.registeredPublicUrl = frame.publicUrl || buildTunnelPublicUrl(relayUrl, frame.nodeId);
+      this.registeredPublicUrl = validatedPublicUrl;
       this.lastError = null;
       this.connectedAt = new Date(this.now()).toISOString();
 
@@ -362,6 +429,31 @@ export class TunnelClient {
       return;
     }
     if (frame.t === "tunnel.pong") {
+      return;
+    }
+
+    const tunnelReady =
+      this.state === "connected" &&
+      Boolean(this.registeredPublicUrl) &&
+      this.policy.enabled === true &&
+      this.policy.carrierMode === "relay";
+    if (!tunnelReady) {
+      if (frame.t === "http.req.start") {
+        sendFrame(ws, {
+          t: "http.res.error",
+          streamId: frame.streamId,
+          status: 503,
+          code: "tunnel_not_registered",
+          message: "tunnel is not registered",
+        });
+      } else if (frame.t === "ws.open") {
+        sendFrame(ws, {
+          t: "ws.close",
+          streamId: frame.streamId,
+          code: 1008,
+          reason: "tunnel is not registered",
+        });
+      }
       return;
     }
 
@@ -454,17 +546,34 @@ export class TunnelClient {
     gen: number,
     frame: Extract<TunnelFrame, { t: "http.req.start" }>,
   ): void {
-    if (hasRawPathTraversal(frame.pathAndQuery)) {
+    if (
+      this.state !== "connected" ||
+      !this.registeredPublicUrl ||
+      !this.policy.enabled ||
+      this.policy.carrierMode !== "relay"
+    ) {
+      sendFrame(ws, {
+        t: "http.res.error",
+        streamId: frame.streamId,
+        status: 503,
+        code: "tunnel_not_registered",
+        message: "tunnel is not registered",
+      });
+      return;
+    }
+
+    if (!isValidTunnelPathAndQuery(frame.pathAndQuery) || hasRawPathTraversal(frame.pathAndQuery)) {
       sendFrame(ws, {
         t: "http.res.error",
         streamId: frame.streamId,
         status: 403,
         code: "forbidden",
-        message: "path traversal refused",
+        message: "path traversal or invalid path refused",
       });
       return;
     }
     const baseUrl = this.resolveEffectiveBaseUrl(frame.proto);
+    const baseOrigin = new URL(baseUrl).origin;
     let requestUrl: URL;
     try {
       requestUrl = new URL(frame.pathAndQuery, baseUrl);
@@ -479,7 +588,19 @@ export class TunnelClient {
       return;
     }
 
-    if (isBlockedTunnelHttpPath(requestUrl.pathname)) {
+    if (requestUrl.origin !== baseOrigin) {
+      sendFrame(ws, {
+        t: "http.res.error",
+        streamId: frame.streamId,
+        status: 403,
+        code: "forbidden",
+        message: "tunneled request origin mismatch",
+      });
+      return;
+    }
+
+    const routeClass = classifyTunnelHttpRoute(frame.method, requestUrl.pathname);
+    if (routeClass === "denied") {
       sendFrame(ws, {
         t: "http.res.error",
         streamId: frame.streamId,
@@ -488,6 +609,30 @@ export class TunnelClient {
         message: "route is not reachable over remote tunnel",
       });
       return;
+    }
+
+    if (routeClass === "device_auth") {
+      const authCheck = inspectTunnelAuthHeaders(frame.headers);
+      if (authCheck.hasDisallowedAuth) {
+        sendFrame(ws, {
+          t: "http.res.error",
+          streamId: frame.streamId,
+          status: 403,
+          code: "forbidden",
+          message: "only owner device credentials are permitted over remote tunnel",
+        });
+        return;
+      }
+      if (!authCheck.hasDeviceCred) {
+        sendFrame(ws, {
+          t: "http.res.error",
+          streamId: frame.streamId,
+          status: 401,
+          code: "unauthorized",
+          message: "owner device authentication required over remote tunnel",
+        });
+        return;
+      }
     }
 
     if (this.streams.size >= MAX_CONCURRENT_STREAMS) {
@@ -534,6 +679,7 @@ export class TunnelClient {
     const locality: SocketLocalityContext = {
       remoteAddress: `tunnel:${frame.remoteIp}`,
       forwarded: true,
+      tunnelPublicOrigin: new URL(this.registeredPublicUrl).origin,
     };
 
     void (async () => {
@@ -643,7 +789,33 @@ export class TunnelClient {
     gen: number,
     frame: Extract<TunnelFrame, { t: "ws.open" }>,
   ): void {
+    if (
+      this.state !== "connected" ||
+      !this.registeredPublicUrl ||
+      !this.policy.enabled ||
+      this.policy.carrierMode !== "relay"
+    ) {
+      sendFrame(ws, {
+        t: "ws.close",
+        streamId: frame.streamId,
+        code: 1008,
+        reason: "tunnel is not registered",
+      });
+      return;
+    }
+
+    if (!isValidTunnelPathAndQuery(frame.pathAndQuery) || hasRawPathTraversal(frame.pathAndQuery)) {
+      sendFrame(ws, {
+        t: "ws.close",
+        streamId: frame.streamId,
+        code: 4403,
+        reason: "path traversal or invalid websocket path refused",
+      });
+      return;
+    }
+
     const baseUrl = this.resolveEffectiveBaseUrl(frame.proto);
+    const baseOrigin = new URL(baseUrl).origin;
     let targetUrl: URL;
     try {
       targetUrl = new URL(frame.pathAndQuery, baseUrl);
@@ -657,12 +829,42 @@ export class TunnelClient {
       return;
     }
 
+    if (targetUrl.origin !== baseOrigin) {
+      sendFrame(ws, {
+        t: "ws.close",
+        streamId: frame.streamId,
+        code: 4403,
+        reason: "websocket origin mismatch",
+      });
+      return;
+    }
+
     if (!isAllowedTunnelWsPath(targetUrl.pathname)) {
       sendFrame(ws, {
         t: "ws.close",
         streamId: frame.streamId,
         code: 4403,
         reason: "forbidden websocket path",
+      });
+      return;
+    }
+
+    const authCheck = inspectTunnelAuthHeaders(frame.headers);
+    if (authCheck.hasDisallowedAuth) {
+      sendFrame(ws, {
+        t: "ws.close",
+        streamId: frame.streamId,
+        code: 4403,
+        reason: "only owner device credentials are permitted",
+      });
+      return;
+    }
+    if (!authCheck.hasDeviceCred) {
+      sendFrame(ws, {
+        t: "ws.close",
+        streamId: frame.streamId,
+        code: 4401,
+        reason: "owner device authentication required",
       });
       return;
     }
@@ -690,6 +892,7 @@ export class TunnelClient {
     const locality: SocketLocalityContext = {
       remoteAddress: `tunnel:${frame.remoteIp}`,
       forwarded: true,
+      tunnelPublicOrigin: new URL(this.registeredPublicUrl).origin,
     };
 
     const [clientSide, serverSide] = createInMemoryDuplexPair(locality);

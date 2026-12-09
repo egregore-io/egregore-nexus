@@ -9,15 +9,18 @@ import { authenticatePeerRelayMember } from "../peer/store";
 import {
   buildTunnelPublicUrl,
   canonicalTunnelRegisterStatement,
+  canonicalTunnelRotateStatement,
   DEFAULT_TUNNEL_AUTH_TIMEOUT_MS,
   DEFAULT_TUNNEL_HEARTBEAT_INTERVAL_MS,
   DEFAULT_TUNNEL_IDLE_TIMEOUT_MS,
   extractTunnelNodeIdFromHost,
   hasRawPathTraversal,
+  inspectTunnelAuthHeaders,
+  isAllowedTunnelHttpRoute,
   isAllowedTunnelWsPath,
-  isBlockedTunnelHttpPath,
   isHopByHopHeader,
   isValidTunnelNodeId,
+  isValidTunnelPathAndQuery,
   MAX_CONCURRENT_STREAMS,
   MAX_REQ_BODY_BYTES,
   MAX_STREAM_BUFFER_BYTES,
@@ -241,7 +244,7 @@ export class TunnelRelay {
     }
 
     const rawUrl = req.url ?? "/";
-    if (hasRawPathTraversal(rawUrl)) {
+    if (!isValidTunnelPathAndQuery(rawUrl) || hasRawPathTraversal(rawUrl)) {
       rejectHttpUpgrade(socket, 403, "Forbidden");
       return true;
     }
@@ -259,6 +262,16 @@ export class TunnelRelay {
 
     if (!isAllowedTunnelWsPath(pathname)) {
       rejectHttpUpgrade(socket, 403, "Forbidden");
+      return true;
+    }
+
+    const authCheck = inspectTunnelAuthHeaders(req.headers);
+    if (authCheck.hasDisallowedAuth) {
+      rejectHttpUpgrade(socket, 403, "Forbidden");
+      return true;
+    }
+    if (!authCheck.hasDeviceCred) {
+      rejectHttpUpgrade(socket, 401, "Unauthorized");
       return true;
     }
 
@@ -387,7 +400,7 @@ export class TunnelRelay {
     }
 
     const rawUrl = req.url ?? "/";
-    if (hasRawPathTraversal(rawUrl)) {
+    if (!isValidTunnelPathAndQuery(rawUrl) || hasRawPathTraversal(rawUrl)) {
       writeJsonResponse(res, 403, {
         error: { code: "forbidden", message: "path traversal refused" },
       });
@@ -407,7 +420,8 @@ export class TunnelRelay {
       return true;
     }
 
-    if (isBlockedTunnelHttpPath(pathname)) {
+    const method = (req.method ?? "GET").toUpperCase();
+    if (!isAllowedTunnelHttpRoute(method, pathname)) {
       writeJsonResponse(res, 403, {
         error: { code: "forbidden", message: "route is not reachable over remote tunnel" },
       });
@@ -441,7 +455,6 @@ export class TunnelRelay {
       }
     }
 
-    const method = (req.method ?? "GET").toUpperCase();
     const hasBody = method !== "GET" && method !== "HEAD";
     const streamId = randomUUID();
     const sanitizedHeaders = sanitizeTunneledRequestHeaders(req.headers);
@@ -638,6 +651,10 @@ export class TunnelRelay {
     const publicKeySpkiB64 =
       typeof frame.publicKeySpkiB64 === "string" ? frame.publicKeySpkiB64.trim() : "";
     const signatureB64 = typeof frame.signatureB64 === "string" ? frame.signatureB64.trim() : "";
+    const previousKeySignatureB64 =
+      typeof frame.previousKeySignatureB64 === "string"
+        ? frame.previousKeySignatureB64.trim()
+        : undefined;
 
     if (
       !isValidTunnelNodeId(nodeId) ||
@@ -669,7 +686,10 @@ export class TunnelRelay {
     const pinned = await this.verifyAndPinNodeIdentity(db, {
       nodeId,
       fingerprint,
+      publicKeySpkiB64,
       keyEpoch,
+      nonce,
+      previousKeySignatureB64,
       now,
     });
     if (!pinned.ok) {
@@ -710,13 +730,21 @@ export class TunnelRelay {
 
   private async verifyAndPinNodeIdentity(
     db: Client,
-    params: { nodeId: string; fingerprint: string; keyEpoch: number; now: number },
+    params: {
+      nodeId: string;
+      fingerprint: string;
+      publicKeySpkiB64: string;
+      keyEpoch: number;
+      nonce: string;
+      previousKeySignatureB64?: string;
+      now: number;
+    },
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
     const tx = await db.transaction("write");
     let committed = false;
     try {
       const existing = await tx.execute({
-        sql: `SELECT public_key_fingerprint, key_epoch
+        sql: `SELECT public_key_fingerprint, public_key_spki_b64, key_epoch
               FROM remote_tunnel_nodes
               WHERE node_id = ?
               LIMIT 1`,
@@ -726,23 +754,49 @@ export class TunnelRelay {
       if (!row) {
         await tx.execute({
           sql: `INSERT INTO remote_tunnel_nodes
-                  (node_id, public_key_fingerprint, key_epoch, first_seen_at, last_seen_at)
-                VALUES (?, ?, ?, ?, ?)`,
-          args: [params.nodeId, params.fingerprint, params.keyEpoch, params.now, params.now],
+                  (node_id, public_key_fingerprint, public_key_spki_b64, key_epoch, first_seen_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?)`,
+          args: [
+            params.nodeId,
+            params.fingerprint,
+            params.publicKeySpkiB64,
+            params.keyEpoch,
+            params.now,
+            params.now,
+          ],
         });
       } else {
         const pinnedFingerprint = String(row.public_key_fingerprint);
+        const pinnedSpkiB64 =
+          typeof row.public_key_spki_b64 === "string" ? row.public_key_spki_b64 : "";
         const pinnedEpoch = Number(row.key_epoch);
         if (pinnedFingerprint !== params.fingerprint) {
-          if (params.keyEpoch <= pinnedEpoch) {
+          const rotateStatement = canonicalTunnelRotateStatement({
+            nodeId: params.nodeId,
+            keyEpoch: params.keyEpoch,
+            newPublicKeyFingerprint: params.fingerprint,
+            nonce: params.nonce,
+          });
+          const validRotation =
+            params.keyEpoch > pinnedEpoch &&
+            Boolean(params.previousKeySignatureB64) &&
+            Boolean(pinnedSpkiB64) &&
+            verifyNodeStatement(rotateStatement, params.previousKeySignatureB64!, pinnedSpkiB64);
+          if (!validRotation) {
             await tx.rollback().catch(() => undefined);
             return { ok: false, reason: "node public key mismatch" };
           }
           await tx.execute({
             sql: `UPDATE remote_tunnel_nodes
-                  SET public_key_fingerprint = ?, key_epoch = ?, last_seen_at = ?
+                  SET public_key_fingerprint = ?, public_key_spki_b64 = ?, key_epoch = ?, last_seen_at = ?
                   WHERE node_id = ?`,
-            args: [params.fingerprint, params.keyEpoch, params.now, params.nodeId],
+            args: [
+              params.fingerprint,
+              params.publicKeySpkiB64,
+              params.keyEpoch,
+              params.now,
+              params.nodeId,
+            ],
           });
         } else {
           if (params.keyEpoch < pinnedEpoch) {

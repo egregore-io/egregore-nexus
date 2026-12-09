@@ -37,9 +37,10 @@ import { resolveAllowedWebAuthnOrigins, resolveEffectivePublicUrl } from "../dev
 import {
   buildTunnelPublicUrl,
   canonicalTunnelRegisterStatement,
+  canonicalTunnelRotateStatement,
   extractTunnelNodeId,
+  isAllowedTunnelHttpRoute,
   isAllowedTunnelWsPath,
-  isBlockedTunnelHttpPath,
   REMOTE_TUNNEL_WS_PATH,
 } from "./tunnelProtocol";
 import { TunnelRelay } from "./tunnelRelay";
@@ -274,6 +275,7 @@ async function startTwoServerTunnelHarness(options: {
         fetchHandler,
         wsUpgradeHandler,
         relayToken,
+        resolveControlWsUrl: () => `ws://127.0.0.1:${relayPort}${REMOTE_TUNNEL_WS_PATH}`,
         reconnectMinMs: 40,
         reconnectMaxMs: 200,
       });
@@ -332,15 +334,17 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
 
     expect(isAllowedTunnelWsPath("/api/agui/ws")).toBe(true);
     expect(isAllowedTunnelWsPath("/api/v1/agent-sessions/s_1/events")).toBe(true);
-    expect(isAllowedTunnelWsPath("/api/v1/agents/a_1/acp")).toBe(true);
+    expect(isAllowedTunnelWsPath("/api/v1/agents/a_1/acp")).toBe(false);
     expect(isAllowedTunnelWsPath("/api/v1/peer/ws")).toBe(false);
     expect(isAllowedTunnelWsPath("/api/v1/peer/relay")).toBe(false);
     expect(isAllowedTunnelWsPath(REMOTE_TUNNEL_WS_PATH)).toBe(false);
 
-    expect(isBlockedTunnelHttpPath("/api/v1/relay/members")).toBe(true);
-    expect(isBlockedTunnelHttpPath("/api/v1/relay")).toBe(true);
-    expect(isBlockedTunnelHttpPath(REMOTE_TUNNEL_WS_PATH)).toBe(true);
-    expect(isBlockedTunnelHttpPath("/api/v1/members")).toBe(false);
+    expect(isAllowedTunnelHttpRoute("GET", "/api/v1/relay/members")).toBe(false);
+    expect(isAllowedTunnelHttpRoute("GET", "/api/v1/relay")).toBe(false);
+    expect(isAllowedTunnelHttpRoute("GET", REMOTE_TUNNEL_WS_PATH)).toBe(false);
+    expect(isAllowedTunnelHttpRoute("POST", "/api/login")).toBe(false);
+    expect(isAllowedTunnelHttpRoute("GET", "/api/login")).toBe(true);
+    expect(isAllowedTunnelHttpRoute("GET", "/api/v1/members")).toBe(true);
   });
 
   it("pre-fills DEFAULT_REMOTE_RELAY_URL (https://node.egregorelabs.io) when enabled without explicit carrier/relay and allows self-hosted override", async () => {
@@ -508,7 +512,7 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
         body: JSON.stringify({
           enabled: true,
           carrierMode: "relay",
-          relayUrl: harness.relayHttpUrl,
+          relayUrl: harness.relayPublicUrl,
         }),
       }),
     );
@@ -575,7 +579,7 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
         body: JSON.stringify({
           enabled: true,
           carrierMode: "relay",
-          relayUrl: harness.relayHttpUrl,
+          relayUrl: harness.relayPublicUrl,
         }),
       }),
     );
@@ -597,7 +601,7 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
       tunnelStatus: {
         state: "connected",
         publicUrl: harness.expectedPublicUrl,
-        relayUrl: harness.relayHttpUrl,
+        relayUrl: harness.relayPublicUrl,
         lastError: null,
       },
     });
@@ -779,9 +783,9 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
       devicePrincipal: { deviceId: device.deviceId },
     });
 
-    // Multi-value Set-Cookie preservation check via POST /api/login:
-    // POST /api/login emits BOTH nexus_human and nexus_csrf cookies!
-    const multiCookieRes = await httpOverRelay({
+    // POST /api/login is strictly rejected over tunnel (403); multi-value Set-Cookie
+    // preservation is still verified on tunneled responses via GET /api/v1/device-auth/info or POST /api/v1/device-auth/verify.
+    const postLoginOverTunnelRes = await httpOverRelay({
       port: harness.relayPort,
       hostHeader: harness.subdomainHost,
       method: "POST",
@@ -789,10 +793,7 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ name: "earl-remote", password: "pw" }),
     });
-    expect(multiCookieRes.status).toBe(200);
-    const multiCookies = multiCookieRes.headers["set-cookie"] ?? [];
-    expect(multiCookies.some((c) => c.startsWith("nexus_human=") && c.includes("; Secure"))).toBe(true);
-    expect(multiCookies.some((c) => c.startsWith("nexus_csrf=") && c.includes("; Secure"))).toBe(true);
+    expect(postLoginOverTunnelRes.status).toBe(403);
   });
 
   it("streams SSE over tunnel, propagates client disconnect via http.req.abort, proxies WS frames, blocks forbidden WS paths, and tears down immediately when disabled", async () => {
@@ -823,7 +824,7 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
         body: JSON.stringify({
           enabled: true,
           carrierMode: "relay",
-          relayUrl: harness.relayHttpUrl,
+          relayUrl: harness.relayPublicUrl,
         }),
       }),
     );
@@ -1169,7 +1170,7 @@ describe("T-957 R2 Security Regression Tests (H1-H4)", () => {
         body: JSON.stringify({
           enabled: true,
           carrierMode: "relay",
-          relayUrl: harness.relayHttpUrl,
+          relayUrl: harness.relayPublicUrl,
         }),
       }),
     );
@@ -1237,7 +1238,12 @@ describe("T-957 R2 Security Regression Tests (H1-H4)", () => {
             keyEpoch: 999999,
             nonce: msg.nonce,
           });
-          const rotateStmt = `nexus-remote-tunnel-rotate-v1|${harness.signing.nodeId}|999999|${attackerKey.fingerprint}|${msg.nonce}`;
+          const rotateStmt = canonicalTunnelRotateStatement({
+            nodeId: harness.signing.nodeId,
+            keyEpoch: 999999,
+            newPublicKeyFingerprint: attackerKey.fingerprint,
+            nonce: msg.nonce,
+          });
           ws.send(
             JSON.stringify({
               t: "tunnel.register",
@@ -1289,7 +1295,12 @@ describe("T-957 R2 Security Regression Tests (H1-H4)", () => {
             keyEpoch: nextEpoch,
             nonce: msg.nonce,
           });
-          const rotateStmt = `nexus-remote-tunnel-rotate-v1|${harness.signing.nodeId}|${nextEpoch}|${rotatedKey.fingerprint}|${msg.nonce}`;
+          const rotateStmt = canonicalTunnelRotateStatement({
+            nodeId: harness.signing.nodeId,
+            keyEpoch: nextEpoch,
+            newPublicKeyFingerprint: rotatedKey.fingerprint,
+            nonce: msg.nonce,
+          });
           ws.send(
             JSON.stringify({
               t: "tunnel.register",
@@ -1336,7 +1347,7 @@ describe("T-957 R2 Security Regression Tests (H1-H4)", () => {
         body: JSON.stringify({
           enabled: true,
           carrierMode: "relay",
-          relayUrl: harness.relayHttpUrl,
+          relayUrl: harness.relayPublicUrl,
         }),
       }),
     );
@@ -1514,7 +1525,7 @@ describe("T-957 R2 Security Regression Tests (H1-H4)", () => {
     cleanups.push(() => new Promise<void>((resolve) => rogueWss.close(() => resolve())));
     await new Promise<void>((resolve) => rogueWss.once("listening", resolve));
     const roguePort = (rogueWss.address() as AddressInfo).port;
-    const rogueRelayUrl = `http://127.0.0.1:${roguePort}`;
+    const rogueRelayUrl = `http://localhost:${roguePort}`;
     const expectedPublicUrl = buildTunnelPublicUrl(rogueRelayUrl, signing.nodeId);
 
     rogueWss.on("connection", (ws) => {
@@ -1706,7 +1717,7 @@ describe("T-957 R2 Security Regression Tests (H1-H4)", () => {
         body: JSON.stringify({
           enabled: true,
           carrierMode: "relay",
-          relayUrl: harness.relayHttpUrl,
+          relayUrl: harness.relayPublicUrl,
         }),
       }),
     );

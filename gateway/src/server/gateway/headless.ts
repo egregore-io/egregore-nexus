@@ -92,6 +92,7 @@ import {
 } from "../peer/registry";
 import { registerPeerSessionHandlers } from "../peer/sessionProxy";
 import { TunnelClient, type TunneledWsUpgradeHandler } from "../remote/tunnelClient";
+import { classifyTunnelHttpRoute, inspectTunnelAuthHeaders } from "../remote/tunnelProtocol";
 import { TunnelRelay } from "../remote/tunnelRelay";
 import {
   publishGatewayTunnelClient,
@@ -355,11 +356,59 @@ export async function handleHeadlessGatewayRequest(
     webconsoleStatic?: WebconsoleStaticOptions;
   } = {},
 ): Promise<Response> {
+  const socketLocality = currentSocketLocality();
+  const isTunneled =
+    options.serveWebconsoleStatic === true ||
+    Boolean(socketLocality?.remoteAddress?.startsWith("tunnel:"));
   const csrfFailure = browserMutationCsrfFailure(request, {
     enforce: !isLocalOperatorWebAuthMode(webAuthModeFromEnv(env)),
+    tunneled: isTunneled,
+    expectedOrigin: socketLocality?.tunnelPublicOrigin,
   });
   if (csrfFailure) return csrfFailure;
   const url = new URL(request.url);
+  if (isTunneled) {
+    const routeClass = classifyTunnelHttpRoute(request.method, url.pathname);
+    if (routeClass === "denied") {
+      return json(
+        {
+          error: {
+            code: "forbidden",
+            message: "route is not reachable over remote tunnel",
+          },
+        },
+        403,
+      );
+    }
+    if (routeClass === "static") {
+      return serveWebconsoleStatic(request, options.webconsoleStatic);
+    }
+    if (routeClass === "device_auth") {
+      const authCheck = inspectTunnelAuthHeaders(request.headers);
+      if (authCheck.hasDisallowedAuth) {
+        return json(
+          {
+            error: {
+              code: "forbidden",
+              message: "only owner device credentials are permitted over remote tunnel",
+            },
+          },
+          403,
+        );
+      }
+      if (!authCheck.hasDeviceCred) {
+        return json(
+          {
+            error: {
+              code: "unauthorized",
+              message: "owner device authentication required over remote tunnel",
+            },
+          },
+          401,
+        );
+      }
+    }
+  }
   if (url.pathname === "/api/mcp") {
     return dispatchers.networkMcp(request);
   }
@@ -371,17 +420,6 @@ export async function handleHeadlessGatewayRequest(
   }
   if (url.pathname === "/api/v1" || url.pathname.startsWith("/api/v1/")) {
     return dispatchers.apiV1(request);
-  }
-  const isTunneled =
-    options.serveWebconsoleStatic === true ||
-    Boolean(currentSocketLocality()?.remoteAddress?.startsWith("tunnel:"));
-  if (
-    isTunneled &&
-    (request.method === "GET" || request.method === "HEAD") &&
-    url.pathname !== "/api" &&
-    !url.pathname.startsWith("/api/")
-  ) {
-    return serveWebconsoleStatic(request, options.webconsoleStatic);
   }
   return json(
     {

@@ -44,6 +44,7 @@ const FORWARDED_PROXY_HEADERS = [
 export interface SocketLocalityContext {
   remoteAddress: string | null;
   forwarded: boolean;
+  tunnelPublicOrigin?: string;
 }
 
 const SOCKET_LOCALITY_KEY = Symbol.for("nexus.gateway.socketLocality");

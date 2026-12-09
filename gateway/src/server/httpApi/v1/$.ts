@@ -180,6 +180,7 @@ import {
 import type { NodeSigningIdentity } from "@server/peer/nodeIdentity";
 import { gatewayTunnelClient } from "@server/remote/registry";
 import type { TunnelClient } from "@server/remote/tunnelClient";
+import { inspectTunnelAuthHeaders } from "@server/remote/tunnelProtocol";
 
 /** Methods that may carry a JSON body. */
 const BODY_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
@@ -508,9 +509,13 @@ export function makeDispatch(deps: DispatchDeps) {
       }
     }
     const mode = deps.authMode ?? webAuthModeFromEnv(process.env);
+    const socketLocality = currentSocketLocality();
+    const isTunneled = Boolean(socketLocality?.remoteAddress?.startsWith("tunnel:"));
     if (!peerAuth) {
       const csrfFailure = browserMutationCsrfFailure(request, {
         enforce: !isLocalOperatorWebAuthMode(mode),
+        tunneled: isTunneled,
+        expectedOrigin: socketLocality?.tunnelPublicOrigin,
       });
       if (csrfFailure) return csrfFailure;
     }
@@ -527,23 +532,74 @@ export function makeDispatch(deps: DispatchDeps) {
     if (peerAuth) {
       apiReq.caller = peerAuth.caller;
     } else {
-      const publicHealth = apiReq.method === "GET"
+      const publicHealth = !isTunneled && apiReq.method === "GET"
         && (apiReq.path === "/api/v1/health" || apiReq.path === "/api/v1/health/live");
       const publicDeviceAuth = isDeviceAuthPublicRoute(apiReq.method, apiReq.path);
+      if (isTunneled && !isDeviceAuthRoute(apiReq.path)) {
+        const authCheck = inspectTunnelAuthHeaders(request.headers);
+        if (authCheck.hasDisallowedAuth) {
+          return json(
+            {
+              error: {
+                code: "forbidden",
+                message: "only owner device credentials are permitted over remote tunnel",
+              },
+            },
+            403,
+          );
+        }
+        if (!authCheck.hasDeviceCred) {
+          return json(
+            {
+              error: {
+                code: "unauthorized",
+                message: "owner device authentication required over remote tunnel",
+              },
+            },
+            401,
+          );
+        }
+      }
       const identity = (publicHealth || publicDeviceAuth) ? { caller: undefined } : await resolveGatewayCaller(request, { ...deps, authMode: mode }, {
         rejectInvalidExplicit:
-          isCredentialManagementRoute(apiReq) || isSessionAcpRoute(apiReq) || isRelayAdminRoute(apiReq)
+          isTunneled
+          || isCredentialManagementRoute(apiReq) || isSessionAcpRoute(apiReq) || isRelayAdminRoute(apiReq)
           || isDeviceAdminRoute(apiReq.path) || isDeviceAuthRoute(apiReq.path)
           || isRemoteAccessSettingsRoute(apiReq.path),
         requireIdentity:
           !isBearerRefreshRoute(apiReq)
           && !isDeviceAuthRoute(apiReq.path)
           && !(isLocalOperatorWebAuthMode(mode) && isLocalLinkAdminPath(apiReq.path))
-          && requiresHumanLogin(apiReq.method, apiReq.path),
-        allowLocalIpc: isLocalIpcBusRoute(apiReq),
+          && (isTunneled || requiresHumanLogin(apiReq.method, apiReq.path)),
+        allowLocalIpc: !isTunneled && isLocalIpcBusRoute(apiReq),
       });
       if ("rejection" in identity) return identity.rejection;
       apiReq.caller = identity.caller;
+
+      if (isTunneled && !isDeviceAuthRoute(apiReq.path)) {
+        if (!apiReq.caller) {
+          return json(
+            {
+              error: {
+                code: "unauthorized",
+                message: "owner device authentication required over remote tunnel",
+              },
+            },
+            401,
+          );
+        }
+        if (!apiReq.caller.devicePrincipal) {
+          return json(
+            {
+              error: {
+                code: "forbidden",
+                message: "only owner device credentials are permitted over remote tunnel",
+              },
+            },
+            403,
+          );
+        }
+      }
 
       const tokenRoute = await handleBearerTokenRoute(apiReq, deps);
       if (tokenRoute) return tokenRoute;

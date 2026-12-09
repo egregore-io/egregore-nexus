@@ -24,7 +24,46 @@ export const TUNNEL_NODE_ID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[45][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 const TUNNEL_SESSION_EVENTS_PATH_REGEX = /^\/api\/v1\/agent-sessions\/[^/]+\/events$/;
-const TUNNEL_ACP_WS_PATH_REGEX = /^\/api\/v1\/agents\/[^/]+\/acp$/;
+
+const TUNNEL_PUBLIC_POST_PATHS = new Set([
+  "/api/v1/device-auth/enroll/claim",
+  "/api/v1/device-auth/enroll/status",
+  "/api/v1/device-auth/challenge",
+  "/api/v1/device-auth/verify",
+  "/api/v1/device-auth/logout",
+]);
+
+const TUNNEL_DEVICE_CONVERSATION_POST_PATHS = new Set([
+  "/api/conversation/prompt",
+  "/api/conversation/steer",
+  "/api/conversation/compact",
+  "/api/conversation/interrupt",
+]);
+
+const DEVICE_ALLOWED_V1_GET_PATHS = new Set([
+  "/api/v1/whoami",
+  "/api/v1/capabilities",
+  "/api/v1/openapi",
+  "/api/v1/members",
+  "/api/v1/members/events",
+  "/api/v1/runtimes",
+  "/api/v1/threads",
+  "/api/v1/topics",
+  "/api/v1/notifications",
+  "/api/v1/projects",
+]);
+
+const DEVICE_ALLOWED_V1_GET_PATTERNS: readonly RegExp[] = [
+  /^\/api\/v1\/threads\/[^/]+\/(header|history|members)$/,
+  /^\/api\/v1\/dms\/[^/]+\/history$/,
+  /^\/api\/v1\/messages\/[^/]+$/,
+  /^\/api\/v1\/agents\/[^/]+$/,
+  /^\/api\/v1\/agents\/[^/]+\/runtimes$/,
+  /^\/api\/v1\/agent-sessions\/[^/]+\/(events|presence)$/,
+  /^\/api\/v1\/sessions\/[^/]+\/(config|models|hitl-status|presence)$/,
+];
+
+export type TunnelHttpRouteClass = "static" | "public" | "device_auth" | "denied";
 
 export type TunnelHeaderPair = [name: string, value: string];
 
@@ -36,6 +75,7 @@ export type TunnelFrame =
       keyEpoch: number;
       publicKeySpkiB64: string;
       signatureB64: string;
+      previousKeySignatureB64?: string;
     }
   | {
       t: "tunnel.registered";
@@ -104,6 +144,19 @@ export function canonicalTunnelRegisterStatement(params: {
 }
 
 /**
+ * Build the canonical Ed25519 key-rotation statement signed by the previously
+ * pinned node key when rotating to a higher `keyEpoch` and new public key.
+ */
+export function canonicalTunnelRotateStatement(params: {
+  nodeId: string;
+  keyEpoch: number;
+  newPublicKeyFingerprint: string;
+  nonce: string;
+}): string {
+  return `nexus-remote-tunnel-rotate-v1|${params.nodeId}|${params.keyEpoch}|${params.newPublicKeyFingerprint}|${params.nonce}`;
+}
+
+/**
  * Option A public URL builder: `https://<nodeId>.<relayHost>` (preserving relay scheme/port).
  * Abstracted cleanly behind `resolvePublicNodeUrl` so alternative routing schemes can swap in one place.
  */
@@ -119,7 +172,8 @@ export function buildTunnelPublicUrl(relayUrl: string, nodeId: string): string {
   if (protocol !== "http:" && protocol !== "https:") {
     throw new Error(`unsupported relay protocol for public URL: ${parsed.protocol}`);
   }
-  return `${protocol}//${normalizedId}.${parsed.host}`;
+  const candidate = `${protocol}//${normalizedId}.${parsed.host}`;
+  return new URL(candidate).origin;
 }
 
 export const resolvePublicNodeUrl = buildTunnelPublicUrl;
@@ -229,10 +283,41 @@ export function hasRawPathTraversal(rawPathAndQuery: string): boolean {
   return false;
 }
 
+/** Validate that a tunneled `pathAndQuery` is a safe origin-relative path without traversal or control chars. */
+export function isValidTunnelPathAndQuery(pathAndQuery: unknown): pathAndQuery is string {
+  if (typeof pathAndQuery !== "string") return false;
+  if (!pathAndQuery.startsWith("/") || pathAndQuery.startsWith("//")) return false;
+  if (pathAndQuery.includes("\\") || /[\u0000-\u001f\u007f]/.test(pathAndQuery)) return false;
+  return !hasRawPathTraversal(pathAndQuery);
+}
+
+/**
+ * Shared fail-closed `/api/v1/*` route allowlist for `devicePrincipal` callers.
+ */
+export function isDevicePrincipalAllowedApiV1Route(
+  method: string,
+  canonicalPath: string,
+): boolean {
+  const upper = method.toUpperCase();
+  if (upper === "GET") {
+    return (
+      DEVICE_ALLOWED_V1_GET_PATHS.has(canonicalPath) ||
+      DEVICE_ALLOWED_V1_GET_PATTERNS.some((re) => re.test(canonicalPath))
+    );
+  }
+  if (upper === "POST") {
+    return (
+      canonicalPath === "/api/v1/messages" ||
+      /^\/api\/v1\/sessions\/[^/]+\/acp$/.test(canonicalPath)
+    );
+  }
+  return false;
+}
+
 /**
  * Strict WS upgrade path allowlist for tunneled WebSockets.
- * Permits only AG-UI WS, agent-session events WS, and agent ACP WS.
- * Explicitly refuses `/api/v1/peer/ws`, `/api/v1/peer/relay`, and `/api/v1/remote/tunnel`.
+ * Permits ONLY AG-UI WS (`/api/agui/ws`) and agent-session events WS (`/api/v1/agent-sessions/:id/events`).
+ * Refuses `/api/v1/agents/:id/acp`, `/api/v1/peer/ws`, `/api/v1/peer/relay`, and `/api/v1/remote/tunnel`.
  */
 export function isAllowedTunnelWsPath(rawPathname: string): boolean {
   const decoded = decodePathSafely(rawPathname);
@@ -240,29 +325,119 @@ export function isAllowedTunnelWsPath(rawPathname: string): boolean {
   const canonical = canonicalApiPath(decoded);
   if (!canonical) return false;
   if (canonical.split("/").includes("..")) return false;
-  if (canonical === "/api/v1/peer/ws" || canonical === "/api/v1/peer/relay") return false;
-  if (canonical === REMOTE_TUNNEL_WS_PATH) return false;
   if (canonical === "/api/agui/ws") return true;
   if (TUNNEL_SESSION_EVENTS_PATH_REGEX.test(canonical)) return true;
-  if (TUNNEL_ACP_WS_PATH_REGEX.test(canonical)) return true;
   return false;
 }
 
 /**
- * Blocked HTTP routes that must NEVER be reachable through a remote tunnel.
+ * Classify a tunneled HTTP request against the strict positive allowlist.
  */
-export function isBlockedTunnelHttpPath(rawPathname: string): boolean {
+export function classifyTunnelHttpRoute(
+  method: string,
+  rawPathname: string,
+): TunnelHttpRouteClass {
   const decoded = decodePathSafely(rawPathname);
-  if (decoded === null) return true;
+  if (decoded === null) return "denied";
   const canonical = canonicalApiPath(decoded);
-  if (!canonical) return true;
-  if (canonical.split("/").includes("..")) return true;
-  if (canonical === "/api/v1/relay" || canonical.startsWith("/api/v1/relay/")) return true;
-  if (canonical === REMOTE_TUNNEL_WS_PATH || canonical.startsWith(`${REMOTE_TUNNEL_WS_PATH}/`)) {
-    return true;
+  if (!canonical) return "denied";
+  if (canonical.split("/").includes("..")) return "denied";
+
+  const upper = method.toUpperCase();
+  if ((upper === "GET" || upper === "HEAD") && canonical !== "/api" && !canonical.startsWith("/api/")) {
+    return "static";
   }
-  if (canonical === "/api/v1/peer/ws" || canonical === "/api/v1/peer/relay") return true;
-  return false;
+
+  if (upper === "GET" && (canonical === "/api/login" || canonical === "/api/v1/device-auth/info")) {
+    return "public";
+  }
+  if (upper === "POST" && TUNNEL_PUBLIC_POST_PATHS.has(canonical)) {
+    return "public";
+  }
+
+  if (upper === "GET" && canonical === "/api/agui/observe") {
+    return "device_auth";
+  }
+  if (
+    canonical === "/api/conversation/prompt" &&
+    (upper === "GET" || upper === "POST" || upper === "PATCH")
+  ) {
+    return "device_auth";
+  }
+  if (upper === "POST" && TUNNEL_DEVICE_CONVERSATION_POST_PATHS.has(canonical)) {
+    return "device_auth";
+  }
+  if (isDevicePrincipalAllowedApiV1Route(upper, canonical)) {
+    return "device_auth";
+  }
+
+  return "denied";
+}
+
+export function isAllowedTunnelHttpRoute(method: string, rawPathname: string): boolean {
+  return classifyTunnelHttpRoute(method, rawPathname) !== "denied";
+}
+
+/** Inspect request headers for device credentials vs forbidden human/non-device credentials. */
+export function inspectTunnelAuthHeaders(
+  headers:
+    | ReadonlyArray<TunnelHeaderPair>
+    | Headers
+    | Record<string, string | string[] | undefined>,
+): { hasDeviceCred: boolean; hasDisallowedAuth: boolean } {
+  let authHeader: string | undefined;
+  const cookieParts: string[] = [];
+
+  const handleHeader = (key: string, value: string) => {
+    const lower = key.toLowerCase();
+    if (lower === "authorization") authHeader = value;
+    else if (lower === "cookie") cookieParts.push(value);
+  };
+
+  if (Array.isArray(headers)) {
+    for (const [k, v] of headers) handleHeader(k, v);
+  } else if (headers instanceof Headers) {
+    headers.forEach((v, k) => handleHeader(k, v));
+  } else {
+    for (const [k, v] of Object.entries(headers as Record<string, string | string[] | undefined>)) {
+      if (Array.isArray(v)) {
+        for (const item of v) handleHeader(k, item);
+      } else if (v !== undefined) {
+        handleHeader(k, v);
+      }
+    }
+  }
+
+  let hasDeviceCred = false;
+  let hasDisallowedAuth = false;
+
+  if (authHeader) {
+    const bearer = /^Bearer\s+(.+)$/i.exec(authHeader.trim())?.[1]?.trim();
+    if (bearer) {
+      if (bearer.startsWith("nx_dev_")) {
+        hasDeviceCred = true;
+      } else {
+        hasDisallowedAuth = true;
+      }
+    } else if (authHeader.trim()) {
+      hasDisallowedAuth = true;
+    }
+  }
+
+  const cookieHeader = cookieParts.join("; ");
+  for (const part of cookieHeader.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const name = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    if (name === "nexus_human") {
+      hasDisallowedAuth = true;
+    } else if (name === "nexus_device_session" && val) {
+      hasDeviceCred = true;
+    }
+  }
+
+  return { hasDeviceCred, hasDisallowedAuth };
 }
 
 const HOP_BY_HOP_HEADERS = new Set([

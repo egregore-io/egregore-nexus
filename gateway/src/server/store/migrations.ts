@@ -1914,6 +1914,7 @@ async function ensureRemoteTunnelNodesTable(db: Client): Promise<void> {
     `CREATE TABLE IF NOT EXISTS remote_tunnel_nodes (
       node_id TEXT PRIMARY KEY,
       public_key_fingerprint TEXT NOT NULL,
+      public_key_spki_b64 TEXT NOT NULL,
       key_epoch INTEGER NOT NULL,
       first_seen_at INTEGER NOT NULL,
       last_seen_at INTEGER NOT NULL
@@ -1923,6 +1924,7 @@ async function ensureRemoteTunnelNodesTable(db: Client): Promise<void> {
   const expected: ReadonlyArray<readonly [string, string, boolean, boolean]> = [
     ["node_id", "TEXT", false, true],
     ["public_key_fingerprint", "TEXT", true, false],
+    ["public_key_spki_b64", "TEXT", true, false],
     ["key_epoch", "INTEGER", true, false],
     ["first_seen_at", "INTEGER", true, false],
     ["last_seen_at", "INTEGER", true, false],
