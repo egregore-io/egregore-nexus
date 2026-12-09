@@ -2221,6 +2221,9 @@ impl ClaudeTurnCompletion {
                         if local {
                             pending.hook_absorbed = true;
                         }
+                        state
+                            .interrupted
+                            .stamp_native_receipt(pending.id, row.input.at_ms);
                         state.interrupted.mark_transcript_credited(pending.id);
                         claims.push((
                             pending.id,
@@ -2725,6 +2728,9 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                                         tracked.native_session = record.session_id.clone();
                                     }
                                 }
+                                state
+                                    .interrupted
+                                    .stamp_native_receipt(pending.id, record.hook_at_ms);
                                 if !entry_is_bus {
                                     break;
                                 }
@@ -2783,6 +2789,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                             session.as_deref(),
                             stop_prompt_id.as_deref(),
                             hook_key_mark,
+                            None,
                         );
                     } else {
                         state.interrupted.update_prompts_on_stop(

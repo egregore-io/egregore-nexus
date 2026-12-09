@@ -76,6 +76,9 @@ pub(crate) struct TrackedDeliveredPrompt {
     pub(crate) native_session: Option<String>,
     pub(crate) prompt_id: Option<String>,
     pub(crate) delivered_to_tui: bool,
+    /// Wall-clock ms when this prompt first reached the native terminal. An interruption Claude
+    /// recorded before this moment cannot be about this prompt (T-1050 redirect).
+    pub(crate) delivered_at_ms: Option<u64>,
     pub(crate) replied: bool,
     pub(crate) interrupted: bool,
     pub(crate) interrupted_at: Option<Instant>,
@@ -166,6 +169,7 @@ impl InterruptedPromptTracker {
             native_session,
             prompt_id: None,
             delivered_to_tui,
+            delivered_at_ms: delivered_to_tui.then(delivered_now_ms),
             replied: false,
             interrupted: false,
             interrupted_at: None,
@@ -196,9 +200,31 @@ impl InterruptedPromptTracker {
             .find(|tracked| tracked.pending_id == pending_id)
         {
             tracked.delivered_to_tui = true;
+            tracked.delivered_at_ms.get_or_insert_with(delivered_now_ms);
             if was_native_queued {
                 tracked.was_native_queued = true;
             }
+        }
+    }
+
+    /// A native receipt proves this prompt reached Claude no later than the receipt's own time;
+    /// never stamp delivery later than that (an interruption recorded after the receipt but
+    /// observed after it must still be attributable to this prompt).
+    pub(crate) fn stamp_native_receipt(&mut self, pending_id: u64, native_at_ms: Option<u64>) {
+        let Some(native_at_ms) = native_at_ms else {
+            return;
+        };
+        if let Some(tracked) = self
+            .prompts
+            .iter_mut()
+            .rev()
+            .find(|tracked| tracked.pending_id == pending_id)
+        {
+            tracked.delivered_at_ms = Some(
+                tracked
+                    .delivered_at_ms
+                    .map_or(native_at_ms, |stamped| stamped.min(native_at_ms)),
+            );
         }
     }
 
@@ -210,6 +236,7 @@ impl InterruptedPromptTracker {
             .find(|tracked| tracked.pending_id == pending_id)
         {
             tracked.delivered_to_tui = true;
+            tracked.delivered_at_ms.get_or_insert_with(delivered_now_ms);
             tracked.was_native_queued = false;
             tracked.transcript_credited = true;
         }
@@ -556,8 +583,15 @@ impl InterruptedPromptTracker {
         native_session: Option<&str>,
         prompt_id: Option<&str>,
         key_mark: Option<u64>,
+        recorded_at_ms: Option<u64>,
     ) {
-        mark_prompts_interrupted(&mut self.prompts, native_session, prompt_id, key_mark);
+        mark_prompts_interrupted(
+            &mut self.prompts,
+            native_session,
+            prompt_id,
+            key_mark,
+            recorded_at_ms,
+        );
     }
 
     pub(crate) fn update_prompts_on_stop(
@@ -634,11 +668,21 @@ pub(crate) fn mark_active_prompts_replied(
     }
 }
 
+fn delivered_now_ms() -> u64 {
+    u64::try_from(nexus_common::now()).unwrap_or(0)
+}
+
+/// `prompt_id` names the interrupted turn; `recorded_at_ms` is when Claude recorded the
+/// interruption, when known (transcript records). The newest-unreplied fallback only covers a
+/// prompt whose own Claude id is not known yet, so it never takes a prompt delivered after the
+/// interruption was recorded: a redirect's own Esc interrupts the turn before it, and that record
+/// can be observed after the redirect's Enter (T-1050).
 pub(crate) fn mark_prompts_interrupted(
     prompts: &mut VecDeque<TrackedDeliveredPrompt>,
     native_session: Option<&str>,
     prompt_id: Option<&str>,
     key_mark: Option<u64>,
+    recorded_at_ms: Option<u64>,
 ) {
     let now = Instant::now();
     let matches_session = |tracked: &TrackedDeliveredPrompt| {
@@ -667,6 +711,10 @@ pub(crate) fn mark_prompts_interrupted(
             && !tracked.replied
             && !tracked.was_native_queued
             && matches_session(tracked)
+            && !matches!(
+                (recorded_at_ms, tracked.delivered_at_ms),
+                (Some(recorded), Some(delivered)) if recorded < delivered
+            )
     }) {
         mark_tracked_interrupted(tracked, key_mark, now, true);
     }
@@ -1451,6 +1499,7 @@ pub(super) fn observe_delivered_prompt_turn_records(
                     root,
                     Some(prompt_id.as_str()),
                     key_mark,
+                    Some(record.at_ms),
                 );
             }
             ClaudeNativeTurnRecordKind::Assistant { .. } => {
