@@ -701,3 +701,164 @@ async fn default_engine_permission_wait_is_untimed_and_accepts_delayed_decision(
     assert_eq!(response["outcome"]["outcome"], "selected");
     assert_eq!(response["outcome"]["optionId"], "allow-once");
 }
+
+// --- T-1050 step 1 (T-771 port): incomplete disclosure never offers an affirmative allow ---
+
+struct CapturingDecisionPort {
+    offered: Mutex<Vec<PermissionRequestRecord>>,
+    select: &'static str,
+}
+
+#[async_trait]
+impl HookDecisionPort for CapturingDecisionPort {
+    async fn request_permission(
+        &self,
+        request: PermissionRequestRecord,
+    ) -> Result<PermissionDecisionOutcome, HookPortError> {
+        self.offered.lock().unwrap().push(request);
+        Ok(PermissionDecisionOutcome::Selected {
+            option_id: self.select.to_string(),
+            answered_by: "operator:earl".to_string(),
+        })
+    }
+}
+
+fn disclosure_cmd(outcome_path: &Path, spec: Value) -> HarnessCommand {
+    HarnessCommand {
+        env: vec![
+            ("FAKE_ACP_PERMISSION".to_string(), spec.to_string()),
+            (
+                "FAKE_ACP_PERMISSION_OUTCOME_PATH".to_string(),
+                outcome_path.display().to_string(),
+            ),
+        ],
+        ..make_cmd(outcome_path)
+    }
+}
+
+async fn run_disclosure_turn(
+    spec: Value,
+    select: &'static str,
+) -> (Value, Vec<PermissionRequestRecord>) {
+    let path = temp_outcome_path("disclosure");
+    let port = Arc::new(CapturingDecisionPort {
+        offered: Mutex::new(Vec::new()),
+        select,
+    });
+    let engine = AcpEngine::for_harness(HarnessId::new("claude").unwrap())
+        .with_permission_port(port.clone());
+    engine
+        .spawn_and_initialize(&disclosure_cmd(&path, spec))
+        .await
+        .expect("spawn_and_initialize");
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .expect("new_session");
+    engine
+        .inject_completion_observed("trigger permission".to_string())
+        .await
+        .expect("inject turn completes");
+    engine.kill().await;
+    let raw = std::fs::read_to_string(&path).expect("permission outcome written");
+    let _ = std::fs::remove_file(&path);
+    let offered = port.offered.lock().unwrap().clone();
+    (serde_json::from_str(&raw).expect("valid response"), offered)
+}
+
+fn oversized_raw_input() -> Value {
+    json!({ "command": "echo ok", "content": "x".repeat(64 * 1024) })
+}
+
+fn option_ids(record: &PermissionRequestRecord) -> Vec<String> {
+    record.options.iter().map(|o| o.option_id.clone()).collect()
+}
+
+#[tokio::test]
+async fn t1050_oversized_raw_input_offers_only_reject_options() {
+    let (response, offered) = run_disclosure_turn(
+        json!({
+            "toolCallId": "tool-big-1",
+            "title": "Run a big command",
+            "rawInput": oversized_raw_input(),
+            "options": [
+                {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "allow-always", "name": "Always allow", "kind": "allow_always"},
+                {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"}
+            ]
+        }),
+        "reject-once",
+    )
+    .await;
+    assert_eq!(offered.len(), 1, "one broker offer");
+    assert_eq!(
+        option_ids(&offered[0]),
+        vec!["reject-once".to_string()],
+        "truncated disclosure must never offer an allow option"
+    );
+    assert_eq!(offered[0].raw_input.as_ref().unwrap()["truncated"], true);
+    assert_eq!(response["outcome"]["outcome"], "selected");
+    assert_eq!(response["outcome"]["optionId"], "reject-once");
+}
+
+#[tokio::test]
+async fn t1050_oversized_raw_input_with_only_allow_options_cancels_without_an_offer() {
+    let (response, offered) = run_disclosure_turn(
+        json!({
+            "toolCallId": "tool-big-2",
+            "rawInput": oversized_raw_input(),
+            "options": [
+                {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"}
+            ]
+        }),
+        "allow-once",
+    )
+    .await;
+    assert!(offered.is_empty(), "no broker offer: {offered:?}");
+    assert_eq!(response["outcome"]["outcome"], "cancelled");
+}
+
+#[tokio::test]
+async fn t1050_duplicate_option_ids_fail_closed_before_disclosure_filtering() {
+    let (response, offered) = run_disclosure_turn(
+        json!({
+            "toolCallId": "tool-dup-1",
+            "rawInput": oversized_raw_input(),
+            "options": [
+                {"optionId": "same", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "same", "name": "Reject once", "kind": "reject_once"}
+            ]
+        }),
+        "same",
+    )
+    .await;
+    assert!(
+        offered.is_empty(),
+        "malformed options never reach the broker: {offered:?}"
+    );
+    assert_eq!(response["outcome"]["outcome"], "cancelled");
+}
+
+#[tokio::test]
+async fn t1050_in_budget_raw_input_is_disclosed_faithfully_with_all_options() {
+    let raw = json!({ "command": "ls -la", "cwd": "/tmp", "nested": { "n": 1 } });
+    let (response, offered) = run_disclosure_turn(
+        json!({
+            "toolCallId": "tool-small-1",
+            "rawInput": raw.clone(),
+            "options": [
+                {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"}
+            ]
+        }),
+        "allow-once",
+    )
+    .await;
+    assert_eq!(offered.len(), 1);
+    assert_eq!(
+        option_ids(&offered[0]),
+        vec!["allow-once".to_string(), "reject-once".to_string()]
+    );
+    assert_eq!(offered[0].raw_input.as_ref(), Some(&raw));
+    assert_eq!(response["outcome"]["optionId"], "allow-once");
+}
