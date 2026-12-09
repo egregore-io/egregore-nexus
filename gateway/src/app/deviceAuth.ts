@@ -27,12 +27,14 @@ export interface ParsedPairingInput {
   keyEpoch?: number;
   confirmationCode?: string;
   publicUrl?: string | null;
+  webAuthnRpId?: string | null;
 }
 
 export interface DeviceAuthInfoResponse {
   nodeId: string;
   keyEpoch: number;
   remoteAccessEnabled: boolean;
+  webAuthnRpId?: string | null;
 }
 
 export interface ClaimEnrollmentResult {
@@ -335,6 +337,9 @@ export function parsePairingInput(raw: string): ParsedPairingInput {
       ...(parsed.publicUrl === null || typeof parsed.publicUrl === "string"
         ? { publicUrl: parsed.publicUrl }
         : {}),
+      ...(parsed.webAuthnRpId === null || typeof parsed.webAuthnRpId === "string"
+        ? { webAuthnRpId: parsed.webAuthnRpId }
+        : {}),
     };
   }
   return { pairingCode: trimmed };
@@ -617,16 +622,19 @@ export async function claimDeviceEnrollment(params: {
 
   let nodeId = parsed.nodeId;
   let keyEpoch = parsed.keyEpoch;
-  if (!nodeId) {
+  let webAuthnRpId = parsed.webAuthnRpId;
+  if (!nodeId || webAuthnRpId === undefined) {
     const info = await fetchDeviceAuthInfo(fetchImpl);
     if (!info.remoteAccessEnabled) {
       throw new Error("Remote access is disabled on this node.");
     }
-    nodeId = info.nodeId;
-    keyEpoch = info.keyEpoch;
+    nodeId = nodeId ?? info.nodeId;
+    keyEpoch = keyEpoch ?? info.keyEpoch;
+    webAuthnRpId = webAuthnRpId !== undefined ? webAuthnRpId : info.webAuthnRpId;
   }
 
-  const rpId = typeof window !== "undefined" ? window.location.hostname : "localhost";
+  const rpId =
+    webAuthnRpId?.trim() || (typeof window !== "undefined" ? window.location.hostname : "localhost");
   const createChallenge = crypto.getRandomValues(new Uint8Array(32));
   const userId = crypto.getRandomValues(new Uint8Array(16));
   let created: PublicKeyCredential | null;
@@ -669,6 +677,7 @@ export async function claimDeviceEnrollment(params: {
     assertion = (await navigator.credentials.get({
       publicKey: {
         challenge: bufferSourceOf(proofChallenge),
+        rpId,
         allowCredentials: [{ id: created.rawId, type: "public-key" }],
         userVerification: "required",
         timeout: 60_000,
@@ -769,14 +778,19 @@ export async function signInRegisteredDevice(
     nodeId: string;
     keyEpoch: number;
     expiresAt: number;
+    webAuthnRpId?: string | null;
   }>(chRes, "sign-in challenge");
 
+  const rpId =
+    challenge.webAuthnRpId?.trim() ||
+    (typeof window !== "undefined" ? window.location.hostname : "localhost");
   const challengeBytes = fromBase64Url(challenge.challengeB64);
   let assertion: PublicKeyCredential | null;
   try {
     assertion = (await navigator.credentials.get({
       publicKey: {
         challenge: bufferSourceOf(challengeBytes),
+        rpId,
         ...(saved.credentialId
           ? { allowCredentials: [{ id: bufferSourceOf(fromBase64Url(saved.credentialId)), type: "public-key" }] }
           : {}),

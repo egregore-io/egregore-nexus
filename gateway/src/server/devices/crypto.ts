@@ -5,6 +5,7 @@ import {
   verify as cryptoVerify,
   type KeyObject,
 } from "node:crypto";
+import { isIP } from "node:net";
 
 export const DEVICE_KINDS = ["phone", "browser", "desktop"] as const;
 export type DeviceKind = (typeof DEVICE_KINDS)[number];
@@ -253,6 +254,37 @@ export function verifyEs256Signature(
   }
 }
 
+function isIpLiteralHost(host: string): boolean {
+  const unbracketed = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  return isIP(unbracketed) !== 0;
+}
+
+/**
+ * Check whether `rpId` is valid for `originHost` per W3C WebAuthn Level 3:
+ * exact host match (required for IP literals) or a registrable domain suffix,
+ * rejecting bare single-label TLDs such as `"io"` (except `"localhost"`).
+ */
+export function isValidWebAuthnRpIdForOrigin(rpId: string, originHost: string): boolean {
+  const normalizedRpId = rpId.trim().replace(/\.+$/, "").toLowerCase();
+  const normalizedHost = originHost.trim().replace(/\.+$/, "").toLowerCase();
+  if (!normalizedRpId || !normalizedHost) return false;
+
+  if (isIpLiteralHost(normalizedHost) || isIpLiteralHost(normalizedRpId)) {
+    return normalizedRpId === normalizedHost;
+  }
+
+  if (!normalizedRpId.includes(".")) {
+    if (normalizedRpId !== "localhost") return false;
+    return normalizedHost === "localhost" || normalizedHost.endsWith(".localhost");
+  }
+
+  if (normalizedRpId.startsWith(".") || normalizedRpId.endsWith(".") || normalizedRpId.includes("..")) {
+    return false;
+  }
+
+  return normalizedHost === normalizedRpId || normalizedHost.endsWith(`.${normalizedRpId}`);
+}
+
 /**
  * Verify a WebAuthn ES256 (ECDSA P-256 SHA-256) assertion using `node:crypto`:
  * checks `clientDataJSON.type`, exact `challenge`, strict `origin` allowlist,
@@ -266,6 +298,7 @@ export function verifyWebAuthnAssertion(params: {
   allowedOrigins: readonly string[];
   expectedType?: "webauthn.get" | "webauthn.create";
   expectedRpId?: string;
+  allowedRpIds?: readonly string[];
   assertion: WebAuthnAssertionInput;
 }): WebAuthnVerificationResult | WebAuthnVerificationFailure {
   let keyObject: KeyObject;
@@ -325,10 +358,25 @@ export function verifyWebAuthnAssertion(params: {
     return { ok: false, reason: "invalid_authenticator_data" };
   }
 
-  const rpId = params.expectedRpId ?? parsedOrigin.hostname;
-  const expectedRpIdHash = sha256Buffer(rpId);
+  const candidateRpIds =
+    params.allowedRpIds !== undefined
+      ? params.allowedRpIds
+      : params.expectedRpId !== undefined
+        ? [params.expectedRpId]
+        : [parsedOrigin.hostname];
   const actualRpIdHash = authData.subarray(0, 32);
-  if (!timingSafeEqual(actualRpIdHash, expectedRpIdHash)) {
+  let rpId: string | null = null;
+  for (const candidate of candidateRpIds) {
+    const normalized = candidate.trim().replace(/\.+$/, "").toLowerCase();
+    if (!isValidWebAuthnRpIdForOrigin(normalized, parsedOrigin.hostname)) {
+      continue;
+    }
+    if (timingSafeEqual(actualRpIdHash, sha256Buffer(normalized))) {
+      rpId = normalized;
+      break;
+    }
+  }
+  if (!rpId) {
     return { ok: false, reason: "rpid_hash_mismatch" };
   }
 
@@ -386,6 +434,7 @@ export function verifyEnrollmentProof(params: {
   proofSignatureB64?: string;
   proofAssertion?: WebAuthnAssertionInput;
   allowedOrigins: readonly string[];
+  allowedRpIds?: readonly string[];
 }): { ok: true } | { ok: false; reason: string } {
   let fingerprint: string;
   try {
@@ -422,6 +471,7 @@ export function verifyEnrollmentProof(params: {
     publicKeySpkiB64: params.publicKeySpkiB64,
     expectedChallengeB64,
     allowedOrigins: params.allowedOrigins,
+    allowedRpIds: params.allowedRpIds,
     expectedType: assertionType,
     assertion: params.proofAssertion,
   });
@@ -438,6 +488,7 @@ export function verifyDeviceAuthProof(params: {
   signatureB64?: string;
   assertion?: WebAuthnAssertionInput;
   allowedOrigins: readonly string[];
+  allowedRpIds?: readonly string[];
 }): { ok: true } | { ok: false; reason: string } {
   if (params.authKind === "ed25519") {
     if (!params.signatureB64) {
@@ -461,6 +512,7 @@ export function verifyDeviceAuthProof(params: {
     publicKeySpkiB64: params.publicKeySpkiB64,
     expectedChallengeB64: params.challengeB64,
     allowedOrigins: params.allowedOrigins,
+    allowedRpIds: params.allowedRpIds,
     expectedType: "webauthn.get",
     assertion: params.assertion,
   });

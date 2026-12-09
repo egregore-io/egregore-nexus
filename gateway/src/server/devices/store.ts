@@ -761,6 +761,7 @@ export async function claimDeviceEnrollment(
     proofSignatureB64?: string;
     proofAssertion?: WebAuthnAssertionInput;
     allowedOrigins: readonly string[];
+    allowedRpIds?: readonly string[];
     now?: number;
   },
 ): Promise<{
@@ -879,6 +880,7 @@ export async function claimDeviceEnrollment(
     proofSignatureB64: params.proofSignatureB64,
     proofAssertion: params.proofAssertion,
     allowedOrigins: params.allowedOrigins,
+    allowedRpIds: params.allowedRpIds,
   });
   if (!pop.ok) {
     await recordAccessAudit(db, {
@@ -1999,6 +2001,7 @@ export async function verifyDeviceAuthChallenge(
     signatureB64?: string;
     assertion?: WebAuthnAssertionInput;
     allowedOrigins: readonly string[];
+    allowedRpIds?: readonly string[];
     sessionTtlMs?: number;
     now?: number;
     genToken?: () => string;
@@ -2113,6 +2116,7 @@ export async function verifyDeviceAuthChallenge(
     signatureB64: params.signatureB64,
     assertion: params.assertion,
     allowedOrigins: params.allowedOrigins,
+    allowedRpIds: params.allowedRpIds,
   });
   if (!proof.ok) {
     await recordAccessAudit(db, {

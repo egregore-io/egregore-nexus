@@ -124,6 +124,13 @@ export interface TunnelStatusDto {
   relayUrl: string | null;
   lastError: string | null;
   connectedAt: string | null;
+  relayBlind?: boolean;
+}
+
+export interface RemoteAccessPairingDto {
+  sharedPasskeyDomain: string | null;
+  relayBlind: boolean;
+  ready: boolean;
 }
 
 export interface RemoteAccessPolicyDto {
@@ -134,6 +141,7 @@ export interface RemoteAccessPolicyDto {
   defaultRelayUrl?: string;
   effectivePublicUrl?: string | null;
   tunnelStatus?: TunnelStatusDto;
+  pairing?: RemoteAccessPairingDto;
   policyRevision: number;
   updatedAt: number;
   nodeId?: string;
@@ -168,6 +176,7 @@ export interface IssuedEnrollmentDto {
     confirmationCode: string;
     expiresAt: number;
     publicUrl: string | null;
+    webAuthnRpId?: string | null;
     nodeSignature: string;
   };
 }
