@@ -635,6 +635,12 @@ impl Adapter for OpenCodeAdapter {
         self.engine.cancel_active_turn().await
     }
 
+    async fn compact(&self) -> Result<(), AdapterInjectError> {
+        // The session advertises `compact` through ACP `available_commands_update`; the engine
+        // sends it only then, so `/compact` never reaches the model as chat text.
+        self.engine.compact_via_advertised_command().await
+    }
+
     async fn inject_with_accepted_event(
         &self,
         prompt: String,

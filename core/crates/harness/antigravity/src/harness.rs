@@ -419,6 +419,12 @@ impl Adapter for AntigravityAdapter {
         self.engine.cancel_active_turn().await
     }
 
+    async fn compact(&self) -> Result<(), AdapterInjectError> {
+        // The session advertises `compact` through ACP `available_commands_update`; the engine
+        // sends it only then, so `/compact` never reaches the model as chat text.
+        self.engine.compact_via_advertised_command().await
+    }
+
     fn observe_turn(&self) -> nexus_contracts::TurnObservation {
         nexus_contracts::TurnObservation {
             steer_capability: self.steer_capability(),
