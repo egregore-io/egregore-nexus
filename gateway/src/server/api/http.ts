@@ -4,6 +4,7 @@
 // `handlers.ts` can both import it without a cycle.
 import { z } from "zod";
 import type { Client } from "@libsql/client";
+import type { CommandEnqueueReceipt } from "@server/command/ingress";
 
 import type { ReadDb } from "@drizzle/client";
 import type { HumanReadDeliveryMarker } from "@server/delivery/humanRead";
@@ -106,6 +107,13 @@ export interface CommandIntentSender {
     caller?: GatewayCallerIdentity,
     opts?: { idempotencyKey?: string },
   ): Promise<T>;
+  /** Durable acceptance without waiting for the daemon to finish the command. */
+  enqueue?(
+    kind: string,
+    req: unknown,
+    caller?: GatewayCallerIdentity,
+    opts?: { idempotencyKey?: string },
+  ): Promise<CommandEnqueueReceipt>;
 }
 
 /** Daemon-owned notification-source identity view used by the Gateway edge. */

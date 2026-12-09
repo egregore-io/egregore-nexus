@@ -99,6 +99,10 @@ pub mod harness {
     pub const REVIVE: &str = "harness.revive";
     /// Switch a harness runtime between headed (`pty`) and headless (`acp`) modes in place.
     pub const SWITCH_MODE: &str = "harness.switch_mode";
+    /// Operator restart: cycle a live harness runtime in its current mode under the same session.
+    pub const RESTART: &str = "harness.restart";
+    /// Operator stop: tear down a harness runtime while keeping its grants and membership.
+    pub const STOP: &str = "harness.stop";
     /// Inject one operator prompt into an existing or revived harness runtime.
     pub const PROMPT: &str = "harness.prompt";
     /// Explicitly steer a native Codex turn without entering the normal prompt boundary queue.

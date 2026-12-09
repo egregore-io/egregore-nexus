@@ -827,6 +827,7 @@ async fn claim_next_for_lane(
                     command_kinds::harness::LAUNCH,
                     command_kinds::harness::REVIVE,
                     command_kinds::harness::SWITCH_MODE,
+                    command_kinds::harness::RESTART,
                 ],
             )
             .await?
@@ -894,6 +895,7 @@ async fn claim_next_for_lane(
                     command_kinds::harness::LAUNCH,
                     command_kinds::harness::REVIVE,
                     command_kinds::harness::SWITCH_MODE,
+                    command_kinds::harness::RESTART,
                 ],
             )
             .await?
@@ -1217,6 +1219,7 @@ impl WorkerLane {
                 command_kinds::harness::LAUNCH
                     | command_kinds::harness::REVIVE
                     | command_kinds::harness::SWITCH_MODE
+                    | command_kinds::harness::RESTART
             ),
             Self::Control => {
                 !Self::MessageSend.owns_kind(kind)
@@ -1972,6 +1975,8 @@ fn command_method(kind: &str) -> Option<&'static str> {
         command_kinds::harness::LAUNCH => Some("launch"),
         command_kinds::harness::REVIVE => Some("revive"),
         command_kinds::harness::SWITCH_MODE => Some("switchMode"),
+        command_kinds::harness::RESTART => Some("restart"),
+        command_kinds::harness::STOP => Some("stop"),
         command_kinds::harness::PROMPT => Some("prompt"),
         command_kinds::harness::STEER => Some("steer"),
         command_kinds::harness::INTERRUPT => Some("interrupt"),

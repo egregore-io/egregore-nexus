@@ -415,6 +415,7 @@ impl StoreClient {
             command_kinds::harness::LAUNCH
                 | command_kinds::harness::REVIVE
                 | command_kinds::harness::SWITCH_MODE
+                | command_kinds::harness::RESTART
         ) && self.timeout == DEFAULT_TIMEOUT
         {
             DEFAULT_HARNESS_LAUNCH_TIMEOUT
@@ -571,6 +572,7 @@ impl StoreClient {
             command_kinds::harness::LAUNCH
                 | command_kinds::harness::REVIVE
                 | command_kinds::harness::SWITCH_MODE
+                | command_kinds::harness::RESTART
         ) && self.timeout == DEFAULT_TIMEOUT
         {
             DEFAULT_HARNESS_LAUNCH_TIMEOUT

@@ -758,6 +758,9 @@ async fn handle_query(
         }
         return handle_local_store_read_query(state, request_id, caller, params).await;
     }
+    if method == "local.lifecycle.status" {
+        return handle_local_lifecycle_status(state, request_id, caller, params).await;
+    }
     if method == "local.sessionQueue.read" {
         return handle_local_session_queue_read(state, request_id, caller, params).await;
     }
@@ -1343,6 +1346,64 @@ struct LocalSessionQueueReadRequest {
     events_after: Option<i64>,
     #[serde(default)]
     client_message_id: Option<String>,
+}
+
+/// T-795: exact operator lifecycle command status by id. `local.store.read` is unavailable under
+/// split store authority, so the Gateway reads only the three lifecycle command kinds here.
+async fn handle_local_lifecycle_status(
+    state: &AppState,
+    request_id: String,
+    caller: Option<DaemonIpcCaller>,
+    params: Value,
+) -> DaemonIpcResponse {
+    if !caller.as_ref().is_some_and(is_local_operator) {
+        return failure(
+            request_id,
+            codes::UNAUTHORIZED,
+            "lifecycle status reads require local operator authority",
+        );
+    }
+    let Some(command_id) = params
+        .get("commandId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
+    else {
+        return failure(
+            request_id,
+            codes::INVALID_PARAMS,
+            "lifecycle status requires an exact commandId",
+        );
+    };
+    use nexus_store::command_kinds::harness;
+    let row = match CommandIntents::new(&state.store).get(command_id).await {
+        Ok(row) => row.filter(|row| {
+            matches!(
+                row.kind.as_str(),
+                harness::REVIVE | harness::RESTART | harness::STOP
+            )
+        }),
+        Err(error) => return store_failure(request_id, error.to_contract_error()),
+    };
+    let Some(row) = row else {
+        return DaemonIpcResponse::success(request_id, json!({ "command": null }));
+    };
+    let parse = |raw: &Option<String>| {
+        raw.as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or(Value::Null)
+    };
+    let request: Value = serde_json::from_str(&row.request_json).unwrap_or(Value::Null);
+    DaemonIpcResponse::success(
+        request_id,
+        json!({ "command": {
+            "commandId": row.command_id,
+            "kind": row.kind,
+            "status": row.status,
+            "sessionId": request.get("sessionId").cloned().unwrap_or(Value::Null),
+            "error": parse(&row.error_json),
+            "revision": row.revision,
+        }}),
+    )
 }
 
 async fn handle_local_session_queue_read(

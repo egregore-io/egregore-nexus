@@ -20,6 +20,10 @@ No session-move event is needed for ordinary resume: the response and existing r
 
 T-795 will expose operator-only Gateway Restart/Stop/Resume against this same canonical target/service. Restart must reuse T-654 idle/draft guards, await a clean exit and resume the same conversation; endpoint and operation states are not implemented in T-798.
 
+T-795 daemon kinds (verified human operator only, checked before parsing, strict `{ sessionId }`):
+- `harness.restart` → method `restart` (harness-launch lane): the `harness.switch_mode` path forced to cycle in the runtime's current mode (same idle wait, teardown guards, epoch fence and exact-session respawn); returns `SwitchModeResponse` with `switched: true` when a live runtime cycled. A stopped runtime is revived as a same-mode switch (`switched: false`).
+- `harness.stop` → method `stop` (control lane): the `admin.remove --kill` path selected by exact session (operator-stop record, teardown, offline, native-session archive) that keeps access grants, emits the `stopped` lifecycle instead of `agent.removed`, and returns `RemoveResponse { status: "stopped" }`.
+
 T-663 will reuse the same identity/lifecycle authority for headed↔headless transition after Vega's study and per-harness conversation compatibility are reviewed. Transport conversion is not implemented by T-798.
 
 nel's Lens contract: keep its selected canonical session ID after a successful resume; display the server result only if it matches that ID. Native root/model evidence may refresh inside that identity. Do not select a new native conversation as a Lens runtime or use current-tab state as lifecycle authority.

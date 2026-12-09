@@ -2559,6 +2559,15 @@ export interface Response {
 }
 
 /**
+ * Restart one registered canonical Nexus agent runtime in its current mode (`harness.restart`):
+ * the same idle-wait, teardown guards and exact-session respawn as a mode switch, forced to cycle.
+ * Returns [`SwitchModeResponse`].
+ */
+export interface RestartRequest {
+	sessionId: SessionId;
+}
+
+/**
  * Resume one registered canonical Nexus session using only its stored conversation and
  * transport. This is an operator lifecycle action, never a fresh launch or native-id lookup.
  */
@@ -2891,6 +2900,15 @@ export interface SteerResponse {
 	accepted: boolean;
 	delivery: SteerDelivery;
 	turnId?: string;
+}
+
+/**
+ * Stop one registered canonical Nexus agent runtime by exact session (`harness.stop`): records
+ * the operator stop and tears the runtime down, keeping access grants and identity. Returns
+ * [`RemoveResponse`] with status `"stopped"`.
+ */
+export interface StopRequest {
+	sessionId: SessionId;
 }
 
 /** `nexus msg subscribe <topic>` — `group` = competing-consumer group. */
