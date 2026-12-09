@@ -281,6 +281,13 @@ pub enum TurnBoundary {
         /// Last assistant message from a `StopFailure` hook record, when present.
         last_assistant_message: Option<String>,
     },
+    /// The turn was interrupted mid-reply (Esc). Claude fires no `Stop` hook for it; its only
+    /// native record is the structured interrupted `user` transcript row, recognised by
+    /// [`super::turn_observation::parse_native_turn_record`] (never by its text) (T-1050).
+    Interrupted {
+        /// Claude prompt id of the interrupted turn.
+        prompt_id: String,
+    },
 }
 
 /// A compaction marker recovered from hook or transcript records.
@@ -702,6 +709,12 @@ fn boundary(value: &Value, event: Option<&str>) -> Option<TurnBoundary> {
             ),
         }),
         _ => {
+            use super::turn_observation::{parse_native_turn_record, ClaudeNativeTurnRecordKind};
+            if let Some(record) = parse_native_turn_record(value) {
+                if let ClaudeNativeTurnRecordKind::Interrupted { prompt_id, .. } = record.kind {
+                    return Some(TurnBoundary::Interrupted { prompt_id });
+                }
+            }
             let reason = value
                 .pointer("/message/stop_reason")
                 .and_then(string_value)?;
