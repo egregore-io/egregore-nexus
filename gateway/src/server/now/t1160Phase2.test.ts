@@ -514,7 +514,9 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     expect(gapRead.gap).toBe("pruned");
 
     // Verify GatewayProjectionService:
-    // - Class A events skip projection_events & skip HotCacheConsumerRunner / hotCache.append
+    // - Un-numbered raw.live signals (subscribeRawLive) skip hotCache.append & projection_events (zero SQLite writes)
+    // - Numbered Class A projection frames stay strictly FIFO through hotCache alongside Class B (zero sequence_gap)
+    //   while still skipping projection_events (skipClassAProjectionEventLog)
     // - Class B message.accepted writes durable_events, runs afterReceipt & onDurableEventCommitted,
     //   and keeps bus_messages.rowid separate from durable_events.seq!
     const hotDir = await mkdtemp(join(tmpdir(), "nexus-t1160-hotcache-"));
@@ -525,18 +527,26 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     const nowStore = createGatewayNowStore({ gatewayBootId: "gw-svc-1" });
     const afterReceipt = vi.fn(async () => "completed" as const);
     const durableNotified: Array<{ topic: string; seq: number }> = [];
+    let emitRawLive!: (frame: Record<string, unknown>) => void;
     let emitFrame!: (frame: Record<string, unknown>) => void;
+    const acked: number[] = [];
 
     const service = new GatewayProjectionService(
       db,
       {
         ready: Promise.resolve(),
         close() {},
+        subscribeRawLive(handlers) {
+          emitRawLive = handlers.onFrame;
+          return () => {};
+        },
         subscribeProjections(handlers) {
           emitFrame = handlers.onFrame as unknown as (frame: Record<string, unknown>) => void;
           return () => {};
         },
-        ackProjection: async () => undefined,
+        ackProjection: async ({ throughSeq }) => {
+          acked.push(throughSeq);
+        },
       },
       undefined,
       {
@@ -551,6 +561,20 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     services.push(service);
     await service.start();
 
+    // 1) Un-numbered raw.live signals skip hotCache.append AND skip projection_events (zero SQLite writes):
+    emitRawLive({
+      t: "raw.live",
+      kind: "identity.upserted",
+      occurredAt: 990,
+      payload: { agentId: "a_raw", name: "raw-messenger", owner: "alice", status: "online" },
+    });
+    await waitFor(() => nowStore.getMembers({ includeOffline: true }).some((m) => m.agentId === "a_raw"));
+    expect(
+      hotCacheAppendSpy.mock.calls.filter(([entry]) => entry.laneKey === "projection"),
+    ).toEqual([]);
+    expect((await db.execute("SELECT count(*) AS n FROM projection_events")).rows[0]?.n).toBe(0);
+
+    // 2) Numbered Class A & Class B frames on subscribeProjections flow strictly FIFO through hotCache:
     emitFrame({
       t: "projection",
       event: {
@@ -578,30 +602,10 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     emitFrame({
       t: "projection",
       event: {
-        eventId: "pres:1",
+        eventId: "msg:m_1",
         daemonEpoch: "d-1",
         seq: 3,
         occurredAt: 1010,
-        kind: "presence.changed",
-        version: 1,
-        payload: { agentId: "a_msg", runtimeId: "r_msg", presence: "busy" },
-      },
-    });
-    // Wait until Class A presence hits RAM NowStore BEFORE sending Class B message:
-    await waitFor(() => nowStore.getMembers().some((m) => m.agentId === "a_msg" && m.presence === "busy"));
-    const projectionAppendsBeforeMsg = hotCacheAppendSpy.mock.calls.filter(
-      ([entry]) => entry.laneKey === "projection",
-    );
-    expect(projectionAppendsBeforeMsg).toEqual([]);
-    expect((await db.execute("SELECT count(*) AS n FROM projection_events")).rows[0]?.n).toBe(0);
-
-    emitFrame({
-      t: "projection",
-      event: {
-        eventId: "msg:m_1",
-        daemonEpoch: "d-1",
-        seq: 4,
-        occurredAt: 1020,
         kind: "message.accepted",
         version: 1,
         payload: {
@@ -613,17 +617,36 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
         },
       },
     });
+    emitFrame({
+      t: "projection",
+      event: {
+        eventId: "pres:1",
+        daemonEpoch: "d-1",
+        seq: 4,
+        occurredAt: 1020,
+        kind: "presence.changed",
+        version: 1,
+        payload: { agentId: "a_msg", runtimeId: "r_msg", presence: "busy" },
+      },
+    });
 
-    await waitFor(() => durableNotified.some((e) => e.topic === "evt.message.accepted"));
+    await waitFor(
+      () =>
+        durableNotified.some((e) => e.topic === "evt.message.accepted")
+        && nowStore.getMembers().some((m) => m.agentId === "a_msg" && m.presence === "busy")
+        && acked.includes(4),
+    );
 
     expect(
       hotCacheAppendSpy.mock.calls
         .filter(([entry]) => entry.laneKey === "projection")
         .map(([entry]) => entry.eventKind),
-    ).toEqual(["message.accepted"]);
+    ).toEqual(["identity.upserted", "runtime.upserted", "message.accepted", "presence.changed"]);
+    expect((await db.execute("SELECT count(*) AS n FROM projection_gaps")).rows[0]?.n).toBe(0);
+    expect(acked).toEqual([1, 2, 3, 4]);
     expect(afterReceipt).toHaveBeenCalledTimes(1);
     expect((await db.execute("SELECT seq, kind FROM projection_events ORDER BY seq")).rows).toEqual([
-      { seq: 4, kind: "message.accepted" },
+      { seq: 3, kind: "message.accepted" },
     ]);
 
     const durableRow = await db.execute("SELECT seq FROM durable_events WHERE event_id = 'msg:m_1'");

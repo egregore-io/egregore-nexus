@@ -107,6 +107,8 @@ export interface GatewayProjectionConsumerOptions {
 
 export interface ProjectionFrameOutcome {
   outcome: "applied" | "duplicate" | "quarantined" | "gap";
+  /** The consumer saw a frame past its cursor: frames the daemon still holds are missing. */
+  sequenceGap?: boolean;
   daemonEpoch?: string;
   throughSeq?: number;
   afterCommitSkipped?: boolean;
@@ -417,7 +419,7 @@ export class GatewayProjectionConsumer {
         reason: "sequence_gap",
         recordedAt: this.now(),
       });
-      return { outcome: "gap" };
+      return { outcome: "gap", sequenceGap: true };
     }
 
     let result: "applied" | "duplicate";
