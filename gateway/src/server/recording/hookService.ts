@@ -306,6 +306,7 @@ export class HookRecordingHealth {
         eventKind: admission => admission.meta.eventKind,
         invocationId: admission => admission.meta.invocationId,
         nextAttemptDelayMs: admission => this.entryDelayMs(admission.key),
+        onAppended: (admission, rowSeq) => { admission.seq = rowSeq; },
         buildContext: (raw, row) => this.buildAdmissionFromRow(raw, row),
         now: () => this.monotonicNow(),
         ...(options.hotCacheStore ? { store: options.hotCacheStore } : {}),
@@ -545,8 +546,23 @@ export class HookRecordingHealth {
 
   private async commitBatch(raws: unknown[], admissions: RecordingAdmission[], checkpoint?: string): Promise<void> {
     const last = admissions[admissions.length - 1]!;
-    const effectiveCheckpoint = checkpoint ?? JSON.stringify({ hotcache_epoch: this.serviceEpoch, seq: last.seq });
-    return this.commitWith(() => this.recordBatch!(raws, effectiveCheckpoint), last);
+    let batchSeq = last.seq;
+    for (const admission of admissions) {
+      if (admission.seq > batchSeq) batchSeq = admission.seq;
+    }
+    if (checkpoint) {
+      try {
+        const parsed = JSON.parse(checkpoint) as { seq?: unknown };
+        if (typeof parsed?.seq === "number" && Number.isSafeInteger(parsed.seq) && parsed.seq > batchSeq) {
+          batchSeq = parsed.seq;
+        }
+      } catch {
+        // Non-JSON custom checkpoints fall back to admission seqs.
+      }
+    }
+    const effectiveCheckpoint = checkpoint ?? JSON.stringify({ hotcache_epoch: this.serviceEpoch, seq: batchSeq });
+    const committedAdmission = batchSeq === last.seq ? last : { ...last, seq: batchSeq };
+    return this.commitWith(() => this.recordBatch!(raws, effectiveCheckpoint), committedAdmission);
   }
 
   private async commit(raw: unknown, admission: RecordingAdmission): Promise<void> {

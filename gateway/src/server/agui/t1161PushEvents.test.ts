@@ -777,6 +777,45 @@ describe("T-1161 Gateway push events", () => {
       expect(topicClient.frames.some((f) => f.t === "session.transcript.updated" && f.sessionId === "s_rec")).toBe(true);
       expect(foreignClient.frames.filter((f) => f.t === "session.transcript.updated")).toEqual([]);
     });
+
+    it("T-1169: publishTranscriptUpdated strictly advances latestSeq even when a subsequent commit supplies a regressed or duplicate seq", async () => {
+      const bus = createGatewayPushEvents();
+      const frames: Array<{ sessionId: string; latestSeq: number }> = [];
+      const unsub = bus.subscribeTranscriptUpdated((frame) => {
+        frames.push({ sessionId: frame.sessionId, latestSeq: frame.latestSeq });
+      });
+      try {
+        bus.publishTranscriptUpdated({ agentId: "a_rec", sessionId: "s_rec", seq: 7_565_500 });
+        await Promise.resolve();
+        expect(frames).toEqual([{ sessionId: "s_rec", latestSeq: 7_565_500 }]);
+
+        // Regressed seq (e.g. small admittedSeq after high HotCache row.seq) MUST still strictly advance.
+        bus.publishTranscriptUpdated({ agentId: "a_rec", sessionId: "s_rec", seq: 2_652 });
+        await Promise.resolve();
+        expect(frames).toEqual([
+          { sessionId: "s_rec", latestSeq: 7_565_500 },
+          { sessionId: "s_rec", latestSeq: 7_565_501 },
+        ]);
+
+        // Duplicate seq on a distinct later commit MUST also strictly advance.
+        bus.publishTranscriptUpdated({ agentId: "a_rec", sessionId: "s_rec", seq: 7_565_501 });
+        await Promise.resolve();
+        expect(frames).toEqual([
+          { sessionId: "s_rec", latestSeq: 7_565_500 },
+          { sessionId: "s_rec", latestSeq: 7_565_501 },
+          { sessionId: "s_rec", latestSeq: 7_565_502 },
+        ]);
+
+        // Same-tick coalescing still collapses multiple commits into one strictly-advancing frame.
+        bus.publishTranscriptUpdated({ agentId: "a_rec", sessionId: "s_rec", seq: 7_565_510 });
+        bus.publishTranscriptUpdated({ agentId: "a_rec", sessionId: "s_rec", seq: 3 });
+        await Promise.resolve();
+        expect(frames).toHaveLength(4);
+        expect(frames[3]!.latestSeq).toBe(7_565_511);
+      } finally {
+        unsub();
+      }
+    });
   });
 
   describe("3. session.model push event (verbatim projectSessionModels + all 5 triggers + dedupe)", () => {
