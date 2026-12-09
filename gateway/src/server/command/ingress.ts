@@ -58,6 +58,9 @@ export const COMMAND_KINDS = {
   harnessInterrupt: "harness.interrupt",
   harnessCompact: "harness.compact",
   harnessWarm: "harness.warm",
+  harnessSwitchMode: "harness.switch_mode",
+  harnessRevive: "harness.revive",
+  harnessRemove: "harness.remove",
   adminSpawn: "admin.spawn",
   adminRemove: "admin.remove",
   adminEvict: "admin.evict",
@@ -696,7 +699,10 @@ function callerRow(caller: GatewayCallerIdentity | undefined): CommandCallerRow 
     clientKey: caller.clientKey,
     kind: caller.kind ?? Kind.Human,
     locality: caller.locality ?? Locality.Local,
-    access: caller.access,
+    access:
+      caller.access === "peer" && caller.peerLinkMode === "owner"
+        ? "peer:owner"
+        : caller.access,
     principalId: caller.principalId,
     tier: caller.tier ?? Tier.Admin,
   };

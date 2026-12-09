@@ -148,7 +148,12 @@ export interface PeerStreamEmitter {
 
 export type PeerStreamHandler = (
   params: unknown,
-  ctx: PeerLinkRequestContext & { streamId: string; emitter: PeerStreamEmitter; signal: AbortSignal },
+  ctx: PeerLinkRequestContext & {
+    streamId: string;
+    emitter: PeerStreamEmitter;
+    signal: AbortSignal;
+    onInput: (handler: (data: unknown) => void) => void;
+  },
 ) => Promise<void> | void;
 
 export type PeerBusDeliveryHandler = (
@@ -213,6 +218,12 @@ interface PeerLifecycleTrace {
 
 let nextPeerLifecycleId = 0;
 
+interface InboundPeerStreamState {
+  abort: AbortController;
+  onInput?: (data: unknown) => void;
+  bufferedInputs: unknown[];
+}
+
 interface ActivePeerConnection {
   node: string;
   wireNodeName: string;
@@ -231,7 +242,7 @@ interface ActivePeerConnection {
   livenessProbePromise?: Promise<boolean>;
   pendingRpcs: Map<string, PendingRpc>;
   outboundStreams: Map<string, ClientStreamSubscription>;
-  inboundStreams: Map<string, AbortController>;
+  inboundStreams: Map<string, InboundPeerStreamState>;
 }
 
 type InboundPeerAuthResult =
@@ -279,6 +290,7 @@ export class PeerLinkManager {
   readonly localNodeName: string;
   readonly localFingerprint: string;
   readonly allowTalkMode: boolean;
+  readonly nexusHome?: string;
   private cachedLocalNodeId?: string;
   private readonly resolveLocalNodeIdFn: () => string;
   private readonly getDb: () => Promise<Client> | Client;
@@ -346,6 +358,7 @@ export class PeerLinkManager {
 
   constructor(options: PeerLinkManagerOptions) {
     this.getDb = options.db;
+    this.nexusHome = options.nexusHome;
     this.localNodeName = sanitizeNodeName(
       options.localNodeName ?? resolveLocalNodeName(),
     );
@@ -2165,7 +2178,7 @@ export class PeerLinkManager {
     kind: string,
     params: unknown,
     handlers: ClientStreamSubscription,
-  ): { streamId: string; close: (reason?: string) => void } {
+  ): { streamId: string; send: (data: unknown) => void; close: (reason?: string) => void } {
     const conn = this.active.get(node);
     if (
       !conn ||
@@ -2196,6 +2209,15 @@ export class PeerLinkManager {
     });
     return {
       streamId,
+      send: (data: unknown) => {
+        if (
+          conn.outboundStreams.has(streamId) &&
+          conn.ws.readyState === WebSocket.OPEN &&
+          this.isCurrentGeneration(node, conn.generation)
+        ) {
+          this.sendFrame(conn.ws, { t: "stream.input", streamId, data });
+        }
+      },
       close: (reason?: string) => {
         if (conn.outboundStreams.delete(streamId) && conn.ws.readyState === WebSocket.OPEN) {
           this.sendFrame(conn.ws, { t: "stream.close", streamId, reason });
@@ -3546,7 +3568,8 @@ export class PeerLinkManager {
           return;
         }
         const abort = new AbortController();
-        conn.inboundStreams.set(frame.streamId, abort);
+        const streamState: InboundPeerStreamState = { abort, bufferedInputs: [] };
+        conn.inboundStreams.set(frame.streamId, streamState);
         const emitter: PeerStreamEmitter = {
           send: (data) => {
             if (
@@ -3566,6 +3589,16 @@ export class PeerLinkManager {
             }
           },
         };
+        const onInput = (cb: (data: unknown) => void) => {
+          streamState.onInput = cb;
+          if (streamState.bufferedInputs.length > 0 && !abort.signal.aborted) {
+            const pending = streamState.bufferedInputs.splice(0);
+            for (const item of pending) {
+              if (abort.signal.aborted) break;
+              cb(item);
+            }
+          }
+        };
         void Promise.resolve(
           handler(frame.params, {
             peerNode: conn.node,
@@ -3575,6 +3608,7 @@ export class PeerLinkManager {
             streamId: frame.streamId,
             emitter,
             signal: abort.signal,
+            onInput,
           }),
         ).catch((error) => {
           emitter.close(error instanceof Error ? error.message : "stream error");
@@ -3586,6 +3620,17 @@ export class PeerLinkManager {
         if (sub) sub.onEvent(frame.data);
         return;
       }
+      case "stream.input": {
+        const inbound = conn.inboundStreams.get(frame.streamId);
+        if (inbound && !inbound.abort.signal.aborted) {
+          if (inbound.onInput) {
+            inbound.onInput(frame.data);
+          } else if (inbound.bufferedInputs.length < 256) {
+            inbound.bufferedInputs.push(frame.data);
+          }
+        }
+        return;
+      }
       case "stream.close": {
         const outbound = conn.outboundStreams.get(frame.streamId);
         if (outbound) {
@@ -3595,7 +3640,7 @@ export class PeerLinkManager {
         const inbound = conn.inboundStreams.get(frame.streamId);
         if (inbound) {
           conn.inboundStreams.delete(frame.streamId);
-          inbound.abort();
+          inbound.abort.abort();
         }
         return;
       }
@@ -3856,9 +3901,9 @@ export class PeerLinkManager {
       conn.outboundStreams.delete(id);
       sub.onClose?.(reason);
     }
-    for (const [id, abort] of conn.inboundStreams.entries()) {
+    for (const [id, inbound] of conn.inboundStreams.entries()) {
       conn.inboundStreams.delete(id);
-      abort.abort();
+      inbound.abort.abort();
     }
     if (options.clearSharedPresence === false) {
       return;

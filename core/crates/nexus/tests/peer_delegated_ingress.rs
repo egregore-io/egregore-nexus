@@ -831,24 +831,39 @@ fn spawn_daemon_ipc_admits_uuid_and_renamed_legacy_peer_deliveries_and_resumes_r
                 },
             ),
             (
-                "disallowed-thread-delete",
-                command_kinds::thread::DELETE,
-                base_caller.clone(),
+                "owner-peer-wrong-kind-agent",
+                command_kinds::harness::SWITCH_MODE,
+                DaemonIpcCaller {
+                    access: Some("peer:owner".into()),
+                    kind: Kind::Agent,
+                    ..base_caller.clone()
+                },
             ),
             (
-                "disallowed-admin-grant-tier",
-                command_kinds::admin::GRANT_TIER,
-                base_caller.clone(),
+                "owner-peer-unknown-access-tier",
+                command_kinds::harness::SWITCH_MODE,
+                DaemonIpcCaller {
+                    access: Some("peer:admin".into()),
+                    ..base_caller.clone()
+                },
             ),
             (
-                "disallowed-identity-rename",
-                command_kinds::identity::RENAME,
-                base_caller.clone(),
+                "owner-peer-mismatched-ns",
+                command_kinds::harness::SWITCH_MODE,
+                DaemonIpcCaller {
+                    access: Some("peer:owner".into()),
+                    principal_id: Some("peer:lnk_other:operator".into()),
+                    ..base_caller.clone()
+                },
             ),
             (
-                "disallowed-agent-grant-access",
-                command_kinds::agent::GRANT_ACCESS,
-                base_caller.clone(),
+                "owner-peer-wrong-tier-admin",
+                command_kinds::harness::SWITCH_MODE,
+                DaemonIpcCaller {
+                    access: Some("peer:owner".into()),
+                    tier: Tier::Admin,
+                    ..base_caller.clone()
+                },
             ),
         ];
 

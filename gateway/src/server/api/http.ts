@@ -56,6 +56,8 @@ export interface GatewayCallerIdentity {
   kind?: Kind;
   locality?: Locality;
   access?: string;
+  /** Verified peer link mode (`"owner" | "talk"`) when `access === "peer"`. */
+  peerLinkMode?: "owner" | "talk";
   principalId?: string;
   tier?: Tier;
   scopes?: PrincipalScope[];

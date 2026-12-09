@@ -17,6 +17,25 @@ import {
 } from "@server/command/sessionQueue";
 import { resolveGatewayCaller } from "@server/auth/requestIdentity";
 import { webAuthModeFromEnv } from "@server/auth/webAuthMode";
+import { getGatewayStore } from "@server/store/client";
+import { gatewayPeerLinkManager } from "@server/peer/registry";
+import type { PeerLinkManager } from "@server/peer/manager";
+import {
+  authorizeOriginRemoteSessionCaller,
+  proxyRemoteSessionCompact,
+  resolveRemoteSessionTarget,
+  type PeerHomeAuthorizedContext,
+} from "@server/peer/sessionProxy";
+import { parseQualifiedRemoteAddress } from "@server/peer/protocol";
+
+export interface ConversationCompactDeps {
+  env?: NodeJS.ProcessEnv;
+  now?: () => number;
+  getWriteDb?: () => Promise<Client>;
+  canonicalDb?: () => Client | Promise<Client>;
+  peerLinks?: () => PeerLinkManager | undefined;
+  peerAuth?: PeerHomeAuthorizedContext;
+}
 
 // Native compaction may wait for an active turn to settle and then perform model-backed
 // summarization. Keep the generic IPC deadline short, but give this explicitly long-running
@@ -52,11 +71,15 @@ function statusForError(err: unknown): number {
   return 502;
 }
 
-export async function handleConversationCompactPost(request: Request): Promise<Response> {
+export async function handleConversationCompactPost(
+  request: Request,
+  deps: ConversationCompactDeps = {},
+): Promise<Response> {
   let body: {
     name?: string;
     agentId?: string;
     expectedSessionId?: string;
+    node?: unknown;
     clientMessageId?: string;
   };
   try {
@@ -66,6 +89,9 @@ export async function handleConversationCompactPost(request: Request): Promise<R
   }
   const selectorError = exactSessionError(body);
   if (selectorError) return json({ error: selectorError }, 400);
+  const hasRemoteHint =
+    body.node !== undefined ||
+    (typeof body.name === "string" && Boolean(parseQualifiedRemoteAddress(body.name)));
   const targetName = body.name ?? body.agentId;
   if (!targetName) return json({ error: "name is required" }, 400);
   const target = {
@@ -76,20 +102,65 @@ export async function handleConversationCompactPost(request: Request): Promise<R
       : {}),
   };
 
-  const mode = webAuthModeFromEnv(process.env);
-  const resolved = await resolveGatewayCaller(
-    request,
-    { authMode: mode, db: getWriteDbLazy },
-    { rejectInvalidExplicit: true, requireIdentity: true },
-  );
-  if ("rejection" in resolved) return resolved.rejection;
-  const identity = resolved.caller ?? null;
-  if (!identity) return json({ error: "not logged in" }, 401);
-  if (identity.devicePrincipal) {
-    return json(
-      { error: { code: "device_command_not_allowed", message: "harness.compact is not permitted for owner devices" } },
-      403,
+  let identity;
+  if (deps.peerAuth) {
+    if (deps.peerAuth.linkMode !== "owner" || deps.peerAuth.operation !== "session.control") {
+      return json({ error: "compact is restricted to owner links" }, 403);
+    }
+    identity = deps.peerAuth.caller;
+  } else {
+    const mode = webAuthModeFromEnv(deps.env ?? process.env);
+    const resolved = await resolveGatewayCaller(
+      request,
+      { authMode: mode, now: deps.now, db: deps.getWriteDb ?? getWriteDbLazy, canonicalDb: deps.canonicalDb },
+      { rejectInvalidExplicit: true, requireIdentity: true },
     );
+    if ("rejection" in resolved) return resolved.rejection;
+    identity = resolved.caller ?? null;
+    if (!identity) return json({ error: "not logged in" }, 401);
+    if (identity.devicePrincipal) {
+      return json(
+        { error: { code: "device_command_not_allowed", message: "harness.compact is not permitted for owner devices" } },
+        403,
+      );
+    }
+
+    if (hasRemoteHint) {
+      const db = await Promise.resolve()
+        .then(() => (deps.canonicalDb ?? getGatewayStore)())
+        .catch(() => undefined);
+      if (!db) {
+        return json({ error: "agent directory unavailable for remote target" }, 503);
+      }
+      const remoteLookup = await resolveRemoteSessionTarget(db, {
+        node: typeof body.node === "string" ? body.node : undefined,
+        name: body.name,
+        agentId: body.agentId,
+        sessionId: body.expectedSessionId,
+      }).catch(() => ({
+        notFound: `remote agent not found${body.node !== undefined ? ` on node ${String(body.node)}` : ""}`,
+      }));
+      if (remoteLookup) {
+        if ("notFound" in remoteLookup) {
+          return json({ error: remoteLookup.notFound }, 404);
+        }
+        const peerManager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+        if (!peerManager) {
+          return json({ error: "peer link manager is unavailable" }, 503);
+        }
+        const originAuth = authorizeOriginRemoteSessionCaller(
+          identity,
+          peerManager.localNodeName,
+          "session.control",
+        );
+        if (!originAuth.ok) {
+          return json({ error: originAuth.message }, originAuth.status);
+        }
+        return proxyRemoteSessionCompact(peerManager, remoteLookup.target, originAuth.peerCaller, {
+          clientMessageId: body.clientMessageId,
+        });
+      }
+    }
   }
 
   try {
@@ -105,7 +176,13 @@ export async function handleConversationCompactPost(request: Request): Promise<R
     );
     const resultError = exactSessionResultError(body.expectedSessionId, result);
     if (resultError) return json({ error: resultError }, 502);
-    return json({ ok: true, result }, 201);
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (deps.peerAuth) {
+      headers["x-nexus-agent-id"] = deps.peerAuth.target.agentId;
+      headers["x-nexus-session-id"] = deps.peerAuth.target.sessionId;
+      headers["x-nexus-runtime-id"] = deps.peerAuth.target.runtimeId;
+    }
+    return new Response(JSON.stringify({ ok: true, result }), { status: 201, headers });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return json({ error: message }, statusForError(err));

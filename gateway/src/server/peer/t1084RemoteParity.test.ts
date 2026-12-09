@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -17,7 +18,12 @@ import { handleConversationCompactPost } from "../../routes/api/conversation.com
 import { attachAguiWsUpgrade } from "@server/agui/ws.mjs";
 import { PeerLinkManager } from "./manager";
 import { PEER_WS_PATH } from "./protocol";
-import { registerPeerSessionHandlers } from "./sessionProxy";
+import {
+  registerPeerSessionHandlers,
+  syncOwnerCredentialsWithPeer,
+} from "./sessionProxy";
+import { normalizeAndValidateDevicePublicKey } from "@server/devices/crypto";
+import { listOwnerDevices } from "@server/devices/store";
 
 interface ParityNode {
   folder: string;
@@ -194,7 +200,7 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
       canonicalDb: () => box.db,
       authMode: "local-operator",
       commands: {
-        submit: async (kind, params) => {
+        submit: (async (kind: string, params: unknown) => {
           const p = (params ?? {}) as Record<string, unknown>;
           if (kind === "harness.switch_mode") {
             return {
@@ -223,7 +229,7 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
             return { sessionId: String(p.sessionId ?? "s_box_claude"), status: "revived" };
           }
           return { ok: true, kind, params };
-        },
+        }) as unknown as <T = unknown>(kind: string, req: unknown) => Promise<T>,
       },
     });
 
@@ -337,7 +343,7 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
     );
     expect(deleteRes.status).toBe(200);
 
-    // 4. Remote steer & compact (must NOT return 501 / local-only error)
+    // 4. Remote steer & compact (Owner = 201, Talk = 403)
     const steerRes = await handleConversationSteerPost(
       new Request("http://127.0.0.1/api/conversation/steer", {
         method: "POST",
@@ -352,10 +358,31 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
       }),
       {
         canonicalDb: () => desk.db,
+        peerLinks: () => desk.manager,
         env: { ...process.env, NEXUS_WEB_AUTH: "local-operator" },
       },
     );
-    expect(steerRes.status).not.toBe(501);
+    expect(steerRes.status).toBe(201);
+
+    const talkSteerRes = await handleConversationSteerPost(
+      new Request("http://127.0.0.1/api/conversation/steer", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          name: "claude@box",
+          agentId: "a_box_claude",
+          expectedSessionId: "s_box_claude",
+          node: "box",
+          text: "steer denied on talk",
+        }),
+      }),
+      {
+        canonicalDb: () => talkPeer.db,
+        peerLinks: () => talkPeer.manager,
+        env: { ...process.env, NEXUS_WEB_AUTH: "local-operator" },
+      },
+    );
+    expect(talkSteerRes.status).toBe(403);
 
     const compactRes = await handleConversationCompactPost(
       new Request("http://127.0.0.1/api/conversation/compact", {
@@ -368,8 +395,32 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
           node: "box",
         }),
       }),
+      {
+        canonicalDb: () => desk.db,
+        peerLinks: () => desk.manager,
+        env: { ...process.env, NEXUS_WEB_AUTH: "local-operator" },
+      },
     );
-    expect(compactRes.status).not.toBe(501);
+    expect(compactRes.status).toBe(201);
+
+    const talkCompactRes = await handleConversationCompactPost(
+      new Request("http://127.0.0.1/api/conversation/compact", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          name: "claude@box",
+          agentId: "a_box_claude",
+          expectedSessionId: "s_box_claude",
+          node: "box",
+        }),
+      }),
+      {
+        canonicalDb: () => talkPeer.db,
+        peerLinks: () => talkPeer.manager,
+        env: { ...process.env, NEXUS_WEB_AUTH: "local-operator" },
+      },
+    );
+    expect(talkCompactRes.status).toBe(403);
   });
 
   it("bridges interactive headed terminal WS over Owner peer link to remote terminal_socket.rs and denies Talk links", async () => {
@@ -496,5 +547,97 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
         talkOutcome.closeCode === 4403 ||
         talkOutcome.errorFrame?.t === "error",
     ).toBe(true);
+  });
+
+  it("replicates owner passkey credentials and revocations peer-to-peer over Owner links while denying Talk links", async () => {
+    const desk = await createNode("desk");
+    const box = await createNode("box");
+    const talkPeer = await createNode("talker");
+
+    registerPeerSessionHandlers(box.manager, {
+      db: () => box.db,
+      apiV1: async () => Response.json({ ok: true }),
+      prompt: async () => Response.json({ ok: true }, { status: 201 }),
+      interrupt: async () => Response.json({ ok: true }, { status: 201 }),
+    });
+
+    const ownerLink = await box.manager.createInboundLink("desk", undefined, "owner");
+    await desk.manager.addOutboundLink("box", box.url, ownerLink.token, "owner");
+    await waitFor(async () =>
+      (await desk.manager.listLinks()).some((l) => l.node === "box" && l.status === "connected"),
+    );
+
+    const talkLink = await box.manager.createInboundLink("talker", undefined, "talk");
+    await talkPeer.manager.addOutboundLink("box", box.url, talkLink.token, "talk");
+    await waitFor(async () =>
+      (await talkPeer.manager.listLinks()).some((l) => l.node === "box" && l.status === "connected"),
+    );
+
+    // Register one EC P-256 passkey credential locally on desk.
+    const { publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const spkiB64 = (publicKey.export({ type: "spki", format: "der" }) as Buffer).toString("base64");
+    const { spkiB64: normalizedSpki } = normalizeAndValidateDevicePublicKey("webauthn_es256", spkiB64);
+    const now = Date.now();
+    await desk.db.execute({
+      sql: `INSERT INTO owner_devices (
+        device_id, label, device_kind, auth_kind, public_key_spki_b64,
+        credential_id, key_epoch, grant_revision,
+        status, resources_json, operate_expires_at,
+        created_at, approved_at, last_seen_at, revoked_at, revoked_reason
+      ) VALUES ('dev_earl_iphone', 'Earl iPhone', 'phone', 'webauthn_es256', ?, 'cred_1', 1, 1, 'active', '{"agentIds":[],"threadIds":[],"projectIds":[]}', NULL, ?, ?, NULL, NULL, NULL)`,
+      args: [normalizedSpki, now, now],
+    });
+    for (const scope of ["read", "message", "operate"]) {
+      await desk.db.execute({
+        sql: `INSERT INTO device_grants (device_id, scope, granted_at, updated_at) VALUES ('dev_earl_iphone', ?, ?, ?)`,
+        args: [scope, now, now],
+      });
+    }
+
+    const deskCaller = { name: "earl", node: "desk", kind: "human" as const, tier: "admin" as const };
+    const firstSync = await syncOwnerCredentialsWithPeer(desk.manager, "box", deskCaller, desk.db);
+    expect(firstSync.appliedRemote).toBe(1);
+
+    const boxDevices = await listOwnerDevices(box.db);
+    expect(boxDevices).toHaveLength(1);
+    expect(boxDevices[0]).toMatchObject({
+      deviceId: "dev_earl_iphone",
+      label: "Earl iPhone",
+      status: "active",
+      credentialId: "cred_1",
+      keyEpoch: 1,
+      grantRevision: 1,
+    });
+
+    // Seed an active device session on box, then revoke on desk and replicate.
+    await box.db.execute({
+      sql: `INSERT INTO device_sessions (
+        session_id, token_hash, device_id, key_epoch, policy_revision,
+        expires_at, revoked_at, created_at, last_seen_at, last_activity_at
+      ) VALUES ('dvs_box_1', 'hash_1', 'dev_earl_iphone', 1, 1, ?, NULL, ?, ?, ?)`,
+      args: [now + 3_600_000, now, now, now],
+    });
+
+    await desk.db.execute({
+      sql: `UPDATE owner_devices SET status = 'revoked', grant_revision = 2, revoked_at = ?, revoked_reason = 'lost_phone' WHERE device_id = 'dev_earl_iphone'`,
+      args: [now + 10],
+    });
+    const revokeSync = await syncOwnerCredentialsWithPeer(desk.manager, "box", deskCaller, desk.db);
+    expect(revokeSync.appliedRemote).toBe(1);
+
+    const boxAfterRevoke = await listOwnerDevices(box.db);
+    expect(boxAfterRevoke[0]?.status).toBe("revoked");
+    const sessAfter = await box.db.execute(`SELECT revoked_at FROM device_sessions WHERE session_id = 'dvs_box_1'`);
+    expect(sessAfter.rows[0]?.revoked_at).not.toBeNull();
+
+    // Talk peer MUST be denied owner credential sync (403).
+    await expect(
+      syncOwnerCredentialsWithPeer(
+        talkPeer.manager,
+        "box",
+        { name: "bob", node: "talker", kind: "human", tier: "admin" },
+        talkPeer.db,
+      ),
+    ).rejects.toMatchObject({ code: "forbidden", status: 403 });
   });
 });

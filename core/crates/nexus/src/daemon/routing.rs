@@ -301,6 +301,15 @@ fn require_admin<'a>(caller: &'a Option<Caller>) -> Result<&'a Caller, RpcError>
     }
 }
 
+fn require_admin_or_owner_peer<'a>(caller: &'a Option<Caller>) -> Result<&'a Caller, RpcError> {
+    let c = require(caller)?;
+    if c.tier == Tier::Admin || super::device_authority::is_verified_owner_peer_caller(c) {
+        Ok(c)
+    } else {
+        Err(unauthorized("admin tier required"))
+    }
+}
+
 fn parse_dlq_since(raw: Option<&str>) -> Result<Option<i64>, ContractError> {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -625,6 +634,18 @@ async fn authenticated_caller_kind(state: &AppState, caller: &Caller) -> Result<
             nexus_contracts::Kind::Human,
         ));
     }
+    if super::device_authority::is_verified_owner_peer_caller(caller) {
+        return Ok(nexus_contracts::entity_kind::dotted(
+            nexus_contracts::Locality::Trusted,
+            nexus_contracts::Kind::Human,
+        ));
+    }
+    if super::device_authority::is_verified_device_caller(caller) {
+        return Ok(nexus_contracts::entity_kind::dotted(
+            nexus_contracts::Locality::External,
+            nexus_contracts::Kind::Human,
+        ));
+    }
     Ok(Sessions::new(&state.store)
         .find_by_session_id(&caller.session)
         .await
@@ -730,7 +751,7 @@ async fn route_launch(
     req: &Request,
 ) -> Result<Value, RpcError> {
     let caller = if req.method == "admin.spawn" {
-        require_admin(caller)?
+        require_admin_or_owner_peer(caller)?
     } else {
         require(caller)?
     };
@@ -776,7 +797,7 @@ async fn route_revive(
         .map_err(|e| contract_to_rpc(&e))?;
         request
     } else {
-        let caller = require_admin(caller)?;
+        let caller = require_admin_or_owner_peer(caller)?;
         if caller.agent_id.is_some()
             || (caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
                 && !is_local_operator_caller(caller))
@@ -809,7 +830,7 @@ async fn route_switch_mode(
     caller: &Option<Caller>,
     req: &Request,
 ) -> Result<Value, RpcError> {
-    let caller = require_admin(caller)?;
+    let caller = require_admin_or_owner_peer(caller)?;
     if caller.agent_id.is_some()
         || (caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
             && !is_local_operator_caller(caller))
@@ -1770,7 +1791,7 @@ async fn route_request_inner(
             // Delegated peer callers carry synthetic project `"default"` and MUST NEVER
             // reassign a local agent's workspace via `ensure_in_workspace`.
             let is_delegated_peer = c.locality == nexus_contracts::Locality::Trusted
-                && c.access.as_deref() == Some("peer");
+                && matches!(c.access.as_deref(), Some("peer" | "peer:owner"));
             if !is_delegated_peer {
                 // The member must live in the thread's workspace or fan-out can't reach it (spec §12.4).
                 state
@@ -1968,7 +1989,7 @@ async fn route_request_inner(
 
         // ---- Admin (tier-gated before target parsing/lookup; AdminPort also guards) ----
         "admin.remove" => {
-            let c = require_admin(caller)?;
+            let c = require_admin_or_owner_peer(caller)?;
             let r: RemoveRequest = parse(p)?;
             let out = state
                 .remove_agent(c, r.agent_id.as_ref(), &r.name, r.kill)
@@ -1978,7 +1999,7 @@ async fn route_request_inner(
         }
         // EVICT — remove the agent from every thread it's in (session + process untouched).
         "admin.evict" => {
-            let c = require_admin(caller)?;
+            let c = require_admin_or_owner_peer(caller)?;
             let r: RemoveRequest = parse(p)?;
             let name = state
                 .evict_agent(r.agent_id.as_ref(), &r.name, &c.project)
@@ -1992,7 +2013,7 @@ async fn route_request_inner(
         }
         // DELETE — purge the agent entirely (kill process + erase all daemon-store rows).
         "admin.delete" => {
-            let c = require_admin(caller)?;
+            let c = require_admin_or_owner_peer(caller)?;
             let r: RemoveRequest = parse(p)?;
             let out = state
                 .delete_agent(c, r.agent_id.as_ref(), &r.name)

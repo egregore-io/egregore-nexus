@@ -84,13 +84,19 @@ async fn register_agent(state: &AppState, name: &str, key: &str) -> (String, Str
     let reg = state
         .identity
         .register(RegisterRequest {
+            agent_id: None,
             name: Some(name.into()),
-            project: Some("default".into()),
-            client_key: Some(key.into()),
+            harness: HarnessId::new("claude").unwrap(),
+            harness_session_id: format!("h_{key}"),
+            project: "default".into(),
+            client_key: key.into(),
+            runtime_credential: None,
+            tier: Tier::Agent,
             kind: Some(Kind::Agent),
-            harness: Some(HarnessId::Claude),
+            locality: Locality::Local,
+            access: None,
+            role: None,
             cwd: Some("/tmp".into()),
-            ..Default::default()
         })
         .await
         .expect("register agent");
@@ -238,7 +244,7 @@ async fn t1084_daemon_trusts_gateway_boundary_for_owner_peer_and_device_commands
     let state = app_state().await;
     let home = tempfile::tempdir().unwrap();
     let ipc = spawn_daemon_ipc_with_boot_epoch(state.clone(), "boot-t1084-cmd", home.path()).await;
-    let worker = command_worker::spawn_command_worker(state.clone(), "boot-t1084-cmd".into());
+    let worker = command_worker::spawn(state.clone());
 
     let (ada_id, ada_sid) = register_agent(&state, "ada", "ck_ada_cmd").await;
     let (bob_id, _bob_sid) = register_agent(&state, "bob", "ck_bob_cmd").await;
@@ -319,6 +325,7 @@ async fn t1084_daemon_trusts_gateway_boundary_for_owner_peer_and_device_commands
     .expect("owner peer admin.delete must succeed");
     assert_eq!(delete["status"], "deleted");
 
-    worker.abort();
+    command_worker::begin_shutdown(&state).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), worker).await;
     ipc.shutdown().await;
 }

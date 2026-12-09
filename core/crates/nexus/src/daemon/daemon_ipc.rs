@@ -852,15 +852,6 @@ async fn handle_query(
             None,
         ),
         Some(evidence) if evidence.device_authority.is_some() => {
-            if !matches!(method.as_str(), "agent.acp.state" | "agent.acp.call") {
-                return failure(
-                    request_id,
-                    codes::FORBIDDEN,
-                    format!(
-                        "device_command_not_allowed: query method '{method}' is not permitted for remote devices"
-                    ),
-                );
-            }
             match super::device_authority::verify_remote_device_authority(
                 &state.store,
                 &evidence,
@@ -874,6 +865,27 @@ async fn handle_query(
                 Err(error) => return store_failure(request_id, error),
             }
         }
+        Some(evidence) if is_gateway_delegated_peer_principal(&method, &evidence) => (
+            Some(Caller {
+                agent_id: None,
+                session: SessionId(
+                    evidence
+                        .session_id
+                        .clone()
+                        .expect("verified peer query caller has a session id"),
+                ),
+                name: evidence
+                    .name
+                    .clone()
+                    .expect("verified peer query caller has a qualified name"),
+                project: evidence.project.clone(),
+                tier: Tier::Agent,
+                locality: Locality::Trusted,
+                access: evidence.access.clone(),
+                principal_id: evidence.principal_id.clone(),
+            }),
+            None,
+        ),
         Some(evidence) => {
             match resolve_registered_query_caller_with_session(state, &evidence).await {
                 Ok((caller, row)) => (
@@ -2952,9 +2964,10 @@ fn is_gateway_local_bus_bridge_principal(kind: &str, caller: &DaemonIpcCaller) -
         && caller.tier == Tier::Agent
 }
 
-/// The boot-token-authenticated local Gateway delegates a caller only after checking its peer
-/// link. Such a caller has no local client key and is never admitted as an operator.
-fn is_gateway_delegated_peer_principal(kind: &str, caller: &DaemonIpcCaller) -> bool {
+/// The boot-token-authenticated local Gateway delegates a peer caller after enforcing outside peer
+/// link policy (Owner vs Talk) at the Gateway boundary. The daemon validates only well-formed
+/// delegated peer identity shape and never duplicates outside peer ACLs or command allowlists.
+fn is_gateway_delegated_peer_principal(_kind: &str, caller: &DaemonIpcCaller) -> bool {
     if caller.device_authority.is_some() {
         return false;
     }
@@ -2979,14 +2992,17 @@ fn is_gateway_delegated_peer_principal(kind: &str, caller: &DaemonIpcCaller) -> 
     else {
         return false;
     };
-    super::command_worker::is_gateway_delegated_peer_command(kind)
+    let access_ok = match caller.access.as_deref() {
+        Some("peer") => matches!(caller.kind, Kind::Human | Kind::Agent),
+        Some("peer:owner") => caller.kind == Kind::Human,
+        _ => false,
+    };
+    access_ok
         && session_ns == principal_ns
         && caller.runtime_id == caller.session_id
         && caller.agent_id.is_none()
         && caller.client_key.is_none()
-        && matches!(caller.kind, Kind::Human | Kind::Agent)
         && caller.locality == Locality::Trusted
-        && caller.access.as_deref() == Some("peer")
         && caller.tier == Tier::Agent
         && caller.project == "default"
 }
@@ -2999,6 +3015,15 @@ fn command_row(
     idempotency_key: Option<String>,
 ) -> NewCommandIntent {
     let caller = caller.unwrap_or_else(anonymous_caller);
+    let caller_tier = if caller.locality == Locality::Trusted
+        && caller.access.as_deref() == Some("peer:owner")
+        && caller.tier == Tier::Agent
+        && caller.kind == Kind::Human
+    {
+        "peer_owner".into()
+    } else {
+        tier_token(caller.tier).into()
+    };
     let caller_name = caller
         .name
         .clone()
@@ -3017,7 +3042,7 @@ fn command_row(
         caller_client_key: caller.client_key,
         caller_principal_id: caller.principal_id,
         caller_kind: Some(entity_kind::dotted(caller.locality, caller.kind)),
-        caller_tier: Some(tier_token(caller.tier).into()),
+        caller_tier: Some(caller_tier),
         idempotency_key,
         request_json: serde_json::to_string(&params).unwrap_or_else(|_| "null".into()),
         created_at: now(),
