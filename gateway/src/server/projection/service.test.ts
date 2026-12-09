@@ -13,6 +13,7 @@ import { getProjectionEventsRowCount, pruneProjectionEventsBatch } from "../stor
 import { AfterReceiptProcessor } from "../hooks/afterReceipt";
 import { applyCanonicalProjection } from "./apply";
 import type { ProjectionFrame } from "./consumer";
+import { HotCacheStore } from "../recording/hotCacheSqlite";
 import { GatewayProjectionService } from "./service";
 
 function messageFrame(seq: number, overrides: Record<string, unknown> = {}): ProjectionFrame {
@@ -2451,6 +2452,86 @@ describe("Gateway projection service", () => {
       await service.close();
       await processor.close();
       await db.closeAndJoin();
+    }
+  });
+
+  it("T-1160: preserves strict FIFO order across Class B and Class A numbered frames when hotCache is active (no false sequence_gap)", async () => {
+    const db = await testDb();
+    const hotCache = new HotCacheStore({ inMemory: true });
+    let onFrame!: (frame: ProjectionFrame) => void;
+    const acked: number[] = [];
+    const resyncProjections = vi.fn();
+
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      resyncProjections,
+      close: vi.fn(),
+    }, undefined, { hotCache }));
+
+    try {
+      await service.start();
+
+      // Exact live sequence pattern (B, B, B, A, B): numbered Class A frame immediately
+      // follows a burst of Class B frames while hotCache is enabled.
+      onFrame(messageFrame(1));
+      onFrame({
+        t: "projection",
+        event: {
+          eventId: "delivery:d_2",
+          daemonEpoch: "boot-1",
+          seq: 2,
+          occurredAt: 20,
+          kind: "delivery.settled",
+          version: 1,
+          payload: { messageId: "m_1", recipientAgentId: "a_1", state: "delivered" },
+        },
+      });
+      onFrame(messageFrame(3));
+      onFrame({
+        t: "projection",
+        event: {
+          eventId: "presence:p_4",
+          daemonEpoch: "boot-1",
+          seq: 4,
+          occurredAt: 40,
+          kind: "presence.changed",
+          version: 1,
+          payload: { runtimeId: "r_1", presence: "busy" },
+        },
+      });
+      onFrame(messageFrame(5));
+
+      await waitFor(
+        () => acked.includes(5) || resyncProjections.mock.calls.length > 0,
+        2000,
+      ).catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      const gaps = (await db.execute("SELECT after_seq, through_seq, reason FROM projection_gaps")).rows.map((r) => ({ ...r }));
+      expect(gaps).toEqual([]);
+      expect(resyncProjections).toHaveBeenCalledTimes(0);
+      expect((await db.execute("SELECT daemon_epoch, through_seq FROM projection_cursors")).rows.map((r) => ({ ...r }))).toEqual([
+        { daemon_epoch: "boot-1", through_seq: 5 },
+      ]);
+      expect(acked).toEqual([1, 2, 3, 4, 5]);
+      expect(service.status()).toEqual({
+        status: "ok",
+        lastError: null,
+        since: null,
+        throughSeq: 5,
+        daemonEpoch: "boot-1",
+        consecutiveFailures: 0,
+      });
+    } finally {
+      await service.close();
+      hotCache.close();
     }
   });
 });
