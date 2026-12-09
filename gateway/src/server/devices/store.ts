@@ -147,6 +147,7 @@ export type DevicePrincipalContext = DevicePrincipal;
 
 const SPECIFIC_WEBAUTHN_FAILURE_CODES = new Set([
   "missing_webauthn_assertion",
+  "invalid_backup_state_flags",
   "backup_eligible_credential_rejected",
   "backed_up_credential_rejected",
   "user_verification_required",
