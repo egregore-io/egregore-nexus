@@ -17,6 +17,7 @@ import { bindWebSocketCsrf } from "../auth/browserMutationAuth.mjs";
 import { currentSocketLocality } from "../auth/requestIdentity";
 import {
   checkDeviceOperateGrant,
+  DEVICE_SESSION_COOKIE_NAME,
   extractDeviceTokenFromRequest,
   isDeviceResourceAllowed,
   resolveDeviceCallerFromToken,
@@ -24,6 +25,7 @@ import {
 import { emptyDeviceResources } from "../devices/crypto";
 import { isDeviceSessionStillActive } from "../devices/store";
 import { sharedDeviceSessionHub } from "../devices/sessionHub";
+import { parseCookies } from "../http/cookies";
 import {
   inspectTunnelAuthHeaders,
   isAllowedTunnelWsPath,
@@ -661,6 +663,12 @@ export async function attachAguiWsUpgrade(server, options = {}) {
       }
       if (!authCheck.hasDeviceCred || !deviceCred.hasExplicitDeviceCredential || !deviceCred.token) {
         writeUpgradeRejection(socket, 401, "Unauthorized");
+        return;
+      }
+      const expectedOriginSource =
+        override.publicOrigin ?? currentSocketLocality()?.tunnelPublicOrigin ?? request.url;
+      if (hasTunneledWsCswshViolation(request, expectedOriginSource)) {
+        writeUpgradeRejection(socket, 403, "Forbidden");
         return;
       }
       const onErr = () => {};
@@ -4106,6 +4114,33 @@ function logStopTiming(fields) {
 
 function stringField(value) {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function hasTunneledWsCswshViolation(request, expectedOriginSource) {
+  const secFetchSite = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  if (secFetchSite === "cross-site" || secFetchSite === "same-site") {
+    return true;
+  }
+  let expectedOrigin;
+  try {
+    expectedOrigin = new URL(expectedOriginSource).origin;
+  } catch {
+    return true;
+  }
+  if (!expectedOrigin || expectedOrigin === "null") {
+    return true;
+  }
+  const rawOriginHeader = request.headers.get("origin");
+  if (rawOriginHeader !== null) {
+    let actualOrigin;
+    try {
+      actualOrigin = new URL(rawOriginHeader.trim()).origin;
+    } catch {
+      return true;
+    }
+    return !actualOrigin || actualOrigin === "null" || actualOrigin !== expectedOrigin;
+  }
+  return parseCookies(request.headers.get("cookie")).has(DEVICE_SESSION_COOKIE_NAME);
 }
 
 function writeUpgradeRejection(socket, status, reason) {
