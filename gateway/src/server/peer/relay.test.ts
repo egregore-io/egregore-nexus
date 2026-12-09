@@ -2115,13 +2115,51 @@ describe("Gateway peer byte-splice relay", () => {
       await waitUntil(
         () => serverAcceptWs!.readyState === WebSocket.CLOSED,
         "half-open accept socket force-terminated after abnormal 1006 drop",
-        2_500,
       );
       expect(serverAcceptWs!.readyState).toBe(WebSocket.CLOSED);
       expect(harness.relay.getStats().activeSessions).toBe(0);
     } finally {
       rawAcceptSocket?.destroy();
       listener?.close();
+    }
+  });
+
+  it("logs credential-free console.warn on abnormal relay close codes without leaking tokens or slots", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let listener1: WebSocket | undefined;
+    let listener2: WebSocket | undefined;
+    try {
+      const harness = await createRelayHarness({
+        limits: { idleTimeoutMs: 60_000, pingIntervalMs: 30_000 },
+      });
+      const { token } = await harness.relay.createMember("warn-check");
+      listener1 = await connectOpen(harness.wsUrl, {
+        [RELAY_ROLE_HEADER]: "listen",
+        [RELAY_SLOT_HEADER]: SLOT_A,
+        authorization: `Bearer ${token}`,
+      });
+      // Replace slot with a second listener -> triggers 4409 abnormal close warning.
+      listener2 = await connectOpen(harness.wsUrl, {
+        [RELAY_ROLE_HEADER]: "listen",
+        [RELAY_SLOT_HEADER]: SLOT_A,
+        authorization: `Bearer ${token}`,
+      });
+      await waitUntil(
+        () =>
+          warnSpy.mock.calls.some(
+            (args) =>
+              String(args[0]).includes("[gateway:peer-relay] abnormal close") &&
+              String(args[1]).includes(String(RELAY_CLOSE_SLOT_REPLACED)),
+          ),
+        "abnormal close warning for 4409",
+      );
+      const serialized = JSON.stringify(warnSpy.mock.calls);
+      expect(serialized).not.toContain(token);
+      expect(serialized).not.toContain(SLOT_A);
+    } finally {
+      warnSpy.mockRestore();
+      listener1?.close();
+      listener2?.close();
     }
   });
 });

@@ -586,12 +586,22 @@ describe("durable DM receipt recovery", () => {
       });
       await vi.waitFor(() => expect(manager.isPeerConnected("box2")).toBe(true));
 
-      // Advance by only 100ms (< 2_000ms staleThresholdMs), then forceProbe.
-      fakeNow += 100;
-      const healthy = await manager.ensurePeerHealthyOrRecover("box2", 1, 4_000, { forceProbe: true });
-      expect(healthy).toBe(true);
-      expect(conn1Pings).toBeGreaterThanOrEqual(1);
-      expect(connCount).toBe(2);
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        // Advance by only 100ms (< 2_000ms staleThresholdMs), then forceProbe.
+        fakeNow += 100;
+        const healthy = await manager.ensurePeerHealthyOrRecover("box2", 1, 4_000, { forceProbe: true });
+        expect(healthy).toBe(true);
+        expect(conn1Pings).toBeGreaterThanOrEqual(1);
+        expect(connCount).toBe(2);
+        const abnormalLog = warnSpy.mock.calls.find(
+          (args) => String(args[0]).includes("abnormal disconnect") && String(args[1]).includes("liveness_probe_timeout"),
+        );
+        expect(abnormalLog).toBeTruthy();
+        expect(JSON.stringify(abnormalLog)).not.toContain("nxlink_");
+      } finally {
+        warnSpy.mockRestore();
+      }
     } finally {
       for (const s of sockets) s.terminate();
       await manager.stop();
