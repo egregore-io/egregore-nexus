@@ -676,4 +676,196 @@ describe("LoginPage component", () => {
     });
     expect(onSuccessUnmount).not.toHaveBeenCalled();
   });
+
+  it("T-1164: surfaces clear inline alerts for expired pairing code, non-JSON 502 relay errors, cancelled/SecurityError WebAuthn, polling failures (without looping forever), and revoked sign-in", async () => {
+    installWebAuthnBrowserMock();
+
+    // 1. Expired pairing code from server -> clear inline alert.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/login") {
+          return Response.json({ error: "not logged in", directLoopback: false }, { status: 401 });
+        }
+        if (url === "/api/v1/device-auth/info") {
+          return Response.json({ nodeId: "node-err", keyEpoch: 1, remoteAccessEnabled: true });
+        }
+        if (url === "/api/v1/device-auth/enroll/claim") {
+          return Response.json(
+            { error: { code: "pairing_code_expired", message: "pairing code has expired" } },
+            { status: 410 },
+          );
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      }),
+    );
+
+    const view1 = render(
+      <LoginPage onSuccess={() => void 0} initialTab="device" initialPair="nx_pair_expired_1" />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/pairing code has expired/i);
+    view1.unmount();
+
+    // 2. Non-JSON 502 error from proxy/relay -> clear inline alert.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/login") {
+          return Response.json({ error: "not logged in", directLoopback: false }, { status: 401 });
+        }
+        if (url === "/api/v1/device-auth/info") {
+          return new Response("<html>502 Bad Gateway</html>", { status: 502 });
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      }),
+    );
+    const view2 = render(
+      <LoginPage onSuccess={() => void 0} initialTab="device" initialPair="nx_pair_502" />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Gateway or relay tunnel is unreachable \(HTTP 502\)/i);
+    view2.unmount();
+
+    // 3. Cancelled WebAuthn prompt & SecurityError -> clear inline alert.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/login") {
+          return Response.json({ error: "not logged in", directLoopback: false }, { status: 401 });
+        }
+        if (url === "/api/v1/device-auth/info") {
+          return Response.json({ nodeId: "node-err", keyEpoch: 1, remoteAccessEnabled: true });
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      }),
+    );
+    Object.defineProperty(navigator, "credentials", {
+      configurable: true,
+      value: {
+        create: vi.fn(async () => {
+          const err = new Error("The operation either timed out or was not allowed.");
+          err.name = "NotAllowedError";
+          throw err;
+        }),
+        get: vi.fn(),
+      },
+    });
+    const view3 = render(
+      <LoginPage onSuccess={() => void 0} initialTab="device" initialPair="nx_pair_cancel_1" />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Passkey prompt was cancelled or timed out/i);
+    view3.unmount();
+
+    Object.defineProperty(navigator, "credentials", {
+      configurable: true,
+      value: {
+        create: vi.fn(async () => {
+          const err = new Error("SecurityError");
+          err.name = "SecurityError";
+          throw err;
+        }),
+        get: vi.fn(),
+      },
+    });
+    const view3b = render(
+      <LoginPage onSuccess={() => void 0} initialTab="device" initialPair="nx_pair_sec_1" />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/HTTPS/i);
+    view3b.unmount();
+
+    // 4. Polling enroll/status terminal failure (403 remote_access_disabled) stops polling and shows alert.
+    installWebAuthnBrowserMock();
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    let pollCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/login") {
+          return Response.json({ error: "not logged in", directLoopback: false }, { status: 401 });
+        }
+        if (url === "/api/v1/device-auth/info") {
+          return Response.json({ nodeId: "node-poll", keyEpoch: 1, remoteAccessEnabled: true });
+        }
+        if (url === "/api/v1/device-auth/enroll/claim") {
+          return Response.json(
+            {
+              status: "pending_approval",
+              enrollmentId: "denr_poll_err",
+              confirmationCode: "222-444",
+              expiresAt: Date.now() + 60_000,
+            },
+            { status: 202 },
+          );
+        }
+        if (url === "/api/v1/device-auth/enroll/status") {
+          pollCount += 1;
+          return Response.json(
+            { error: { code: "remote_access_disabled", message: "remote access is disabled on this node" } },
+            { status: 403 },
+          );
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      }),
+    );
+    const view4 = render(
+      <LoginPage
+        onSuccess={() => void 0}
+        initialTab="device"
+        initialPair="nx_pair_poll_403"
+        pollIntervalMs={1000}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Pair this browser" }));
+    await screen.findByTestId("device-confirmation-code");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Remote access is disabled/i);
+    const countAfterTerminal = pollCount;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(pollCount).toBe(countAfterTerminal);
+    view4.unmount();
+    vi.useRealTimers();
+
+    // 5. Saved device sign-in failure (403 device_not_active) surfaces clear alert.
+    saveOwnerDevice({
+      deviceId: "dev_revoked_1",
+      label: "Earl iPhone",
+      deviceKind: "phone",
+      authKind: "webauthn_es256",
+      nodeId: "node-sync",
+      keyEpoch: 1,
+      publicKeyFingerprint: "dd".repeat(32),
+      credentialId: Buffer.from("login_cred_1", "utf8").toString("base64url"),
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/login") {
+          return Response.json({ error: "not logged in", directLoopback: false }, { status: 401 });
+        }
+        if (url === "/api/v1/device-auth/challenge") {
+          return Response.json(
+            { error: { code: "device_not_active", message: "device is not active" } },
+            { status: 403 },
+          );
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      }),
+    );
+    const view5 = render(<LoginPage onSuccess={() => void 0} initialTab="device" />);
+    fireEvent.click(screen.getByRole("button", { name: "Sign in as Earl iPhone" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/revoked or is no longer active/i);
+    view5.unmount();
+  });
 });

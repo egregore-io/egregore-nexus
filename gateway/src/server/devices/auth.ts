@@ -9,6 +9,7 @@ import type {
 } from "../api/http";
 import { resolveLocalOperatorName } from "../auth/webAuthMode";
 import { parseCookies } from "../http/cookies";
+import { isDevicePrincipalAllowedApiV1Route } from "../remote/tunnelProtocol";
 import { ALLOWED_DEVICE_OPERATE_ACTIONS, type DeviceOperateAction } from "./crypto";
 import { sharedDeviceSessionHub, type DeviceSessionHub } from "./sessionHub";
 import {
@@ -273,24 +274,7 @@ export function checkDevicePrincipalApiRoute(
         message: `${path} is forbidden under owner device read scope`,
       };
     }
-    const allowedGet =
-      path === "/api/v1/whoami" ||
-      path === "/api/v1/capabilities" ||
-      path === "/api/v1/openapi" ||
-      path === "/api/v1/members" ||
-      path === "/api/v1/members/events" ||
-      path === "/api/v1/runtimes" ||
-      path === "/api/v1/threads" ||
-      /^\/api\/v1\/threads\/[^/]+\/(header|history|members)$/.test(path) ||
-      /^\/api\/v1\/dms\/[^/]+\/history$/.test(path) ||
-      path === "/api/v1/topics" ||
-      path === "/api/v1/notifications" ||
-      path === "/api/v1/projects" ||
-      /^\/api\/v1\/messages\/[^/]+$/.test(path) ||
-      /^\/api\/v1\/agents\/[^/]+$/.test(path) ||
-      /^\/api\/v1\/agents\/[^/]+\/runtimes$/.test(path) ||
-      /^\/api\/v1\/agent-sessions\/[^/]+\/(events|presence)$/.test(path) ||
-      /^\/api\/v1\/sessions\/[^/]+\/(config|models|hitl-status|presence)$/.test(path);
+    const allowedGet = isDevicePrincipalAllowedApiV1Route("GET", path);
 
     if (!allowedGet) {
       return {

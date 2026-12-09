@@ -14,8 +14,10 @@ import {
   validateCommandArgs,
 } from "./commandRegistry.mjs";
 import { bindWebSocketCsrf } from "../auth/browserMutationAuth.mjs";
+import { currentSocketLocality } from "../auth/requestIdentity";
 import {
   checkDeviceOperateGrant,
+  DEVICE_SESSION_COOKIE_NAME,
   extractDeviceTokenFromRequest,
   isDeviceResourceAllowed,
   resolveDeviceCallerFromToken,
@@ -23,10 +25,16 @@ import {
 import { emptyDeviceResources } from "../devices/crypto";
 import { isDeviceSessionStillActive } from "../devices/store";
 import { sharedDeviceSessionHub } from "../devices/sessionHub";
+import { parseCookies } from "../http/cookies";
+import {
+  inspectTunnelAuthHeaders,
+  isAllowedTunnelWsPath,
+} from "../remote/tunnelProtocol";
 
 const AGUI_WS_PATH = "/api/agui/ws";
 const PEER_WS_PATH = "/api/v1/peer/ws";
 const PEER_RELAY_WS_PATH = "/api/v1/peer/relay";
+const REMOTE_TUNNEL_WS_PATH = "/api/v1/remote/tunnel";
 const SESSION_EVENTS_PATH = /^\/api\/v1\/agent-sessions\/[^/]+\/events$/;
 const ACP_WS_PATH = /^\/api\/v1\/agents\/[^/]+\/acp$/;
 const MAX_BUFFERED_AMOUNT = 1024 * 1024;
@@ -584,12 +592,36 @@ export async function attachAguiWsUpgrade(server, options = {}) {
   const handles = new Set();
   let stopped = false;
   let shutdown;
-  const upgrade = (req, socket, head) => {
+  const dispatchUpgrade = (req, socket, head, override = {}) => {
     if (stopped) { socket.destroy(); return; }
     let upgradePath = "";
     try { upgradePath = new URL(req.url ?? "/", "http://127.0.0.1").pathname; }
     catch { socket.destroy(); return; }
+    const isTunneled =
+      override.fromTunnel === true ||
+      Boolean(currentSocketLocality()?.remoteAddress?.startsWith("tunnel:"));
+    if (!isTunneled && upgradePath === REMOTE_TUNNEL_WS_PATH) {
+      if (options.tunnelRelay) {
+        void options.tunnelRelay.handleUpgrade(req, socket, head).catch(() => socket.destroy());
+      } else {
+        try {
+          socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        } catch {
+          // Ignore write failure on already-closed socket.
+        }
+        socket.destroy();
+      }
+      return;
+    }
+    if (!isTunneled && options.tunnelRelay?.matchesSubdomainRequest?.(req)) {
+      void options.tunnelRelay.handleSubdomainWsUpgrade(req, socket, head).catch(() => socket.destroy());
+      return;
+    }
     if (upgradePath === PEER_WS_PATH) {
+      if (isTunneled) {
+        writeUpgradeRejection(socket, 403, "Forbidden");
+        return;
+      }
       if (options.peerLinkManager) {
         void options.peerLinkManager.handleUpgrade(req, socket, head).catch(() => socket.destroy());
       } else {
@@ -598,6 +630,10 @@ export async function attachAguiWsUpgrade(server, options = {}) {
       return;
     }
     if (upgradePath === PEER_RELAY_WS_PATH) {
+      if (isTunneled) {
+        writeUpgradeRejection(socket, 403, "Forbidden");
+        return;
+      }
       if (options.peerRelay) {
         void options.peerRelay.handleUpgrade(req, socket, head).catch(() => socket.destroy());
       } else {
@@ -611,9 +647,60 @@ export async function attachAguiWsUpgrade(server, options = {}) {
       return;
     }
     let request;
-    try { request = bindWebSocketCsrf(nodeUpgradeRequestToFetch(req, publicOrigin)); }
+    try { request = bindWebSocketCsrf(nodeUpgradeRequestToFetch(req, override.publicOrigin ?? publicOrigin)); }
     catch { socket.destroy(); return; }
     const url = new URL(request.url);
+    if (isTunneled) {
+      if (!isAllowedTunnelWsPath(url.pathname)) {
+        writeUpgradeRejection(socket, 403, "Forbidden");
+        return;
+      }
+      const authCheck = inspectTunnelAuthHeaders(request.headers);
+      const deviceCred = extractDeviceTokenFromRequest(request);
+      if (authCheck.hasDisallowedAuth) {
+        writeUpgradeRejection(socket, 403, "Forbidden");
+        return;
+      }
+      if (!authCheck.hasDeviceCred || !deviceCred.hasExplicitDeviceCredential || !deviceCred.token) {
+        writeUpgradeRejection(socket, 401, "Unauthorized");
+        return;
+      }
+      const expectedOriginSource =
+        override.publicOrigin ?? currentSocketLocality()?.tunnelPublicOrigin ?? request.url;
+      if (hasTunneledWsCswshViolation(request, expectedOriginSource)) {
+        writeUpgradeRejection(socket, 403, "Forbidden");
+        return;
+      }
+      const onErr = () => {};
+      socket.on("error", onErr);
+      void authenticateDeviceWs(request, deviceCred, socketOptions, undefined)
+        .then((authResult) => {
+          socket.removeListener("error", onErr);
+          if (stopped || socket.destroyed) return;
+          if (!authResult.ok) {
+            const status = authResult.closeCode === 4403 ? 403 : 401;
+            writeUpgradeRejection(socket, status, status === 403 ? "Forbidden" : "Unauthorized");
+            return;
+          }
+          const initialAgentId = stringField(url.searchParams.get("agentId"));
+          if (initialAgentId && !isDeviceResourceAllowed(authResult.principal, "agent", initialAgentId)) {
+            writeUpgradeRejection(socket, 403, "Forbidden");
+            return;
+          }
+          wss.handleUpgrade(req, socket, head, (ws) => {
+            const handle = handleWs(ws, request, socketOptions);
+            handles.add(handle);
+            void handle.closed.finally(() => handles.delete(handle));
+          });
+        })
+        .catch(() => {
+          socket.removeListener("error", onErr);
+          if (!socket.destroyed) {
+            writeUpgradeRejection(socket, 401, "Unauthorized");
+          }
+        });
+      return;
+    }
     if (ACP_WS_PATH.test(url.pathname)) {
       if (options.acpTransport) void options.acpTransport.upgrade(req, socket, head, request).catch(() => socket.destroy());
       else socket.destroy();
@@ -631,8 +718,12 @@ export async function attachAguiWsUpgrade(server, options = {}) {
       void handle.closed.finally(() => handles.delete(handle));
     });
   };
+  const upgrade = (req, socket, head) => dispatchUpgrade(req, socket, head);
   server.on("upgrade", upgrade);
   return Object.assign(wss, {
+    handleTunneledUpgrade(req, socket, head, override = {}) {
+      dispatchUpgrade(req, socket, head, { ...override, fromTunnel: true });
+    },
     shutdown() {
       return shutdown ??= (async () => {
         stopped = true;
@@ -4023,6 +4114,42 @@ function logStopTiming(fields) {
 
 function stringField(value) {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function hasTunneledWsCswshViolation(request, expectedOriginSource) {
+  const secFetchSite = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  if (secFetchSite === "cross-site" || secFetchSite === "same-site") {
+    return true;
+  }
+  let expectedOrigin;
+  try {
+    expectedOrigin = new URL(expectedOriginSource).origin;
+  } catch {
+    return true;
+  }
+  if (!expectedOrigin || expectedOrigin === "null") {
+    return true;
+  }
+  const rawOriginHeader = request.headers.get("origin");
+  if (rawOriginHeader !== null) {
+    let actualOrigin;
+    try {
+      actualOrigin = new URL(rawOriginHeader.trim()).origin;
+    } catch {
+      return true;
+    }
+    return !actualOrigin || actualOrigin === "null" || actualOrigin !== expectedOrigin;
+  }
+  return parseCookies(request.headers.get("cookie")).has(DEVICE_SESSION_COOKIE_NAME);
+}
+
+function writeUpgradeRejection(socket, status, reason) {
+  try {
+    socket.write(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  } catch {
+    // Ignore write failure on already-closed socket.
+  }
+  socket.destroy();
 }
 
 async function authenticateDeviceWs(request, deviceCred, deps, signal) {

@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { Readable } from "node:stream";
+import { Readable, type Duplex } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -52,7 +52,9 @@ import {
   type GatewayHookService,
 } from "../hooks/service";
 import { dispatchWebuiApi, isWebuiApiPath } from "./webuiApi";
+import { serveWebconsoleStatic, type WebconsoleStaticOptions } from "./webconsoleStatic";
 import {
+  currentSocketLocality,
   hasForwardedProxyHeaders,
   isLoopbackSocketAddress,
   LOCAL_CLIENT_KEY_HEADER,
@@ -81,7 +83,7 @@ import { publishGatewayTransportHost } from "../transport/registry";
 import { createCommandIngressSubmitter } from "../command/ingress";
 import { PeerBusBridge } from "../peer/busBridge";
 import { PeerLinkManager } from "../peer/manager";
-import { resolveNexusHome } from "../peer/nodeIdentity";
+import { loadOrCreateNodeSigningIdentity, resolveNexusHome } from "../peer/nodeIdentity";
 import { PeerRelay } from "../peer/relay";
 import {
   publishGatewayPeerBusBridge,
@@ -89,6 +91,13 @@ import {
   publishGatewayPeerRelay,
 } from "../peer/registry";
 import { registerPeerSessionHandlers } from "../peer/sessionProxy";
+import { TunnelClient, type TunneledWsUpgradeHandler } from "../remote/tunnelClient";
+import { classifyTunnelHttpRoute, inspectTunnelAuthHeaders } from "../remote/tunnelProtocol";
+import { TunnelRelay } from "../remote/tunnelRelay";
+import {
+  publishGatewayTunnelClient,
+  publishGatewayTunnelRelay,
+} from "../remote/registry";
 import { attachGatewayHookRecording as attachGatewayRecording } from "../recording/hookService";
 import {
   releaseGatewayHotCacheBootstrap,
@@ -201,6 +210,14 @@ export interface HeadlessGatewayLifecycle {
   stopPeerLinks?(manager: PeerLinkManager | undefined): Promise<void>;
   startPeerRelay?(): Promise<PeerRelay | undefined>;
   stopPeerRelay?(relay: PeerRelay | undefined): Promise<void>;
+  startTunnelRelay?(): Promise<TunnelRelay | undefined>;
+  stopTunnelRelay?(relay: TunnelRelay | undefined): Promise<void>;
+  startTunnelClient?(context: {
+    fetchHandler: (request: Request) => Promise<Response>;
+    wsUpgradeHandler: TunneledWsUpgradeHandler;
+  }): Promise<TunnelClient | undefined>;
+  stopTunnelClient?(client: TunnelClient | undefined): Promise<void>;
+  webconsoleStatic?: WebconsoleStaticOptions;
   stopConnection?(): Promise<void> | void;
   attachRecording?(server: Server): { stop(): Promise<void> };
 }
@@ -217,6 +234,7 @@ export interface HeadlessGatewayWsOptions {
   daemonFleetStatusEvents?: AguiWsDaemonToolCallEventSource | null;
   peerLinkManager?: PeerLinkManager;
   peerRelay?: PeerRelay;
+  tunnelRelay?: TunnelRelay;
 }
 
 let pendingDefaultShutdown: Promise<void> | undefined;
@@ -290,6 +308,29 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
     return relay;
   },
   stopPeerRelay: async (relay) => relay?.stop(),
+  startTunnelRelay: async () => {
+    if (process.env.NEXUS_PEER_RELAY !== "1" && process.env.NEXUS_REMOTE_TUNNEL !== "1") {
+      return undefined;
+    }
+    const relay = new TunnelRelay({
+      db: getGatewayStore,
+      enabled: true,
+    });
+    await relay.start();
+    return relay;
+  },
+  stopTunnelRelay: async (relay) => relay?.stop(),
+  startTunnelClient: async ({ fetchHandler, wsUpgradeHandler }) => {
+    const client = new TunnelClient({
+      db: getGatewayStore,
+      nodeSigningIdentity: () => loadOrCreateNodeSigningIdentity(),
+      fetchHandler,
+      wsUpgradeHandler,
+    });
+    await client.start();
+    return client;
+  },
+  stopTunnelClient: async (client) => client?.stop(),
   stopConnection: async () => { closeSharedDaemonPushConnector(); closeSharedHookDecisionsClient(); await closeGatewayStore(); },
   attachRecording: attachGatewayRecording,
 };
@@ -310,12 +351,64 @@ export async function handleHeadlessGatewayRequest(
   request: Request,
   dispatchers: HeadlessGatewayDispatchers = DEFAULT_DISPATCHERS,
   env: NodeJS.ProcessEnv = process.env,
+  options: {
+    serveWebconsoleStatic?: boolean;
+    webconsoleStatic?: WebconsoleStaticOptions;
+  } = {},
 ): Promise<Response> {
+  const socketLocality = currentSocketLocality();
+  const isTunneled =
+    options.serveWebconsoleStatic === true ||
+    Boolean(socketLocality?.remoteAddress?.startsWith("tunnel:"));
   const csrfFailure = browserMutationCsrfFailure(request, {
     enforce: !isLocalOperatorWebAuthMode(webAuthModeFromEnv(env)),
+    tunneled: isTunneled,
+    expectedOrigin: socketLocality?.tunnelPublicOrigin,
   });
   if (csrfFailure) return csrfFailure;
   const url = new URL(request.url);
+  if (isTunneled) {
+    const routeClass = classifyTunnelHttpRoute(request.method, url.pathname);
+    if (routeClass === "denied") {
+      return json(
+        {
+          error: {
+            code: "forbidden",
+            message: "route is not reachable over remote tunnel",
+          },
+        },
+        403,
+      );
+    }
+    if (routeClass === "static") {
+      return serveWebconsoleStatic(request, options.webconsoleStatic);
+    }
+    if (routeClass === "device_auth") {
+      const authCheck = inspectTunnelAuthHeaders(request.headers);
+      if (authCheck.hasDisallowedAuth) {
+        return json(
+          {
+            error: {
+              code: "forbidden",
+              message: "only owner device credentials are permitted over remote tunnel",
+            },
+          },
+          403,
+        );
+      }
+      if (!authCheck.hasDeviceCred) {
+        return json(
+          {
+            error: {
+              code: "unauthorized",
+              message: "owner device authentication required over remote tunnel",
+            },
+          },
+          401,
+        );
+      }
+    }
+  }
   if (url.pathname === "/api/mcp") {
     return dispatchers.networkMcp(request);
   }
@@ -369,6 +462,10 @@ export async function createHeadlessGatewayServer(
   let unpublishPeerBusBridge: (() => void) | undefined;
   let peerRelay: PeerRelay | undefined;
   let unpublishPeerRelay: (() => void) | undefined;
+  let tunnelRelay: TunnelRelay | undefined;
+  let unpublishTunnelRelay: (() => void) | undefined;
+  let tunnelClient: TunnelClient | undefined;
+  let unpublishTunnelClient: (() => void) | undefined;
   try {
     hooks = await lifecycle.startHooks();
     peerLinkManager = await lifecycle.startPeerLinks?.();
@@ -380,6 +477,10 @@ export async function createHeadlessGatewayServer(
     peerRelay = await lifecycle.startPeerRelay?.();
     if (peerRelay) {
       unpublishPeerRelay = publishGatewayPeerRelay(peerRelay);
+    }
+    tunnelRelay = await lifecycle.startTunnelRelay?.();
+    if (tunnelRelay) {
+      unpublishTunnelRelay = publishGatewayTunnelRelay(tunnelRelay);
     }
     await lifecycle.startProjection({
       afterReceipt: async (event) => {
@@ -397,6 +498,8 @@ export async function createHeadlessGatewayServer(
     transportHost = await lifecycle.startTransports?.();
     if (transportHost) unpublishTransportHost = publishGatewayTransportHost(transportHost);
   } catch (error) {
+    unpublishTunnelRelay?.();
+    await lifecycle.stopTunnelRelay?.(tunnelRelay).catch(() => undefined);
     unpublishPeerRelay?.();
     await lifecycle.stopPeerRelay?.(peerRelay).catch(() => undefined);
     peerBusBridge?.stop();
@@ -413,8 +516,18 @@ export async function createHeadlessGatewayServer(
   }
   const fetchHandler = (request: Request) =>
     handleHeadlessGatewayRequest(request, dispatchers);
+  const tunneledFetchHandler = (request: Request) =>
+    handleHeadlessGatewayRequest(request, dispatchers, process.env, {
+      serveWebconsoleStatic: true,
+      webconsoleStatic: lifecycle.webconsoleStatic,
+    });
   const server = createServer((req, res) => {
-    void handleNodeRequest(req, res, dispatchers);
+    void (async () => {
+      if (tunnelRelay && (await tunnelRelay.handleHttpRequest(req, res))) {
+        return;
+      }
+      await handleNodeRequest(req, res, dispatchers);
+    })();
   });
   let sockets: Awaited<ReturnType<typeof attachHeadlessGatewayWs>> | undefined;
   let recording: { stop(): Promise<void> } | undefined;
@@ -425,16 +538,30 @@ export async function createHeadlessGatewayServer(
       acp,
       peerLinkManager,
       peerRelay,
+      tunnelRelay,
     });
+    tunnelClient = await lifecycle.startTunnelClient?.({
+      fetchHandler: tunneledFetchHandler,
+      wsUpgradeHandler: (req, socket, head, override) => {
+        sockets?.handleTunneledUpgrade(req, socket, head, override);
+      },
+    });
+    if (tunnelClient) {
+      unpublishTunnelClient = publishGatewayTunnelClient(tunnelClient);
+    }
     recording = lifecycle.attachRecording?.(server);
   } catch (error) {
+    unpublishTunnelClient?.();
+    await lifecycle.stopTunnelClient?.(tunnelClient).catch(() => undefined);
     await sockets?.shutdown().catch(() => undefined);
+    unpublishTunnelRelay?.();
     unpublishPeerRelay?.();
     peerBusBridge?.stop();
     unpublishPeerBusBridge?.();
     unpublishPeerLinkManager?.();
     unpublishTransportHost?.();
     for (const stop of [
+      () => lifecycle.stopTunnelRelay?.(tunnelRelay),
       () => lifecycle.stopPeerRelay?.(peerRelay),
       () => lifecycle.stopPeerLinks?.(peerLinkManager),
       () => lifecycle.stopTransports?.(transportHost),
@@ -453,6 +580,10 @@ export async function createHeadlessGatewayServer(
     const run = (async () => {
       const failures: unknown[] = [];
       for (const stop of [
+        () => { unpublishTunnelClient?.(); unpublishTunnelClient = undefined; },
+        () => lifecycle.stopTunnelClient?.(tunnelClient),
+        () => { unpublishTunnelRelay?.(); unpublishTunnelRelay = undefined; },
+        () => lifecycle.stopTunnelRelay?.(tunnelRelay),
         () => { unpublishPeerRelay?.(); unpublishPeerRelay = undefined; },
         () => lifecycle.stopPeerRelay?.(peerRelay),
         () => { peerBusBridge?.stop(); unpublishPeerBusBridge?.(); unpublishPeerBusBridge = undefined; },
@@ -492,11 +623,18 @@ export async function createHeadlessGatewayServer(
     peerLinkManager,
     peerBusBridge,
     peerRelay,
+    tunnelRelay,
+    tunnelClient,
     async shutdown(): Promise<void> {
       // Fence both intake paths immediately. The launcher's socket deadline can
       // then drain existing connections without new peers arriving behind it.
       const results = await Promise.allSettled([
         stopRecording(),
+        Promise.resolve().then(() => {
+          unpublishTunnelClient?.();
+          unpublishTunnelClient = undefined;
+          return lifecycle.stopTunnelClient?.(tunnelClient);
+        }),
         socketAttachment.shutdown(),
         server.listening && new Promise<void>((resolve, reject) => {
           server.close((error) => error ? reject(error) : resolve());
@@ -612,6 +750,7 @@ export async function attachHeadlessGatewayWs(
       acpLaneBridge,
       peerLinkManager: options.peerLinkManager,
       peerRelay: options.peerRelay,
+      tunnelRelay: options.tunnelRelay,
       publicOrigin: publicOrigin || undefined,
     });
   } catch (error) {

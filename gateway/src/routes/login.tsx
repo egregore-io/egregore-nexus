@@ -7,6 +7,7 @@ import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import {
   claimDeviceEnrollment,
   detectBrowserDeviceLabel,
+  DeviceApiError,
   forgetSavedOwnerDevice,
   isBrowserWebAuthnSupported,
   loadSavedOwnerDevice,
@@ -89,6 +90,10 @@ export function LoginPage({
   const [enrollmentOutcome, setEnrollmentOutcome] = useState<"waiting" | "refused" | "expired">("waiting");
 
   const webAuthnAvailable = isBrowserWebAuthnSupported();
+  const webAuthnUnavailableMessage =
+    typeof window !== "undefined" && window.isSecureContext === false
+      ? "WebAuthn passkeys require a secure HTTPS (or localhost) origin. Software key fallback is disabled."
+      : "This browser does not support WebAuthn passkeys (PublicKeyCredential is unavailable). Software key fallback is disabled.";
   const banner = reasonBannerText(reason);
   const pollInFlightRef = useRef(false);
   const signInInFlightRef = useRef(false);
@@ -123,6 +128,7 @@ export function LoginPage({
     if (!claimed || enrollmentOutcome !== "waiting") return;
     const attemptId = pairingAttemptRef.current;
     let cancelled = false;
+    let consecutiveFailures = 0;
     let timer: ReturnType<typeof setInterval> | undefined;
 
     const stopPolling = () => {
@@ -136,6 +142,11 @@ export function LoginPage({
 
     const checkStatus = async () => {
       if (isStale() || pollInFlightRef.current || signInInFlightRef.current) return;
+      if (Date.now() > claimed.expiresAt) {
+        stopPolling();
+        setEnrollmentOutcome("expired");
+        return;
+      }
       pollInFlightRef.current = true;
       try {
         const status = await pollEnrollmentStatus({
@@ -143,6 +154,8 @@ export function LoginPage({
           publicKeyFingerprint: claimed.publicKeyFingerprint,
         });
         if (isStale() || signInInFlightRef.current) return;
+        consecutiveFailures = 0;
+        setDeviceError(null);
         if (status.status === "approved" && status.deviceId) {
           stopPolling();
           signInInFlightRef.current = true;
@@ -191,6 +204,21 @@ export function LoginPage({
         }
       } catch (err) {
         if (!isStale()) {
+          consecutiveFailures += 1;
+          const isTerminal =
+            err instanceof DeviceApiError &&
+            (err.status === 403 ||
+              err.status === 404 ||
+              err.status === 410 ||
+              err.code === "remote_access_disabled" ||
+              err.code === "enrollment_not_found" ||
+              err.code === "enrollment_expired");
+          if (err instanceof DeviceApiError && err.code === "enrollment_expired") {
+            setEnrollmentOutcome("expired");
+          }
+          if (isTerminal || consecutiveFailures >= 3) {
+            stopPolling();
+          }
           setDeviceError(err instanceof Error ? err.message : "Failed to check enrollment status.");
         }
       } finally {
@@ -266,6 +294,8 @@ export function LoginPage({
       await forgetSavedOwnerDevice();
       setSavedDevice(null);
       setShowPairForm(true);
+    } catch (err) {
+      setDeviceError(err instanceof Error ? err.message : "Failed to forget saved device.");
     } finally {
       setDevicePending(false);
     }
@@ -409,7 +439,15 @@ export function LoginPage({
               >
                 {claimed.confirmationCode}
               </p>
-              <p className="mt-2 text-[12px] text-text-muted">
+              <p
+                role={enrollmentOutcome === "waiting" ? undefined : "alert"}
+                className={cn(
+                  "mt-2 text-[12px]",
+                  enrollmentOutcome === "waiting"
+                    ? "text-text-muted"
+                    : "text-[color:var(--lens-alert)]",
+                )}
+              >
                 {enrollmentOutcome === "waiting"
                   ? "Waiting for host approval on your Nexus node…"
                   : enrollmentOutcome === "refused"
@@ -455,6 +493,12 @@ export function LoginPage({
                   </p>
                 </div>
 
+                {!webAuthnAvailable && (
+                  <p role="alert" className="rounded-2 border border-[color:var(--lens-alert)]/40 bg-bg-tertiary px-3 py-2 text-[12px] text-[color:var(--lens-alert)]">
+                    {webAuthnUnavailableMessage}
+                  </p>
+                )}
+
                 {deviceError && (
                   <p role="alert" className="text-[12px] text-[color:var(--lens-alert)]">
                     {deviceError}
@@ -463,7 +507,7 @@ export function LoginPage({
 
                 <button
                   type="button"
-                  disabled={devicePending}
+                  disabled={devicePending || !webAuthnAvailable}
                   onClick={() => void handleSavedDeviceSignIn()}
                   className="w-full rounded-btn bg-[color:var(--lens-fill-active)] px-4 py-[9px] text-[13px] font-semibold text-text-normal outline-none transition-colors hover:bg-bg-hover disabled:opacity-50"
                 >
@@ -532,7 +576,7 @@ export function LoginPage({
 
                 {!webAuthnAvailable && (
                   <p role="alert" className="rounded-2 border border-[color:var(--lens-alert)]/40 bg-bg-tertiary px-3 py-2 text-[12px] text-[color:var(--lens-alert)]">
-                    Hardware-bound WebAuthn passkeys require a secure HTTPS (or localhost) origin. Software key fallback is disabled.
+                    {webAuthnUnavailableMessage}
                   </p>
                 )}
 

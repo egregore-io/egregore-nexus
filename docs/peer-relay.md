@@ -18,13 +18,26 @@ The peer relay lets two NATed Nexus nodes connect their Remote Talk peer links t
 
 ## Traefik Routing Rule
 
-Expose **only** `/api/v1/peer/relay` publicly, with **no** path stripping:
+Expose **only** the peer relay endpoint, the remote tunnel control endpoint, and wildcard `*.node.egregorelabs.io` tunnel subdomains publicly, with **no** path stripping:
 
 ```text
-Host(`node.egregorelabs.io`) && Path(`/api/v1/peer/relay`)
+Host(`node.egregorelabs.io`) && (Path(`/api/v1/peer/relay`) || Path(`/api/v1/remote/tunnel`))
+HostRegexp(`^[0-9a-f]{8}-[0-9a-f]{4}-[45][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.node\.egregorelabs\.io$`)
 ```
 
-All admin routes (`/api/v1/relay/members`, `/api/v1/relay/status`, etc.) remain internal-only and are rejected at the Gateway edge if any `x-forwarded-*` / `forwarded` / `via` proxy headers or non-loopback sockets are present.
+For HTTPS across `*.node.egregorelabs.io`, configure Traefik ACME DNS-01 wildcard certificates for `node.egregorelabs.io` + `*.node.egregorelabs.io` alongside a wildcard DNS A/AAAA record (`*.node.egregorelabs.io -> <VPS IP>`).
+
+All admin routes (`/api/v1/relay/members`, `/api/v1/relay/status`, etc.) remain internal-only and are rejected at the Gateway edge if any `x-forwarded-*` / `forwarded` / `via` proxy headers or non-loopback sockets are present. Furthermore, inbound tunneled HTTP requests to `/api/v1/relay/*` or `/api/v1/remote/tunnel` are refused with `403`, and tunneled WebSocket upgrades are restricted to `/api/agui/ws`, `/api/v1/agent-sessions/:id/events`, and `/api/v1/agents/:id/acp`.
+
+## Remote Owner-Device Reverse Tunnel (`/api/v1/remote/tunnel`)
+
+When `NEXUS_PEER_RELAY=1` (or `NEXUS_REMOTE_TUNNEL=1`) is enabled on the Relay node, it also accepts outbound reverse-tunnel registrations on `/api/v1/remote/tunnel`:
+
+1. The Relay sends `{ t: "tunnel.challenge", nonce }`.
+2. The Node signs `"nexus-remote-tunnel-v1|<nodeId>|<keyEpoch>|<nonce>"` with its Ed25519 node signing identity (`loadOrCreateNodeSigningIdentity`).
+3. The Relay verifies the signature, enforces TOFU key pinning in `remote_tunnel_nodes` (rejecting mismatched key fingerprints unless `keyEpoch` strictly increases), and replies `{ t: "tunnel.registered", nodeId, publicUrl: "https://<nodeId>.node.egregorelabs.io", heartbeatIntervalMs }`.
+4. Optional bearer token gating on `/api/v1/remote/tunnel` can be enabled with `NEXUS_REMOTE_TUNNEL_REQUIRE_TOKEN=1` (reusing `peer_relay_members` tokens via `Authorization: Bearer nxrelay_<secret>`).
+5. On the Node side, Remote Access defaults to `carrierMode: "relay"` with `DEFAULT_REMOTE_RELAY_URL = "https://node.egregorelabs.io"` (overridable via `NEXUS_REMOTE_RELAY_URL` / `NEXUS_PEER_RELAY_URL` or any self-hosted relay URL in Settings). Toggling Remote Access OFF immediately tears down the tunnel and aborts all active HTTP/SSE/WS streams.
 
 ## Minting Relay Member Tokens (Loopback Only)
 

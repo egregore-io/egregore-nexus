@@ -118,11 +118,22 @@ export interface DeviceEnrollmentRecordDto {
   approvedDeviceId: string | null;
 }
 
+export interface TunnelStatusDto {
+  state: "disabled" | "connecting" | "connected" | "error";
+  publicUrl: string | null;
+  relayUrl: string | null;
+  lastError: string | null;
+  connectedAt: string | null;
+}
+
 export interface RemoteAccessPolicyDto {
   enabled: boolean;
   carrierMode: "none" | "direct" | "proxy" | "relay";
   publicUrl: string | null;
   relayUrl: string | null;
+  defaultRelayUrl?: string;
+  effectivePublicUrl?: string | null;
+  tunnelStatus?: TunnelStatusDto;
   policyRevision: number;
   updatedAt: number;
   nodeId?: string;

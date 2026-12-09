@@ -40,7 +40,7 @@ function makeMemoryKeyStore(): DeviceKeyStore & { map: Map<string, CryptoKeyPair
   };
 }
 
-function installMockWebAuthn(origin = "https://node.example.com") {
+function installMockWebAuthn(origin = "https://node.example.com", flags = 0x05, signCount = 1) {
   const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   const spkiDer = publicKey.export({ format: "der", type: "spki" }) as Buffer;
   const rawId = Buffer.from("cred_raw_id_1234", "utf8");
@@ -70,8 +70,8 @@ function installMockWebAuthn(origin = "https://node.example.com") {
         const rpId = window.location.hostname || "localhost";
         const authData = Buffer.alloc(37);
         sha256Buffer(rpId).copy(authData, 0);
-        authData[32] = 0x05; // UP=1, UV=1, BE=0, BS=0
-        authData.writeUInt32BE(1, 33);
+        authData[32] = flags;
+        authData.writeUInt32BE(signCount, 33);
         const challengeB64 = Buffer.from(opts.publicKey.challenge).toString("base64url");
         const clientDataJSON = Buffer.from(
           JSON.stringify({
@@ -244,17 +244,20 @@ describe("deviceAuth", () => {
     expect(capturedClaimBody?.authKind).toBe("webauthn_es256");
     expect(capturedClaimBody?.deviceKind).toBe("browser");
 
-    // Verify userVerification: "required" and platform residentKey options on credentials.create + credentials.get.
+    // Verify userVerification: "required" and residentKey: "preferred" without restricting authenticatorAttachment
+    // so both platform/synced phone passkeys and cross-device/security keys work cleanly.
     expect(mockWa.createCalls[0]).toMatchObject({
       publicKey: {
         authenticatorSelection: {
-          authenticatorAttachment: "platform",
-          residentKey: "required",
-          requireResidentKey: true,
+          residentKey: "preferred",
           userVerification: "required",
         },
       },
     });
+    expect(
+      (mockWa.createCalls[0] as { publicKey: { authenticatorSelection: Record<string, unknown> } })
+        .publicKey.authenticatorSelection.authenticatorAttachment,
+    ).toBeUndefined();
     expect(mockWa.getCalls[0]).toMatchObject({
       publicKey: { userVerification: "required" },
     });
@@ -330,7 +333,190 @@ describe("deviceAuth", () => {
 
     expect(formatDeviceAuthErrorMessage("backup_eligible_credential_rejected", "fallback")).toMatch(/backup-eligible/i);
     expect(formatDeviceAuthErrorMessage("backed_up_credential_rejected", "fallback")).toMatch(/backed up/i);
+    expect(formatDeviceAuthErrorMessage("invalid_backup_state_flags", "fallback")).toMatch(/invalid backup flags/i);
     expect(formatDeviceAuthErrorMessage("user_verification_required", "fallback")).toMatch(/User verification/i);
+    expect(formatDeviceAuthErrorMessage("pairing_code_expired", "fallback")).toMatch(/pairing code has expired/i);
+    expect(formatDeviceAuthErrorMessage("invalid_pairing_code", "fallback")).toMatch(/Invalid pairing code/i);
+    expect(formatDeviceAuthErrorMessage("remote_access_disabled", "fallback")).toMatch(/Remote access is disabled/i);
+    expect(formatDeviceAuthErrorMessage("device_not_active", "fallback")).toMatch(/revoked or is no longer active/i);
+    expect(formatDeviceAuthErrorMessage("challenge_expired", "fallback")).toMatch(/challenge expired/i);
+  });
+
+  it("T-1164: claims and signs in with synced passkeys (BE=1, BS=1, signCount=0) and surfaces readable WebAuthn, non-JSON relay, and network errors", async () => {
+    installMockWebAuthn("https://node.example.com", 0x05 | 0x08 | 0x10, 0);
+    let capturedClaimAssertion: unknown;
+    const fakeFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/v1/device-auth/info") {
+        return Response.json({ nodeId: "node-sync", keyEpoch: 1, remoteAccessEnabled: true });
+      }
+      if (url === "/api/v1/device-auth/enroll/claim") {
+        capturedClaimAssertion = (JSON.parse(String(init?.body)) as { proofAssertion: unknown }).proofAssertion;
+        return Response.json(
+          {
+            status: "pending_approval",
+            enrollmentId: "denr_sync",
+            confirmationCode: "555-123",
+            expiresAt: 1_800_000_000_000,
+          },
+          { status: 202 },
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as unknown as typeof fetch;
+
+    const claimed = await claimDeviceEnrollment({
+      pairingInput: "nx_pair_synced",
+      label: "iPhone Safari",
+      fetchImpl: fakeFetch,
+    });
+    expect(claimed.confirmationCode).toBe("555-123");
+    const spkiB64 = String(
+      (
+        JSON.parse(
+          String(
+            (fakeFetch as unknown as ReturnType<typeof vi.fn>).mock.calls.find(
+              (c) => String(c[0]) === "/api/v1/device-auth/enroll/claim",
+            )?.[1]?.body,
+          ),
+        ) as { publicKeySpkiB64: string }
+      ).publicKeySpkiB64,
+    );
+    const syncedCheck = verifyWebAuthnAssertion({
+      publicKeySpkiB64: spkiB64,
+      expectedChallengeB64: sha256Base64Url(
+        canonicalEnrollmentProofPayload({
+          nodeId: "node-sync",
+          enrollmentCode: "nx_pair_synced",
+          publicKeyFingerprint: claimed.publicKeyFingerprint,
+        }),
+      ),
+      allowedOrigins: [window.location.origin],
+      assertion: capturedClaimAssertion as never,
+    });
+    expect(syncedCheck).toMatchObject({ ok: true, signCount: 0, backupEligible: true, backupState: true });
+
+    // Non-JSON 502/503 proxy/relay error body -> clear gateway/relay unreachable error.
+    const relayDownFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/device-auth/info") {
+        return new Response("<html><body>502 Bad Gateway</body></html>", {
+          status: 502,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as unknown as typeof fetch;
+    await expect(
+      claimDeviceEnrollment({
+        pairingInput: "nx_pair_relay_502",
+        label: "iPhone Safari",
+        fetchImpl: relayDownFetch,
+      }),
+    ).rejects.toThrow(/Gateway or relay tunnel is unreachable \(HTTP 502\)/i);
+
+    // WebAuthn NotAllowedError, SecurityError, InvalidStateError -> clear human-readable errors.
+    for (const [errName, pattern] of [
+      ["NotAllowedError", /Passkey prompt was cancelled or timed out/i],
+      ["SecurityError", /HTTPS/i],
+      ["InvalidStateError", /already registered/i],
+    ] as const) {
+      Object.defineProperty(navigator, "credentials", {
+        configurable: true,
+        value: {
+          create: vi.fn(async () => {
+            const err = new Error("raw dom exception");
+            err.name = errName;
+            throw err;
+          }),
+          get: vi.fn(),
+        },
+      });
+      await expect(
+        claimDeviceEnrollment({
+          pairingInput: `nx_pair_${errName}`,
+          label: "iPhone Safari",
+          fetchImpl: fakeFetch,
+        }),
+      ).rejects.toThrow(pattern);
+    }
+
+    // Network failure -> clear network error message.
+    const networkFailFetch = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    }) as unknown as typeof fetch;
+    await expect(
+      claimDeviceEnrollment({
+        pairingInput: "nx_pair_net_fail",
+        label: "iPhone Safari",
+        fetchImpl: networkFailFetch,
+      }),
+    ).rejects.toThrow(/Network error reaching the host/i);
+
+    // Missing PublicKeyCredential even on secure context -> clear message before attempting WebAuthn.
+    vi.stubGlobal("PublicKeyCredential", undefined);
+    expect(isBrowserWebAuthnSupported()).toBe(false);
+    await expect(
+      claimDeviceEnrollment({
+        pairingInput: "nx_pair_no_pkc",
+        label: "Old Browser",
+        fetchImpl: fakeFetch,
+      }),
+    ).rejects.toThrow(/PublicKeyCredential|WebAuthn passkeys are required/i);
+
+    // Sign-in failures: 403 device_not_active, 503 non-JSON relay error, WebAuthn NotAllowedError.
+    installMockWebAuthn("https://node.example.com", 0x05 | 0x08 | 0x10, 0);
+    const savedDevice = {
+      deviceId: "dev_sync_1",
+      label: "iPhone Safari",
+      deviceKind: "phone" as const,
+      authKind: "webauthn_es256" as const,
+      nodeId: "node-sync",
+      keyEpoch: 1,
+      publicKeyFingerprint: "cc".repeat(32),
+      credentialId: Buffer.from("cred_raw_id_1234", "utf8").toString("base64url"),
+    };
+    saveOwnerDevice(savedDevice);
+
+    const revokedFetch = vi.fn(async () =>
+      Response.json({ error: { code: "device_not_active", message: "device is not active" } }, { status: 403 }),
+    ) as unknown as typeof fetch;
+    await expect(
+      signInRegisteredDevice("dev_sync_1", { device: savedDevice, fetchImpl: revokedFetch }),
+    ).rejects.toThrow(/revoked or is no longer active/i);
+
+    const verify503Fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/device-auth/challenge") {
+        return Response.json({
+          challengeId: "dchg_1",
+          challengeB64: Buffer.from("chg").toString("base64url"),
+          deviceId: "dev_sync_1",
+          nodeId: "node-sync",
+          keyEpoch: 1,
+          expiresAt: Date.now() + 60_000,
+        });
+      }
+      return new Response("tunnel offline", { status: 503 });
+    }) as unknown as typeof fetch;
+    await expect(
+      signInRegisteredDevice("dev_sync_1", { device: savedDevice, fetchImpl: verify503Fetch }),
+    ).rejects.toThrow(/Gateway or relay tunnel is unreachable \(HTTP 503\): tunnel offline/i);
+
+    Object.defineProperty(navigator, "credentials", {
+      configurable: true,
+      value: {
+        create: vi.fn(),
+        get: vi.fn(async () => {
+          const err = new Error("raw cancel");
+          err.name = "NotAllowedError";
+          throw err;
+        }),
+      },
+    });
+    await expect(
+      signInRegisteredDevice("dev_sync_1", { device: savedDevice, fetchImpl: verify503Fetch }),
+    ).rejects.toThrow(/Passkey prompt was cancelled or timed out/i);
   });
 
   it("refuses enrollment claim when /device-auth/info reports remoteAccessEnabled=false", async () => {

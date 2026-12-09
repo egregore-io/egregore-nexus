@@ -98,6 +98,8 @@ export interface WebAuthnVerificationResult {
   origin: string;
   rpId: string;
   signCount: number;
+  backupEligible: boolean;
+  backupState: boolean;
 }
 
 export interface WebAuthnVerificationFailure {
@@ -254,7 +256,8 @@ export function verifyEs256Signature(
 /**
  * Verify a WebAuthn ES256 (ECDSA P-256 SHA-256) assertion using `node:crypto`:
  * checks `clientDataJSON.type`, exact `challenge`, strict `origin` allowlist,
- * `authenticatorData` RP ID hash, UP=1, UV=1, BE=0, BS=0 flags, and ECDSA signature
+ * `authenticatorData` RP ID hash, UP=1, UV=1, valid backup flags (allowing synced
+ * passkeys BE=1 while rejecting W3C-invalid BE=0 && BS=1), and ECDSA signature
  * over `authenticatorData || sha256(clientDataJSON)`.
  */
 export function verifyWebAuthnAssertion(params: {
@@ -338,13 +341,13 @@ export function verifyWebAuthnAssertion(params: {
   if ((flags & 0x04) === 0) {
     return { ok: false, reason: "user_verification_required" };
   }
-  // Bit 3 (0x08) = Backup Eligibility (BE) MUST be 0 (hardware-bound / non-exportable).
-  if ((flags & 0x08) !== 0) {
-    return { ok: false, reason: "backup_eligible_credential_rejected" };
-  }
-  // Bit 4 (0x10) = Backup State (BS) MUST be 0 (never backed up / cloud-synced).
-  if ((flags & 0x10) !== 0) {
-    return { ok: false, reason: "backed_up_credential_rejected" };
+  // Bit 3 (0x08) = Backup Eligibility (BE), Bit 4 (0x10) = Backup State (BS).
+  // Per W3C WebAuthn Level 3, synced passkeys (iCloud Keychain, Google Password Manager)
+  // legitimately set BE=1 (with BS=0 or BS=1). Reject only the invalid spec state BE=0 && BS=1.
+  const backupEligible = (flags & 0x08) !== 0;
+  const backupState = (flags & 0x10) !== 0;
+  if (!backupEligible && backupState) {
+    return { ok: false, reason: "invalid_backup_state_flags" };
   }
 
   const signCount = authData.readUInt32BE(33);
@@ -370,6 +373,8 @@ export function verifyWebAuthnAssertion(params: {
     origin: clientData.origin,
     rpId,
     signCount,
+    backupEligible,
+    backupState,
   };
 }
 

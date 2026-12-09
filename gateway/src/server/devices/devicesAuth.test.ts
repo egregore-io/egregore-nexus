@@ -620,7 +620,21 @@ describe("T-956 owner devices pairing, crypto auth, anti-escalation, and persist
       }),
     ).toEqual({ ok: false, reason: "user_presence_required" });
 
-    // R1: UP=1, UV=0 MUST be rejected unconditionally.
+    // UP=0, UV=1 MUST still be rejected.
+    expect(
+      verifyWebAuthnAssertion({
+        publicKeySpkiB64: webAuthnDev.spkiB64,
+        expectedChallengeB64: "chg_1",
+        allowedOrigins: [env.origin],
+        assertion: webAuthnDev.buildAssertion({
+          challengeB64: "chg_1",
+          origin: env.origin,
+          flags: 0x04, // Missing UP bit
+        }),
+      }),
+    ).toEqual({ ok: false, reason: "user_presence_required" });
+
+    // UP=1, UV=0 MUST be rejected unconditionally.
     expect(
       verifyWebAuthnAssertion({
         publicKeySpkiB64: webAuthnDev.spkiB64,
@@ -634,7 +648,21 @@ describe("T-956 owner devices pairing, crypto auth, anti-escalation, and persist
       }),
     ).toEqual({ ok: false, reason: "user_verification_required" });
 
-    // R1: Backup Eligible (BE=1 -> 0x08) MUST be rejected.
+    // T-1164: Hardware-bound (BE=0, BS=0), backup-eligible (BE=1, BS=0), and synced (BE=1, BS=1)
+    // passkeys with UP=1 & UV=1 (including signCount=0 per WebAuthn Level 3) MUST be accepted.
+    expect(
+      verifyWebAuthnAssertion({
+        publicKeySpkiB64: webAuthnDev.spkiB64,
+        expectedChallengeB64: "chg_1",
+        allowedOrigins: [env.origin],
+        assertion: webAuthnDev.buildAssertion({
+          challengeB64: "chg_1",
+          origin: env.origin,
+          flags: 0x05,
+        }),
+      }),
+    ).toMatchObject({ ok: true, backupEligible: false, backupState: false });
+
     expect(
       verifyWebAuthnAssertion({
         publicKeySpkiB64: webAuthnDev.spkiB64,
@@ -644,11 +672,26 @@ describe("T-956 owner devices pairing, crypto auth, anti-escalation, and persist
           challengeB64: "chg_1",
           origin: env.origin,
           flags: 0x05 | 0x08,
+          signCount: 0,
         }),
       }),
-    ).toEqual({ ok: false, reason: "backup_eligible_credential_rejected" });
+    ).toMatchObject({ ok: true, signCount: 0, backupEligible: true, backupState: false });
 
-    // R1: Backed Up (BS=1 -> 0x10) MUST be rejected.
+    expect(
+      verifyWebAuthnAssertion({
+        publicKeySpkiB64: webAuthnDev.spkiB64,
+        expectedChallengeB64: "chg_1",
+        allowedOrigins: [env.origin],
+        assertion: webAuthnDev.buildAssertion({
+          challengeB64: "chg_1",
+          origin: env.origin,
+          flags: 0x05 | 0x08 | 0x10,
+          signCount: 0,
+        }),
+      }),
+    ).toMatchObject({ ok: true, signCount: 0, backupEligible: true, backupState: true });
+
+    // W3C WebAuthn Level 3 invariant: BS=1 with BE=0 is invalid and MUST be rejected.
     expect(
       verifyWebAuthnAssertion({
         publicKeySpkiB64: webAuthnDev.spkiB64,
@@ -660,7 +703,7 @@ describe("T-956 owner devices pairing, crypto auth, anti-escalation, and persist
           flags: 0x05 | 0x10,
         }),
       }),
-    ).toEqual({ ok: false, reason: "backed_up_credential_rejected" });
+    ).toEqual({ ok: false, reason: "invalid_backup_state_flags" });
 
     // Full challenge -> verify round-trip over HTTP.
     const chRes = await env.dispatch(
@@ -780,9 +823,9 @@ describe("T-956 owner devices pairing, crypto auth, anti-escalation, and persist
     expect(await rawFallbackRes.json()).toMatchObject({ error: { code: "missing_webauthn_assertion" } });
 
     for (const [flags, code] of [
+      [0x04, "user_presence_required"],
       [0x01, "user_verification_required"],
-      [0x05 | 0x08, "backup_eligible_credential_rejected"],
-      [0x05 | 0x10, "backed_up_credential_rejected"],
+      [0x05 | 0x10, "invalid_backup_state_flags"],
     ] as const) {
       const claimFlagRes = await env.dispatch(
         new Request(`${env.origin}/api/v1/device-auth/enroll/claim`, {
@@ -835,6 +878,152 @@ describe("T-956 owner devices pairing, crypto auth, anti-escalation, and persist
       );
       expect(verifyFlagRes.status).toBe(401);
       expect(await verifyFlagRes.json()).toMatchObject({ error: { code } });
+    }
+  });
+
+  it("T-1164: allows synced passkeys (BE=1/BS=1 and BE=1/BS=0 with UP=1/UV=1 and signCount=0) through enrollment, desktop approval, auth, replay check, and instant revoke", async () => {
+    const env = await createTestEnv();
+    await updateRemoteAccessPolicy(env.db, {
+      enabled: true,
+      carrierMode: "proxy",
+      publicUrl: env.origin,
+      now: env.getClock(),
+    });
+
+    for (const [label, flags] of [
+      ["Backup-Eligible Phone", 0x05 | 0x08],
+      ["iCloud Synced iPhone", 0x05 | 0x08 | 0x10],
+    ] as const) {
+      const passkeyDev = generateEs256Device();
+      const issueRes = await env.dispatch(
+        new Request("http://127.0.0.1/api/v1/devices/enrollments", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({}),
+        }),
+      );
+      expect(issueRes.status).toBe(201);
+      const issued = (await issueRes.json()) as {
+        enrollmentId: string;
+        pairingCode: string;
+        confirmationCode: string;
+      };
+
+      const popPayload = canonicalEnrollmentProofPayload({
+        nodeId: env.signing.nodeId,
+        enrollmentCode: issued.pairingCode,
+        publicKeyFingerprint: passkeyDev.fingerprint,
+      });
+      const claimRes = await env.dispatch(
+        new Request(`${env.origin}/api/v1/device-auth/enroll/claim`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            pairingCode: issued.pairingCode,
+            label,
+            deviceKind: "phone",
+            authKind: "webauthn_es256",
+            publicKeySpkiB64: passkeyDev.spkiB64,
+            credentialId: `cred_${flags}`,
+            proofAssertion: {
+              ...passkeyDev.buildAssertion({
+                challengeB64: sha256Base64Url(popPayload),
+                origin: env.origin,
+                type: "webauthn.create",
+                flags,
+                signCount: 0,
+              }),
+              type: "webauthn.create",
+            },
+          }),
+        }),
+      );
+      expect(claimRes.status).toBe(202);
+
+      const approveRes = await env.dispatch(
+        new Request(`http://127.0.0.1/api/v1/devices/enrollments/${issued.enrollmentId}/approve`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ confirmationCode: issued.confirmationCode }),
+        }),
+      );
+      expect(approveRes.status).toBe(200);
+      const approved = (await approveRes.json()) as { device: { deviceId: string } };
+
+      const chRes = await env.dispatch(
+        new Request(`${env.origin}/api/v1/device-auth/challenge`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ deviceId: approved.device.deviceId }),
+        }),
+      );
+      expect(chRes.status).toBe(200);
+      const ch = (await chRes.json()) as {
+        challengeId: string;
+        challengeB64: string;
+        keyEpoch: number;
+      };
+
+      const verifyAssertion = passkeyDev.buildAssertion({
+        challengeB64: ch.challengeB64,
+        origin: env.origin,
+        flags,
+        signCount: 0,
+      });
+      const verifyRes = await env.dispatch(
+        new Request(`${env.origin}/api/v1/device-auth/verify`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            deviceId: approved.device.deviceId,
+            challengeId: ch.challengeId,
+            keyEpoch: ch.keyEpoch,
+            assertion: verifyAssertion,
+          }),
+        }),
+      );
+      expect(verifyRes.status).toBe(200);
+      const { token } = (await verifyRes.json()) as { token: string };
+
+      // Replay of the same single-use challenge MUST still be rejected even with signCount=0.
+      const replayRes = await env.dispatch(
+        new Request(`${env.origin}/api/v1/device-auth/verify`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            deviceId: approved.device.deviceId,
+            challengeId: ch.challengeId,
+            keyEpoch: ch.keyEpoch,
+            assertion: verifyAssertion,
+          }),
+        }),
+      );
+      expect(replayRes.status).toBe(401);
+      expect(await replayRes.json()).toMatchObject({ error: { code: "challenge_already_used" } });
+
+      const whoamiOk = await env.dispatch(
+        new Request(`${env.origin}/api/v1/whoami`, {
+          headers: { authorization: `Bearer ${token}` },
+        }),
+      );
+      expect(whoamiOk.status).toBe(200);
+
+      // Instant revoke immediately cuts off the synced-passkey device session.
+      const revokeRes = await env.dispatch(
+        new Request(`http://127.0.0.1/api/v1/devices/${approved.device.deviceId}/revoke`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ reason: "phone_lost" }),
+        }),
+      );
+      expect(revokeRes.status).toBe(200);
+
+      const whoamiRevoked = await env.dispatch(
+        new Request(`${env.origin}/api/v1/whoami`, {
+          headers: { authorization: `Bearer ${token}` },
+        }),
+      );
+      expect(whoamiRevoked.status).toBe(401);
     }
   });
 

@@ -355,64 +355,238 @@ export function supportsWebAuthn(): boolean {
   return isBrowserWebAuthnSupported();
 }
 
+export class DeviceApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "DeviceApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
 export function formatDeviceAuthErrorMessage(
   codeOrMessage: string | undefined,
   fallback: string,
 ): string {
   const raw = (codeOrMessage ?? "").trim();
   if (!raw) return fallback;
+  if (raw.includes("invalid_backup_state_flags")) {
+    return "The passkey returned invalid backup flags (backed up without backup eligibility). Try pairing again.";
+  }
   if (raw.includes("backup_eligible_credential_rejected")) {
     return "This passkey is backup-eligible (cloud-synced) and was rejected. Pair a device-bound hardware passkey instead.";
   }
   if (raw.includes("backed_up_credential_rejected")) {
     return "This passkey is backed up/synced and was rejected. Use a non-synced hardware-bound passkey.";
   }
+  if (raw.includes("user_presence_required")) {
+    return "Passkey prompt did not confirm user presence. Try again.";
+  }
   if (raw.includes("user_verification_required")) {
     return "User verification (Touch ID, Face ID, Windows Hello, or device PIN) is required.";
   }
   if (raw.includes("browser_webauthn_required")) {
-    return "Browsers must pair using a hardware-bound WebAuthn passkey.";
+    return "Browsers must pair using a WebAuthn passkey.";
   }
   if (raw.includes("missing_webauthn_assertion")) {
     return "A WebAuthn passkey assertion is required.";
   }
+  if (raw.includes("invalid_pairing_code")) {
+    return "Invalid pairing code. Generate a new code on your Nexus host and try again.";
+  }
+  if (raw.includes("pairing_code_already_used")) {
+    return "This pairing code has already been used. Generate a new code on your Nexus host.";
+  }
+  if (raw.includes("pairing_code_expired")) {
+    return "This pairing code has expired. Generate a new code on your Nexus host.";
+  }
+  if (raw.includes("enrollment_expired")) {
+    return "This pairing request expired before approval. Generate a new pairing code and try again.";
+  }
+  if (raw.includes("enrollment_not_found")) {
+    return "Pairing request was not found or is no longer active. Start pairing again.";
+  }
+  if (raw.includes("remote_access_disabled")) {
+    return "Remote access is disabled on this node.";
+  }
+  if (raw.includes("device_not_active") || raw.includes("device_revoked")) {
+    return "This device was revoked or is no longer active. Forget this device and pair again.";
+  }
+  if (raw.includes("challenge_expired")) {
+    return "Sign-in challenge expired. Try signing in again.";
+  }
+  if (raw.includes("challenge_already_used") || raw.includes("invalid_challenge")) {
+    return "Sign-in challenge is no longer valid. Try signing in again.";
+  }
+  if (raw.includes("key_epoch_mismatch")) {
+    return "This host rotated its signing key. Forget this saved device and pair again.";
+  }
+  if (raw.includes("origin_not_allowed") || raw.includes("rpid_hash_mismatch")) {
+    return "Passkey origin or domain did not match this host's allowed remote URL.";
+  }
+  if (raw.includes("invalid_proof_of_possession") || raw.includes("invalid_signature")) {
+    return "Passkey signature verification failed. Forget this device and pair again if the problem persists.";
+  }
   return raw;
 }
 
-async function readApiError(res: Response, fallback: string): Promise<string> {
-  const body = (await res.json().catch(() => null)) as
-    | { error?: string | { code?: string; message?: string }; message?: string }
-    | null;
-  if (!body) return fallback;
-  if (typeof body.error === "string" && body.error.trim()) {
-    return formatDeviceAuthErrorMessage(body.error, fallback);
-  }
-  if (body.error && typeof body.error === "object") {
-    const code = typeof body.error.code === "string" ? body.error.code : "";
-    const msg = typeof body.error.message === "string" ? body.error.message : "";
-    if (code) {
-      const formatted = formatDeviceAuthErrorMessage(code, "");
-      if (formatted && formatted !== code) return formatted;
+async function readApiError(res: Response, fallback: string): Promise<DeviceApiError> {
+  const rawText = await res.text().catch(() => "");
+  const trimmed = rawText.trim();
+  if (trimmed) {
+    let body: { error?: string | { code?: string; message?: string }; message?: string } | null = null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        body = parsed as { error?: string | { code?: string; message?: string }; message?: string };
+      }
+    } catch {
+      body = null;
     }
-    if (msg) return formatDeviceAuthErrorMessage(msg, fallback);
+    if (body) {
+      if (typeof body.error === "string" && body.error.trim()) {
+        return new DeviceApiError(formatDeviceAuthErrorMessage(body.error, fallback), res.status, body.error.trim());
+      }
+      if (body.error && typeof body.error === "object") {
+        const code = typeof body.error.code === "string" ? body.error.code : undefined;
+        const msg = typeof body.error.message === "string" ? body.error.message : "";
+        if (code) {
+          const formatted = formatDeviceAuthErrorMessage(code, "");
+          if (formatted && formatted !== code) {
+            return new DeviceApiError(formatted, res.status, code);
+          }
+        }
+        if (msg) {
+          return new DeviceApiError(formatDeviceAuthErrorMessage(msg, fallback), res.status, code);
+        }
+      }
+      if (typeof body.message === "string" && body.message.trim()) {
+        return new DeviceApiError(formatDeviceAuthErrorMessage(body.message, fallback), res.status);
+      }
+    }
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      const detail = !trimmed.startsWith("<") && trimmed.length <= 160 ? `: ${trimmed}` : "";
+      return new DeviceApiError(
+        `Gateway or relay tunnel is unreachable (HTTP ${res.status})${detail}. Check that the host node is online and try again.`,
+        res.status,
+      );
+    }
+    if (!trimmed.startsWith("<")) {
+      const snippet = trimmed.length > 160 ? `${trimmed.slice(0, 157)}...` : trimmed;
+      return new DeviceApiError(`${fallback}: ${snippet}`, res.status);
+    }
   }
-  if (typeof body.message === "string" && body.message.trim()) {
-    return formatDeviceAuthErrorMessage(body.message, fallback);
+  if (res.status === 502 || res.status === 503 || res.status === 504) {
+    return new DeviceApiError(
+      `Gateway or relay tunnel is unreachable (HTTP ${res.status}). Check that the host node is online and try again.`,
+      res.status,
+    );
   }
-  return fallback;
+  return new DeviceApiError(fallback, res.status);
+}
+
+async function performFetch(
+  fetchImpl: typeof gatewayFetch,
+  input: string,
+  init?: RequestInit,
+): Promise<Response> {
+  try {
+    return await fetchImpl(input, init);
+  } catch (err) {
+    if (
+      err instanceof TypeError ||
+      (err instanceof Error &&
+        (err.name === "AbortError" ||
+          err.name === "NetworkError" ||
+          /failed to fetch|load failed|networkerror|network request failed|econnrefused|enotfound|etimedout/i.test(
+            err.message,
+          )))
+    ) {
+      throw new Error(
+        "Network error reaching the host. Check your connection or relay tunnel and try again.",
+      );
+    }
+    throw err;
+  }
+}
+
+async function readJsonResponse<T>(res: Response, context: string): Promise<T> {
+  const rawText = await res.text().catch(() => "");
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    throw new DeviceApiError(
+      `Received an invalid (non-JSON) response from the gateway or relay during ${context}.`,
+      res.status,
+    );
+  }
+}
+
+function assertBrowserWebAuthnSupported(): void {
+  if (isBrowserWebAuthnSupported()) return;
+  if (typeof window !== "undefined" && window.isSecureContext === false) {
+    throw new Error(
+      "WebAuthn passkeys are required and only work over HTTPS (or localhost). Open this page over HTTPS and try again.",
+    );
+  }
+  throw new Error(
+    "WebAuthn passkeys are required, but this browser does not support PublicKeyCredential.",
+  );
+}
+
+function formatWebAuthnError(error: unknown, phase: "create" | "get"): Error {
+  const errName =
+    error && typeof error === "object" && "name" in error && typeof error.name === "string"
+      ? error.name
+      : "";
+  const errMsg =
+    error && typeof error === "object" && "message" in error && typeof error.message === "string"
+      ? error.message.trim()
+      : "";
+  if (errName === "NotAllowedError" || errName === "AbortError") {
+    return new Error(
+      phase === "create"
+        ? "Passkey prompt was cancelled or timed out. Try pairing again and approve the passkey prompt on your device."
+        : "Passkey prompt was cancelled or timed out. Try signing in again and approve the passkey prompt.",
+    );
+  }
+  if (errName === "SecurityError") {
+    return new Error(
+      "Passkeys require a valid HTTPS origin matching this host. Check the URL (HTTPS is required) and try again.",
+    );
+  }
+  if (errName === "InvalidStateError") {
+    return new Error(
+      "A passkey for this credential is already registered on this authenticator. Try signing in or use another passkey.",
+    );
+  }
+  if (errName === "NotSupportedError") {
+    return new Error("This browser or authenticator does not support ES256 (P-256) passkeys.");
+  }
+  if (error instanceof Error && errMsg) {
+    return new Error(`Passkey prompt failed: ${errMsg}`);
+  }
+  return new Error(
+    phase === "create"
+      ? "Passkey registration failed. Try again."
+      : "Passkey sign-in failed. Try again.",
+  );
 }
 
 export async function fetchDeviceAuthInfo(
   fetchImpl: typeof gatewayFetch = gatewayFetch,
 ): Promise<DeviceAuthInfoResponse> {
-  const res = await fetchImpl("/api/v1/device-auth/info", {
+  const res = await performFetch(fetchImpl, "/api/v1/device-auth/info", {
     method: "GET",
     headers: { accept: "application/json" },
   });
   if (!res.ok) {
-    throw new Error(await readApiError(res, `Failed to load node device info (HTTP ${res.status})`));
+    throw await readApiError(res, `Failed to load node device info (HTTP ${res.status})`);
   }
-  return (await res.json()) as DeviceAuthInfoResponse;
+  return await readJsonResponse<DeviceAuthInfoResponse>(res, "device info check");
 }
 
 function buildAssertionPayload(assertionCred: PublicKeyCredential) {
@@ -439,11 +613,7 @@ export async function claimDeviceEnrollment(params: {
   const parsed = parsePairingInput(params.pairingInput);
   const label = params.label.trim() || detectBrowserDeviceLabel();
 
-  if (!isBrowserWebAuthnSupported()) {
-    throw new Error(
-      "Hardware-bound WebAuthn passkeys are required for browser pairing. Open this page over HTTPS (or localhost) in a WebAuthn-capable browser.",
-    );
-  }
+  assertBrowserWebAuthnSupported();
 
   let nodeId = parsed.nodeId;
   let keyEpoch = parsed.keyEpoch;
@@ -459,21 +629,24 @@ export async function claimDeviceEnrollment(params: {
   const rpId = typeof window !== "undefined" ? window.location.hostname : "localhost";
   const createChallenge = crypto.getRandomValues(new Uint8Array(32));
   const userId = crypto.getRandomValues(new Uint8Array(16));
-  const created = (await navigator.credentials.create({
-    publicKey: {
-      challenge: bufferSourceOf(createChallenge),
-      rp: { name: "Nexus Gateway", id: rpId },
-      user: { id: bufferSourceOf(userId), name: label, displayName: label },
-      pubKeyCredParams: [{ type: "public-key", alg: -7 }],
-      authenticatorSelection: {
-        authenticatorAttachment: "platform",
-        residentKey: "required",
-        requireResidentKey: true,
-        userVerification: "required",
+  let created: PublicKeyCredential | null;
+  try {
+    created = (await navigator.credentials.create({
+      publicKey: {
+        challenge: bufferSourceOf(createChallenge),
+        rp: { name: "Nexus Gateway", id: rpId },
+        user: { id: bufferSourceOf(userId), name: label, displayName: label },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        authenticatorSelection: {
+          residentKey: "preferred",
+          userVerification: "required",
+        },
+        timeout: 60_000,
       },
-      timeout: 60_000,
-    },
-  })) as PublicKeyCredential | null;
+    })) as PublicKeyCredential | null;
+  } catch (error) {
+    throw formatWebAuthnError(error, "create");
+  }
   if (!created) {
     throw new Error("Passkey registration was cancelled.");
   }
@@ -491,19 +664,24 @@ export async function claimDeviceEnrollment(params: {
     `nexus-device-enroll-v1|${nodeId}|${parsed.pairingCode}|${publicKeyFingerprint}`,
   );
   const proofChallenge = await sha256Bytes(canonicalPayload);
-  const assertion = (await navigator.credentials.get({
-    publicKey: {
-      challenge: bufferSourceOf(proofChallenge),
-      allowCredentials: [{ id: created.rawId, type: "public-key" }],
-      userVerification: "required",
-      timeout: 60_000,
-    },
-  })) as PublicKeyCredential | null;
+  let assertion: PublicKeyCredential | null;
+  try {
+    assertion = (await navigator.credentials.get({
+      publicKey: {
+        challenge: bufferSourceOf(proofChallenge),
+        allowCredentials: [{ id: created.rawId, type: "public-key" }],
+        userVerification: "required",
+        timeout: 60_000,
+      },
+    })) as PublicKeyCredential | null;
+  } catch (error) {
+    throw formatWebAuthnError(error, "get");
+  }
   if (!assertion) {
     throw new Error("Passkey proof-of-possession signature was cancelled.");
   }
 
-  const res = await fetchImpl("/api/v1/device-auth/enroll/claim", {
+  const res = await performFetch(fetchImpl, "/api/v1/device-auth/enroll/claim", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -517,13 +695,13 @@ export async function claimDeviceEnrollment(params: {
     }),
   });
   if (!res.ok) {
-    throw new Error(await readApiError(res, `Device pairing claim failed (HTTP ${res.status})`));
+    throw await readApiError(res, `Device pairing claim failed (HTTP ${res.status})`);
   }
-  const claimed = (await res.json()) as {
+  const claimed = await readJsonResponse<{
     enrollmentId: string;
     confirmationCode: string;
     expiresAt: number;
-  };
+  }>(res, "enrollment claim");
   return {
     ...claimed,
     publicKeyFingerprint,
@@ -542,7 +720,7 @@ export async function pollEnrollmentStatus(params: {
   fetchImpl?: typeof gatewayFetch;
 }): Promise<EnrollmentStatusResponse> {
   const fetchImpl = params.fetchImpl ?? gatewayFetch;
-  const res = await fetchImpl("/api/v1/device-auth/enroll/status", {
+  const res = await performFetch(fetchImpl, "/api/v1/device-auth/enroll/status", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -551,9 +729,9 @@ export async function pollEnrollmentStatus(params: {
     }),
   });
   if (!res.ok) {
-    throw new Error(await readApiError(res, `Enrollment status check failed (HTTP ${res.status})`));
+    throw await readApiError(res, `Enrollment status check failed (HTTP ${res.status})`);
   }
-  return (await res.json()) as EnrollmentStatusResponse;
+  return await readJsonResponse<EnrollmentStatusResponse>(res, "enrollment status check");
 }
 
 export async function signInRegisteredDevice(
@@ -571,43 +749,44 @@ export async function signInRegisteredDevice(
   }
   if (saved.authKind !== "webauthn_es256") {
     throw new Error(
-      "Legacy browser Ed25519 keys are no longer supported. Forget this saved device and re-pair with a hardware-bound WebAuthn passkey.",
+      "Legacy browser Ed25519 keys are no longer supported. Forget this saved device and re-pair with a WebAuthn passkey.",
     );
   }
-  if (!isBrowserWebAuthnSupported()) {
-    throw new Error(
-      "WebAuthn passkeys require a secure HTTPS (or localhost) browser context.",
-    );
-  }
+  assertBrowserWebAuthnSupported();
 
-  const chRes = await fetchImpl("/api/v1/device-auth/challenge", {
+  const chRes = await performFetch(fetchImpl, "/api/v1/device-auth/challenge", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ deviceId }),
   });
   if (!chRes.ok) {
-    throw new Error(await readApiError(chRes, `Device sign-in challenge failed (HTTP ${chRes.status})`));
+    throw await readApiError(chRes, `Device sign-in challenge failed (HTTP ${chRes.status})`);
   }
-  const challenge = (await chRes.json()) as {
+  const challenge = await readJsonResponse<{
     challengeId: string;
     challengeB64: string;
     deviceId: string;
     nodeId: string;
     keyEpoch: number;
     expiresAt: number;
-  };
+  }>(chRes, "sign-in challenge");
 
   const challengeBytes = fromBase64Url(challenge.challengeB64);
-  const assertion = (await navigator.credentials.get({
-    publicKey: {
-      challenge: bufferSourceOf(challengeBytes),
-      ...(saved.credentialId
-        ? { allowCredentials: [{ id: bufferSourceOf(fromBase64Url(saved.credentialId)), type: "public-key" }] }
-        : {}),
-      userVerification: "required",
-      timeout: 60_000,
-    },
-  })) as PublicKeyCredential | null;
+  let assertion: PublicKeyCredential | null;
+  try {
+    assertion = (await navigator.credentials.get({
+      publicKey: {
+        challenge: bufferSourceOf(challengeBytes),
+        ...(saved.credentialId
+          ? { allowCredentials: [{ id: bufferSourceOf(fromBase64Url(saved.credentialId)), type: "public-key" }] }
+          : {}),
+        userVerification: "required",
+        timeout: 60_000,
+      },
+    })) as PublicKeyCredential | null;
+  } catch (error) {
+    throw formatWebAuthnError(error, "get");
+  }
   if (!assertion) {
     throw new Error("Passkey sign-in was cancelled.");
   }
@@ -618,16 +797,16 @@ export async function signInRegisteredDevice(
     assertion: buildAssertionPayload(assertion),
   };
 
-  const verifyRes = await fetchImpl("/api/v1/device-auth/verify", {
+  const verifyRes = await performFetch(fetchImpl, "/api/v1/device-auth/verify", {
     method: "POST",
     headers: { "content-type": "application/json" },
     credentials: "include",
     body: JSON.stringify(verifyBody),
   });
   if (!verifyRes.ok) {
-    throw new Error(await readApiError(verifyRes, `Device sign-in verification failed (HTTP ${verifyRes.status})`));
+    throw await readApiError(verifyRes, `Device sign-in verification failed (HTTP ${verifyRes.status})`);
   }
-  const verified = (await verifyRes.json()) as VerifyDeviceSessionResponse;
+  const verified = await readJsonResponse<VerifyDeviceSessionResponse>(verifyRes, "sign-in verification");
   saveOwnerDevice({
     ...saved,
     nodeId: challenge.nodeId,
@@ -639,12 +818,12 @@ export async function signInRegisteredDevice(
 export async function logoutDeviceSession(
   fetchImpl: typeof gatewayFetch = gatewayFetch,
 ): Promise<void> {
-  const res = await fetchImpl("/api/v1/device-auth/logout", {
+  const res = await performFetch(fetchImpl, "/api/v1/device-auth/logout", {
     method: "POST",
     credentials: "include",
   });
   if (!res.ok && res.status !== 401) {
-    throw new Error(await readApiError(res, `Device sign-out failed (HTTP ${res.status})`));
+    throw await readApiError(res, `Device sign-out failed (HTTP ${res.status})`);
   }
 }
 

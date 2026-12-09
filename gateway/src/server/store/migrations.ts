@@ -782,6 +782,7 @@ const ADDITIVE_TABLES = new Set([
   "device_sessions",
   "access_audit",
   "remote_access_policy",
+  "remote_tunnel_nodes",
 ]);
 
 function isAdditiveTable(table: string): boolean {
@@ -1020,6 +1021,7 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
   await ensurePeerLinkTables(db);
   await ensureMcpAclTables(db);
   await ensureDeviceAccessTables(db);
+  await ensureRemoteTunnelNodesTable(db);
   await validateRequiredObjects(db);
   await ensureDeliveryOutcomesLastEventIdColumn(db);
   await ensureHookReceiptMergeAttemptsColumn(db);
@@ -1905,6 +1907,40 @@ async function ensureDeviceAccessTables(db: Client): Promise<void> {
           VALUES (1, 0, 'none', NULL, NULL, 1, 0)`,
     args: [],
   });
+}
+
+async function ensureRemoteTunnelNodesTable(db: Client): Promise<void> {
+  await db.execute(
+    `CREATE TABLE IF NOT EXISTS remote_tunnel_nodes (
+      node_id TEXT PRIMARY KEY,
+      public_key_fingerprint TEXT NOT NULL,
+      public_key_spki_b64 TEXT NOT NULL,
+      key_epoch INTEGER NOT NULL,
+      first_seen_at INTEGER NOT NULL,
+      last_seen_at INTEGER NOT NULL
+    )`,
+  );
+  const info = await db.execute("PRAGMA table_info(remote_tunnel_nodes)");
+  const expected: ReadonlyArray<readonly [string, string, boolean, boolean]> = [
+    ["node_id", "TEXT", false, true],
+    ["public_key_fingerprint", "TEXT", true, false],
+    ["public_key_spki_b64", "TEXT", true, false],
+    ["key_epoch", "INTEGER", true, false],
+    ["first_seen_at", "INTEGER", true, false],
+    ["last_seen_at", "INTEGER", true, false],
+  ];
+  for (const [name, type, notnull, pk] of expected) {
+    const found = info.rows.some(
+      (row) =>
+        row.name === name
+        && row.type === type
+        && (!notnull || row.notnull === 1)
+        && (!pk || Number(row.pk) > 0),
+    );
+    if (!found) {
+      throw new Error(`invalid remote tunnel nodes schema column remote_tunnel_nodes.${name}`);
+    }
+  }
 }
 
 async function ensureHookReceiptMergeAttemptsColumn(db: Client): Promise<void> {
