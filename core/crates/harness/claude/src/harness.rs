@@ -1714,6 +1714,10 @@ impl Adapter for ClaudeAdapter {
         self.engine.steer_active_turn(prompt).await
     }
 
+    async fn stop_active_turn(&self) -> Result<(), NexusError> {
+        self.engine.stop_active_turn_native().await
+    }
+
     fn observe_turn(&self) -> nexus_contracts::TurnObservation {
         nexus_contracts::TurnObservation {
             steer_capability: self.steer_capability(),

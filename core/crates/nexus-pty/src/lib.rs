@@ -585,6 +585,12 @@ pub trait HarnessInput: Send + Sync {
         self.busy_input_behavior() != nexus_contracts::BusyInputBehavior::NexusMainTurnQueue
     }
 
+    /// Whether queued operator `harness.prompt` commands (`mode=queue`) may be admitted while a
+    /// native turn is open. Defaults to [`accepts_prompt_while_busy`](Self::accepts_prompt_while_busy).
+    fn admits_operator_prompt_while_busy(&self) -> bool {
+        self.accepts_prompt_while_busy()
+    }
+
     /// Adapter-specific ordinary input behavior; a native interrupt capability is not evidence
     /// that this harness accepts queued input. Live qualification is recorded per harness.
     fn busy_input_behavior(&self) -> nexus_contracts::BusyInputBehavior {
@@ -665,6 +671,12 @@ pub trait HarnessInput: Send + Sync {
     /// Interrupt the active terminal turn before a redirect-now send.
     async fn interrupt_active_turn(&self) -> Result<(), String> {
         Err("this terminal backend does not support active-turn interruption".into())
+    }
+
+    /// Explicit Stop may continue positively owned queued work after native terminal proof.
+    /// Legacy redirect/steer interruption keeps its existing semantics.
+    async fn stop_active_turn(&self) -> Result<(), String> {
+        self.interrupt_active_turn().await
     }
 
     /// Submit a prompt and report how it was confirmed. `accepted` is the caller's exact receipt

@@ -2,6 +2,74 @@
 //! This never grants input authority; the caller must separately prove the exact owned root
 //! composer, native idle fact, unchanged frame and live input registration.
 
+use nexus_harness_core::stop_queue::{
+    NativeStopQueuePolicy, StopQueueDraft, StopQueueScreen, StopQueueView,
+};
+
+/// Claude's portable `chat:sendNow` chord (Ctrl+X, Ctrl+S).
+/// Native Ctrl+Enter requires the kitty keyboard protocol; this plain control-byte chord
+/// works without that negotiation and must be emitted as one fenced write.
+pub const SEND_QUEUED_NOW_KEY: &[u8] = b"\x18\x13";
+
+/// Claude's literal native queue rows and post-Stop continuation rules.
+pub struct StopQueuePolicy;
+
+impl NativeStopQueuePolicy for StopQueuePolicy {
+    type Row = str;
+    type CapturedRow = String;
+
+    fn capture(&self, screen: &StopQueueScreen<'_>) -> Option<Self::CapturedRow> {
+        if !screen.output_coherent
+            || !(screen.composer_has_focus)()
+            || screen.blocking_dialog
+            || screen.draft != StopQueueDraft::Empty
+        {
+            return None;
+        }
+        let rows = native_queue_entries(&screen.full);
+        let [row] = rows.as_slice() else {
+            return None;
+        };
+        (!row.is_empty()).then(|| row.clone())
+    }
+
+    fn continuation(
+        &self,
+        screen: &StopQueueScreen<'_>,
+        text: &str,
+        row: &Self::Row,
+    ) -> StopQueueView {
+        if !screen.output_coherent {
+            return StopQueueView::WaitForRedraw;
+        }
+        if screen.blocking_dialog {
+            return StopQueueView::Refuse;
+        }
+        if !screen.prompt_rendered {
+            return StopQueueView::WaitForRedraw;
+        }
+        let rows = native_queue_entries(&screen.full);
+        if !rows.is_empty() && !(rows.len() == 1 && rows[0] == row) {
+            return StopQueueView::Refuse;
+        }
+        match &screen.draft {
+            StopQueueDraft::Empty if rows.is_empty() => StopQueueView::WaitForRedraw,
+            StopQueueDraft::Readable(draft)
+                if draft == text
+                    && rows.is_empty()
+                    && (screen.composer_has_focus)()
+                    && screen.owns_text =>
+            {
+                StopQueueView::Ready(b"\r")
+            }
+            StopQueueDraft::Empty if (screen.composer_has_focus)() => {
+                StopQueueView::Ready(SEND_QUEUED_NOW_KEY)
+            }
+            _ => StopQueueView::Refuse,
+        }
+    }
+}
+
 pub fn blocks_owned_paste_recovery(outside_composer: &str) -> bool {
     // The collapsed-paste toast is transient. Wait for a settled ordinary frame before taking
     // the immutable witness; do not normalize arbitrary changed footer chrome into acceptance.
@@ -271,8 +339,11 @@ pub fn is_permission_mode_advice(line: &str) -> bool {
     )
 }
 
-/// Status Claude paints under each natively queued input.
-pub const QUEUED_STATUS: &str = "⎿  Queued · ctrl+enter to send now";
+/// Status Claude paints under each natively queued input (`v2.1.334+` and legacy `v2.1.328`).
+pub const QUEUED_STATUS: &str = "⎿  Queued · ctrl+x ctrl+s to send now";
+/// Legacy queued status painted by Claude Code `v2.1.328`.
+pub const QUEUED_STATUS_LEGACY: &str = "⎿  Queued · ctrl+enter to send now";
+const QUEUED_STATUSES: &[&str] = &[QUEUED_STATUS, QUEUED_STATUS_LEGACY];
 /// Claude's own hint in the empty composer while inputs are queued.
 pub const QUEUE_EDIT_HINT: &str = "Press up to edit queued messages";
 
@@ -321,9 +392,11 @@ fn is_border(line: &str) -> bool {
 
 fn is_queued_status(line: &str) -> bool {
     line.trim().strip_prefix('⎿').is_some_and(|status| {
-        status
-            .split_whitespace()
-            .eq(QUEUED_STATUS.trim_start_matches('⎿').split_whitespace())
+        QUEUED_STATUSES.iter().any(|candidate| {
+            status
+                .split_whitespace()
+                .eq(candidate.trim_start_matches('⎿').split_whitespace())
+        })
     })
 }
 

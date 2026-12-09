@@ -425,6 +425,10 @@ impl Adapter for AntigravityAdapter {
         self.engine.compact_via_advertised_command().await
     }
 
+    async fn stop_active_turn(&self) -> Result<(), NexusError> {
+        self.engine.stop_active_turn_native().await
+    }
+
     fn observe_turn(&self) -> nexus_contracts::TurnObservation {
         nexus_contracts::TurnObservation {
             steer_capability: self.steer_capability(),

@@ -16,7 +16,7 @@ use nexus_contracts::{AgentId, AgentUpdateKind, CommandQueueState, SessionId, Ws
 use nexus_harness_claude::native::forwarder::{ClaudeForwarderStats, ClaudeHookObservationSink};
 use nexus_harness_claude::native::input_recovery::matches_interrupted_composer_text;
 use nexus_harness_claude::native::transcript::{
-    ClaudeHookRecord, TranscriptUserInput, TranscriptUserInputRow,
+    parse_hook_record, ClaudeHookRecord, TranscriptUserInput, TranscriptUserInputRow,
 };
 use nexus_pty::{ComposerDraftState, TerminalWriter};
 use nexus_store::repos::daemon_state::PendingPromptReceipt;
@@ -43,9 +43,12 @@ struct T1021FakeState {
     escapes: usize,
     enters: usize,
     pastes: usize,
+    send_now: usize,
     escape_moves_queue_to_composer: bool,
     collapse_on_escape: Option<String>,
     clear_notify: Option<Arc<tokio::sync::Notify>>,
+    clear_writes: usize,
+    partial_clear_once: Option<String>,
 }
 
 type HeldEscapeAckGate = (
@@ -70,6 +73,9 @@ struct T1021FakeClaude {
     hook_only_on_enter: AtomicBool,
     next_offset: AtomicUsize,
     held_escape_ack: Mutex<Option<HeldEscapeAckGate>>,
+    held_paste_ack: Mutex<Option<HeldEscapeAckGate>>,
+    held_clear_ack: Mutex<Option<HeldEscapeAckGate>>,
+    immediate_hook_on_enter_log: Mutex<Option<std::path::PathBuf>>,
 }
 
 impl T1021FakeClaude {
@@ -130,6 +136,72 @@ impl T1021FakeClaude {
     fn snapshot<T>(&self, read: impl FnOnce(&T1021FakeState) -> T) -> T {
         read(&self.state.lock().unwrap())
     }
+
+    fn emit_user_prompt_submit_hook(&self, prompt: &str) {
+        let completion = self.completion.get().expect("completion bound").clone();
+        let sid = self.native_session.lock().unwrap().clone();
+        let offset = self.next_offset.fetch_add(100, Ordering::SeqCst) as u64 + 100;
+        let now_ms = u64::try_from(nexus_common::now()).unwrap_or(1);
+        let hook = ClaudeHookRecord {
+            end_offset: offset,
+            hook_at_ms: Some(now_ms),
+            session_id: Some(sid),
+            prompt_id: Some(format!("prompt_{offset}")),
+            kind: Some("UserPromptSubmit".into()),
+            valid: true,
+            prompt: Some(prompt.to_string()),
+            agent_id: None,
+            agent_type: None,
+            agent_transcript_path: None,
+            model: None,
+            task: None,
+            model_switch: None,
+            background_tasks: None,
+        };
+        completion.observe_hooks(&[hook], Some(offset), true);
+    }
+
+    fn emit_stop_hook(&self) {
+        let completion = self.completion.get().expect("completion bound").clone();
+        let sid = self.native_session.lock().unwrap().clone();
+        let offset = self.next_offset.fetch_add(100, Ordering::SeqCst) as u64 + 100;
+        let now_ms = u64::try_from(nexus_common::now()).unwrap_or(1);
+        let hook = ClaudeHookRecord {
+            end_offset: offset,
+            hook_at_ms: Some(now_ms),
+            session_id: Some(sid),
+            prompt_id: None,
+            kind: Some("Stop".into()),
+            valid: true,
+            prompt: None,
+            agent_id: None,
+            agent_type: None,
+            agent_transcript_path: None,
+            model: None,
+            task: None,
+            model_switch: None,
+            background_tasks: None,
+        };
+        completion.observe_hooks(&[hook], Some(offset), true);
+    }
+}
+
+fn append_hook_log_row(
+    path: &std::path::Path,
+    value: &serde_json::Value,
+) -> (u64, ClaudeHookRecord) {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    let line = format!("{value}\n");
+    file.write_all(line.as_bytes()).unwrap();
+    file.flush().unwrap();
+    let end_offset = file.metadata().unwrap().len();
+    let hook = parse_hook_record(value, end_offset);
+    (end_offset, hook)
 }
 
 impl TerminalWriter for T1021FakeClaude {
@@ -185,7 +257,45 @@ impl TerminalWriter for T1021FakeClaude {
                     }
                 }
                 self.paint();
+                let immediate_log = self.immediate_hook_on_enter_log.lock().unwrap().clone();
                 if let (Some(text), Some(completion)) = (submitted_entry, self.completion.get()) {
+                    if let Some(hook_log_path) = immediate_log {
+                        let completion = completion.clone();
+                        let sid = self.native_session.lock().unwrap().clone();
+                        let offset_seq = self.next_offset.fetch_add(100, Ordering::SeqCst) + 100;
+                        let pid = format!("genuine_{offset_seq}");
+                        let (end_offset, hook) = append_hook_log_row(
+                            &hook_log_path,
+                            &serde_json::json!({
+                                "event": "UserPromptSubmit",
+                                "session_id": sid,
+                                "prompt_id": pid,
+                                "prompt": text,
+                            }),
+                        );
+                        let row_ns = nexus_common::time::now_ns();
+                        let at_ms = u64::try_from(row_ns.div_euclid(1_000_000)).ok();
+                        let row = TranscriptUserInputRow {
+                            input: TranscriptUserInput {
+                                end_offset,
+                                session_id: Some(sid),
+                                text,
+                                at_ms,
+                            },
+                            uuid: Some(format!("uuid_{pid}")),
+                            raw_timestamp: Some(nexus_common::time::format_rfc3339_ns(row_ns)),
+                            timestamp: Some(
+                                nexus_common::input_receipt::RowTimestamp::from_unix_ns(
+                                    row_ns, true,
+                                ),
+                            ),
+                        };
+                        tokio::spawn(async move {
+                            completion.observe_hooks(&[hook], Some(end_offset), true);
+                            completion.accept_transcript_input_rows(&[row]).await;
+                        });
+                        return Ok(());
+                    }
                     let auto_accept = self.auto_accept_in_completion.load(Ordering::SeqCst);
                     let hook_only = !auto_accept && self.hook_only_on_enter.load(Ordering::SeqCst);
                     if auto_accept || hook_only {
@@ -231,14 +341,74 @@ impl TerminalWriter for T1021FakeClaude {
                 }
                 return Ok(());
             }
-            b"\x01" | b"\x0b" | b"\x15" | b"\x7f" => {
-                if bytes != b"\x01" {
+            b"\x18\x13" => {
+                let mut submitted_entry = None;
+                {
                     let mut state = self.state.lock().unwrap();
-                    state.composer.clear();
+                    if !state.queue.is_empty() {
+                        state.send_now += 1;
+                        let entry = state.queue.remove(0);
+                        state.submitted_log.push(entry.clone());
+                        submitted_entry = Some(entry);
+                    }
+                }
+                self.paint();
+                if let (Some(text), Some(completion)) = (submitted_entry, self.completion.get()) {
+                    if self.auto_accept_in_completion.load(Ordering::SeqCst) {
+                        let completion = completion.clone();
+                        let sid = self.native_session.lock().unwrap().clone();
+                        let offset = self.next_offset.fetch_add(100, Ordering::SeqCst) as u64 + 100;
+                        let now_ms = u64::try_from(nexus_common::now()).unwrap_or(1);
+                        let pid = format!("prompt_{offset}");
+                        tokio::spawn(async move {
+                            let hook = ClaudeHookRecord {
+                                end_offset: offset,
+                                hook_at_ms: Some(now_ms),
+                                session_id: Some(sid.clone()),
+                                prompt_id: Some(pid),
+                                kind: Some("UserPromptSubmit".into()),
+                                valid: true,
+                                prompt: Some(text.clone()),
+                                agent_id: None,
+                                agent_type: None,
+                                agent_transcript_path: None,
+                                model: None,
+                                task: None,
+                                model_switch: None,
+                                background_tasks: None,
+                            };
+                            completion.observe_hooks(&[hook], Some(offset), true);
+                            let row = TranscriptUserInputRow {
+                                input: TranscriptUserInput {
+                                    end_offset: offset,
+                                    session_id: Some(sid),
+                                    text,
+                                    at_ms: Some(now_ms),
+                                },
+                                uuid: Some(format!("uuid_{offset}")),
+                                raw_timestamp: None,
+                                timestamp: None,
+                            };
+                            completion.accept_transcript_input_rows(&[row]).await;
+                        });
+                    }
+                }
+                return Ok(());
+            }
+            b"\x01" | b"\x0b" | b"\x15" | b"\x7f" => {
+                let mut state = self.state.lock().unwrap();
+                state.clear_writes += 1;
+                if bytes != b"\x01" {
+                    if let Some(remainder) = state.partial_clear_once.take() {
+                        state.composer = remainder;
+                    } else {
+                        state.composer.clear();
+                    }
                     if let Some(notify) = state.clear_notify.clone() {
                         notify.notify_waiters();
                     }
                 }
+                drop(state);
                 self.paint();
             }
             _ => {}
@@ -268,6 +438,32 @@ impl TerminalBackend for T1021Terminal {
     ) -> nexus_pty::PendingAutomatedWrite {
         if bytes == b"\x1b" {
             if let Some((written_notify, rx)) = self.0.held_escape_ack.lock().unwrap().take() {
+                let res = self.0.write_bytes(bytes).map_err(nexus_pty::PtyError::Io);
+                written_notify.notify_waiters();
+                return nexus_pty::PendingAutomatedWrite::Async(Box::pin(async move {
+                    match rx.await {
+                        Ok(Ok(())) => res,
+                        Ok(Err(err)) => Err(err),
+                        Err(_) => res,
+                    }
+                }));
+            }
+        }
+        if bytes.starts_with(b"\x1b[200~") {
+            if let Some((written_notify, rx)) = self.0.held_paste_ack.lock().unwrap().take() {
+                let res = self.0.write_bytes(bytes).map_err(nexus_pty::PtyError::Io);
+                written_notify.notify_waiters();
+                return nexus_pty::PendingAutomatedWrite::Async(Box::pin(async move {
+                    match rx.await {
+                        Ok(Ok(())) => res,
+                        Ok(Err(err)) => Err(err),
+                        Err(_) => res,
+                    }
+                }));
+            }
+        }
+        if bytes == b"\x0b" {
+            if let Some((written_notify, rx)) = self.0.held_clear_ack.lock().unwrap().take() {
                 let res = self.0.write_bytes(bytes).map_err(nexus_pty::PtyError::Io);
                 written_notify.notify_waiters();
                 return nexus_pty::PendingAutomatedWrite::Async(Box::pin(async move {
@@ -319,6 +515,9 @@ async fn make_t1021_rig(on_enter: T1021OnEnter, auto_accept: bool) -> T1021Rig {
         hook_only_on_enter: AtomicBool::new(false),
         next_offset: AtomicUsize::new(0),
         held_escape_ack: Mutex::new(None),
+        held_paste_ack: Mutex::new(None),
+        held_clear_ack: Mutex::new(None),
+        immediate_hook_on_enter_log: Mutex::new(None),
     });
     let _ = fake.completion.set(completion.clone());
     let screen = ScreenModelBackend::wrap(Arc::new(T1021Terminal(fake.clone())));
@@ -3010,6 +3209,9 @@ async fn t1029_stop_settles_interrupted_operator_prompt_without_completed_flap_a
         .expect("stop timeout")
         .expect("stop ok");
     rig.fake.show(|s| s.composer = prompt_a.to_string());
+    // Real Claude Code emits a Stop hook when Escape aborts the interrupted turn, closing
+    // the active turn so B can be claimed and delivered without entering Claude's native queue.
+    rig.fake.emit_stop_hook();
 
     rig.fake
         .auto_accept_in_completion
@@ -4263,4 +4465,1470 @@ async fn t1029_r3_atomic_try_retain_operator_queued_closes_post_deadline_stop_ra
         .unwrap()
         .iter()
         .any(|p| p.id == ret_id && p.retained_after_queue_admission));
+}
+
+#[tokio::test]
+async fn t1038_t963_red_busy_operator_held_out_of_native_queue_and_cancelled_on_stop() {
+    let rig = make_t1021_rig(T1021OnEnter::Queue, true).await;
+    let session_id = "s_red_t1038_t963";
+    let (state, operator, worker) = setup_t1029_worker_state(&rig, session_id).await;
+    let repo = CommandIntents::new(&state.store);
+
+    // 1. Open an active native Claude turn.
+    let now_ms = u64::try_from(nexus_common::now()).unwrap_or(1);
+    rig.completion.observe_hooks(
+        &[ClaudeHookRecord {
+            end_offset: 100,
+            hook_at_ms: Some(now_ms),
+            session_id: Some("native_t1021".into()),
+            prompt_id: Some("prompt_red_1".into()),
+            kind: Some("UserPromptSubmit".into()),
+            valid: true,
+            prompt: Some("active turn 1".into()),
+            agent_id: None,
+            agent_type: None,
+            agent_transcript_path: None,
+            model: None,
+            task: None,
+            model_switch: None,
+            background_tasks: None,
+        }],
+        Some(100),
+        true,
+    );
+    assert!(rig.completion.has_open_turn());
+
+    // 2. Enqueue operator prompt A while busy: T-1038 requires holding A in command_intents
+    //    (pending) rather than pushing A into Claude's native queue where Escape lets Claude run it.
+    let prompt_a = "ALPHA_SHOULD_NOT_RUN";
+    repo.insert_pending(t1029_prompt_intent(
+        "cmd_red_a",
+        "cm_red_a",
+        &operator,
+        session_id,
+        prompt_a,
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let row_before_stop = repo.get("cmd_red_a").await.unwrap().unwrap();
+    assert_eq!(
+        row_before_stop.status, "pending",
+        "T-1038: operator prompt A must stay pending in command_intents while Claude is busy"
+    );
+    assert!(
+        rig.fake.snapshot(|s| s.pasted_log.is_empty()),
+        "T-1038: operator prompt A must not be pasted into Claude's native queue while busy"
+    );
+
+    // 3. Fire harness.interrupt via daemon routing: Stop must cancel pre-Stop pending A as interrupted.
+    let caller = nexus_contracts::Caller {
+        agent_id: operator.agent_id.clone(),
+        session: operator.session_id.clone(),
+        name: "operator".into(),
+        project: "default".into(),
+        tier: nexus_contracts::Tier::Admin,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+    };
+    let resp = crate::daemon::routing::route_request(
+        &state,
+        Some(caller),
+        nexus_contracts::Request {
+            jsonrpc: "2.0".into(),
+            id: Some(nexus_contracts::RequestId::Num(1)),
+            method: "interrupt".into(),
+            params: Some(serde_json::json!({
+                "name": "claude-t1029",
+                "agentId": "a_t1029",
+                "expectedSessionId": session_id,
+            })),
+        },
+    )
+    .await;
+    assert!(resp.error.is_none(), "harness.interrupt must succeed: {resp:?}");
+
+    let row_after_stop = repo.get("cmd_red_a").await.unwrap().unwrap();
+    assert_eq!(
+        row_after_stop.status, "cancelled",
+        "T-1038/T-1021: Stop must cancel pre-Stop pending operator prompt A"
+    );
+    assert!(
+        rig.fake.snapshot(|s| s.submitted_log.is_empty()),
+        "T-1038: cancelled prompt A must never run"
+    );
+    worker.abort();
+}
+
+#[tokio::test]
+async fn t1038_busy_operator_prompt_a_stays_queued_cancelled_by_stop_and_b_delivers_after_stop() {
+    let rig = make_t1021_rig(T1021OnEnter::Queue, false).await;
+    let session_id = "s_t1038_busy_queue";
+    let (state, operator, worker) = setup_t1029_worker_state(&rig, session_id).await;
+    let repo = CommandIntents::new(&state.store);
+    let queue = CommandQueue::new(&state.store);
+
+    assert!(
+        state
+            .agent
+            .accepts_prompt_while_busy(&SessionId::from(session_id)),
+        "bus dispatch retains NativeComposerQueue admission"
+    );
+    assert!(
+        !state
+            .agent
+            .admits_operator_prompt_while_busy(&SessionId::from(session_id)),
+        "headed Claude must hold operator harness.prompt in command_intents while busy"
+    );
+
+    // 1. Open an active native turn (tool running) and put a genuine human draft in the composer.
+    rig.fake.emit_user_prompt_submit_hook("prior tool turn");
+    assert!(rig.completion.has_open_turn());
+    let human_draft = "human work in progress";
+    rig.fake.show(|s| s.composer = human_draft.to_string());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Seed an unrelated session's pending prompt to verify Stop never cancels other sessions.
+    let other_session = "s_t1038_other_session";
+    Agents::new(&state.store)
+        .create(NewAgent {
+            agent_id: "a_t1038_other".into(),
+            project: "default".into(),
+            name: Some("claude-t1038-other".into()),
+            default_harness: Some("claude".into()),
+            role: None,
+            tier: Some("agent".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    nexus_store::repos::Sessions::new(&state.store)
+        .create(nexus_store::repos::NewSession {
+            session_id: SessionId(other_session.into()),
+            name: Some("claude-t1038-other".into()),
+            agent: Some("claude".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: None,
+            client_key: None,
+            cwd: Some("/tmp".into()),
+            project: "default".into(),
+            transport: Some("pty".into()),
+        })
+        .await
+        .unwrap();
+    nexus_store::repos::Sessions::new(&state.store)
+        .set_agent_id(&SessionId(other_session.into()), "a_t1038_other")
+        .await
+        .unwrap();
+    // Hold `other_session` in boot-pending state so the background prompt worker leaves
+    // `cmd_t1038_other` in `pending` until Stop completes.
+    nexus_store::repos::InitialPromptDeliveries::new(&state.store)
+        .insert_pending_once(nexus_store::repos::InitialPromptInsert {
+            runtime_id: other_session.into(),
+            agent_id: "a_t1038_other".into(),
+            session_id: other_session.into(),
+            harness: "claude".into(),
+            template: "boot".into(),
+            rendered_prompt: "boot".into(),
+            client_message_id: "cm_t1038_other_boot".into(),
+            created_at_ms: nexus_common::now(),
+        })
+        .await
+        .unwrap();
+    repo.insert_pending(nexus_store::repos::NewCommandIntent {
+        command_id: "cmd_t1038_other".into(),
+        kind: nexus_store::command_kinds::harness::PROMPT.into(),
+        project: "default".into(),
+        caller_name: "operator".into(),
+        caller_session_id: Some(operator.session_id.0.clone()),
+        caller_runtime_id: Some(operator.session_id.0.clone()),
+        caller_agent_id: operator.agent_id.as_ref().map(|id| id.0.clone()),
+        caller_principal_id: None,
+        caller_client_key: Some("ck_t1029".into()),
+        caller_kind: Some("human".into()),
+        caller_tier: Some("admin".into()),
+        idempotency_key: None,
+        request_json: serde_json::json!({
+            "name": "claude-t1038-other",
+            "agentId": "a_t1038_other",
+            "expectedSessionId": other_session,
+            "sessionId": other_session,
+            "text": "other session prompt",
+            "clientMessageId": "cm_t1038_other",
+        })
+        .to_string(),
+        created_at: nexus_common::now(),
+    })
+    .await
+    .unwrap();
+
+    // 2. Enqueue operator prompt A while headed Claude is Busy: A MUST remain pending/queued in
+    //    command_intents and MUST NOT be written into Claude's PTY or native composer queue.
+    let prompt_a = "prompt A must wait in nexus queue";
+    repo.insert_pending(t1029_prompt_intent(
+        "cmd_t1038_a",
+        "cm_t1038_a",
+        &operator,
+        session_id,
+        prompt_a,
+    ))
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let row_a_waiting = repo.get("cmd_t1038_a").await.unwrap().unwrap();
+    assert_eq!(row_a_waiting.status, "pending");
+    assert_eq!(row_a_waiting.claimed_at, None);
+    assert_eq!(
+        rig.fake.snapshot(|s| (s.pastes, s.enters, s.escapes)),
+        (0, 0, 0),
+        "A must not be pasted into Claude's PTY while Busy"
+    );
+    assert!(rig.fake.snapshot(|s| s.queue.is_empty()));
+    assert_eq!(rig.fake.snapshot(|s| s.composer.clone()), human_draft);
+
+    let snap_before_stop = queue
+        .snapshot_with_active_sessions(
+            None,
+            Some(&AgentId("a_t1029".into())),
+            &[SessionId::from(session_id)],
+        )
+        .await
+        .unwrap();
+    let entry_a_before = snap_before_stop
+        .commands
+        .iter()
+        .find(|c| c.command_id == "cmd_t1038_a")
+        .unwrap();
+    assert_eq!(entry_a_before.state, CommandQueueState::Queued);
+    assert_eq!(entry_a_before.native_queued, None);
+    let seq_before_stop = snap_before_stop.seq;
+
+    // 3. Fire Stop (`interrupt` RPC): synchronously cancels queued A (`errorReason: "interrupted"`,
+    //    `errorCode: -32004`, ZERO completed/done/nativeQueued flap) and sends Escape to abort tool.
+    let operator_caller = nexus_contracts::Caller {
+        session: SessionId(crate::local_operator::LOCAL_OPERATOR_SESSION_ID.into()),
+        agent_id: None,
+        name: "operator".into(),
+        project: "default".into(),
+        tier: nexus_contracts::Tier::Admin,
+        locality: nexus_contracts::Locality::Local,
+        access: None,
+        principal_id: None,
+    };
+    let stop_resp = crate::daemon::routing::route_request(
+        &state,
+        Some(operator_caller),
+        nexus_contracts::rpc::Request {
+            jsonrpc: "2.0".into(),
+            id: None,
+            method: "interrupt".into(),
+            params: Some(
+                serde_json::to_value(nexus_contracts::InterruptRequest {
+                    expected_session_id: Some(SessionId::from(session_id)),
+                    agent_id: Some(AgentId("a_t1029".into())),
+                    name: "claude-t1029".into(),
+                    client_message_id: Some("cm_t1038_stop".into()),
+                })
+                .unwrap(),
+            ),
+        },
+    )
+    .await;
+    assert_eq!(stop_resp.result.expect("stop ok")["interrupted"], true);
+    assert_eq!(rig.fake.snapshot(|s| s.escapes), 1);
+
+    let row_a_cancelled = repo.get("cmd_t1038_a").await.unwrap().unwrap();
+    assert_eq!(row_a_cancelled.status, "cancelled");
+    let err_a: serde_json::Value =
+        serde_json::from_str(row_a_cancelled.error_json.as_deref().unwrap()).unwrap();
+    assert_eq!(err_a["reason"], "interrupted");
+    assert_eq!(err_a["code"], -32004);
+    assert_eq!(err_a["message"], "prompt interrupted before reply");
+    let res_a: serde_json::Value =
+        serde_json::from_str(row_a_cancelled.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(res_a["accepted"], false);
+    assert_eq!(res_a["interrupted"], true);
+    assert_eq!(res_a["delivered"], false);
+
+    let snap_after_stop = queue
+        .snapshot_with_active_sessions(
+            None,
+            Some(&AgentId("a_t1029".into())),
+            &[SessionId::from(session_id)],
+        )
+        .await
+        .unwrap();
+    let entry_a_after = snap_after_stop
+        .commands
+        .iter()
+        .find(|c| c.command_id == "cmd_t1038_a")
+        .unwrap();
+    assert_eq!(entry_a_after.state, CommandQueueState::Cancelled);
+    assert_eq!(entry_a_after.error_reason.as_deref(), Some("interrupted"));
+    assert_eq!(entry_a_after.error_code, Some(-32004));
+    assert_eq!(
+        entry_a_after.error.as_deref(),
+        Some("prompt interrupted before reply")
+    );
+    assert_eq!(entry_a_after.native_queued, None);
+
+    let transitions = queue.events_after(seq_before_stop).await.unwrap().events;
+    let a_transitions: Vec<_> = transitions
+        .iter()
+        .filter(|e| e.command_id == "cmd_t1038_a")
+        .collect();
+    assert_eq!(a_transitions.len(), 1);
+    assert_eq!(a_transitions[0].state, CommandQueueState::Cancelled);
+    assert_eq!(
+        a_transitions[0].error_reason.as_deref(),
+        Some("interrupted")
+    );
+    assert_eq!(a_transitions[0].native_queued, None);
+
+    let mut evt_rows = state
+        .store
+        .identity_conn()
+        .query(
+            "SELECT state FROM command_intent_events WHERE command_id = 'cmd_t1038_a' ORDER BY seq ASC",
+            (),
+        )
+        .await
+        .unwrap();
+    let mut a_states = Vec::new();
+    while let Some(r) = evt_rows.next().await.unwrap() {
+        a_states.push(r.get::<String>(0).unwrap());
+    }
+    assert_eq!(
+        a_states,
+        vec!["queued", "cancelled"],
+        "A must settle directly queued -> cancelled with zero done/completed/nativeQueued flap: {a_states:?}"
+    );
+    assert_eq!(
+        repo.get("cmd_t1038_other").await.unwrap().unwrap().status,
+        "pending",
+        "Stop on target session must never cancel another session's pending prompt"
+    );
+
+    // 4. Enqueue B right after Stop while the turn has not emitted Stop hook yet: B MUST NOT be
+    //    cancelled by the earlier Stop and waits for Stop hook before delivering.
+    let prompt_b = "prompt B submitted after stop";
+    repo.insert_pending(t1029_prompt_intent(
+        "cmd_t1038_b",
+        "cm_t1038_b",
+        &operator,
+        session_id,
+        prompt_b,
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        repo.get("cmd_t1038_b").await.unwrap().unwrap().status,
+        "pending"
+    );
+
+    // 5. Switch fake Claude to Accept (idle composer ready) and emit Stop hook closing the turn:
+    //    B must deliver & complete `done`, A must NEVER run, and human_draft must survive!
+    *rig.fake.on_enter.lock().unwrap() = T1021OnEnter::Accept;
+    rig.fake
+        .auto_accept_in_completion
+        .store(true, Ordering::SeqCst);
+    rig.fake.emit_stop_hook();
+
+    let b_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(row_b) = repo.get("cmd_t1038_b").await.unwrap() {
+            if row_b.status == "done" {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < b_deadline,
+            "B must deliver and settle done after Stop closes the turn"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(
+        rig.fake.snapshot(|s| s.submitted_log.clone()),
+        vec![prompt_b],
+        "A must NEVER run; only B runs after Stop"
+    );
+    assert_eq!(
+        rig.fake.snapshot(|s| s.composer.clone()),
+        human_draft,
+        "human draft must survive untouched"
+    );
+    assert!(rig.screen.saved_drafts().is_empty());
+    worker.abort();
+}
+
+#[tokio::test]
+async fn t1038_pre_paste_busy_race_in_submit_observed_defers_without_pty_write() {
+    let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+    let transport = PtyTransport::default();
+    let session = SessionId::from("s_t1038_pre_paste_race");
+    transport.bind(session.clone(), rig.harness.clone());
+
+    let human_draft = "precious human draft";
+    rig.fake.show(|s| s.composer = human_draft.to_string());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Simulate a concurrent turn becoming open after idle claim and right before operator PTY paste.
+    rig.fake.emit_user_prompt_submit_hook("concurrent turn");
+    assert!(rig.completion.has_open_turn());
+
+    let attempt = crate::daemon::input_priority::OperatorAttempt {
+        deadline: std::time::Instant::now() + Duration::from_secs(5),
+        requeue: Arc::new(|| Duration::from_millis(50)),
+    };
+    let err = crate::daemon::input_priority::with_operator_attempt(
+        attempt,
+        transport.admit_operator_prompt(
+            &session,
+            "prompt A hitting busy pre-paste fence".into(),
+            Arc::new(DiscardClaudeDisplay),
+            WsEvent::AgentUpdate {
+                session_id: session.clone(),
+                kind: AgentUpdateKind::UserInput,
+                data: serde_json::json!({
+                    "text": "prompt A hitting busy pre-paste fence",
+                    "clientMessageId": "cm_t1038_race"
+                }),
+            },
+        ),
+    )
+    .await
+    .expect_err("pre-paste busy fence must defer operator prompt while turn is open");
+
+    assert!(
+        nexus_pty::parse_headed_pre_entry_deferred(&err.message).is_some(),
+        "must fail with typed pre-entry deferral so command_worker returns row to pending: {err:?}"
+    );
+    assert_eq!(
+        rig.fake.snapshot(|s| (s.pastes, s.enters, s.escapes)),
+        (0, 0, 0),
+        "zero bytes may reach PTY when pre-paste busy fence trips"
+    );
+    assert_eq!(
+        rig.fake.snapshot(|s| s.composer.clone()),
+        human_draft,
+        "human draft must not be disturbed when pre-paste busy fence aborts delivery"
+    );
+    assert!(
+        !rig.completion.operator_waiting(),
+        "busy pre-paste deferral must not reserve operator retry or starve bus mail"
+    );
+    tokio::time::timeout(Duration::from_millis(100), rig.completion.lock_bus_input())
+        .await
+        .expect("bus lane must not be starved by OPERATOR_RETRY_RESERVE after busy deferral");
+    assert_eq!(
+        rig.completion
+            .activity
+            .lock()
+            .unwrap()
+            .interrupted
+            .prompts
+            .len(),
+        0,
+        "no phantom TrackedDeliveredPrompt may be retained when pre-paste fence defers"
+    );
+    assert!(
+        rig.completion.accepted_inputs.lock().unwrap().is_empty(),
+        "no pending accepted input may remain after pre-paste busy deferral"
+    );
+}
+
+#[tokio::test]
+async fn t1038_atomic_write_fence_blocks_concurrent_stop_and_busy_at_paste_boundary() {
+    use super::super::headed_delivery::OperatorWriteFence;
+
+    let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+    let session_id = "s_t1038_r2_atomic";
+    let (state, _operator, worker) = setup_t1029_worker_state(&rig, session_id).await;
+
+    let idle_epoch = state.stop_fence().epoch_if_idle(session_id).unwrap();
+    let fence = Arc::new(ObservedOperatorWriteFence {
+        stop_fence: Some(crate::daemon::input_priority::OperatorStopFence::new(
+            state.stop_fence().clone(),
+            session_id.to_string(),
+            idle_epoch,
+        )),
+        completion: rig.completion.clone(),
+        enforce_busy_hold: true,
+    });
+
+    // 1. Prove `with_write_locked` holds BOTH `SessionStopFence.sessions` and
+    //    `completion.activity` simultaneously across the synchronous enqueue callback.
+    let mut ran_enqueue = false;
+    fence
+        .with_write_locked(None, &mut || {}, &mut || {
+            ran_enqueue = true;
+            assert!(
+                state.stop_fence().sessions.try_lock().is_err(),
+                "SessionStopFence.sessions must be held across begin_automated_delivery_write"
+            );
+            assert!(
+                rig.completion.activity.try_lock().is_err(),
+                "completion.activity must be held across begin_automated_delivery_write"
+            );
+        })
+        .expect("idle session without Stop must admit enqueue");
+    assert!(ran_enqueue);
+    assert!(state.stop_fence().sessions.try_lock().is_ok());
+    assert!(rig.completion.activity.try_lock().is_ok());
+
+    // 2. Stop arrives after initial unlocked check and before final paste write boundary.
+    rig.screen.quiet_daemon_keys_for(Duration::from_millis(80));
+    let state_stop = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _guard = state_stop.begin_session_stop(session_id);
+    });
+    let stop_err = crate::daemon::input_priority::with_operator_attempt(
+        crate::daemon::input_priority::OperatorAttempt {
+            deadline: std::time::Instant::now() + Duration::from_secs(30),
+            requeue: Arc::new(|| Duration::from_millis(50)),
+        },
+        crate::daemon::input_priority::with_operator_stop_fence(
+            crate::daemon::input_priority::OperatorStopFence::new(
+                state.stop_fence().clone(),
+                session_id.to_string(),
+                idle_epoch,
+            ),
+            rig.harness.admit_operator_prompt(
+                "prompt A stopped at paste fence",
+                Arc::new(RecordingAcceptance::default()),
+            ),
+        ),
+    )
+    .await
+    .expect_err("Stop before paste enqueue must refuse paste");
+    assert_eq!(
+        stop_err,
+        crate::daemon::input_priority::PRE_WRITE_INTERRUPTED_ERROR
+    );
+    assert_eq!(rig.fake.snapshot(|s| (s.pastes, s.enters)), (0, 0));
+
+    // 3. Busy turn opens after initial unlocked check and before final paste write boundary.
+    let post_stop_epoch = state.stop_fence().epoch_if_idle(session_id).unwrap();
+    rig.screen.quiet_daemon_keys_for(Duration::from_millis(80));
+    let fake_busy = rig.fake.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        fake_busy.emit_user_prompt_submit_hook("concurrent turn at paste fence");
+    });
+    let busy_err = crate::daemon::input_priority::with_operator_attempt(
+        crate::daemon::input_priority::OperatorAttempt {
+            deadline: std::time::Instant::now() + Duration::from_secs(30),
+            requeue: Arc::new(|| Duration::from_millis(50)),
+        },
+        crate::daemon::input_priority::with_operator_stop_fence(
+            crate::daemon::input_priority::OperatorStopFence::new(
+                state.stop_fence().clone(),
+                session_id.to_string(),
+                post_stop_epoch,
+            ),
+            rig.harness.admit_operator_prompt(
+                "prompt A deferred at paste fence",
+                Arc::new(RecordingAcceptance::default()),
+            ),
+        ),
+    )
+    .await
+    .expect_err("Busy turn opening before paste enqueue must defer paste");
+    assert_eq!(
+        busy_err,
+        nexus_pty::headed_pre_entry_deferred_error(BUSY_OPERATOR_DEFER_REASON)
+    );
+    assert_eq!(rig.fake.snapshot(|s| (s.pastes, s.enters)), (0, 0));
+    worker.abort();
+}
+
+#[tokio::test]
+async fn t1038_paste_to_enter_stop_and_busy_refuse_enter_and_clean_up_paste() {
+    // Case A: Stop arrives between Paste and Enter, with a displaced HumanDraft.
+    {
+        let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+        let session_id = "s_t1038_paste_to_enter_stop";
+        let (state, _operator, worker) = setup_t1029_worker_state(&rig, session_id).await;
+        let human_draft = "human work before stop";
+        rig.fake.show(|s| s.composer = human_draft.to_string());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let paste_written_notify = Arc::new(tokio::sync::Notify::new());
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        *rig.fake.held_paste_ack.lock().unwrap() = Some((paste_written_notify.clone(), ack_rx));
+
+        let state_stop = state.clone();
+        tokio::spawn(async move {
+            paste_written_notify.notified().await;
+            let _guard = state_stop.begin_session_stop(session_id);
+            let _ = ack_tx.send(Ok(()));
+        });
+
+        let idle_epoch = state.stop_fence().epoch_if_idle(session_id).unwrap();
+        let observer = Arc::new(RecordingAcceptance::default());
+        let err = crate::daemon::input_priority::with_operator_attempt(
+            crate::daemon::input_priority::OperatorAttempt {
+                deadline: std::time::Instant::now() + Duration::from_secs(30),
+                requeue: Arc::new(|| Duration::from_millis(50)),
+            },
+            crate::daemon::input_priority::with_operator_stop_fence(
+                crate::daemon::input_priority::OperatorStopFence::new(
+                    state.stop_fence().clone(),
+                    session_id.to_string(),
+                    idle_epoch,
+                ),
+                rig.harness
+                    .admit_operator_prompt("prompt A interrupted before enter", observer.clone()),
+            ),
+        )
+        .await
+        .expect_err("Stop between paste and Enter must interrupt without submitting");
+
+        assert_eq!(
+            err,
+            crate::daemon::input_priority::PRE_WRITE_INTERRUPTED_ERROR
+        );
+        assert_eq!(rig.fake.snapshot(|s| s.pastes), 2);
+        assert_eq!(
+            rig.fake.snapshot(|s| s.pasted_log.clone()),
+            vec![
+                "prompt A interrupted before enter".to_string(),
+                human_draft.to_string(),
+            ],
+            "prompt A is pasted once and displaced human draft is restored once via paste"
+        );
+        assert_eq!(
+            rig.fake.snapshot(|s| s.enters),
+            0,
+            "Enter must NEVER be written after Stop"
+        );
+        assert!(rig.fake.snapshot(|s| s.submitted_log.is_empty()));
+        assert_eq!(
+            rig.fake.snapshot(|s| s.composer.clone()),
+            human_draft,
+            "displaced human draft must be restored cleanly"
+        );
+        assert_eq!(
+            *observer.interrupted_reasons.lock().unwrap(),
+            vec![("prompt interrupted before reply".to_string(), false)]
+        );
+        assert!(rig
+            .completion
+            .activity
+            .lock()
+            .unwrap()
+            .interrupted
+            .prompts
+            .is_empty());
+        worker.abort();
+    }
+
+    // Case B: Busy turn opens between Paste and Enter, with a displaced HumanDraft.
+    {
+        let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+        let session_id = "s_t1038_paste_to_enter_busy";
+        let (state, _operator, worker) = setup_t1029_worker_state(&rig, session_id).await;
+        let human_draft = "human work before busy";
+        rig.fake.show(|s| s.composer = human_draft.to_string());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let paste_written_notify = Arc::new(tokio::sync::Notify::new());
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        *rig.fake.held_paste_ack.lock().unwrap() = Some((paste_written_notify.clone(), ack_rx));
+
+        let fake_busy = rig.fake.clone();
+        tokio::spawn(async move {
+            paste_written_notify.notified().await;
+            fake_busy.emit_user_prompt_submit_hook("turn opened between paste and enter");
+            let _ = ack_tx.send(Ok(()));
+        });
+
+        let idle_epoch = state.stop_fence().epoch_if_idle(session_id).unwrap();
+        let err = crate::daemon::input_priority::with_operator_attempt(
+            crate::daemon::input_priority::OperatorAttempt {
+                deadline: std::time::Instant::now() + Duration::from_secs(30),
+                requeue: Arc::new(|| Duration::from_millis(50)),
+            },
+            crate::daemon::input_priority::with_operator_stop_fence(
+                crate::daemon::input_priority::OperatorStopFence::new(
+                    state.stop_fence().clone(),
+                    session_id.to_string(),
+                    idle_epoch,
+                ),
+                rig.harness.admit_operator_prompt(
+                    "prompt A deferred before enter",
+                    Arc::new(RecordingAcceptance::default()),
+                ),
+            ),
+        )
+        .await
+        .expect_err("Busy turn between paste and Enter must defer without submitting");
+
+        assert_eq!(
+            err,
+            nexus_pty::headed_pre_entry_deferred_error(BUSY_OPERATOR_DEFER_REASON)
+        );
+        assert_eq!(rig.fake.snapshot(|s| s.pastes), 2);
+        assert_eq!(
+            rig.fake.snapshot(|s| s.pasted_log.clone()),
+            vec![
+                "prompt A deferred before enter".to_string(),
+                human_draft.to_string(),
+            ],
+            "prompt A is pasted once and displaced human draft is restored once via paste"
+        );
+        assert_eq!(
+            rig.fake.snapshot(|s| s.enters),
+            0,
+            "Enter must NEVER be written after Busy opens"
+        );
+        assert!(rig.fake.snapshot(|s| s.submitted_log.is_empty()));
+        assert_eq!(
+            rig.fake.snapshot(|s| s.composer.clone()),
+            human_draft,
+            "displaced human draft must be restored cleanly"
+        );
+        assert!(!rig.completion.operator_waiting());
+        assert!(rig.completion.accepted_inputs.lock().unwrap().is_empty());
+        worker.abort();
+    }
+}
+
+#[tokio::test]
+async fn t1038_human_draft_clear_fenced_during_key_quiet_and_mid_clear() {
+    // Part 1A: Busy arrives during `wait_daemon_keys_quiet` after initial check at 483 passes.
+    {
+        let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+        let session_id = "s_t1038_r3_quiet_busy";
+        let (state, _operator, worker) = setup_t1029_worker_state(&rig, session_id).await;
+        let human_draft = "precious quiet draft";
+        rig.fake.show(|s| s.composer = human_draft.to_string());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        rig.screen.quiet_daemon_keys_for(Duration::from_millis(80));
+        let fake_busy = rig.fake.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            fake_busy.emit_user_prompt_submit_hook("turn started during draft key quiet");
+        });
+
+        let idle_epoch = state.stop_fence().epoch_if_idle(session_id).unwrap();
+        let err = crate::daemon::input_priority::with_operator_attempt(
+            crate::daemon::input_priority::OperatorAttempt {
+                deadline: std::time::Instant::now() + Duration::from_secs(30),
+                requeue: Arc::new(|| Duration::from_millis(50)),
+            },
+            crate::daemon::input_priority::with_operator_stop_fence(
+                crate::daemon::input_priority::OperatorStopFence::new(
+                    state.stop_fence().clone(),
+                    session_id.to_string(),
+                    idle_epoch,
+                ),
+                rig.harness.admit_operator_prompt(
+                    "prompt A must not clear draft when busy",
+                    Arc::new(RecordingAcceptance::default()),
+                ),
+            ),
+        )
+        .await
+        .expect_err("Busy during key quiet must block all draft clear writes");
+
+        assert_eq!(
+            err,
+            nexus_pty::headed_pre_entry_deferred_error(BUSY_OPERATOR_DEFER_REASON)
+        );
+        assert_eq!(
+            rig.fake.snapshot(|s| (s.clear_writes, s.pastes, s.enters)),
+            (0, 0, 0),
+            "zero clear/paste/enter writes allowed after Busy"
+        );
+        assert_eq!(rig.fake.snapshot(|s| s.composer.clone()), human_draft);
+        assert!(rig.screen.saved_drafts().is_empty());
+        worker.abort();
+    }
+
+    // Part 1B: Stop arrives during `wait_daemon_keys_quiet` after initial check at 483 passes.
+    {
+        let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+        let session_id = "s_t1038_r3_quiet_stop";
+        let (state, _operator, worker) = setup_t1029_worker_state(&rig, session_id).await;
+        let human_draft = "precious quiet draft stop";
+        rig.fake.show(|s| s.composer = human_draft.to_string());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        rig.screen.quiet_daemon_keys_for(Duration::from_millis(80));
+        let state_stop = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _guard = state_stop.begin_session_stop(session_id);
+        });
+
+        let idle_epoch = state.stop_fence().epoch_if_idle(session_id).unwrap();
+        let observer = Arc::new(RecordingAcceptance::default());
+        let err = crate::daemon::input_priority::with_operator_attempt(
+            crate::daemon::input_priority::OperatorAttempt {
+                deadline: std::time::Instant::now() + Duration::from_secs(30),
+                requeue: Arc::new(|| Duration::from_millis(50)),
+            },
+            crate::daemon::input_priority::with_operator_stop_fence(
+                crate::daemon::input_priority::OperatorStopFence::new(
+                    state.stop_fence().clone(),
+                    session_id.to_string(),
+                    idle_epoch,
+                ),
+                rig.harness.admit_operator_prompt(
+                    "prompt A must not clear draft when stopped",
+                    observer.clone(),
+                ),
+            ),
+        )
+        .await
+        .expect_err("Stop during key quiet must block all draft clear writes");
+
+        assert_eq!(
+            err,
+            crate::daemon::input_priority::PRE_WRITE_INTERRUPTED_ERROR
+        );
+        assert_eq!(
+            rig.fake.snapshot(|s| (s.clear_writes, s.pastes, s.enters)),
+            (0, 0, 0),
+            "zero clear/paste/enter writes allowed after Stop"
+        );
+        assert_eq!(rig.fake.snapshot(|s| s.composer.clone()), human_draft);
+        assert!(rig.screen.saved_drafts().is_empty());
+        assert_eq!(
+            *observer.interrupted_reasons.lock().unwrap(),
+            vec![("prompt interrupted before reply".to_string(), false)]
+        );
+        worker.abort();
+    }
+
+    // Part 2: Busy arrives mid-clear after the first destructive key (0x0b) partially cleared a
+    // multi-line draft; subsequent clear keys (0x15/0x7f) must be blocked, full draft preserved,
+    // and zero A paste/submission occurs.
+    {
+        let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+        let session_id = "s_t1038_r3_mid_clear_busy";
+        let (state, _operator, worker) = setup_t1029_worker_state(&rig, session_id).await;
+        let human_draft = "line 1\nline 2";
+        rig.fake.show(|s| {
+            s.composer = human_draft.to_string();
+            s.partial_clear_once = Some("line 2".to_string());
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let clear_written_notify = Arc::new(tokio::sync::Notify::new());
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        *rig.fake.held_clear_ack.lock().unwrap() = Some((clear_written_notify.clone(), ack_rx));
+
+        let fake_busy = rig.fake.clone();
+        tokio::spawn(async move {
+            clear_written_notify.notified().await;
+            fake_busy.emit_user_prompt_submit_hook("turn started mid draft clear");
+            let _ = ack_tx.send(Ok(()));
+        });
+
+        let idle_epoch = state.stop_fence().epoch_if_idle(session_id).unwrap();
+        let err = crate::daemon::input_priority::with_operator_attempt(
+            crate::daemon::input_priority::OperatorAttempt {
+                deadline: std::time::Instant::now() + Duration::from_secs(30),
+                requeue: Arc::new(|| Duration::from_millis(50)),
+            },
+            crate::daemon::input_priority::with_operator_stop_fence(
+                crate::daemon::input_priority::OperatorStopFence::new(
+                    state.stop_fence().clone(),
+                    session_id.to_string(),
+                    idle_epoch,
+                ),
+                rig.harness.admit_operator_prompt(
+                    "prompt A mid-clear busy",
+                    Arc::new(RecordingAcceptance::default()),
+                ),
+            ),
+        )
+        .await
+        .expect_err("Busy mid-clear must abort further destructive clear keys");
+
+        assert_eq!(
+            err,
+            nexus_pty::headed_pre_entry_deferred_error(BUSY_OPERATOR_DEFER_REASON)
+        );
+        assert_eq!(
+            rig.fake.snapshot(|s| (s.clear_writes, s.pastes, s.enters)),
+            (2, 0, 0),
+            "only 0x01 + 0x0b before Busy may run; zero 0x15/0x7f, paste, or Enter after Busy"
+        );
+        assert_eq!(rig.screen.saved_drafts(), vec![human_draft.to_string()]);
+        worker.abort();
+    }
+
+    // Part 2B: Stop arrives mid-clear after the first destructive key (0x0b); subsequent clear keys
+    // must be blocked, full draft preserved, and zero A paste/submission occurs.
+    {
+        let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+        let session_id = "s_t1038_r3_mid_clear_stop";
+        let (state, _operator, worker) = setup_t1029_worker_state(&rig, session_id).await;
+        let human_draft = "line 1\nline 2";
+        rig.fake.show(|s| {
+            s.composer = human_draft.to_string();
+            s.partial_clear_once = Some("line 2".to_string());
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let clear_written_notify = Arc::new(tokio::sync::Notify::new());
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        *rig.fake.held_clear_ack.lock().unwrap() = Some((clear_written_notify.clone(), ack_rx));
+
+        let state_stop = state.clone();
+        tokio::spawn(async move {
+            clear_written_notify.notified().await;
+            let _guard = state_stop.begin_session_stop(session_id);
+            let _ = ack_tx.send(Ok(()));
+        });
+
+        let idle_epoch = state.stop_fence().epoch_if_idle(session_id).unwrap();
+        let observer = Arc::new(RecordingAcceptance::default());
+        let err = crate::daemon::input_priority::with_operator_attempt(
+            crate::daemon::input_priority::OperatorAttempt {
+                deadline: std::time::Instant::now() + Duration::from_secs(30),
+                requeue: Arc::new(|| Duration::from_millis(50)),
+            },
+            crate::daemon::input_priority::with_operator_stop_fence(
+                crate::daemon::input_priority::OperatorStopFence::new(
+                    state.stop_fence().clone(),
+                    session_id.to_string(),
+                    idle_epoch,
+                ),
+                rig.harness
+                    .admit_operator_prompt("prompt A mid-clear stop", observer.clone()),
+            ),
+        )
+        .await
+        .expect_err("Stop mid-clear must abort further destructive clear keys");
+
+        assert_eq!(
+            err,
+            crate::daemon::input_priority::PRE_WRITE_INTERRUPTED_ERROR
+        );
+        assert_eq!(
+            rig.fake.snapshot(|s| (s.clear_writes, s.pastes, s.enters)),
+            (2, 0, 0),
+            "only 0x01 + 0x0b before Stop may run; zero 0x15/0x7f, paste, or Enter after Stop"
+        );
+        assert_eq!(rig.screen.saved_drafts(), vec![human_draft.to_string()]);
+        assert_eq!(
+            *observer.interrupted_reasons.lock().unwrap(),
+            vec![("prompt interrupted before reply".to_string(), false)]
+        );
+        worker.abort();
+    }
+}
+
+#[tokio::test]
+async fn t1038_enter_publishes_receipt_baseline_before_native_enqueue_accepts_immediate_hook_and_excludes_stale(
+) {
+    // Part 1: Operator prompt (`enforce = true` with `ObservedOperatorWriteFence`).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let hook_log_path = dir.path().join("hooks.jsonl");
+        let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+        rig.completion.attach_hook_source(hook_log_path.clone());
+        *rig.fake.immediate_hook_on_enter_log.lock().unwrap() = Some(hook_log_path.clone());
+
+        let session_id = "s_t1038_r2_immediate_op";
+        let (state, _operator, worker) = setup_t1029_worker_state(&rig, session_id).await;
+        let prompt_text = "operator prompt immediate enter receipt";
+
+        let paste_written_notify = Arc::new(tokio::sync::Notify::new());
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        *rig.fake.held_paste_ack.lock().unwrap() = Some((paste_written_notify.clone(), ack_rx));
+
+        let observer = Arc::new(RecordingAcceptance::default());
+        let observer_bg = observer.clone();
+        let completion_bg = rig.completion.clone();
+        let hook_path_bg = hook_log_path.clone();
+        tokio::spawn(async move {
+            paste_written_notify.notified().await;
+            assert!(
+                completion_bg
+                    .accepted_inputs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.awaiting_enter.is_some()),
+                "paste_awaits_enter must be armed before Enter"
+            );
+            let (stale_end, stale_hook) = append_hook_log_row(
+                &hook_path_bg,
+                &serde_json::json!({
+                    "event": "UserPromptSubmit",
+                    "session_id": "native_t1021",
+                    "prompt_id": "stale_op",
+                    "prompt": prompt_text,
+                }),
+            );
+            completion_bg.observe_hooks(&[stale_hook], Some(stale_end), true);
+            assert_eq!(observer_bg.accepted_count.load(Ordering::SeqCst), 0);
+            assert!(
+                completion_bg
+                    .accepted_inputs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|p| p.receipt.is_none()
+                        && !p.receipt_bound.load(Ordering::SeqCst)
+                        && !p.accepted.load(Ordering::SeqCst)),
+                "stale pre-Enter hook must never bind while awaiting_enter"
+            );
+            let (stop_end, stop_hook) = append_hook_log_row(
+                &hook_path_bg,
+                &serde_json::json!({
+                    "event": "Stop",
+                    "session_id": "native_t1021",
+                    "prompt_id": "stale_op",
+                }),
+            );
+            completion_bg.observe_hooks(&[stop_hook], Some(stop_end), true);
+            let _ = ack_tx.send(Ok(()));
+        });
+
+        let idle_epoch = state.stop_fence().epoch_if_idle(session_id).unwrap();
+        let res = crate::daemon::input_priority::with_operator_attempt(
+            crate::daemon::input_priority::OperatorAttempt {
+                deadline: std::time::Instant::now() + Duration::from_secs(30),
+                requeue: Arc::new(|| Duration::from_millis(50)),
+            },
+            crate::daemon::input_priority::with_operator_stop_fence(
+                crate::daemon::input_priority::OperatorStopFence::new(
+                    state.stop_fence().clone(),
+                    session_id.to_string(),
+                    idle_epoch,
+                ),
+                rig.harness
+                    .admit_operator_prompt(prompt_text, observer.clone()),
+            ),
+        )
+        .await;
+
+        assert_eq!(res, Ok(nexus_contracts::OperatorPromptAdmission::Submitted));
+        assert_eq!(observer.accepted_count.load(Ordering::SeqCst), 1);
+        assert!(rig
+            .completion
+            .activity
+            .lock()
+            .unwrap()
+            .open
+            .as_ref()
+            .and_then(|o| o.prompt_id.as_deref())
+            .is_some_and(|pid| pid.starts_with("genuine_")));
+        assert_eq!(rig.fake.snapshot(|s| (s.pastes, s.enters)), (1, 1));
+        worker.abort();
+    }
+
+    // Part 2: Bus prompt (`enforce = false` / unfenced path).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let hook_log_path = dir.path().join("hooks.jsonl");
+        let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+        rig.completion.attach_hook_source(hook_log_path.clone());
+        *rig.fake.immediate_hook_on_enter_log.lock().unwrap() = Some(hook_log_path.clone());
+
+        let bus_text = "<nexus from=\"trisha\" id=\"m_t1038_r2_bus\">bus immediate enter</nexus>";
+        let paste_written_notify = Arc::new(tokio::sync::Notify::new());
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        *rig.fake.held_paste_ack.lock().unwrap() = Some((paste_written_notify.clone(), ack_rx));
+
+        let observer = Arc::new(RecordingAcceptance::default());
+        let observer_bg = observer.clone();
+        let completion_bg = rig.completion.clone();
+        let hook_path_bg = hook_log_path.clone();
+        tokio::spawn(async move {
+            paste_written_notify.notified().await;
+            assert!(
+                completion_bg
+                    .accepted_inputs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.awaiting_enter.is_some()),
+                "paste_awaits_enter must be armed before Enter for bus delivery"
+            );
+            let (stale_end, stale_hook) = append_hook_log_row(
+                &hook_path_bg,
+                &serde_json::json!({
+                    "event": "UserPromptSubmit",
+                    "session_id": "native_t1021",
+                    "prompt_id": "stale_bus",
+                    "prompt": bus_text,
+                }),
+            );
+            completion_bg.observe_hooks(&[stale_hook], Some(stale_end), true);
+            assert_eq!(observer_bg.accepted_count.load(Ordering::SeqCst), 0);
+            assert!(
+                completion_bg
+                    .accepted_inputs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|p| p.receipt.is_none()
+                        && !p.receipt_bound.load(Ordering::SeqCst)
+                        && !p.accepted.load(Ordering::SeqCst)),
+                "stale pre-Enter bus hook must never bind while awaiting_enter"
+            );
+            let (stop_end, stop_hook) = append_hook_log_row(
+                &hook_path_bg,
+                &serde_json::json!({
+                    "event": "Stop",
+                    "session_id": "native_t1021",
+                    "prompt_id": "stale_bus",
+                }),
+            );
+            completion_bg.observe_hooks(&[stop_hook], Some(stop_end), true);
+            let _ = ack_tx.send(Ok(()));
+        });
+
+        let bus_res = rig
+            .harness
+            .submit_bus_prompt_observed(bus_text, observer.clone())
+            .await;
+
+        assert!(
+            matches!(bus_res, Ok(nexus_contracts::BusPromptAdmission::Submitted)),
+            "immediate-at-Enter bus hook/transcript must succeed: {bus_res:?}"
+        );
+        assert_eq!(observer.accepted_count.load(Ordering::SeqCst), 1);
+        assert!(rig
+            .completion
+            .activity
+            .lock()
+            .unwrap()
+            .open
+            .as_ref()
+            .and_then(|o| o.prompt_id.as_deref())
+            .is_some_and(|pid| pid.starts_with("genuine_")));
+        assert_eq!(rig.fake.snapshot(|s| (s.pastes, s.enters)), (1, 1));
+    }
+}
+
+#[tokio::test]
+async fn t1038_after_successful_human_draft_clear_stop_and_busy_restore_full_draft_without_a_paste()
+{
+    // Part 1: Stop arrives after HumanDraft clear succeeds (composer is Empty, draft returned)
+    // and before A paste runs.
+    {
+        let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+        let session_id = "s_t1038_r3_after_clear_stop";
+        let (state, _operator, worker) = setup_t1029_worker_state(&rig, session_id).await;
+        let human_draft = "HUMAN_DRAFT_AFTER_CLEAR";
+        rig.fake.show(|s| s.composer = human_draft.to_string());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let clear_written_notify = Arc::new(tokio::sync::Notify::new());
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        *rig.fake.held_clear_ack.lock().unwrap() = Some((clear_written_notify.clone(), ack_rx));
+
+        let state_stop = state.clone();
+        let fake_check = rig.fake.clone();
+        tokio::spawn(async move {
+            clear_written_notify.notified().await;
+            assert!(
+                fake_check.snapshot(|s| s.composer.is_empty()),
+                "clear must have emptied the composer before Stop fires"
+            );
+            let _guard = state_stop.begin_session_stop(session_id);
+            let _ = ack_tx.send(Ok(()));
+        });
+
+        let idle_epoch = state.stop_fence().epoch_if_idle(session_id).unwrap();
+        let observer = Arc::new(RecordingAcceptance::default());
+        let err = crate::daemon::input_priority::with_operator_attempt(
+            crate::daemon::input_priority::OperatorAttempt {
+                deadline: std::time::Instant::now() + Duration::from_secs(30),
+                requeue: Arc::new(|| Duration::from_millis(50)),
+            },
+            crate::daemon::input_priority::with_operator_stop_fence(
+                crate::daemon::input_priority::OperatorStopFence::new(
+                    state.stop_fence().clone(),
+                    session_id.to_string(),
+                    idle_epoch,
+                ),
+                rig.harness
+                    .admit_operator_prompt("prompt A after clear stop", observer.clone()),
+            ),
+        )
+        .await
+        .expect_err("Stop after successful draft clear must abort without pasting A");
+
+        assert_eq!(
+            err,
+            crate::daemon::input_priority::PRE_WRITE_INTERRUPTED_ERROR
+        );
+        assert_eq!(rig.fake.snapshot(|s| s.enters), 0);
+        assert!(rig.fake.snapshot(|s| s.submitted_log.is_empty()));
+        assert!(
+            rig.fake
+                .snapshot(|s| s.pasted_log.iter().all(|p| !p.contains("prompt A"))),
+            "zero A paste may occur after Stop"
+        );
+        assert_eq!(rig.fake.snapshot(|s| s.composer.clone()), human_draft);
+        assert_eq!(
+            *observer.interrupted_reasons.lock().unwrap(),
+            vec![("prompt interrupted before reply".to_string(), false)]
+        );
+        worker.abort();
+    }
+
+    // Part 2: Busy arrives after HumanDraft clear succeeds (composer is Empty, draft returned)
+    // and before A paste runs.
+    {
+        let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+        let session_id = "s_t1038_r3_after_clear_busy";
+        let (state, _operator, worker) = setup_t1029_worker_state(&rig, session_id).await;
+        let human_draft = "HUMAN_DRAFT_AFTER_CLEAR";
+        rig.fake.show(|s| s.composer = human_draft.to_string());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let clear_written_notify = Arc::new(tokio::sync::Notify::new());
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        *rig.fake.held_clear_ack.lock().unwrap() = Some((clear_written_notify.clone(), ack_rx));
+
+        let fake_busy = rig.fake.clone();
+        tokio::spawn(async move {
+            clear_written_notify.notified().await;
+            assert!(
+                fake_busy.snapshot(|s| s.composer.is_empty()),
+                "clear must have emptied the composer before Busy fires"
+            );
+            fake_busy.emit_user_prompt_submit_hook("turn opened right after clear");
+            let _ = ack_tx.send(Ok(()));
+        });
+
+        let idle_epoch = state.stop_fence().epoch_if_idle(session_id).unwrap();
+        let err = crate::daemon::input_priority::with_operator_attempt(
+            crate::daemon::input_priority::OperatorAttempt {
+                deadline: std::time::Instant::now() + Duration::from_secs(30),
+                requeue: Arc::new(|| Duration::from_millis(50)),
+            },
+            crate::daemon::input_priority::with_operator_stop_fence(
+                crate::daemon::input_priority::OperatorStopFence::new(
+                    state.stop_fence().clone(),
+                    session_id.to_string(),
+                    idle_epoch,
+                ),
+                rig.harness.admit_operator_prompt(
+                    "prompt A after clear busy",
+                    Arc::new(RecordingAcceptance::default()),
+                ),
+            ),
+        )
+        .await
+        .expect_err("Busy after successful draft clear must defer without pasting A");
+
+        assert_eq!(
+            err,
+            nexus_pty::headed_pre_entry_deferred_error(BUSY_OPERATOR_DEFER_REASON)
+        );
+        assert_eq!(rig.fake.snapshot(|s| s.enters), 0);
+        assert!(rig.fake.snapshot(|s| s.submitted_log.is_empty()));
+        assert!(
+            rig.fake
+                .snapshot(|s| s.pasted_log.iter().all(|p| !p.contains("prompt A"))),
+            "zero A paste may occur after Busy"
+        );
+        assert_eq!(rig.fake.snapshot(|s| s.composer.clone()), human_draft);
+        assert!(rig.completion.accepted_inputs.lock().unwrap().is_empty());
+        worker.abort();
+    }
+}
+
+#[tokio::test]
+async fn t963_t1021_t1038_busy_operator_held_and_cancelled_while_bus_queued_resumes_after_stop() {
+    let rig = make_t1021_rig(T1021OnEnter::Queue, true).await;
+    let session_id = "s_unified_t963_t1021_t1038";
+    let (state, operator, worker) = setup_t1029_worker_state(&rig, session_id).await;
+    let repo = CommandIntents::new(&state.store);
+    let queue = CommandQueue::new(&state.store);
+
+    // 1. Open an active native turn.
+    rig.fake.emit_user_prompt_submit_hook("active turn 1");
+    assert!(rig.completion.has_open_turn());
+
+    // 2. Bus delivery enters Claude's native composer queue while Busy (T-1038 preserves
+    //    NativeComposerQueue for bus, and T-963 captures its exact stop_queue_row).
+    let bus_msg = "<nexus from=\"trisha\" id=\"m_unified\">bus queued while busy</nexus>";
+    let bus_obs = Arc::new(RecordingAcceptance::default());
+    let bus_adm = tokio::time::timeout(
+        Duration::from_secs(3),
+        rig.harness
+            .submit_bus_prompt_observed(bus_msg, bus_obs.clone()),
+    )
+    .await
+    .expect("bus queue timeout")
+    .expect("bus queue ok");
+    let bus_settlement = match bus_adm {
+        nexus_contracts::BusPromptAdmission::NativeQueued(s) => s,
+        other => panic!("expected NativeQueued for busy bus prompt, got {other:?}"),
+    };
+    assert_eq!(rig.fake.snapshot(|s| s.queue.clone()), vec![bus_msg]);
+    assert_eq!(bus_obs.accepted_count.load(Ordering::SeqCst), 0);
+
+    // 3. Operator prompt A arrives while Busy: T-1038 holds A in command_intents (`pending`),
+    //    never pasting or pushing it into Claude's native queue ahead of or behind `bus_msg`.
+    let prompt_a = "operator prompt A held by t1038";
+    repo.insert_pending(t1029_prompt_intent(
+        "cmd_uni_a",
+        "cm_uni_a",
+        &operator,
+        session_id,
+        prompt_a,
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let row_a = repo.get("cmd_uni_a").await.unwrap().unwrap();
+    assert_eq!(row_a.status, "pending");
+    assert_eq!(row_a.claimed_at, None);
+    assert_eq!(
+        rig.fake.snapshot(|s| (s.pastes, s.enters, s.escapes, s.send_now)),
+        (1, 1, 0, 0),
+        "only bus_msg may be pasted/entered while Busy; operator A stays in command_intents"
+    );
+    assert_eq!(rig.fake.snapshot(|s| s.queue.clone()), vec![bus_msg]);
+
+    // 4. Local operator fires Stop:
+    //    - T-1038 synchronously cancels A (`cancelled`, `errorReason: "interrupted"`, zero flap).
+    //    - T-963 captures `bus_msg` and sends Escape, holding `CLAUDE_SEND_QUEUED_NOW` until the
+    //      native Stop hook confirms the interrupted turn closed.
+    let operator_caller = nexus_contracts::Caller {
+        session: SessionId(crate::local_operator::LOCAL_OPERATOR_SESSION_ID.into()),
+        agent_id: None,
+        name: "operator".into(),
+        project: "default".into(),
+        tier: nexus_contracts::Tier::Admin,
+        locality: nexus_contracts::Locality::Local,
+        access: None,
+        principal_id: None,
+    };
+    let stop_resp = crate::daemon::routing::route_request(
+        &state,
+        Some(operator_caller),
+        nexus_contracts::rpc::Request {
+            jsonrpc: "2.0".into(),
+            id: None,
+            method: "interrupt".into(),
+            params: Some(
+                serde_json::to_value(nexus_contracts::InterruptRequest {
+                    expected_session_id: Some(SessionId::from(session_id)),
+                    agent_id: Some(AgentId("a_t1029".into())),
+                    name: "claude-t1029".into(),
+                    client_message_id: Some("cm_uni_stop".into()),
+                })
+                .unwrap(),
+            ),
+        },
+    )
+    .await;
+    assert_eq!(stop_resp.result.expect("stop ok")["interrupted"], true);
+    assert_eq!(rig.fake.snapshot(|s| s.escapes), 1);
+
+    let row_a_cancelled = repo.get("cmd_uni_a").await.unwrap().unwrap();
+    assert_eq!(row_a_cancelled.status, "cancelled");
+    let snap_after_stop = queue
+        .snapshot_with_active_sessions(
+            None,
+            Some(&AgentId("a_t1029".into())),
+            &[SessionId::from(session_id)],
+        )
+        .await
+        .unwrap();
+    let entry_a = snap_after_stop
+        .commands
+        .iter()
+        .find(|c| c.command_id == "cmd_uni_a")
+        .unwrap();
+    assert_eq!(entry_a.state, CommandQueueState::Cancelled);
+    assert_eq!(entry_a.error_reason.as_deref(), Some("interrupted"));
+    assert_eq!(entry_a.error_code, Some(-32004));
+
+    // 5. Wait briefly to verify T-963 holds `CLAUDE_SEND_QUEUED_NOW` before Stop hook, then emit
+    //    Stop hook closing Turn 1: T-963 resumes `bus_msg` via `\x18\x13`, settling `bus_settlement`
+    //    and `bus_obs`.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        rig.fake.snapshot(|s| s.send_now),
+        0,
+        "T-963 must not send CLAUDE_SEND_QUEUED_NOW before native Stop hook confirms Turn 1 closed"
+    );
+    rig.fake.emit_stop_hook();
+    tokio::time::timeout(Duration::from_secs(3), bus_settlement)
+        .await
+        .expect("bus settlement timeout")
+        .expect("bus settlement ok");
+    let obs_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while bus_obs.accepted_count.load(Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < obs_deadline,
+            "bus observer must be credited once after T-963 send_now"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(rig.fake.snapshot(|s| s.send_now), 1);
+    assert_eq!(bus_obs.accepted_count.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.fake.snapshot(|s| s.submitted_log.clone()), vec![bus_msg]);
+    assert!(
+        rig.completion.has_open_turn(),
+        "bus_msg's resumed turn must be active after T-963 continuation"
+    );
+
+    // 6. Enqueue operator prompt B while `bus_msg`'s resumed turn is active: T-1038 holds B in
+    //    `command_intents` (`pending`) while Busy, then delivers B cleanly after Turn 2 closes.
+    *rig.fake.on_enter.lock().unwrap() = T1021OnEnter::Accept;
+    let prompt_b = "operator prompt B after stop";
+    repo.insert_pending(t1029_prompt_intent(
+        "cmd_uni_b",
+        "cm_uni_b",
+        &operator,
+        session_id,
+        prompt_b,
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        repo.get("cmd_uni_b").await.unwrap().unwrap().status,
+        "pending",
+        "B must stay queued while bus_msg's resumed turn is active"
+    );
+
+    // 7. Native Stop hook closes `bus_msg`'s turn: B now delivers cleanly in order after `bus_msg`.
+    rig.fake.emit_stop_hook();
+    let b_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(row_b) = repo.get("cmd_uni_b").await.unwrap() {
+            if row_b.status == "done" {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < b_deadline,
+            "B must deliver and settle done after bus_msg's turn completes"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(
+        rig.fake.snapshot(|s| s.submitted_log.clone()),
+        vec![bus_msg, prompt_b],
+        "bus_msg resumes after Stop and B delivers after bus_msg; cancelled A never runs"
+    );
+    assert!(rig.screen.saved_drafts().is_empty());
+    worker.abort();
 }

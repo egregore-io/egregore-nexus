@@ -13,6 +13,7 @@ use thiserror::Error;
 pub mod hooks;
 pub mod native_executable;
 pub mod native_resume;
+pub mod stop_queue;
 
 pub use hooks::{
     AcpMapping, CapabilitySupport, DecisionAuditRecord, DecisionCancelReason,

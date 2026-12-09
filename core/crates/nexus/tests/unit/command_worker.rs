@@ -45,6 +45,7 @@ struct FireAndForgetPromptBarrier {
 #[derive(Default)]
 struct InterruptSpy {
     calls: AtomicUsize,
+    stop_modes: Mutex<Vec<nexus_contracts::ports::StopMode>>,
 }
 
 #[derive(Default)]
@@ -503,6 +504,15 @@ impl AgentTurnExecutionPort for InterruptSpy {
     async fn interrupt_active_turn(&self, _recipient: &SessionId) -> PortResult<()> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    async fn stop_active_turn(
+        &self,
+        recipient: &SessionId,
+        mode: nexus_contracts::ports::StopMode,
+    ) -> PortResult<()> {
+        self.stop_modes.lock().unwrap().push(mode);
+        self.interrupt_active_turn(recipient).await
     }
 }
 
@@ -1724,6 +1734,11 @@ async fn durable_interrupt_runs_once_on_the_control_lane_with_the_authenticated_
         .await
         .unwrap());
     assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *exec.stop_modes.lock().unwrap(),
+        vec![nexus_contracts::ports::StopMode::InterruptOnly],
+        "a registered human control caller is not the local send-now operator",
+    );
     let row = repo.get("cmd_interrupt_control").await.unwrap().unwrap();
     assert_eq!(row.status, "done");
     assert_eq!(row.caller_session_id, Some(operator.session_id.0));
@@ -5459,5 +5474,1032 @@ async fn t1168_acp_turn_release_clears_prompt_retry_hold_for_immediate_queued_dr
     );
 }
 
+#[derive(Default)]
+struct PrePasteRaceExec {
+    active: AtomicBool,
+    session: Mutex<Option<SessionId>>,
+    calls: AtomicUsize,
+    interrupts: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl AgentTurnExecutionPort for PrePasteRaceExec {
+    async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> PortResult<()> {
+        Ok(())
+    }
+    async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+        unimplemented!("race tests use bound session")
+    }
+    async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+        unimplemented!("race tests use bound session")
+    }
+    fn accepts_prompt_while_busy(&self, recipient: &SessionId) -> bool {
+        self.session.lock().unwrap().as_ref() == Some(recipient)
+    }
+    fn admits_operator_prompt_while_busy(&self, _: &SessionId) -> bool {
+        false
+    }
+    fn active_turn_sessions(&self) -> Vec<SessionId> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        self.session.lock().unwrap().clone().into_iter().collect()
+    }
+    async fn prompt(&self, recipient: &SessionId, _: String) -> PortResult<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.session.lock().unwrap() = Some(recipient.clone());
+        Ok(())
+    }
+    async fn interrupt_active_turn(&self, _: &SessionId) -> PortResult<()> {
+        self.interrupts.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn t1038_stop_vs_claim_race_cancels_pre_stop_a_without_entry_and_preserves_post_stop_b() {
+    let session_id = "s_t1038_stop_race";
+    let exec = Arc::new(PrePasteRaceExec {
+        active: AtomicBool::new(false),
+        session: Mutex::new(Some(SessionId(session_id.into()))),
+        ..Default::default()
+    });
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    let operator = state
+        .identity
+        .register(human_register("operator", "ck_t1038_race"))
+        .await
+        .unwrap();
+    exact_test_agent(&state).await;
+    bind_exact_test_runtime(&state, session_id).await;
+
+    let repo = CommandIntents::new(&state.store);
+    let make_prompt = |id: &str, cm_id: &str, text: &str, at: i64| NewCommandIntent {
+        command_id: id.into(),
+        kind: command_kinds::harness::PROMPT.into(),
+        project: "metadata".into(),
+        caller_name: "operator".into(),
+        caller_session_id: Some(operator.session_id.0.clone()),
+        caller_agent_id: operator.agent_id.as_ref().map(|id| id.0.clone()),
+        caller_runtime_id: Some(operator.session_id.0.clone()),
+        caller_client_key: Some("ck_t1038_race".into()),
+        caller_principal_id: None,
+        caller_kind: Some("human".into()),
+        caller_tier: Some("admin".into()),
+        idempotency_key: None,
+        request_json: serde_json::json!({
+            "name": "exact target",
+            "agentId": "a_exact",
+            "expectedSessionId": session_id,
+            "sessionId": session_id,
+            "text": text,
+            "clientMessageId": cm_id,
+        })
+        .to_string(),
+        created_at: at,
+    };
+
+    repo.insert_pending(make_prompt("cmd_race_a", "cm_race_a", "pre-stop A", 1))
+        .await
+        .unwrap();
+    // Non-prompt pending command on the same target must never be cancelled by Stop.
+    let mut warm_intent = make_prompt("cmd_race_warm", "cm_race_warm", "warm", 2);
+    warm_intent.kind = command_kinds::harness::WARM.into();
+    repo.insert_pending(warm_intent).await.unwrap();
+
+    // Claim A BEFORE Stop arrives (simulates concurrent command_worker claim right before Stop).
+    let (row_a, stop_fence_a) = claim_next_for_lane_with_fence(&state, WorkerLane::HarnessPrompt)
+        .await
+        .unwrap()
+        .expect("A claimed before Stop");
+    assert_eq!(row_a.command_id, "cmd_race_a");
+
+    // Now Stop arrives: bumps stop_epoch for session_id and leaves non-prompt commands intact.
+    let caller = nexus_contracts::Caller {
+        session: operator.session_id.clone(),
+        agent_id: operator.agent_id.clone(),
+        name: "operator".into(),
+        project: "metadata".into(),
+        tier: Tier::Admin,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+    };
+    let stop_resp = crate::daemon::routing::route_request(
+        &state,
+        Some(caller),
+        nexus_contracts::rpc::Request {
+            jsonrpc: "2.0".into(),
+            id: None,
+            method: "interrupt".into(),
+            params: Some(
+                serde_json::to_value(InterruptRequest {
+                    expected_session_id: Some(SessionId(session_id.into())),
+                    agent_id: Some(nexus_contracts::AgentId("a_exact".into())),
+                    name: "exact target".into(),
+                    client_message_id: Some("cm_race_stop".into()),
+                })
+                .unwrap(),
+            ),
+        },
+    )
+    .await;
+    assert_eq!(stop_resp.result.expect("stop ok")["interrupted"], true);
+    assert_eq!(exec.interrupts.load(Ordering::SeqCst), 1);
+
+    // Enqueue B AFTER Stop returned.
+    repo.insert_pending(make_prompt("cmd_race_b", "cm_race_b", "post-stop B", 3))
+        .await
+        .unwrap();
+
+    // Now complete A's pre-Stop claim: Stop fence must settle A cancelled with ZERO transport call.
+    complete_claimed_row_with_fence(&state, row_a, WorkerLane::HarnessPrompt, stop_fence_a)
+        .await
+        .unwrap();
+    assert_eq!(
+        exec.calls.load(Ordering::SeqCst),
+        0,
+        "pre-Stop claimed A must never reach transport prompt"
+    );
+    let row_a_after = repo.get("cmd_race_a").await.unwrap().unwrap();
+    assert_eq!(row_a_after.status, "cancelled");
+    let err_a: serde_json::Value =
+        serde_json::from_str(row_a_after.error_json.as_deref().unwrap()).unwrap();
+    assert_eq!(err_a["reason"], "interrupted");
+    assert_eq!(err_a["code"], -32004);
+    let res_a: serde_json::Value =
+        serde_json::from_str(row_a_after.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(res_a["accepted"], false);
+    assert_eq!(res_a["interrupted"], true);
+    assert_eq!(res_a["delivered"], false);
+
+    let mut evt_rows = state
+        .store
+        .identity_conn()
+        .query(
+            "SELECT state FROM command_intent_events WHERE command_id = 'cmd_race_a' ORDER BY seq ASC",
+            (),
+        )
+        .await
+        .unwrap();
+    let mut a_states = Vec::new();
+    while let Some(r) = evt_rows.next().await.unwrap() {
+        a_states.push(r.get::<String>(0).unwrap());
+    }
+    assert_eq!(a_states, vec!["queued", "claimed", "cancelled"]);
+    assert_eq!(
+        repo.get("cmd_race_warm").await.unwrap().unwrap().status,
+        "pending"
+    );
+
+    // B inserted after Stop must still be pending and execute normally once claimed.
+    assert_eq!(
+        repo.get("cmd_race_b").await.unwrap().unwrap().status,
+        "pending"
+    );
+    let (row_b, stop_fence_b) = claim_next_for_lane_with_fence(&state, WorkerLane::HarnessPrompt)
+        .await
+        .unwrap()
+        .expect("B must be claimable after Stop");
+    assert_eq!(row_b.command_id, "cmd_race_b");
+    complete_claimed_row_with_fence(&state, row_b, WorkerLane::HarnessPrompt, stop_fence_b)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get("cmd_race_b").await.unwrap().unwrap().status,
+        "done"
+    );
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn t1038_pre_paste_busy_race_returns_claimed_prompt_to_pending_when_session_turns_busy() {
+    let session_id = "s_t1038_busy_race";
+    let exec = Arc::new(PrePasteRaceExec {
+        active: AtomicBool::new(false),
+        session: Mutex::new(Some(SessionId(session_id.into()))),
+        ..Default::default()
+    });
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    let operator = state
+        .identity
+        .register(human_register("operator", "ck_t1038_busy_race"))
+        .await
+        .unwrap();
+    exact_test_agent(&state).await;
+    bind_exact_test_runtime(&state, session_id).await;
+
+    let repo = CommandIntents::new(&state.store);
+    repo.insert_pending(NewCommandIntent {
+        command_id: "cmd_busy_race".into(),
+        kind: command_kinds::harness::PROMPT.into(),
+        project: "metadata".into(),
+        caller_name: "operator".into(),
+        caller_session_id: Some(operator.session_id.0.clone()),
+        caller_agent_id: operator.agent_id.as_ref().map(|id| id.0.clone()),
+        caller_runtime_id: Some(operator.session_id.0.clone()),
+        caller_client_key: Some("ck_t1038_busy_race".into()),
+        caller_principal_id: None,
+        caller_kind: Some("human".into()),
+        caller_tier: Some("admin".into()),
+        idempotency_key: None,
+        request_json: serde_json::json!({
+            "name": "exact target",
+            "agentId": "a_exact",
+            "expectedSessionId": session_id,
+            "sessionId": session_id,
+            "text": "defers if turn goes busy",
+            "clientMessageId": "cm_busy_race",
+        })
+        .to_string(),
+        created_at: 1,
+    })
+    .await
+    .unwrap();
+
+    // Claim while idle, then flip the target turn busy BEFORE execution enters transport.
+    let (row, stop_fence) = claim_next_for_lane_with_fence(&state, WorkerLane::HarnessPrompt)
+        .await
+        .unwrap()
+        .expect("idle prompt claimed");
+    exec.active.store(true, Ordering::SeqCst);
+
+    complete_claimed_row_with_fence(&state, row, WorkerLane::HarnessPrompt, stop_fence)
+        .await
+        .unwrap();
+    assert_eq!(
+        exec.calls.load(Ordering::SeqCst),
+        0,
+        "pre-entry busy check must block prompt when turn became busy after claim"
+    );
+    let deferred = repo.get("cmd_busy_race").await.unwrap().unwrap();
+    assert_eq!(deferred.status, "pending");
+    assert_eq!(deferred.attempts, 1);
+
+    // Once the turn ends and retry backoff is cleared, the prompt delivers normally.
+    exec.active.store(false, Ordering::SeqCst);
+    state.prompt_retry_not_before.lock().unwrap().clear();
+    assert!(process_next_for_lane(&state, WorkerLane::HarnessPrompt)
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.get("cmd_busy_race").await.unwrap().unwrap().status,
+        "done"
+    );
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn t1038_stop_cancels_target_despite_bad_pending_rows_and_respects_expected_runtime_id() {
+    let session_id = "s_t1038_bad_rows";
+    let exec = Arc::new(PrePasteRaceExec {
+        active: AtomicBool::new(true),
+        session: Mutex::new(Some(SessionId(session_id.into()))),
+        ..Default::default()
+    });
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    let operator = state
+        .identity
+        .register(human_register("operator", "ck_t1038_bad_rows"))
+        .await
+        .unwrap();
+    exact_test_agent(&state).await;
+    bind_exact_test_runtime(&state, session_id).await;
+
+    // Cross-project duplicate agent names and legacy/corrupt malformed request_json rows:
+    // drop base-5760ea0d's uniqueness and json_extract partial indexes only in this test DB
+    // so we can seed both shapes and verify Stop's cancellation loop skips them safely.
+    state
+        .store
+        .identity_conn()
+        .execute("DROP INDEX idx_agents_name_unique", ())
+        .await
+        .unwrap();
+    state
+        .store
+        .identity_conn()
+        .execute("DROP INDEX IF EXISTS idx_command_intents_harness_claim_agent", ())
+        .await
+        .unwrap();
+    state
+        .store
+        .identity_conn()
+        .execute("DROP INDEX IF EXISTS idx_command_intents_harness_claim_name", ())
+        .await
+        .unwrap();
+    state
+        .store
+        .identity_conn()
+        .execute("DROP TRIGGER IF EXISTS trg_command_intent_queue_insert", ())
+        .await
+        .unwrap();
+    state
+        .store
+        .identity_conn()
+        .execute("DROP TRIGGER IF EXISTS trg_command_intent_queue_update", ())
+        .await
+        .unwrap();
+    let agents = Agents::new(&state.store);
+    agents
+        .create(NewAgent {
+            agent_id: "a_dup_a".into(),
+            project: "proj-a".into(),
+            name: Some("dup-worker".into()),
+            default_harness: Some("claude".into()),
+            role: None,
+            tier: Some("agent".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    agents
+        .create(NewAgent {
+            agent_id: "a_dup_b".into(),
+            project: "proj-b".into(),
+            name: Some("dup-worker".into()),
+            default_harness: Some("claude".into()),
+            role: None,
+            tier: Some("agent".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    let scoped_session = "s_t1038_scoped_a";
+    let sessions = Sessions::new(&state.store);
+    sessions
+        .create(NewSession {
+            session_id: SessionId(scoped_session.into()),
+            name: Some("dup-worker".into()),
+            agent: Some("claude".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: None,
+            client_key: None,
+            cwd: None,
+            project: "proj-a".into(),
+            transport: Some("pty".into()),
+        })
+        .await
+        .unwrap();
+    sessions
+        .set_agent_id(&SessionId(scoped_session.into()), "a_dup_a")
+        .await
+        .unwrap();
+    nexus_store::repos::AgentRuntimes::new(&state.store)
+        .create(nexus_store::repos::NewAgentRuntime {
+            runtime_id: scoped_session.into(),
+            agent_id: "a_dup_a".into(),
+            harness: "claude".into(),
+            cwd: None,
+            transport: Some("pty".into()),
+            presence: Some("online".into()),
+            active: true,
+        })
+        .await
+        .unwrap();
+
+    let repo = CommandIntents::new(&state.store);
+    let make_row =
+        |id: &str, project: &str, request_json: String, created_at: i64| NewCommandIntent {
+            command_id: id.into(),
+            kind: command_kinds::harness::PROMPT.into(),
+            project: project.into(),
+            caller_name: "operator".into(),
+            caller_session_id: Some(operator.session_id.0.clone()),
+            caller_agent_id: operator.agent_id.as_ref().map(|id| id.0.clone()),
+            caller_runtime_id: Some(operator.session_id.0.clone()),
+            caller_client_key: Some("ck_t1038_bad_rows".into()),
+            caller_principal_id: None,
+            caller_kind: Some("human".into()),
+            caller_tier: Some("admin".into()),
+            idempotency_key: None,
+            request_json,
+            created_at,
+        };
+
+    // 1. Malformed JSON pending row must never abort Stop.
+    repo.insert_pending(make_row(
+        "cmd_malformed_json",
+        "metadata",
+        "{not-valid-json".into(),
+        1,
+    ))
+    .await
+    .unwrap();
+    // 2. Cross-project ambiguous pending row in an unrelated project must never abort Stop.
+    repo.insert_pending(make_row(
+        "cmd_ambiguous_name",
+        "default",
+        serde_json::json!({
+            "name": "dup-worker",
+            "text": "ambiguous",
+            "clientMessageId": "cm_ambig",
+        })
+        .to_string(),
+        2,
+    ))
+    .await
+    .unwrap();
+    // 3. Same agentId with mismatched expectedRuntimeId must NOT be cancelled by Stop on session_id.
+    repo.insert_pending(make_row(
+        "cmd_wrong_runtime",
+        "metadata",
+        serde_json::json!({
+            "name": "exact target",
+            "agentId": "a_exact",
+            "expectedRuntimeId": "s_other_runtime",
+            "text": "for other runtime",
+            "clientMessageId": "cm_wrong_rt",
+        })
+        .to_string(),
+        3,
+    ))
+    .await
+    .unwrap();
+    // 4. Valid pending prompt targeting session_id MUST be cancelled cleanly.
+    repo.insert_pending(make_row(
+        "cmd_valid_target",
+        "metadata",
+        serde_json::json!({
+            "name": "exact target",
+            "agentId": "a_exact",
+            "expectedSessionId": session_id,
+            "expectedRuntimeId": session_id,
+            "text": "for stopped session",
+            "clientMessageId": "cm_valid_target",
+        })
+        .to_string(),
+        4,
+    ))
+    .await
+    .unwrap();
+
+    let caller = nexus_contracts::Caller {
+        session: operator.session_id.clone(),
+        agent_id: operator.agent_id.clone(),
+        name: "operator".into(),
+        project: "metadata".into(),
+        tier: Tier::Admin,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+    };
+    let stop_resp = crate::daemon::routing::route_request(
+        &state,
+        Some(caller),
+        nexus_contracts::rpc::Request {
+            jsonrpc: "2.0".into(),
+            id: None,
+            method: "interrupt".into(),
+            params: Some(
+                serde_json::to_value(InterruptRequest {
+                    expected_session_id: Some(SessionId(session_id.into())),
+                    agent_id: Some(nexus_contracts::AgentId("a_exact".into())),
+                    name: "exact target".into(),
+                    client_message_id: Some("cm_bad_rows_stop".into()),
+                })
+                .unwrap(),
+            ),
+        },
+    )
+    .await;
+    assert_eq!(stop_resp.result.expect("stop ok")["interrupted"], true);
+    assert_eq!(exec.interrupts.load(Ordering::SeqCst), 1);
+
+    let cancelled_row = repo.get("cmd_valid_target").await.unwrap().unwrap();
+    assert_eq!(cancelled_row.status, "cancelled");
+    let res: serde_json::Value =
+        serde_json::from_str(cancelled_row.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(res["accepted"], false);
+    assert_eq!(res["delivered"], false);
+    assert_eq!(res["interrupted"], true);
+
+    assert_eq!(
+        repo.get("cmd_malformed_json")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "pending"
+    );
+    assert_eq!(
+        repo.get("cmd_ambiguous_name")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "pending"
+    );
+    assert_eq!(
+        repo.get("cmd_wrong_runtime").await.unwrap().unwrap().status,
+        "pending",
+        "mismatched expectedRuntimeId must NOT be cancelled by Stop"
+    );
+
+    // 5. Project-scoped name resolution uses candidate.project (`proj-a`) instead of failing
+    //    cross-project ambiguity, even with bad rows still present in command_intents.
+    repo.insert_pending(make_row(
+        "cmd_scoped_a",
+        "proj-a",
+        serde_json::json!({
+            "name": "dup-worker",
+            "text": "scoped to proj-a",
+            "clientMessageId": "cm_scoped_a",
+        })
+        .to_string(),
+        5,
+    ))
+    .await
+    .unwrap();
+    let cancelled_scoped = {
+        let write_lock = state.store.write_lock();
+        let _guard = write_lock.lock().await;
+        repo.cancel_pending_prompts_for_session_under_write_lock(
+            scoped_session,
+            nexus_common::now(),
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(cancelled_scoped, 1);
+    assert_eq!(
+        repo.get("cmd_scoped_a").await.unwrap().unwrap().status,
+        "cancelled"
+    );
+    assert_eq!(
+        repo.get("cmd_ambiguous_name")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "pending"
+    );
+}
+
+#[derive(Default)]
+struct StopAtSecondCheckExec {
+    calls: AtomicUsize,
+    on_active_turn_sessions: Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
+}
+
+#[async_trait::async_trait]
+impl AgentTurnExecutionPort for StopAtSecondCheckExec {
+    async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> PortResult<()> {
+        Ok(())
+    }
+    async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+        unimplemented!("second-check tests use bound session")
+    }
+    async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+        unimplemented!("second-check tests use bound session")
+    }
+    fn accepts_prompt_while_busy(&self, _: &SessionId) -> bool {
+        true
+    }
+    fn admits_operator_prompt_while_busy(&self, _: &SessionId) -> bool {
+        false
+    }
+    fn active_turn_sessions(&self) -> Vec<SessionId> {
+        if let Some(cb) = self.on_active_turn_sessions.lock().unwrap().take() {
+            cb();
+        }
+        Vec::new()
+    }
+    async fn prompt(&self, _: &SessionId, _: String) -> PortResult<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn admit_operator_prompt(
+        &self,
+        _: &SessionId,
+        _: String,
+        _: Arc<dyn nexus_contracts::EventSink>,
+        _: nexus_contracts::WsEvent,
+    ) -> PortResult<nexus_contracts::OperatorPromptAdmission> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(nexus_contracts::OperatorPromptAdmission::Submitted)
+    }
+}
+
+#[tokio::test]
+async fn t1038_r4_stop_second_check_failed_cas_uncertain_and_ok_counterpart() {
+    let session_id = "s_t1038_r4_second_check";
+    let exec = Arc::new(StopAtSecondCheckExec::default());
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    let operator = state
+        .identity
+        .register(human_register("operator", "ck_t1038_r4"))
+        .await
+        .unwrap();
+    exact_test_agent(&state).await;
+    bind_exact_test_runtime(&state, session_id).await;
+
+    let repo = CommandIntents::new(&state.store);
+    let make_prompt = |id: &str, cm_id: &str, text: &str, at: i64| NewCommandIntent {
+        command_id: id.into(),
+        kind: command_kinds::harness::PROMPT.into(),
+        project: "metadata".into(),
+        caller_name: "operator".into(),
+        caller_session_id: Some(operator.session_id.0.clone()),
+        caller_agent_id: operator.agent_id.as_ref().map(|id| id.0.clone()),
+        caller_runtime_id: Some(operator.session_id.0.clone()),
+        caller_client_key: Some("ck_t1038_r4".into()),
+        caller_principal_id: None,
+        caller_kind: Some("human".into()),
+        caller_tier: Some("admin".into()),
+        idempotency_key: None,
+        request_json: serde_json::json!({
+            "name": "exact target",
+            "agentId": "a_exact",
+            "expectedSessionId": session_id,
+            "sessionId": session_id,
+            "text": text,
+            "clientMessageId": cm_id,
+        })
+        .to_string(),
+        created_at: at,
+    };
+
+    // 1. Fault-injected SQLite CAS failure on Stop at the second `routing.rs` check:
+    //    must NOT falsely select Interrupted/Continue and must NOT emit TurnEnd.
+    repo.insert_pending(make_prompt("cmd_r4_fail", "cm_r4_fail", "r4 fail", 1))
+        .await
+        .unwrap();
+    let (row_fail, fence_fail) = claim_next_for_lane_with_fence(&state, WorkerLane::HarnessPrompt)
+        .await
+        .unwrap()
+        .expect("claim cmd_r4_fail");
+    assert_eq!(row_fail.command_id, "cmd_r4_fail");
+
+    state
+        .store
+        .identity_conn()
+        .execute(
+            "CREATE TRIGGER t1038_fail_cancel_cas \
+             BEFORE UPDATE ON command_intents \
+             WHEN NEW.command_id LIKE 'cmd_r4_fail%' AND NEW.status = 'cancelled' \
+             BEGIN SELECT RAISE(ABORT, 'injected db failure'); END;",
+            (),
+        )
+        .await
+        .unwrap();
+
+    let mut ws_rx = state.ws.subscribe();
+    let state_stop_fail = state.clone();
+    *exec.on_active_turn_sessions.lock().unwrap() = Some(Box::new(move || {
+        let _guard = state_stop_fail.begin_session_stop(session_id);
+    }));
+
+    assert!(repo
+        .mark_prompt_started_for_claim(&row_fail, now())
+        .await
+        .unwrap());
+    let (outcome_fail, tracked_fail) =
+        execute_prompt_attempt(&state, row_fail.clone(), now(), fence_fail.clone()).await;
+    assert!(
+        matches!(outcome_fail, PromptAttemptOutcome::Uncertain),
+        "failed interrupted CAS must return Uncertain, never Interrupted"
+    );
+    assert!(
+        !tracked_fail
+            .as_ref()
+            .is_some_and(|tracked| tracked.was_interrupted()),
+        "failed CAS must not mark tracked delivery interrupted"
+    );
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 0);
+    while let Ok(evt) = ws_rx.try_recv() {
+        let ws_event = evt
+            .params
+            .as_ref()
+            .and_then(|p| serde_json::from_value::<nexus_contracts::WsEvent>(p.clone()).ok());
+        assert!(
+            !matches!(
+                ws_event,
+                Some(nexus_contracts::WsEvent::AgentUpdate {
+                    kind: nexus_contracts::AgentUpdateKind::TurnEnd,
+                    ..
+                })
+            ),
+            "failed CAS must NOT emit a false TurnEnd: {evt:?}"
+        );
+    }
+    let row_fail_after = repo.get("cmd_r4_fail").await.unwrap().unwrap();
+    assert_eq!(
+        row_fail_after.status, "claimed",
+        "failed CAS must not falsely settle row as cancelled or done"
+    );
+    // Settle the direct-call claim as Uncertain (`error`) just as `complete_claimed_row_with_fence`
+    // does in production so `has_claimed_prompt_for_target` allows claiming subsequent probes.
+    assert!(repo
+        .settle_prompt_claim(
+            &row_fail_after,
+            nexus_store::repos::command_intents::PromptCommandOutcome::Uncertain,
+            now(),
+        )
+        .await
+        .unwrap());
+
+    // Also verify `complete_claimed_row_with_fence` settles the failed CAS as Uncertain (`error`)
+    // rather than returning `Continue` with an unresolved `claimed` row.
+    repo.insert_pending(make_prompt(
+        "cmd_r4_fail_worker",
+        "cm_r4_fail_worker",
+        "r4 fail worker",
+        2,
+    ))
+    .await
+    .unwrap();
+    let (row_fail_worker, fence_fail_worker) =
+        claim_next_for_lane_with_fence(&state, WorkerLane::HarnessPrompt)
+            .await
+            .unwrap()
+            .expect("claim cmd_r4_fail_worker");
+    assert_eq!(row_fail_worker.command_id, "cmd_r4_fail_worker");
+    let state_stop_fail_worker = state.clone();
+    *exec.on_active_turn_sessions.lock().unwrap() = Some(Box::new(move || {
+        let _guard = state_stop_fail_worker.begin_session_stop(session_id);
+    }));
+    complete_claimed_row_with_fence(
+        &state,
+        row_fail_worker,
+        WorkerLane::HarnessPrompt,
+        fence_fail_worker,
+    )
+    .await
+    .unwrap();
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 0);
+    while let Ok(evt) = ws_rx.try_recv() {
+        let ws_event = evt
+            .params
+            .as_ref()
+            .and_then(|p| serde_json::from_value::<nexus_contracts::WsEvent>(p.clone()).ok());
+        assert!(
+            !matches!(
+                ws_event,
+                Some(nexus_contracts::WsEvent::AgentUpdate {
+                    kind: nexus_contracts::AgentUpdateKind::TurnEnd,
+                    ..
+                })
+            ),
+            "failed CAS worker settlement must NOT emit TurnEnd: {evt:?}"
+        );
+    }
+    assert_eq!(
+        repo.get("cmd_r4_fail_worker")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "error",
+        "failed CAS must settle as error/uncertain instead of leaving claim unresolved"
+    );
+
+    // 2. Successful counterpart: drop fault trigger and fire Stop at the second `routing.rs` check.
+    state
+        .store
+        .identity_conn()
+        .execute("DROP TRIGGER t1038_fail_cancel_cas;", ())
+        .await
+        .unwrap();
+    repo.insert_pending(make_prompt("cmd_r4_ok", "cm_r4_ok", "r4 ok", 3))
+        .await
+        .unwrap();
+    let (row_ok, fence_ok) = claim_next_for_lane_with_fence(&state, WorkerLane::HarnessPrompt)
+        .await
+        .unwrap()
+        .expect("claim cmd_r4_ok");
+    assert_eq!(row_ok.command_id, "cmd_r4_ok");
+
+    let mut ws_rx_ok = state.ws.subscribe();
+    let state_stop_ok = state.clone();
+    *exec.on_active_turn_sessions.lock().unwrap() = Some(Box::new(move || {
+        let _guard = state_stop_ok.begin_session_stop(session_id);
+    }));
+
+    complete_claimed_row_with_fence(&state, row_ok, WorkerLane::HarnessPrompt, fence_ok)
+        .await
+        .unwrap();
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 0);
+    let row_ok_after = repo.get("cmd_r4_ok").await.unwrap().unwrap();
+    assert_eq!(row_ok_after.status, "cancelled");
+    let err_ok: serde_json::Value =
+        serde_json::from_str(row_ok_after.error_json.as_deref().unwrap()).unwrap();
+    assert_eq!(err_ok["reason"], "interrupted");
+    assert_eq!(err_ok["code"], -32004);
+    let res_ok: serde_json::Value =
+        serde_json::from_str(row_ok_after.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(res_ok["accepted"], false);
+    assert_eq!(res_ok["interrupted"], true);
+    assert_eq!(res_ok["delivered"], false);
+
+    let mut saw_turn_end = false;
+    while let Ok(evt) = ws_rx_ok.try_recv() {
+        if let Some(Ok(nexus_contracts::WsEvent::AgentUpdate {
+            kind: nexus_contracts::AgentUpdateKind::TurnEnd,
+            data,
+            ..
+        })) = evt
+            .params
+            .map(serde_json::from_value::<nexus_contracts::WsEvent>)
+        {
+            if data["status"] == "interrupted" && data["clientMessageId"] == "cm_r4_ok" {
+                saw_turn_end = true;
+            }
+        }
+    }
+    assert!(saw_turn_end, "successful CAS must emit TurnEnd interrupted");
+}
+
 #[path = "stop_observation.rs"]
 mod stop_observation;
+
+#[tokio::test]
+async fn t963_stop_promotes_queued_input_only_for_the_existing_local_operator() {
+    use nexus_contracts::ports::{Caller, StopMode};
+    for (locality, session, tier, expected) in [
+        (
+            Locality::Local,
+            crate::local_operator::LOCAL_OPERATOR_SESSION_ID,
+            Tier::Admin,
+            StopMode::DeliverQueued,
+        ),
+        (
+            Locality::Trusted,
+            crate::local_operator::LOCAL_OPERATOR_SESSION_ID,
+            Tier::Admin,
+            StopMode::InterruptOnly,
+        ),
+        (
+            Locality::Local,
+            "registered-human",
+            Tier::Admin,
+            StopMode::InterruptOnly,
+        ),
+    ] {
+        let exec = Arc::new(InterruptSpy::default());
+        let state = test_state_with_turn_exec(exec.clone()).await;
+        state
+            .identity
+            .register(human_register("Stop Target", "ck_stop_target"))
+            .await
+            .unwrap();
+        let response = crate::daemon::routing::route_request(
+            &state,
+            Some(Caller {
+                agent_id: None,
+                session: SessionId(session.into()),
+                name: "Operator".into(),
+                project: "default".into(),
+                tier,
+                locality,
+                access: None,
+                principal_id: None,
+            }),
+            nexus_contracts::rpc::Request {
+                jsonrpc: "2.0".into(),
+                id: None,
+                method: "interrupt".into(),
+                params: Some(serde_json::json!({"name":"Stop Target",
+                    "clientMessageId":"t963-stop-policy"})),
+            },
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*exec.stop_modes.lock().unwrap(), vec![expected]);
+    }
+}
+
+struct StopDuringBusyDeferExec {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    prompt_calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl AgentTurnExecutionPort for StopDuringBusyDeferExec {
+    async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> PortResult<()> {
+        Ok(())
+    }
+    async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+        panic!("unused")
+    }
+    async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+        panic!("unused")
+    }
+    fn is_harness_alive(&self, _: &SessionId) -> Option<bool> {
+        Some(true)
+    }
+    async fn prompt(&self, _: &SessionId, _: String) -> PortResult<()> {
+        self.prompt_calls.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_one();
+        self.release.notified().await;
+        Err(ContractError {
+            code: codes::INTERNAL_ERROR,
+            message: nexus_pty::headed_pre_entry_deferred_error("transient focus miss"),
+        })
+    }
+    async fn interrupt_active_turn(&self, _: &SessionId) -> PortResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn t1038_stop_during_busy_deferred_prompt_settles_interrupted_instead_of_requeuing() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let exec = Arc::new(StopDuringBusyDeferExec {
+        entered: entered.clone(),
+        release: release.clone(),
+        prompt_calls: AtomicUsize::new(0),
+    });
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    let operator = state
+        .identity
+        .register(human_register("operator", "ck_busy_defer_stop"))
+        .await
+        .unwrap();
+    exact_test_agent(&state).await;
+    let session_id = "s_busy_defer_stop";
+    bind_exact_test_runtime(&state, session_id).await;
+
+    let repo = CommandIntents::new(&state.store);
+    let mut row = prompt_intent(
+        "cmd_busy_defer_stop",
+        &operator,
+        "operator",
+        "ck_busy_defer_stop",
+        "pre-stop prompt that defers",
+        1,
+    );
+    row.request_json = serde_json::json!({
+        "agentId": "a_exact",
+        "expectedSessionId": session_id,
+        "name": "exact target",
+        "text": "pre-stop prompt that defers",
+        "clientMessageId": "cm_busy_defer_stop",
+    })
+    .to_string();
+    repo.insert_pending(row).await.unwrap();
+
+    let worker_state = state.clone();
+    let worker = tokio::spawn(async move {
+        process_next_for_lane(&worker_state, WorkerLane::HarnessPrompt)
+            .await
+            .unwrap()
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("claimed prompt must enter prompt execution");
+
+    // While the prompt row is still `claimed` (so `cancel_pending_prompts_for_session_under_write_lock`
+    // skips it), an operator Stop runs and bumps `SessionStopFence`.
+    let stop_response = crate::daemon::routing::route_request(
+        &state,
+        Some(nexus_contracts::ports::Caller {
+            agent_id: None,
+            session: SessionId(crate::local_operator::LOCAL_OPERATOR_SESSION_ID.into()),
+            name: "Operator".into(),
+            project: "default".into(),
+            tier: Tier::Admin,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        }),
+        nexus_contracts::rpc::Request {
+            jsonrpc: "2.0".into(),
+            id: Some(nexus_contracts::rpc::RequestId::Num(1)),
+            method: "interrupt".into(),
+            params: Some(serde_json::json!({
+                "agentId": "a_exact",
+                "expectedSessionId": session_id,
+                "name": "exact target",
+                "clientMessageId": "cm_stop_busy_defer",
+            })),
+        },
+    )
+    .await;
+    assert!(stop_response.error.is_none(), "{stop_response:?}");
+
+    release.notify_one();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("worker must settle prompt")
+            .unwrap(),
+        "prompt row must have been claimed"
+    );
+
+    let settled = repo.get("cmd_busy_defer_stop").await.unwrap().unwrap();
+    assert_eq!(
+        settled.status, "cancelled",
+        "pre-Stop BusyDeferred prompt must settle as interrupted, never return to pending: {settled:?}"
+    );
+    let err: serde_json::Value =
+        serde_json::from_str(settled.error_json.as_deref().unwrap()).unwrap();
+    assert_eq!(err["code"], -32004);
+    assert_eq!(err["reason"], "interrupted");
+    assert_eq!(exec.prompt_calls.load(Ordering::SeqCst), 1);
+}

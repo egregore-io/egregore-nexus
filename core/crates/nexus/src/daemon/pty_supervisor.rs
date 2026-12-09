@@ -26,6 +26,7 @@ use nexus_contracts::ids::SessionId;
 use nexus_contracts::ports::EventSink;
 use nexus_contracts::{HarnessId, RuntimeSubagentKind, RuntimeSubagentSummary};
 use nexus_dispatch::Bell;
+use nexus_harness_core::stop_queue::{NativeStopQueuePolicy, StopQueueView};
 use nexus_harness_antigravity::headed::{
     add_dir_targets, antigravity_resume_id_from_tail, execution_mode_from_tail,
     extract_and_strip_settings_args, has_settings_arg,
@@ -37,6 +38,7 @@ use nexus_harness_antigravity::native::bridge::{
 use nexus_harness_antigravity::storage::{AntigravityRuntimeLaunch, AntigravityRuntimeStateRepo};
 use nexus_harness_antigravity::STRIPPED_AMBIENT_API_KEYS;
 use nexus_harness_claude::headed::headed_pty_args_with_mcp_hub;
+use nexus_harness_claude::native::input_recovery::SEND_QUEUED_NOW_KEY as CLAUDE_SEND_QUEUED_NOW;
 use nexus_harness_claude::native::bridge::{
     write_launch_settings_with_mcp_hub_in_cwd, ClaudeNativeBridgePaths,
 };
@@ -63,9 +65,9 @@ use nexus_store::Store;
 use nexus_transcript::ToolCallObservation;
 
 use crate::daemon::antigravity_native_forwarder::{
-    AntigravityAcceptedInputRegistration, AntigravityTurnCompletion,
+    AntigravityAcceptedInputRegistration, AntigravityStopQueueInput, AntigravityTurnCompletion,
 };
-use crate::daemon::claude_native_forwarder::ClaudeTurnCompletion;
+use crate::daemon::claude_native_forwarder::{ClaudeStopQueueInput, ClaudeTurnCompletion};
 use crate::daemon::gateway_stream_socket::GatewayStreamPublisher;
 use crate::daemon::hermes_gateway::{HermesGatewayBridge, HermesGatewayProfile};
 use crate::daemon::hermes_native_forwarder::{HermesRuntimeLaunch, HermesRuntimeStateRepo};
@@ -3320,11 +3322,140 @@ fn admission(delivered: headed_delivery::Delivered) -> nexus_contracts::Operator
     }
 }
 
-/// Claude's "send now" key for its native queue. Claude 2.1.328 binds `chat:sendNow` to
-/// "ctrl+enter" and to the chord "ctrl+x ctrl+s". Ctrl+Enter reaches Claude as a distinct key only
-/// once it enabled the kitty keyboard protocol (CSI 13;5u); the chord is plain control bytes, so
-/// it works on every terminal. Written as one write under the key fence.
-const CLAUDE_SEND_QUEUED_NOW: &[u8] = b"\x18\x13";
+const STOP_QUEUE_CONTINUATION_TIMEOUT: Duration = Duration::from_secs(15);
+const STOP_QUEUE_CONTINUATION_POLL: Duration = Duration::from_millis(25);
+
+/// A Stop may act only on one literal, positively owned native queue row. The same coherent
+/// view supplies the empty composer and queue snapshot; collapsed previews are insufficient.
+fn capture_claude_stop_queue(
+    terminal: &ScreenModelBackend,
+    completion: &ClaudeTurnCompletion,
+) -> Option<(ClaudeStopQueueInput, nexus_pty::HumanInputSnapshot)> {
+    let _raw = completion.raw_write_lane.lock().unwrap();
+    let _keys = terminal.lock_key_fence();
+    let human = terminal.human_input_snapshot();
+    if completion.question_open() || !completion.model_switch_quiet() {
+        return None;
+    }
+    let screen = terminal.stop_queue_admission_screen(ClaudeRawPtyInput::COMPOSER_PROFILE.strategy)?;
+    let row = nexus_harness_claude::native::input_recovery::StopQueuePolicy.capture(&screen)?;
+    // The receipt's original key probe reads the tracker: evaluate it before taking that
+    // tracker's generation lock, then seal the captured pre-Stop watermark below.
+    let captured = completion.capture_stop_queue_input(&row)?;
+    terminal
+        .with_input_generation_and_mux_seq(human.seq, human.mux_viewer_seq, || (captured, human))
+}
+
+/// No generic Enter: exact returned literal input, or the unchanged captured native queue.
+/// Empty/self-drained, edited, collapsed, dialog and unreadable states produce no key.
+
+fn claude_stop_queue_view(
+    terminal: &ScreenModelBackend,
+    text: &str,
+    queue_row: &str,
+) -> StopQueueView {
+    let screen = terminal
+        .stop_queue_continuation_screen(ClaudeRawPtyInput::COMPOSER_PROFILE.strategy, text);
+    nexus_harness_claude::native::input_recovery::StopQueuePolicy.continuation(
+        &screen,
+        text,
+        queue_row,
+    )
+}
+
+async fn continue_claude_stop_queue(
+    input: Arc<dyn HarnessInput>,
+    completion: Arc<ClaudeTurnCompletion>,
+    captured: ClaudeStopQueueInput,
+    human: nexus_pty::HumanInputSnapshot,
+) {
+    let result = tokio::time::timeout(STOP_QUEUE_CONTINUATION_TIMEOUT, async {
+        loop {
+            let Some(terminal) = input.operator_prompt_screen() else {
+                return;
+            };
+            let current_human = terminal.human_input_snapshot();
+            if !input.is_alive()
+                || !completion.stop_queue_input_pending(&captured)
+                || completion.question_open()
+                || current_human.seq != human.seq
+                || current_human.mux_viewer_seq != human.mux_viewer_seq
+            {
+                return;
+            }
+            match claude_stop_queue_view(terminal, &captured.text, &captured.queue_row) {
+                StopQueueView::Refuse => return,
+                StopQueueView::WaitForRedraw => {
+                    tokio::time::sleep(STOP_QUEUE_CONTINUATION_POLL).await;
+                    continue;
+                }
+                StopQueueView::Ready(_) => {}
+            }
+            let Some(_input_lane) = completion.try_lock_operator_input() else {
+                tokio::time::sleep(STOP_QUEUE_CONTINUATION_POLL).await;
+                continue;
+            };
+            let mut refused = false;
+            let pending =
+                {
+                    let _raw = completion.raw_write_lane.lock().unwrap();
+                    let _keys = terminal.lock_key_fence();
+                    if completion.question_open() {
+                        refused = true;
+                        None
+                    } else if terminal.daemon_keys_quiet_remaining().is_some() {
+                        None
+                    } else {
+                        // Native fact/receipt locks precede the human-input tracker lock, matching
+                        // forwarder receipt probes; the input generation lock is the leaf fence.
+                        completion.with_stopped_queue_input(&captured, || {
+                            terminal
+                                .with_input_generation_and_mux_seq(
+                                    human.seq,
+                                    human.mux_viewer_seq,
+                                    || {
+                                        let key = match claude_stop_queue_view(
+                                            terminal,
+                                            &captured.text,
+                                            &captured.queue_row,
+                                        ) {
+                                            StopQueueView::Ready(key) => key,
+                                            StopQueueView::WaitForRedraw => return None,
+                                            StopQueueView::Refuse => {
+                                                refused = true;
+                                                return None;
+                                            }
+                                        };
+                                        Some(terminal.begin_automated_fenced_write(
+                                            key,
+                                            human.mux_viewer_seq,
+                                        ))
+                                    },
+                                )
+                                .flatten()
+                        })
+                    }
+                };
+            if refused {
+                return;
+            }
+            if let Some(pending) = pending {
+                // The original native registration remains authoritative; never paste, register
+                // again or retry an uncertain key. Its existing observer credits acceptance.
+                if let Err(error) = pending.wait().await {
+                    tracing::warn!(%error, "Stop queue continuation key outcome unknown");
+                }
+                return;
+            }
+            drop(_input_lane);
+            tokio::time::sleep(STOP_QUEUE_CONTINUATION_POLL).await;
+        }
+    })
+    .await;
+    if result.is_err() {
+        tracing::debug!("Stop queue continuation expired; original receipt remains pending");
+    }
+}
 
 /// The interrupt key (Escape) for a headed Claude or agy terminal, written under the raw write
 /// lane and the key fence: never between a delivery's check and its own key, never interleaved
@@ -3415,12 +3546,13 @@ async fn wait_daemon_keys_quiet(terminal: &ScreenModelBackend) {
 
 /// Claude's readable composer shows `text` somewhere in it (or a paste placeholder).
 fn composer_shows_queued_text(terminal: &ScreenModelBackend, text: &str) -> bool {
-    let (full, non_dim) = terminal.draft_panes_for(TuiSubmitStrategy::Claude);
-    TuiSubmitStrategy::Claude.composer_ink_for_paste(&full, &non_dim, text)
+    let strategy = ClaudeRawPtyInput::COMPOSER_PROFILE.strategy;
+    let (full, non_dim) = terminal.draft_panes_for(strategy);
+    strategy.composer_ink_for_paste(&full, &non_dim, text)
         == nexus_pty::ComposerInk::Ink
         && terminal
             .contents_for_input()
-            .is_some_and(|screen| TuiSubmitStrategy::Claude.composer_shows_text(&screen, text))
+            .is_some_and(|screen| strategy.composer_shows_text(&screen, text))
 }
 
 /// What a native queue probe reads: whether queue rows show above a readable composer; `None`
@@ -3636,10 +3768,91 @@ pub(crate) const OPERATOR_RETRY_RESERVE: Duration = Duration::from_secs(5);
 #[cfg(test)]
 pub(crate) const OPERATOR_RETRY_RESERVE: Duration = Duration::from_millis(500);
 
+const BUSY_OPERATOR_DEFER_REASON: &str = "native turn is active; operator prompt deferred";
+
 /// A Lens prompt that ended with nothing written (taken back, or never pasted): retry it.
 fn operator_prompt_not_written(error: &str) -> bool {
     nexus_pty::parse_headed_pre_entry_deferred(error).is_some()
         || nexus_pty::parse_headed_operator_action_deferred(error).is_some()
+}
+
+/// Pre-paste busy deferral intentionally holds an operator prompt until the turn ends;
+/// reserving the operator retry slot here would block bus mail from entering the native queue.
+fn is_busy_operator_deferral(error: &str) -> bool {
+    error == nexus_pty::headed_pre_entry_deferred_error(BUSY_OPERATOR_DEFER_REASON)
+}
+
+/// Atomic operator write admission fence holding Stop and Busy state locks in strict
+/// lock order (`raw_write_lane -> key_fence -> SessionStopFence.sessions -> activity -> write`).
+struct ObservedOperatorWriteFence {
+    stop_fence: Option<crate::daemon::input_priority::OperatorStopFence>,
+    completion: Arc<ClaudeTurnCompletion>,
+    enforce_busy_hold: bool,
+}
+
+impl headed_delivery::OperatorWriteFence for ObservedOperatorWriteFence {
+    fn check_unlocked(&self) -> Result<(), String> {
+        if let Some(stop_fence) = &self.stop_fence {
+            if stop_fence.is_tripped() {
+                return Err(crate::daemon::input_priority::PRE_WRITE_INTERRUPTED_ERROR.into());
+            }
+        }
+        if self.enforce_busy_hold && self.completion.has_open_turn() {
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                BUSY_OPERATOR_DEFER_REASON,
+            ));
+        }
+        Ok(())
+    }
+
+    fn with_write_locked(
+        &self,
+        release_enter_written: Option<&str>,
+        before_enqueue: &mut dyn FnMut(),
+        enqueue: &mut dyn FnMut(),
+    ) -> Result<(), String> {
+        let completion = &self.completion;
+        let enforce_busy_hold = self.enforce_busy_hold;
+        let mut run_under_busy = || -> Result<(), String> {
+            let mut state = completion.activity.lock().unwrap();
+            if enforce_busy_hold && state.valid_owner && state.open.is_some() {
+                return Err(nexus_pty::headed_pre_entry_deferred_error(
+                    BUSY_OPERATOR_DEFER_REASON,
+                ));
+            }
+            if let Some(written) = release_enter_written {
+                let offset = completion
+                    .hook_log
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map_or(state.offset, |m| m.len().max(state.offset));
+                let now_ns = nexus_common::time::now_ns();
+                let mut driven_id = None;
+                completion.with_driven_input(written, |pending| {
+                    driven_id = Some(pending.id);
+                    if pending.awaiting_enter.take().is_some() {
+                        pending.stop_queue_entered = true;
+                        pending.after_offset = pending.after_offset.max(offset);
+                        pending.registered_at_ns = pending.registered_at_ns.max(now_ns);
+                    }
+                });
+                if let Some(id) = driven_id {
+                    state.interrupted.mark_delivered_to_tui(id, false);
+                }
+                completion.receipt_poll_wake.notify_waiters();
+            }
+            before_enqueue();
+            enqueue();
+            Ok(())
+        };
+        if let Some(stop_fence) = &self.stop_fence {
+            stop_fence.with_idle(run_under_busy)?
+        } else {
+            run_under_busy()
+        }
+    }
 }
 
 /// The input lane, parked by a held bus delivery that ended with its paste taken back and
@@ -3838,6 +4051,22 @@ impl ClaudeNativeHarness {
                     crate::daemon::claude_native_forwarder::CLAUDE_NATIVE_QUEUE_FULL.into(),
                 );
             }
+            let stop_fence = crate::daemon::input_priority::operator_stop_fence();
+            let write_fence: Option<Arc<dyn headed_delivery::OperatorWriteFence>> =
+                if operator || stop_fence.is_some() {
+                    Some(Arc::new(ObservedOperatorWriteFence {
+                        stop_fence,
+                        completion: self.completion.clone(),
+                        enforce_busy_hold: operator
+                            && crate::daemon::input_priority::operator_attempt().is_some()
+                            && !self.admits_operator_prompt_while_busy(),
+                    }))
+                } else {
+                    None
+                };
+            if let Some(fence) = &write_fence {
+                fence.check_unlocked()?;
+            }
             match self
                 .completion
                 .before_model_sensitive_input(&*self.input)
@@ -3850,6 +4079,9 @@ impl ClaudeNativeHarness {
                     continue;
                 }
                 Err(error) => return Err(error),
+            }
+            if let Some(fence) = &write_fence {
+                fence.check_unlocked()?;
             }
             let expected = self.input.submitted_text(text);
             let accepted = if bus {
@@ -3885,17 +4117,29 @@ impl ClaudeNativeHarness {
                 let probe = receipt.clone();
                 let lane = lane.take();
                 let completion = self.completion.clone();
-                match run_held_delivery(Some(report_by), prewrite, async move {
-                    let admission = input
-                        .submit_prompt_with_receipt(&owned_text, probe.as_ref())
-                        .await;
-                    if matches!(&admission, Err(error) if operator_prompt_not_written(error)) {
-                        // Retried: no bus input takes the lane before the retry does.
-                        completion.reserve_operator_retry(OPERATOR_RETRY_RESERVE);
-                    }
-                    drop(lane);
-                    admission
-                })
+                let require_paste_before_hold = !self.admits_operator_prompt_while_busy();
+                match run_held_delivery(
+                    Some(report_by),
+                    prewrite,
+                    write_fence,
+                    require_paste_before_hold,
+                    async move {
+                        let admission = input
+                            .submit_prompt_with_receipt(&owned_text, probe.as_ref())
+                            .await;
+                        if matches!(
+                            &admission,
+                            Err(error)
+                                if operator_prompt_not_written(error)
+                                    && !is_busy_operator_deferral(error)
+                        ) {
+                            // Retried: no bus input takes the lane before the retry does.
+                            completion.reserve_operator_retry(OPERATOR_RETRY_RESERVE);
+                        }
+                        drop(lane);
+                        admission
+                    },
+                )
                 .await
                 {
                     HeldDelivery::Finished(admission) => admission,
@@ -3934,6 +4178,41 @@ impl ClaudeNativeHarness {
                     drop((write, accepted, lane));
                     tokio::time::sleep(OPERATOR_QUESTION_RECHECK).await;
                     continue;
+                }
+                Err(error)
+                    if operator
+                        && error == crate::daemon::input_priority::PRE_WRITE_INTERRUPTED_ERROR =>
+                {
+                    drop((write, lane));
+                    if let Some(handle) = accepted
+                        .settle_in_flight_interrupted("prompt interrupted before reply", true)
+                    {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+                    }
+                    return Err(crate::daemon::input_priority::PRE_WRITE_INTERRUPTED_ERROR.into());
+                }
+                Err(error)
+                    if operator
+                        && crate::daemon::input_priority::parse_post_paste_interrupted_error(
+                            &error,
+                        )
+                        .is_some() =>
+                {
+                    let composer_cleared =
+                        crate::daemon::input_priority::parse_post_paste_interrupted_error(&error)
+                            .unwrap_or(false);
+                    drop((write, lane));
+                    if let Some(handle) = accepted.settle_in_flight_interrupted(
+                        "prompt interrupted before reply",
+                        composer_cleared,
+                    ) {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+                    }
+                    return Err(if composer_cleared {
+                        crate::daemon::input_priority::PRE_WRITE_INTERRUPTED_ERROR.into()
+                    } else {
+                        "prompt interrupted before reply".into()
+                    });
                 }
                 Err(error) => {
                     drop(lane);
@@ -4047,7 +4326,7 @@ impl ClaudeNativeHarness {
         let owned_text = text.to_owned();
         let parked = ParkedLane::new(self.completion.bus_lane_putbacks());
         let park = parked.clone();
-        let delivery = run_held_delivery(None, None, async move {
+        let delivery = run_held_delivery(None, None, None, false, async move {
             let admission = input
                 .submit_bus_prompt_with_receipt(&owned_text, receipt.as_ref())
                 .await;
@@ -4233,13 +4512,37 @@ async fn finish_held_claude_operator_prompt(
         Ok(Admission::Written) => {
             accepted.mark_delivered_to_tui(false);
         }
+        Err(error) if error == crate::daemon::input_priority::PRE_WRITE_INTERRUPTED_ERROR => {
+            accepted.abandon_prompt_write(marked);
+            if let Some(handle) =
+                accepted.settle_in_flight_interrupted("prompt interrupted before reply", true)
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            }
+        }
+        Err(error)
+            if crate::daemon::input_priority::parse_post_paste_interrupted_error(&error)
+                .is_some() =>
+        {
+            let composer_cleared =
+                crate::daemon::input_priority::parse_post_paste_interrupted_error(&error)
+                    .unwrap_or(false);
+            accepted.abandon_prompt_write(marked);
+            if let Some(handle) = accepted
+                .settle_in_flight_interrupted("prompt interrupted before reply", composer_cleared)
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            }
+        }
         Err(error) if operator_prompt_not_written(&error) => {
             // Nothing staged: its write mark must not keep `/model` waiting.
             accepted.abandon_prompt_write(marked);
             tracing::info!(%error, "held Lens prompt ended with nothing submitted; its command is retried");
-            if let Some(requeue) = requeue {
-                // Its place ahead of bus input lasts until the retry takes the lane.
-                accepted.reserve_operator_retry(requeue() + OPERATOR_RETRY_RESERVE);
+            if !is_busy_operator_deferral(&error) {
+                if let Some(requeue) = requeue {
+                    // Its place ahead of bus input lasts until the retry takes the lane.
+                    accepted.reserve_operator_retry(requeue() + OPERATOR_RETRY_RESERVE);
+                }
             }
             drop(accepted);
         }
@@ -4377,14 +4680,25 @@ impl<T> Drop for BackgroundDelivery<T> {
 async fn run_held_delivery<T: Send + 'static>(
     report_by: Option<Instant>,
     prewrite: Option<Instant>,
+    write_fence: Option<Arc<dyn headed_delivery::OperatorWriteFence>>,
+    require_paste_before_hold: bool,
     delivery: impl std::future::Future<Output = Result<T, String>> + Send + 'static,
 ) -> HeldDelivery<T> {
     let (held_tx, mut held_rx) = tokio::sync::watch::channel(false);
+    let (paste_tx, mut paste_rx) = if require_paste_before_hold {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        (Some(Arc::new(tx)), Some(rx))
+    } else {
+        (None, None)
+    };
+    let mut paste_rx_for_held = paste_rx.clone();
     let timing = crate::daemon::prompt_timing::current();
     let delivery_fut = headed_delivery::with_delivery_scope(
         headed_delivery::DeliveryScope {
             prewrite_deadline: prewrite,
             held: Some(Arc::new(held_tx)),
+            write_fence,
+            paste_written: paste_tx,
             ..Default::default()
         },
         delivery,
@@ -4407,8 +4721,23 @@ async fn run_held_delivery<T: Send + 'static>(
     }
     let report = async {
         match report_by {
-            Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+            Some(at) => {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+                match paste_rx.as_mut() {
+                    Some(rx) => rx.wait_for(|written| *written).await.is_ok(),
+                    None => true,
+                }
+            }
             None => std::future::pending().await,
+        }
+    };
+    let held_ready = async {
+        if held_rx.wait_for(|held| *held).await.is_err() {
+            return false;
+        }
+        match paste_rx_for_held.as_mut() {
+            Some(rx) => rx.wait_for(|written| *written).await.is_ok(),
+            None => true,
         }
     };
     let first = {
@@ -4416,8 +4745,8 @@ async fn run_held_delivery<T: Send + 'static>(
         tokio::select! {
             biased;
             joined = task => First::Done(joined),
-            held = held_rx.wait_for(|held| *held) => First::Held(held.is_ok()),
-            () = report => First::Held(true),
+            held = held_ready => First::Held(held),
+            report_held = report => First::Held(report_held),
         }
     };
     match first {
@@ -4561,6 +4890,10 @@ impl HarnessInput for ClaudeNativeHarness {
 
     fn accepts_prompt_while_busy(&self) -> bool {
         self.busy_input_behavior() == nexus_contracts::BusyInputBehavior::NativeComposerQueue
+    }
+
+    fn admits_operator_prompt_while_busy(&self) -> bool {
+        false
     }
 
     async fn submit_prompt_observed(
@@ -4724,6 +5057,24 @@ impl HarnessInput for ClaudeNativeHarness {
 
     async fn interrupt_active_turn(&self) -> Result<(), String> {
         Box::pin(self.interrupt_active_turn_inner()).await
+    }
+
+    async fn stop_active_turn(&self) -> Result<(), String> {
+        let captured = self
+            .input
+            .operator_prompt_screen()
+            .and_then(|terminal| capture_claude_stop_queue(terminal, self.completion.as_ref()));
+        self.interrupt_active_turn().await?;
+        if let Some((captured, human)) = captured {
+            self.completion.request_fast_observation_poll();
+            tokio::spawn(continue_claude_stop_queue(
+                self.input.clone(),
+                self.completion.clone(),
+                captured,
+                human,
+            ));
+        }
+        Ok(())
     }
 
     async fn compact(&self) -> Result<(), String> {
@@ -4999,6 +5350,147 @@ fn antigravity_send_queued_now_ready(
     Ok(true)
 }
 
+/// Capture one offered native queue row through the binding's input policy.
+fn antigravity_stop_queue_row(
+    terminal: &ScreenModelBackend,
+) -> Option<nexus_harness_antigravity::native::input_queue::QueueEntry> {
+    let screen =
+        terminal.stop_queue_admission_screen(AntigravityRawPtyInput::COMPOSER_PROFILE.strategy)?;
+    nexus_harness_antigravity::native::input_queue::StopQueuePolicy.capture(&screen)
+}
+
+fn antigravity_stop_queue_view(
+    terminal: &ScreenModelBackend,
+    text: &str,
+    queue_row: &nexus_harness_antigravity::native::input_queue::QueueEntry,
+) -> StopQueueView {
+    let screen = terminal
+        .stop_queue_continuation_screen(AntigravityRawPtyInput::COMPOSER_PROFILE.strategy, text);
+    nexus_harness_antigravity::native::input_queue::StopQueuePolicy.continuation(
+        &screen,
+        text,
+        queue_row,
+    )
+}
+
+fn capture_antigravity_stop_queue(
+    terminal: &ScreenModelBackend,
+    completion: &AntigravityTurnCompletion,
+) -> Option<(
+    AntigravityStopQueueInput,
+    nexus_pty::HumanInputSnapshot,
+    nexus_harness_antigravity::native::input_queue::QueueEntry,
+)> {
+    let _raw = completion.raw_write_lane.lock().unwrap();
+    let _keys = terminal.lock_key_fence();
+    let human = terminal.human_input_snapshot();
+    if completion.question_open() {
+        return None;
+    }
+    let row = antigravity_stop_queue_row(terminal)?;
+    let captured = completion.capture_stop_queue_input(&row)?;
+    terminal.with_input_generation_and_mux_seq(human.seq, human.mux_viewer_seq, || {
+        (captured, human, row)
+    })
+}
+
+async fn continue_antigravity_stop_queue(
+    input: Arc<dyn HarnessInput>,
+    terminal: Option<Arc<ScreenModelBackend>>,
+    completion: Arc<AntigravityTurnCompletion>,
+    captured: AntigravityStopQueueInput,
+    human: nexus_pty::HumanInputSnapshot,
+    queue_row: nexus_harness_antigravity::native::input_queue::QueueEntry,
+) {
+    let result = tokio::time::timeout(STOP_QUEUE_CONTINUATION_TIMEOUT, async {
+        loop {
+            let Some(terminal) = terminal
+                .as_deref()
+                .or_else(|| input.operator_prompt_screen())
+            else {
+                return;
+            };
+            let current_human = terminal.human_input_snapshot();
+            if !input.is_alive()
+                || !completion.stop_queue_input_pending(&captured)
+                || completion.question_open()
+                || current_human.seq != human.seq
+                || current_human.mux_viewer_seq != human.mux_viewer_seq
+            {
+                return;
+            }
+            match antigravity_stop_queue_view(terminal, &captured.text, &queue_row) {
+                StopQueueView::Refuse => return,
+                StopQueueView::WaitForRedraw => {
+                    tokio::time::sleep(STOP_QUEUE_CONTINUATION_POLL).await;
+                    continue;
+                }
+                StopQueueView::Ready(_) => {}
+            }
+            let Some(_input_lane) = completion.try_lock_operator_input() else {
+                tokio::time::sleep(STOP_QUEUE_CONTINUATION_POLL).await;
+                continue;
+            };
+            let mut refused = false;
+            let pending =
+                {
+                    let _raw = completion.raw_write_lane.lock().unwrap();
+                    let _keys = terminal.lock_key_fence();
+                    if completion.question_open() {
+                        refused = true;
+                        None
+                    } else if terminal.daemon_keys_quiet_remaining().is_some() {
+                        None
+                    } else {
+                        completion.with_stopped_queue_input(&captured, || {
+                            terminal
+                                .with_input_generation_and_mux_seq(
+                                    human.seq,
+                                    human.mux_viewer_seq,
+                                    || {
+                                        let key = match antigravity_stop_queue_view(
+                                            terminal,
+                                            &captured.text,
+                                            &queue_row,
+                                        ) {
+                                            StopQueueView::Ready(key) => key,
+                                            StopQueueView::WaitForRedraw => return None,
+                                            StopQueueView::Refuse => {
+                                                refused = true;
+                                                return None;
+                                            }
+                                        };
+                                        Some(terminal.begin_automated_fenced_write(
+                                            key,
+                                            human.mux_viewer_seq,
+                                        ))
+                                    },
+                                )
+                                .flatten()
+                        })
+                    }
+                };
+            if refused {
+                return;
+            }
+            if let Some(pending) = pending {
+                if let Err(error) = pending.wait().await {
+                    tracing::warn!(%error, "Stop queue key outcome unknown");
+                }
+                return;
+            }
+            drop(_input_lane);
+            tokio::time::sleep(STOP_QUEUE_CONTINUATION_POLL).await;
+        }
+    })
+    .await;
+    if result.is_err() {
+        tracing::debug!(
+            "Stop queue continuation expired; original receipt remains pending"
+        );
+    }
+}
+
 /// A queued agy input on the direct (explicit steer / direct prompt) and idle bus-turn paths waits
 /// this long for its receipt. Bus input on dispatch's native-queue path and Lens prompts return at
 /// the queue row instead and settle on the receipt later.
@@ -5246,7 +5738,7 @@ impl AntigravityNativeHarness {
             let owned_text = text.to_owned();
             let delivery_probe = probe.clone();
             let completion = self.completion.clone();
-            match run_held_delivery(Some(report_by), prewrite, async move {
+            match run_held_delivery(Some(report_by), prewrite, None, false, async move {
                 let result = input
                     .submit_prompt_with_receipt(&owned_text, delivery_probe.as_ref())
                     .await;
@@ -5347,7 +5839,7 @@ impl AntigravityNativeHarness {
         let completion = self.completion.clone();
         let parked = ParkedLane::new(self.completion.bus_lane_putbacks());
         let park = parked.clone();
-        let delivery = run_held_delivery(None, None, async move {
+        let delivery = run_held_delivery(None, None, None, false, async move {
             let admission = input
                 .submit_bus_prompt_with_receipt(&owned_text, probe.as_ref())
                 .await;
@@ -5744,6 +6236,29 @@ impl HarnessInput for AntigravityNativeHarness {
         self.input.interrupt_active_turn().await?;
         tokio::time::sleep(INTERRUPT_KEY_GAP).await;
         drop(lane);
+        Ok(())
+    }
+
+    async fn stop_active_turn(&self) -> Result<(), String> {
+        let captured = self
+            .terminal
+            .as_deref()
+            .or_else(|| self.input.operator_prompt_screen())
+            .and_then(|terminal| {
+                capture_antigravity_stop_queue(terminal, self.completion.as_ref())
+            });
+        self.interrupt_active_turn().await?;
+        if let Some((captured, human, queue_row)) = captured {
+            self.completion.request_fast_observation_poll();
+            tokio::spawn(continue_antigravity_stop_queue(
+                self.input.clone(),
+                self.terminal.clone(),
+                self.completion.clone(),
+                captured,
+                human,
+                queue_row,
+            ));
+        }
         Ok(())
     }
 
@@ -7524,6 +8039,12 @@ impl PtySupervisor {
         if let Some(publisher) = self.gateway_stream.clone() {
             owner.set_queue_state_publisher(publisher);
         }
+        let screens = self.terminal_screens.clone();
+        let queue_session = session.clone();
+        owner.set_stop_queue_probe(Arc::new(move || {
+            let terminal = screens.lock().unwrap().get(&queue_session).cloned()?;
+            antigravity_stop_queue_row(&terminal)
+        }));
         let terminal = self.terminal_screen(session);
         let model_choice: Arc<native_model_choice::NativeModelChoice> = Arc::default();
         let harness = Arc::new(AntigravityNativeHarness {

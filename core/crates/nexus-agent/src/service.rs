@@ -2049,7 +2049,7 @@ impl AgentTurnExecutionPort for Agent {
     /// killing background subagents. Wait for the turn boundary instead (matching
     /// `PtyTransport::steer_capability` for non-queued harnesses); explicit operator steer still
     /// reads `observe_turn()` / `adapter.steer_capability()` and uses `steer_observed()`, and
-    /// explicit Stop still uses `interrupt_active_turn()`.
+    /// explicit Stop uses `stop_active_turn()`.
     fn steer_capability(&self, recipient: &SessionId) -> SteerCapability {
         match self
             .adapter_for(recipient)
@@ -2628,6 +2628,18 @@ impl AgentTurnExecutionPort for Agent {
         self.adapter_for(recipient)
             .map_err(to_contract)?
             .interrupt_active_turn()
+            .await
+            .map_err(|error| error.to_contract_error())
+    }
+
+    async fn stop_active_turn(
+        &self,
+        recipient: &SessionId,
+        _mode: nexus_contracts::ports::StopMode,
+    ) -> Result<(), ContractError> {
+        self.adapter_for(recipient)
+            .map_err(to_contract)?
+            .stop_active_turn()
             .await
             .map_err(|error| error.to_contract_error())
     }

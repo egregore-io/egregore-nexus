@@ -12,6 +12,17 @@ use nexus_harness_claude::native::input_recovery::{
 use nexus_harness_claude::native::receipt::{matches_local_command, matches_submitted_prompt};
 use nexus_harness_claude::native::transcript::TranscriptUserInput;
 
+fn claude_stop_queue_key(
+    terminal: &ScreenModelBackend,
+    text: &str,
+    queue_row: &str,
+) -> Option<&'static [u8]> {
+    match claude_stop_queue_view(terminal, text, queue_row) {
+        StopQueueView::Ready(key) => Some(key),
+        StopQueueView::WaitForRedraw | StopQueueView::Refuse => None,
+    }
+}
+
 const RULE: &str = "────────────────────────────────────────────────────────────";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,6 +60,9 @@ struct FakeState {
     gap_after_escape: Option<Duration>,
     /// Escape moves the native queue back into the composer (as some Claude versions do).
     escape_moves_queue_to_composer: bool,
+    hide_composer_on_escape: bool,
+    /// Render the Claude v2.1.334 `ctrl+x ctrl+s` queued chrome instead of legacy `ctrl+enter`.
+    queue_ctrl_x_ctrl_s: bool,
     /// The screen shows no composer at all (an unrecognised frame, neither composer nor dialog).
     hide_composer: bool,
     /// When `Some`, the composer scrolled `❯` above the viewport and paints this overflow top
@@ -79,8 +93,13 @@ impl FakeClaude {
             } else {
                 entry.as_str()
             };
+            let shortcut = if state.queue_ctrl_x_ctrl_s {
+                "ctrl+x ctrl+s"
+            } else {
+                "ctrl+enter"
+            };
             frame.push_str(&format!(
-                "❯ {entry}\r\n  ⎿  Queued · ctrl+enter to send now\r\n"
+                "❯ {entry}\r\n  ⎿  Queued · {shortcut} to send now\r\n"
             ));
             row += 2;
         }
@@ -182,6 +201,9 @@ impl nexus_pty::TerminalWriter for FakeClaude {
                 state.escapes += 1;
                 state.escape_at = Some(Instant::now());
                 state.gap_after_escape = None;
+                if state.hide_composer_on_escape {
+                    state.hide_composer = true;
+                }
                 if state.escape_moves_queue_to_composer && !state.queue.is_empty() {
                     let queued = std::mem::take(&mut state.queue);
                     state.composer = queued.join("\n");
@@ -602,6 +624,21 @@ async fn t539_send_now_writes_ctrl_x_ctrl_s_only_with_a_queue_row() {
         Ok(true)
     );
     assert_eq!(queued.fake.snapshot(|s| s.send_now), 1);
+}
+
+#[tokio::test]
+async fn t1038_send_now_writes_ctrl_x_ctrl_s_for_v21334_queued_chrome() {
+    let rig = make_rig(OnEnter::Accept, false, &[]).await;
+    rig.fake.show(|s| {
+        s.queue_ctrl_x_ctrl_s = true;
+        s.queue = vec!["queued on v2.1.334".into()];
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        super::super::claude_send_queued_now(&rig.screen, rig.owner.as_ref()),
+        Ok(true)
+    );
+    assert_eq!(rig.fake.snapshot(|s| s.send_now), 1);
 }
 
 // ---- Native queue view and the queue hint, from captured Claude 2.1.328 screens ----
@@ -3800,6 +3837,503 @@ async fn t539r5_stop_with_an_empty_composer_after_escape_presses_nothing() {
             .snapshot(|s| (s.escapes, s.enters, s.pastes)),
         (1, 0, 0)
     );
+}
+
+// T963 is a separate explicit Stop contract. Legacy interrupt controls above stay Escape-only.
+async fn t963_stop_rig(return_to_composer: bool) -> (NativeRig, Arc<CountAcceptance>) {
+    t963_stop_rig_with_queue(
+        "owned queued input",
+        "owned queued input",
+        return_to_composer,
+    )
+    .await
+}
+
+async fn t963_stop_rig_with_queue(
+    text: &str,
+    row: &str,
+    return_to_composer: bool,
+) -> (NativeRig, Arc<CountAcceptance>) {
+    let native = native_rig(OnEnter::Accept, &[row]).await;
+    t963_prepare_stop_rig(native, text, return_to_composer)
+}
+
+fn t963_prepare_stop_rig(
+    native: NativeRig,
+    text: &str,
+    return_to_composer: bool,
+) -> (NativeRig, Arc<CountAcceptance>) {
+    native.completion.observe_hooks(
+        &[native_hook("UserPromptSubmit", "current turn", 1)],
+        Some(1),
+        true,
+    );
+    native.rig.fake.show(|state| {
+        state.escape_moves_queue_to_composer = return_to_composer;
+    });
+    let screen = native.rig.screen.clone();
+    native.completion.set_queue_rows_probe(Arc::new(move || {
+        super::super::native_queue_rows(&screen, TuiSubmitStrategy::Claude)
+    }));
+    let observer = Arc::new(CountAcceptance::default());
+    let pending = native
+        .completion
+        .register_accepted_input(text, observer.clone());
+    let keys = native.rig.screen.key_input_probe();
+    let mark = keys();
+    native
+        .completion
+        .hold_receipts_until_enter(text, Arc::new(move || keys() != mark));
+    native.completion.release_receipts_after_enter(text);
+    pending.retain_after_queue_admission().unwrap();
+    (native, observer)
+}
+
+/// An in-memory epoch-backed screen lets redraw tests revoke coherent read authority without
+/// a process, transport reconnect or timing-dependent broadcast overflow.
+pub(super) fn t963_epoch_screen(
+    writer: Arc<dyn nexus_pty::TerminalWriter>,
+    bytes: Vec<u8>,
+) -> (
+    Arc<ScreenModelBackend>,
+    Arc<nexus_pty::LosslessConsumerEpoch>,
+    tokio::sync::mpsc::Sender<nexus_pty::LosslessChunk>,
+) {
+    struct EpochTerminal {
+        writer: Arc<dyn nexus_pty::TerminalWriter>,
+        epoch: Arc<nexus_pty::LosslessConsumerEpoch>,
+        rx: Mutex<Option<tokio::sync::mpsc::Receiver<nexus_pty::LosslessChunk>>>,
+        output: tokio::sync::broadcast::Sender<Vec<u8>>,
+    }
+    impl TerminalBackend for EpochTerminal {
+        fn attach(&self) -> nexus_pty::TerminalAttachment {
+            nexus_pty::TerminalAttachment {
+                reader: self.output.subscribe(),
+                writer: self.writer.clone(),
+            }
+        }
+        fn attach_lossless_epoch(&self) -> Option<nexus_pty::LosslessEpochAttachment> {
+            Some(nexus_pty::LosslessEpochAttachment {
+                rx: self.rx.lock().unwrap().take()?,
+                epoch: self.epoch.clone(),
+            })
+        }
+        fn resize(&self, _: u16, _: u16) -> Result<(), String> {
+            Ok(())
+        }
+        fn current_size(&self) -> Option<(u16, u16)> {
+            Some((120, 38))
+        }
+    }
+    let epoch = Arc::new(nexus_pty::LosslessConsumerEpoch::new(1));
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tx.try_send(nexus_pty::LosslessChunk::Seed {
+        epoch: 1,
+        cols: 120,
+        rows: 38,
+        bytes,
+    })
+    .unwrap();
+    let (output, _) = tokio::sync::broadcast::channel(8);
+    let screen = ScreenModelBackend::wrap(Arc::new(EpochTerminal {
+        writer,
+        epoch: epoch.clone(),
+        rx: Mutex::new(Some(rx)),
+        output,
+    }));
+    (screen, epoch, tx)
+}
+
+fn t963_claude_frame(native: &NativeRig) -> Vec<u8> {
+    let mut output = native.rig.fake.output.subscribe();
+    native.rig.fake.paint();
+    output.try_recv().unwrap()
+}
+
+fn t963_native_stopped(native: &NativeRig) {
+    native
+        .completion
+        .observe_hooks(&[native_hook("Stop", "", 2)], Some(2), true);
+}
+
+#[tokio::test]
+async fn t963_claude_stop_waits_across_absent_and_incoherent_redraw_until_exact_composer() {
+    for incoherent in [false, true] {
+        let mut native = native_rig(OnEnter::Accept, &["owned queued input"]).await;
+        let epoch_control = if incoherent {
+            let (screen, epoch, tx) =
+                t963_epoch_screen(native.rig.fake.clone(), t963_claude_frame(&native));
+            wait_for("epoch seed", || screen.input_screen_available()).await;
+            native.rig.screen = screen.clone();
+            native.harness.input = Arc::new(ClaudeRawPtyInput {
+                input: Arc::new(AliveInput),
+                terminal: screen,
+                completion: native.completion.clone(),
+            });
+            Some((epoch, tx))
+        } else {
+            None
+        };
+        let (native, observer) = t963_prepare_stop_rig(native, "owned queued input", true);
+        if !incoherent {
+            native.rig.fake.show(|s| s.hide_composer_on_escape = true);
+        }
+        native.harness.stop_active_turn().await.unwrap();
+        if let Some((epoch, _)) = &epoch_control {
+            epoch.require_epoch(2);
+        }
+        wait_for("pending redraw", || {
+            super::super::claude_stop_queue_view(
+                &native.rig.screen,
+                "owned queued input",
+                "owned queued input",
+            ) == super::super::StopQueueView::WaitForRedraw
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            native
+                .rig
+                .fake
+                .snapshot(|s| (s.enters, s.pastes, s.send_now)),
+            (0, 0, 0)
+        );
+        t963_native_stopped(&native);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            native
+                .rig
+                .fake
+                .snapshot(|s| (s.enters, s.pastes, s.send_now)),
+            (0, 0, 0),
+            "terminal proof alone grants no key on a missing frame"
+        );
+        // Keep the epoch transport connected through the continuation assertions.
+        if let Some((_, tx)) = &epoch_control {
+            tx.send(nexus_pty::LosslessChunk::Seed {
+                epoch: 2,
+                cols: 120,
+                rows: 38,
+                bytes: t963_claude_frame(&native),
+            })
+            .await
+            .unwrap();
+        } else {
+            native.rig.fake.show(|s| s.hide_composer = false);
+        }
+        wait_for("restored owned composer Enter", || {
+            native.rig.fake.snapshot(|s| s.enters) == 1
+        })
+        .await;
+        assert_eq!(native.rig.fake.snapshot(|s| (s.pastes, s.send_now)), (0, 0));
+        assert!(claude_submits(&native.completion, "owned queued input", 3).await);
+        assert_eq!(observer.count.load(Ordering::SeqCst), 1);
+        drop(epoch_control);
+    }
+}
+
+#[tokio::test]
+async fn t963_claude_stop_never_reacquires_text_after_explicit_edit_or_dialog() {
+    for dialog in [false, true] {
+        let (native, observer) = t963_stop_rig(true).await;
+        native.harness.stop_active_turn().await.unwrap();
+        native.rig.fake.show(|s| {
+            if dialog {
+                s.dialog = Some(PERMISSION_DIALOG.into());
+            } else {
+                s.composer = "changed operator draft".into();
+            }
+        });
+        wait_for("permanent refusal", || {
+            super::super::claude_stop_queue_view(
+                &native.rig.screen,
+                "owned queued input",
+                "owned queued input",
+            ) == super::super::StopQueueView::Refuse
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        native.rig.fake.show(|s| {
+            s.dialog = None;
+            s.composer = "owned queued input".into();
+        });
+        t963_native_stopped(&native);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            native
+                .rig
+                .fake
+                .snapshot(|s| (s.enters, s.pastes, s.send_now)),
+            (0, 0, 0)
+        );
+        assert_eq!(observer.count.load(Ordering::SeqCst), 0);
+        native.completion.invalidate();
+    }
+}
+
+#[tokio::test]
+async fn t963_stop_ack_precedes_terminal_then_one_enter_reuses_original_receipt() {
+    let (native, observer) = t963_stop_rig(true).await;
+    tokio::time::timeout(Duration::from_secs(1), native.harness.stop_active_turn())
+        .await
+        .expect("Stop acknowledgement must not await native terminal proof")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        native
+            .rig
+            .fake
+            .snapshot(|s| (s.escapes, s.enters, s.pastes)),
+        (1, 0, 0)
+    );
+    t963_native_stopped(&native);
+    wait_for("one returned-composer Enter", || {
+        native.rig.fake.snapshot(|s| s.enters) == 1
+    })
+    .await;
+    assert_eq!(native.rig.fake.snapshot(|s| (s.send_now, s.pastes)), (0, 0));
+    assert!(claude_submits(&native.completion, "owned queued input", 3).await);
+    assert_eq!(observer.count.load(Ordering::SeqCst), 1);
+    let _ = claude_submits(&native.completion, "owned queued input", 3).await;
+    assert_eq!(
+        observer.count.load(Ordering::SeqCst),
+        1,
+        "original observer credited once"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(native.rig.fake.snapshot(|s| (s.enters, s.pastes)), (1, 0));
+}
+
+#[tokio::test]
+async fn t963_stop_unchanged_literal_native_queue_uses_only_claude_send_now() {
+    let (native, _) = t963_stop_rig(false).await;
+    native.harness.stop_active_turn().await.unwrap();
+    assert_eq!(native.rig.fake.snapshot(|s| s.send_now), 0);
+    t963_native_stopped(&native);
+    wait_for("captured Claude native queue key", || {
+        native.rig.fake.snapshot(|s| s.send_now) == 1
+    })
+    .await;
+    assert_eq!(
+        native
+            .rig
+            .fake
+            .snapshot(|s| (s.escapes, s.enters, s.pastes)),
+        (1, 0, 0)
+    );
+}
+
+#[tokio::test]
+async fn t963_stop_opaque_paste_queue_uses_native_chord_but_placeholder_composer_never_enter() {
+    for returns_placeholder in [false, true] {
+        let (native, _) = t963_stop_rig_with_queue(
+            "owned multiline input\nsecond line\nthird line",
+            "[Pasted text #7 +2 lines]",
+            returns_placeholder,
+        )
+        .await;
+        native.harness.stop_active_turn().await.unwrap();
+        assert_eq!(native.rig.fake.snapshot(|s| (s.enters, s.send_now)), (0, 0));
+        t963_native_stopped(&native);
+        if returns_placeholder {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(
+                native
+                    .rig
+                    .fake
+                    .snapshot(|s| (s.enters, s.send_now, s.pastes)),
+                (0, 0, 0)
+            );
+        } else {
+            wait_for("owned opaque native queue chord", || {
+                native.rig.fake.snapshot(|s| s.send_now) == 1
+            })
+            .await;
+            assert_eq!(native.rig.fake.snapshot(|s| (s.enters, s.pastes)), (0, 0));
+        }
+        native.completion.invalidate();
+    }
+}
+
+#[tokio::test]
+async fn t963_stop_truncated_multiline_native_admission_preserves_original_paste_and_receipt() {
+    let native = native_rig(OnEnter::Queue, &[]).await;
+    native.rig.fake.show(|s| s.queue_first_line_only = true);
+    let screen = native.rig.screen.clone();
+    native.completion.set_queue_rows_probe(Arc::new(move || {
+        super::super::native_queue_rows(&screen, TuiSubmitStrategy::Claude)
+    }));
+    native.completion.observe_hooks(
+        &[native_hook("UserPromptSubmit", "current turn", 1)],
+        Some(1),
+        true,
+    );
+    let observer = Arc::new(CountAcceptance::default());
+    let text =
+        "this first line uniquely identifies our owned multiline input\nsecond line\nthird line";
+    // Under T-1021 + T-1038, operator prompts are dropped/interrupted on Stop while bus prompts
+    // retain NativeComposerQueue admission and resume via send-now after Stop without repasting.
+    assert!(matches!(
+        native
+            .harness
+            .submit_bus_prompt_observed(text, observer.clone())
+            .await
+            .unwrap(),
+        nexus_contracts::BusPromptAdmission::NativeQueued(_)
+    ));
+    assert_eq!(native.rig.fake.snapshot(|s| (s.enters, s.pastes)), (1, 1));
+    native.harness.stop_active_turn().await.unwrap();
+    assert_eq!(native.rig.fake.snapshot(|s| s.send_now), 0);
+    t963_native_stopped(&native);
+    wait_for("owned multiline preview queue chord", || {
+        native.rig.fake.snapshot(|s| s.send_now) == 1
+    })
+    .await;
+    assert_eq!(
+        native.rig.fake.snapshot(|s| (s.enters, s.pastes)),
+        (1, 1),
+        "Stop never reconstructs or pastes the truncated input"
+    );
+    assert!(claude_submits(&native.completion, text, 3).await);
+    assert_eq!(observer.count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn t963_stop_invalidated_continuations_never_write_followup_keys() {
+    for scenario in [
+        "selfdrain",
+        "edit",
+        "viewer",
+        "placeholder",
+        "question",
+        "unreadable",
+        "replacement",
+        "successor",
+        "permission",
+    ] {
+        let (native, observer) = t963_stop_rig(true).await;
+        native.harness.stop_active_turn().await.unwrap();
+        match scenario {
+            "selfdrain" => native.rig.fake.show(|s| {
+                s.queue.clear();
+                s.composer.clear();
+            }),
+            "edit" => native
+                .rig
+                .fake
+                .show(|s| s.composer = "operator draft".into()),
+            "viewer" => native.rig.screen.record_human_input(),
+            "placeholder" => native
+                .rig
+                .fake
+                .show(|s| s.composer = "[Pasted text #1 +3 lines]".into()),
+            "question" => native.question.store(true, Ordering::SeqCst),
+            "unreadable" => native.rig.fake.show(|s| s.hide_composer = true),
+            "replacement" => native.completion.invalidate(),
+            "successor" => {
+                let next = parse_hook_record(
+                    &serde_json::json!({"event":"UserPromptSubmit", "session_id":"native", "prompt_id":"B", "prompt":"new turn"}),
+                    2,
+                );
+                native.completion.observe_hooks(&[next], Some(2), true);
+            }
+            "permission" => native
+                .rig
+                .fake
+                .show(|s| s.dialog = Some(PERMISSION_DIALOG.into())),
+            _ => unreachable!(),
+        }
+        if matches!(
+            scenario,
+            "selfdrain" | "edit" | "placeholder" | "unreadable" | "permission"
+        ) {
+            wait_for("invalidated Stop composer", || {
+                claude_stop_queue_key(
+                    &native.rig.screen,
+                    "owned queued input",
+                    "owned queued input",
+                )
+                .is_none()
+            })
+            .await;
+        }
+        if scenario != "replacement" && scenario != "successor" {
+            t963_native_stopped(&native);
+        } else if scenario == "successor" {
+            native
+                .completion
+                .observe_hooks(&[native_hook("Stop", "", 3)], Some(3), true);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            native
+                .rig
+                .fake
+                .snapshot(|s| (s.enters, s.pastes, s.send_now)),
+            (0, 0, 0),
+            "{scenario}"
+        );
+        assert_eq!(observer.count.load(Ordering::SeqCst), 0, "{scenario}");
+        native.completion.invalidate();
+    }
+}
+
+#[tokio::test]
+async fn t963_stop_ambiguous_pre_stop_queue_or_draft_never_continues() {
+    for scenario in [
+        "draft",
+        "duplicate",
+        "placeholder",
+        "multiple",
+        "unknown",
+        "prior-edit",
+    ] {
+        let (native, _) = t963_stop_rig(true).await;
+        match scenario {
+            "draft" => native
+                .rig
+                .fake
+                .show(|s| s.composer = "operator draft".into()),
+            "duplicate" => {
+                native
+                    .completion
+                    .register_accepted_input(
+                        "owned queued input",
+                        Arc::new(CountAcceptance::default()),
+                    )
+                    .retain_after_queue_admission()
+                    .unwrap();
+            }
+            "placeholder" => native
+                .rig
+                .fake
+                .show(|s| s.queue[0] = "[Pasted text #1 +3 lines]".into()),
+            "multiple" => native
+                .rig
+                .fake
+                .show(|s| s.queue.push("foreign input".into())),
+            "unknown" => native.completion.observe_hooks(&[], None, false),
+            "prior-edit" => native.rig.screen.record_key_input(),
+            _ => unreachable!(),
+        }
+        wait_for("ineligible pre-Stop queue", || {
+            super::super::capture_claude_stop_queue(&native.rig.screen, &native.completion)
+                .is_none()
+        })
+        .await;
+        native.harness.stop_active_turn().await.unwrap();
+        t963_native_stopped(&native);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            native
+                .rig
+                .fake
+                .snapshot(|s| (s.enters, s.pastes, s.send_now)),
+            (0, 0, 0),
+            "{scenario}"
+        );
+        native.completion.invalidate();
+    }
 }
 
 // R4-P2-3: a Stop that was refused (a model switch holds the lane) or failed before its key

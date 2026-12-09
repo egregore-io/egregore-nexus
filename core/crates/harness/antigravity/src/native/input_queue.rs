@@ -6,6 +6,69 @@
 //! Alt+M sends that queued input at once. Rows are read only in the region directly above the live
 //! composer, so a transcript quoting the same shape is never a queue entry.
 
+use nexus_harness_core::stop_queue::{
+    NativeStopQueuePolicy, StopQueueDraft, StopQueueScreen, StopQueueView,
+};
+
+/// Antigravity's offered native queue entry and post-Stop continuation rules.
+pub struct StopQueuePolicy;
+
+impl NativeStopQueuePolicy for StopQueuePolicy {
+    type Row = QueueEntry;
+    type CapturedRow = QueueEntry;
+
+    fn capture(&self, screen: &StopQueueScreen<'_>) -> Option<Self::CapturedRow> {
+        if !screen.output_coherent
+            || !(screen.composer_has_focus)()
+            || screen.blocking_dialog
+            || screen.draft != StopQueueDraft::Empty
+        {
+            return None;
+        }
+        let rows = native_queue_entries(&screen.full);
+        let [row] = rows.as_slice() else {
+            return None;
+        };
+        (row.send_now && !row.preview.is_empty()).then(|| row.clone())
+    }
+
+    fn continuation(
+        &self,
+        screen: &StopQueueScreen<'_>,
+        text: &str,
+        row: &Self::Row,
+    ) -> StopQueueView {
+        if !screen.output_coherent {
+            return StopQueueView::WaitForRedraw;
+        }
+        if screen.blocking_dialog {
+            return StopQueueView::Refuse;
+        }
+        if !screen.prompt_rendered {
+            return StopQueueView::WaitForRedraw;
+        }
+        let rows = native_queue_entries(&screen.full);
+        if !rows.is_empty() && rows.as_slice() != std::slice::from_ref(row) {
+            return StopQueueView::Refuse;
+        }
+        match &screen.draft {
+            StopQueueDraft::Empty if rows.is_empty() => StopQueueView::WaitForRedraw,
+            StopQueueDraft::Readable(draft)
+                if draft == text
+                    && rows.is_empty()
+                    && (screen.composer_has_focus)()
+                    && screen.owns_text =>
+            {
+                StopQueueView::Ready(b"\r")
+            }
+            StopQueueDraft::Empty if (screen.composer_has_focus)() => {
+                StopQueueView::Ready(SEND_NOW_KEY)
+            }
+            _ => StopQueueView::Refuse,
+        }
+    }
+}
+
 /// Hint agy paints on the queue entry Alt+M sends now.
 pub const SEND_NOW_HINT: &str = "(alt+m to send immediately)";
 

@@ -29,6 +29,7 @@ use nexus_harness_antigravity::native::forwarder::{
     AntigravityHookObservationSink, AntigravityToolObservationSink,
     AntigravityTranscriptUserInputRow,
 };
+use nexus_harness_antigravity::native::input_queue::{queue_entry_shows_with_kind, QueueEntry};
 use nexus_harness_antigravity::native::model_reporting::{
     capture_response_source, capture_response_source_in_brain_root, AntigravityResponseModel,
     AntigravityTranscriptCheckpoint, AntigravityTranscriptRead, CapturedAntigravityResponseSource,
@@ -125,7 +126,7 @@ pub struct AntigravityTurnCompletion {
     operator_notify: tokio::sync::Notify,
     /// Open native question or permission request for this session (hook-decision broker).
     question_probe: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
-    /// Whether agy's native queue shows any row above its composer; `None` when unknown.
+    /// Whether the binding's native queue shows any row above its composer; `None` when unknown.
     queue_probe: Mutex<Option<Arc<dyn Fn() -> Option<Vec<String>> + Send + Sync>>>,
     /// Structured live TUI queue tray probe (entries + `Sending to agent...` state).
     queue_screen_probe: Mutex<
@@ -141,6 +142,7 @@ pub struct AntigravityTurnCompletion {
     native_queue_tracking: Mutex<AntigravityNativeQueueTracking>,
     /// Optional Gateway push publisher for live `queue.state` updates (T-1120).
     queue_state_publisher: Mutex<Option<GatewayStreamPublisher>>,
+    stop_queue_probe: Mutex<Option<Arc<dyn Fn() -> Option<QueueEntry> + Send + Sync>>>,
     /// Until this instant a Lens prompt that is being retried keeps its place ahead of bus input
     /// (see the Claude counterpart).
     operator_retry_until: Mutex<Option<std::time::Instant>>,
@@ -257,6 +259,21 @@ struct PendingAcceptedInput {
     registered_at_ns: i128,
     /// Retained as a bus input's queue receipt (bus backlog has its own capacity).
     bus_queue: bool,
+    stop_release_attempted: bool,
+    stop_queue_keyed: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    stop_queue_entered: bool,
+    stop_queue_row: Option<QueueEntry>,
+}
+
+pub(crate) struct AntigravityStopQueueInput {
+    id: u64,
+    owner: uuid::Uuid,
+    native_session: String,
+    revision: u64,
+    terminal_generation: u64,
+    submission_generation: u64,
+    invocation_prompt: Option<PromptIdentity>,
+    pub(crate) text: String,
 }
 
 impl PendingAcceptedInput {
@@ -447,6 +464,7 @@ impl AntigravityAcceptedInputRegistration {
     }
 
     fn retain_queued(mut self, bus: bool) -> bool {
+        let queue_row = self.completion.stop_queue_admission_row(self.id);
         let retained = {
             // Acceptance stores its flag under this lock, so the check cannot race it.
             let mut inputs = self.completion.accepted_inputs.lock().unwrap();
@@ -454,6 +472,7 @@ impl AntigravityAcceptedInputRegistration {
                 Some(pending) if !self.accepted.load(Ordering::SeqCst) => {
                     pending.retained_after_queue_admission = true;
                     pending.bus_queue = bus;
+                    pending.stop_queue_row = queue_row;
                     true
                 }
                 _ => false,
@@ -564,6 +583,7 @@ impl AntigravityTurnCompletion {
                 ..Default::default()
             }),
             queue_state_publisher: Mutex::new(None),
+            stop_queue_probe: Mutex::new(None),
             operator_retry_until: Mutex::new(None),
             bus_lane_putbacks: Arc::new(AtomicU64::new(0)),
             setup_kick: Mutex::new(None),
@@ -767,6 +787,13 @@ impl AntigravityTurnCompletion {
                 sending: false,
             }
         })
+    }
+
+    pub(crate) fn set_stop_queue_probe(
+        &self,
+        probe: Arc<dyn Fn() -> Option<QueueEntry> + Send + Sync>,
+    ) {
+        *self.stop_queue_probe.lock().unwrap() = Some(probe);
     }
 
     fn native_queue_rows(&self) -> Option<Vec<String>> {
@@ -1050,6 +1077,153 @@ impl AntigravityTurnCompletion {
             prefix,
             pending.map(|pending| pending.text.as_str()),
         )
+    }
+
+    fn stop_queue_admission_row(&self, id: u64) -> Option<QueueEntry> {
+        let (text, kind, keyed) = {
+            let inputs = self.accepted_inputs.lock().unwrap();
+            let mut unresolved = inputs.iter().filter(|pending| {
+                pending.receipt.is_none()
+                    && !pending.accepting
+                    && !pending.transcript_credited
+                    && !pending.accepted.load(Ordering::SeqCst)
+            });
+            let pending = unresolved.next()?;
+            if unresolved.next().is_some() || pending.id != id || !pending.stop_queue_entered {
+                return None;
+            }
+            (
+                pending.text.clone(),
+                pending.receipt_kind.clone(),
+                pending.stop_queue_keyed.clone()?,
+            )
+        };
+        if keyed() {
+            return None;
+        }
+        // Probe outside accepted_inputs: the production callback reads the terminal screen.
+        let probe = self.stop_queue_probe.lock().unwrap().clone()?;
+        let row = probe()?;
+        (queue_entry_shows_with_kind(&row, &text, &kind)
+            || queue_preview_prefix(&text, &row.preview).is_some())
+        .then_some(row)
+    }
+
+    /// Capture one unchanged receipt-bound native queue admission in the pinned conversation.
+    /// The queue policy preserves the binding's truncated multiline preview metadata.
+    pub(crate) fn capture_stop_queue_input(
+        &self,
+        row: &QueueEntry,
+    ) -> Option<AntigravityStopQueueInput> {
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner || state.unknown || state.ambiguous || state.open.is_none() {
+            return None;
+        }
+        let native_session = state.native_session.clone()?;
+        let inputs = self.accepted_inputs.lock().unwrap();
+        let mut candidates = inputs.iter().filter(|pending| {
+            pending.receipt.is_none()
+                && !pending.accepting
+                && !pending.accepted.load(Ordering::SeqCst)
+                && !pending.transcript_credited
+        });
+        let pending = candidates.next()?;
+        if candidates.next().is_some()
+            || pending.owner != self.owner
+            || !pending.retained_after_queue_admission
+            || pending.stop_release_attempted
+            || !pending
+                .stop_queue_keyed
+                .as_ref()
+                .is_some_and(|keyed| !keyed())
+            || pending.stop_queue_row.as_ref() != Some(row)
+        {
+            return None;
+        }
+        Some(AntigravityStopQueueInput {
+            id: pending.id,
+            owner: self.owner,
+            native_session,
+            revision: state.revision,
+            terminal_generation: self.snapshot(),
+            submission_generation: self.submission_snapshot(),
+            invocation_prompt: state.last_invocation_prompt.clone(),
+            text: pending.text.clone(),
+        })
+    }
+
+    pub(crate) fn stop_queue_input_pending(&self, captured: &AntigravityStopQueueInput) -> bool {
+        let state = self.activity.lock().unwrap();
+        state.valid_owner
+            && !state.unknown
+            && !state.ambiguous
+            && captured.owner == self.owner
+            && state.native_session.as_deref() == Some(captured.native_session.as_str())
+            && state.last_invocation_prompt == captured.invocation_prompt
+            && self.submission_snapshot() == captured.submission_generation
+            && self.accepted_inputs.lock().unwrap().iter().any(|pending| {
+                pending.id == captured.id
+                    && pending.owner == captured.owner
+                    && pending.text == captured.text
+                    && pending.retained_after_queue_admission
+                    && !pending.stop_release_attempted
+                    && pending.receipt.is_none()
+                    && !pending.accepting
+                    && !pending.transcript_credited
+                    && !pending.accepted.load(Ordering::SeqCst)
+            })
+    }
+
+    /// Admission remains under native fact exclusion until the captured queue key is enqueued.
+    /// A matched root Stop must be newer, with no successor or intervening queue consumption.
+    pub(crate) fn with_stopped_queue_input<T>(
+        &self,
+        captured: &AntigravityStopQueueInput,
+        write: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner
+            || state.unknown
+            || state.ambiguous
+            || state.open.is_some()
+            || captured.owner != self.owner
+            || state.native_session.as_deref() != Some(captured.native_session.as_str())
+            || state.last_invocation_prompt != captured.invocation_prompt
+            || state.revision <= captured.revision
+            || self.snapshot() <= captured.terminal_generation
+            || self.submission_snapshot() != captured.submission_generation
+        {
+            return None;
+        }
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        if inputs
+            .iter()
+            .filter(|pending| {
+                pending.text == captured.text
+                    && pending.receipt.is_none()
+                    && !pending.accepting
+                    && !pending.transcript_credited
+                    && !pending.accepted.load(Ordering::SeqCst)
+            })
+            .count()
+            != 1
+        {
+            return None;
+        }
+        let pending = inputs.iter_mut().find(|pending| {
+            pending.id == captured.id
+                && pending.owner == captured.owner
+                && pending.text == captured.text
+                && pending.retained_after_queue_admission
+                && !pending.stop_release_attempted
+                && pending.receipt.is_none()
+                && !pending.accepting
+                && !pending.transcript_credited
+                && !pending.accepted.load(Ordering::SeqCst)
+        })?;
+        let written = write()?;
+        pending.stop_release_attempted = true;
+        Some(written)
     }
 
     /// Drop retained queue receipts whose input can no longer be in agy's native queue: no queue
@@ -1734,6 +1908,10 @@ impl AntigravityTurnCompletion {
             awaiting_enter: None,
             registered_at_ns,
             bus_queue: false,
+            stop_release_attempted: false,
+            stop_queue_keyed: None,
+            stop_queue_entered: false,
+            stop_queue_row: None,
         });
         drop(inputs);
         drop(state);
@@ -1754,7 +1932,12 @@ impl AntigravityTurnCompletion {
         written: &str,
         keyed: Arc<dyn Fn() -> bool + Send + Sync>,
     ) {
-        self.with_driven_input(written, |pending| pending.awaiting_enter = Some(keyed));
+        self.with_driven_input(written, |pending| {
+            pending
+                .stop_queue_keyed
+                .get_or_insert_with(|| keyed.clone());
+            pending.awaiting_enter = Some(keyed);
+        });
     }
 
     /// The composer driver is about to press its first Enter for `written`: from now on a
@@ -1773,6 +1956,7 @@ impl AntigravityTurnCompletion {
         drop(state);
         self.with_driven_input(written, |pending| {
             if pending.awaiting_enter.take().is_some() {
+                pending.stop_queue_entered = true;
                 pending.after_offset = pending.after_offset.max(offset);
                 pending.registered_at_ns = pending.registered_at_ns.max(now_ns);
             }

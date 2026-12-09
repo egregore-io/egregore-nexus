@@ -312,6 +312,14 @@ async fn main() -> Result<()> {
         .on_receive_dispatch(
             async move |dispatch: Dispatch, cx: ConnectionTo<Client>| {
                 if let Dispatch::Request(request, responder) = dispatch {
+                    if request.method == "session/prompt" {
+                        if let Ok(path) = std::env::var("FAKE_ACP_PROMPT_JOURNAL") {
+                            use std::io::Write;
+                            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)
+                                .map_err(agent_client_protocol::util::internal_error)?;
+                            writeln!(file, "prompt").map_err(agent_client_protocol::util::internal_error)?;
+                        }
+                    }
                     // Opt-in bridge fixture: method names only, never request/config bodies.
                     let startup_config_fixture = std::env::var("FAKE_ACP_BRIDGE_STARTUP_CONFIG").as_deref() == Ok("1");
                     if startup_config_fixture {

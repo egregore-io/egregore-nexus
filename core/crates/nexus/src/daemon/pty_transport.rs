@@ -916,6 +916,14 @@ impl AgentTurnExecutionPort for PtyTransport {
         input.is_some_and(|input| input.accepts_prompt_while_busy())
     }
 
+    fn admits_operator_prompt_while_busy(&self, recipient: &SessionId) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(recipient)
+            .is_some_and(|input| input.admits_operator_prompt_while_busy())
+    }
+
     /// Ordinary bus dispatch must never acquire interrupt authority, even if a separate
     /// native-queue capability read races a binding change. Explicit operator actions use
     /// `observe_turn()` and `steer_observed()` rather than this scheduling capability.
@@ -996,6 +1004,22 @@ impl AgentTurnExecutionPort for PtyTransport {
                 code: -32004,
                 message,
             })
+    }
+
+    async fn stop_active_turn(
+        &self,
+        recipient: &SessionId,
+        mode: nexus_contracts::ports::StopMode,
+    ) -> PortResult<()> {
+        let input = self.harness_for(recipient)?;
+        let result = match mode {
+            nexus_contracts::ports::StopMode::DeliverQueued => input.stop_active_turn().await,
+            nexus_contracts::ports::StopMode::InterruptOnly => input.interrupt_active_turn().await,
+        };
+        result.map_err(|message| ContractError {
+            code: -32004,
+            message,
+        })
     }
 
     /// Native compaction for a HEADED harness: ask the bound harness input to run its compaction

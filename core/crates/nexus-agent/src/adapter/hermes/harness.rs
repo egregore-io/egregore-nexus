@@ -385,6 +385,10 @@ impl Adapter for HermesAdapter {
         self.engine.cancel_active_turn().await
     }
 
+    async fn stop_active_turn(&self) -> Result<(), NexusError> {
+        self.engine.stop_active_turn_native().await
+    }
+
     async fn inject_with_accepted_event(
         &self,
         prompt: String,

@@ -831,6 +831,15 @@ pub trait BusTurnCompletionObserver: Send + Sync {
     fn on_bus_turn_aborted(&self, _session_id: &SessionId, _turn_token: BusTurnToken) {}
 }
 
+/// Private adapter policy for an explicit Stop; this is not a wire or delivery receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopMode {
+    /// Interrupt only; do not authorize a native queued-input key afterwards.
+    InterruptOnly,
+    /// The verified operator also authorizes release of captured owned queued input.
+    DeliverQueued,
+}
+
 /// Drives ACP `session/prompt` and relays `session/update` (backend §2.3). Implemented by `nexus-agent`.
 #[async_trait]
 pub trait AgentTurnExecutionPort: Send + Sync {
@@ -1011,6 +1020,13 @@ pub trait AgentTurnExecutionPort: Send + Sync {
         })
     }
 
+    /// Explicit operator Stop. Native backends may retain exact-turn settlement and release
+    /// their already-owned queued input afterwards. An interrupt acknowledgment is not terminal
+    /// or delivery proof; ordinary mail and legacy redirect keep their separate paths.
+    async fn stop_active_turn(&self, recipient: &SessionId, _mode: StopMode) -> PortResult<()> {
+        self.interrupt_active_turn(recipient).await
+    }
+
     /// Trigger native CONTEXT COMPACTION on `recipient`'s session. Transport-specific:
     /// structured app-server RPC transports → `thread/compact/start`; headed PTY harnesses →
     /// the typed `/compact` command. Default: unsupported — transports that cannot compact
@@ -1078,6 +1094,14 @@ pub trait AgentTurnExecutionPort: Send + Sync {
     /// a terminal write. Explicit boundary-timed mail and non-opted-in backends keep their policy.
     fn accepts_prompt_while_busy(&self, recipient: &SessionId) -> bool {
         self.busy_input_behavior(recipient) != BusyInputBehavior::NexusMainTurnQueue
+    }
+
+    /// Whether queued operator `harness.prompt` commands (`mode=queue`) may be claimed and admitted
+    /// while `recipient` has an active turn. Defaults to [`accepts_prompt_while_busy`](Self::accepts_prompt_while_busy);
+    /// harnesses that reserve native composer queuing for bus mail override this to `false` so
+    /// queued operator prompts remain in `command_intents` until the active turn finishes.
+    fn admits_operator_prompt_while_busy(&self, recipient: &SessionId) -> bool {
+        self.accepts_prompt_while_busy(recipient)
     }
 
     /// The concrete adapter's ordinary input mechanism. Never infer this from "headed" alone,

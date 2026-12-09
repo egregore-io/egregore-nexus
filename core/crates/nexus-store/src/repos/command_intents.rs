@@ -17,7 +17,7 @@ use crate::peer_caller::{
 use crate::repos::sessions::{get_opt_int, get_opt_text, get_text};
 use crate::repos::{AgentRef, Agents, Sessions};
 use crate::state::Store;
-use crate::types::SessionRow;
+use crate::types::{AgentRow, SessionRow};
 
 /// One queued daemon command row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,6 +269,123 @@ impl<'a> CommandIntents<'a> {
             self.store.events().command_intent_completed().signal();
         }
         Ok(updated == 1)
+    }
+
+    /// Atomically cancel every pending (`queued`) `harness.prompt` targeting `session_id` whose
+    /// insertion precedes this Stop, while the caller holds `store.write_lock()`.
+    ///
+    /// Never cancels `harness.steer` (`mode=steer`), other command kinds, other sessions, or rows
+    /// inserted after this call's `rowid` ceiling.
+    pub async fn cancel_pending_prompts_for_session_under_write_lock(
+        &self,
+        session_id: &str,
+        now: i64,
+    ) -> Result<u64, NexusError> {
+        let max_rowid = {
+            let mut rows = self
+                .store
+                .identity_conn()
+                .query("SELECT COALESCE(MAX(rowid), 0) FROM command_intents", ())
+                .await
+                .map_err(store_err)?;
+            match rows.next().await.map_err(store_err)? {
+                Some(row) => get_opt_int(&row, 0)?.unwrap_or(0),
+                None => 0,
+            }
+        };
+        if max_rowid <= 0 {
+            return Ok(0);
+        }
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                &format!(
+                    "SELECT {COLUMNS} FROM command_intents \
+                     WHERE kind = ?1 AND status = 'pending' AND rowid <= ?2 \
+                     ORDER BY rowid ASC"
+                ),
+                params![crate::command_kinds::harness::PROMPT, max_rowid],
+            )
+            .await
+            .map_err(store_err)?;
+        let mut candidates = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            candidates.push(row_to_command_intent(&row)?);
+        }
+        drop(rows);
+
+        let error_json = interrupted_prompt_error_json();
+        let mut cancelled = 0u64;
+        for candidate in candidates {
+            let Ok(request) = serde_json::from_str::<serde_json::Value>(&candidate.request_json)
+            else {
+                tracing::warn!(
+                    command_id = %candidate.command_id,
+                    "skipping malformed pending harness.prompt during Stop cancellation"
+                );
+                continue;
+            };
+            let expected_session = request
+                .get("expectedSessionId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            if expected_session.is_some_and(|expected| expected != session_id) {
+                continue;
+            }
+            let expected_runtime = request
+                .get("expectedRuntimeId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            if expected_runtime.is_some_and(|expected| expected != session_id) {
+                continue;
+            }
+            let resolved = match self.resolve_target_session(&candidate).await {
+                Ok(Some(row)) => row,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(
+                        command_id = %candidate.command_id,
+                        %error,
+                        "skipping unresolvable pending harness.prompt during Stop cancellation"
+                    );
+                    continue;
+                }
+            };
+            if resolved.session_id.0 != session_id {
+                continue;
+            }
+            let result_json =
+                interrupted_prompt_result_json(session_id, &candidate.request_json, false);
+            let _identity_guard = self.store.lock_split_identity_write().await;
+            let updated = self
+                .store
+                .identity_conn()
+                .execute(
+                    "UPDATE command_intents SET status = 'cancelled', result_json = ?3, \
+                     error_json = ?4, completed_at = COALESCE(completed_at, ?5), \
+                     lease_until = NULL, revision = revision + 1 \
+                     WHERE command_id = ?1 AND attempts = ?2 \
+                       AND kind = ?6 AND status = 'pending'",
+                    params![
+                        candidate.command_id.as_str(),
+                        candidate.attempts,
+                        result_json,
+                        error_json.as_str(),
+                        now,
+                        crate::command_kinds::harness::PROMPT,
+                    ],
+                )
+                .await
+                .map_err(store_err)?;
+            cancelled += updated;
+        }
+        if cancelled > 0 {
+            self.store.events().command_intent_completed().signal();
+        }
+        Ok(cancelled)
     }
 
     /// Settle one attempt without permitting a late callback to overwrite a newer/terminal row.
@@ -1082,11 +1199,23 @@ impl<'a> CommandIntents<'a> {
         };
         let agents = Agents::new(self.store);
         let parsed = AgentRef::parse(name);
-        let resolved = match agents.resolve_ref("", &parsed, true).await {
+        let project = command.project.trim();
+        async fn resolve_scoped_or_global(
+            agents: &Agents<'_>,
+            project: &str,
+            agent_ref: &AgentRef,
+        ) -> Result<AgentRow, NexusError> {
+            if !project.is_empty() {
+                match agents.resolve_ref(project, agent_ref, false).await {
+                    Err(NexusError::NotFound(_)) => {}
+                    other => return other,
+                }
+            }
+            agents.resolve_ref("", agent_ref, true).await
+        }
+        let resolved = match resolve_scoped_or_global(&agents, project, &parsed).await {
             Err(NexusError::NotFound(_)) if matches!(parsed, AgentRef::Id(_)) => {
-                agents
-                    .resolve_ref("", &AgentRef::Name(name.to_string()), true)
-                    .await
+                resolve_scoped_or_global(&agents, project, &AgentRef::Name(name.to_string())).await
             }
             result => result,
         };
@@ -1935,6 +2064,46 @@ fn prompt_uncertain_error_json() -> String {
         "code": nexus_contracts::codes::DELIVERY_UNCERTAIN,
         "message": "Delivery outcome is unknown; the agent may have received this message. Do not automatically retry."
     }).to_string()
+}
+
+/// Canonical `error_json` persisted when an operator prompt is interrupted before reply.
+pub fn interrupted_prompt_error_json() -> String {
+    serde_json::json!({
+        "code": -32004,
+        "reason": "interrupted",
+        "message": "prompt interrupted before reply",
+    })
+    .to_string()
+}
+
+/// Canonical `result_json` persisted when an operator prompt is interrupted before reply.
+pub fn interrupted_prompt_result_json(
+    session_id: &str,
+    request_json: &str,
+    accepted: bool,
+) -> String {
+    let mut receipt = serde_json::json!({
+        "accepted": accepted,
+        "delivered": false,
+        "interrupted": true,
+        "answered": false,
+        "status": "interrupted",
+        "sessionId": session_id,
+    });
+    if let Some(client_message_id) = serde_json::from_str::<serde_json::Value>(request_json)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("clientMessageId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        })
+    {
+        receipt["clientMessageId"] = serde_json::json!(client_message_id);
+    }
+    receipt.to_string()
 }
 
 const COLUMNS: &str = "command_id, kind, status, project, caller_name, caller_session_id, \

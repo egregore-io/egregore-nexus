@@ -52,6 +52,17 @@ interrupt impact is not a positive safety witness. The existing explicit steer
 APIs and their child-safety enforcement remain a separate qualification gate;
 this change establishes no live clearance for them.
 
+## Explicit Stop with queued input (T-963)
+
+Stop is distinct from ordinary mail and explicit redirect. It keeps the existing wire
+request and prompt acknowledgment. The adapter-specific native settlement and bounded
+single-receipt continuation are specified in [Stop observation](stop-observation.md#queued-work-after-explicit-stop).
+Headless ACP retains its native turn admission until terminal proof, then wakes the
+existing ordered Nexus queue. A verified local operator can additionally authorize
+headed Claude or agy to submit one captured owned native input after terminal proof.
+Already-admitted Codex steer is never replayed. Multiple ambiguous native queue rows
+and unqualified native TUI keys remain held; no universal live qualification is implied.
+
 ## Evidence requirements
 
 For each live row retain exact loaded daemon and adapter identities, consenting

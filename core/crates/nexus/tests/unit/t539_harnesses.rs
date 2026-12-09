@@ -13,6 +13,17 @@ use nexus_harness_antigravity::native::input_queue::{
 };
 use nexus_harness_antigravity::native::transcript::parse_hook_record;
 
+fn antigravity_stop_queue_key(
+    terminal: &ScreenModelBackend,
+    text: &str,
+    queue_row: &nexus_harness_antigravity::native::input_queue::QueueEntry,
+) -> Option<&'static [u8]> {
+    match antigravity_stop_queue_view(terminal, text, queue_row) {
+        StopQueueView::Ready(key) => Some(key),
+        StopQueueView::WaitForRedraw | StopQueueView::Refuse => None,
+    }
+}
+
 const RULE: &str = "────────────────────────────────────────────────────────────";
 const CONV: &str = "conv-1";
 const T544_DIALOG: &str = "Run this command?  Enter to confirm";
@@ -37,6 +48,11 @@ struct AgyState {
     omit_border_on_paste: bool,
     scroll_cap_rows: Option<usize>,
     sending: bool,
+    /// Let a returned-composer submit echo arrive after the fenced writer returns, as the
+    /// external native process does (Stop admission holds the native fact lock during enqueue).
+    defer_submit_echo: bool,
+    hide_composer: bool,
+    hide_composer_on_escape: bool,
 }
 
 /// An agy-shaped TUI: transcript, activity line, native queue rows, `>` composer between rules.
@@ -90,6 +106,9 @@ impl FakeAgy {
     fn frame(&self, cols: usize) -> String {
         let state = self.state.lock().unwrap();
         let mut frame = String::from("\x1b[2J\x1b[H● earlier reply\r\n\r\n");
+        if state.hide_composer {
+            return frame;
+        }
         let mut row = 3;
         if state.busy {
             frame.push_str(" Running command...\r\n");
@@ -187,6 +206,15 @@ impl FakeAgy {
             return;
         };
         let record = pre_invocation(&text, 0, self.next_offset());
+        if self.state.lock().unwrap().defer_submit_echo {
+            tokio::spawn(async move {
+                completion.observe_hooks(std::slice::from_ref(&record), None, true);
+                completion.credit_transcript_user_inputs(std::slice::from_ref(&text));
+                completion.accept_native_user_input(&record).await;
+                completion.accept_drained_inputs().await;
+            });
+            return;
+        }
         completion.observe_hooks(std::slice::from_ref(&record), None, true);
         completion.credit_transcript_user_inputs(std::slice::from_ref(&text));
         tokio::runtime::Handle::current().spawn(async move {
@@ -245,6 +273,14 @@ impl nexus_pty::TerminalWriter for FakeAgy {
         }
         let mut submitted = None;
         match bytes {
+            b"\x1b" => {
+                let mut state = self.state.lock().unwrap();
+                if state.hide_composer_on_escape {
+                    state.hide_composer = true;
+                } else {
+                    state.other_writes += 1;
+                }
+            }
             b"\r" => {
                 let mut state = self.state.lock().unwrap();
                 state.enters += 1;
@@ -1041,6 +1077,369 @@ async fn t539r2_agy_send_now_presses_alt_m_only_while_agy_offers_it() {
     assert_eq!(native_queue_entries(&screen).len(), 2);
     assert_eq!(rig.harness.send_queued_now().await, Ok(true));
     assert_eq!(rig.fake.snapshot(|s| s.send_now), 1);
+}
+
+async fn t963_agy_stop_rig() -> (AgyRig, Arc<CountAcceptance>) {
+    let rig = agy_rig(true, &["owned queued agy input"]).await;
+    t963_prepare_agy_stop_rig(rig)
+}
+
+fn t963_prepare_agy_stop_rig(rig: AgyRig) -> (AgyRig, Arc<CountAcceptance>) {
+    let screen = rig.screen.clone();
+    rig.completion.set_stop_queue_probe(Arc::new(move || {
+        super::super::antigravity_stop_queue_row(&screen)
+    }));
+    let observer = Arc::new(CountAcceptance::default());
+    let pending = rig
+        .completion
+        .register_accepted_input("owned queued agy input", observer.clone());
+    let keys = rig.screen.key_input_probe();
+    let mark = keys();
+    rig.completion
+        .hold_receipts_until_enter("owned queued agy input", Arc::new(move || keys() != mark));
+    rig.completion
+        .release_receipts_after_enter("owned queued agy input");
+    assert!(pending.retain_after_queue_admission());
+    (rig, observer)
+}
+
+#[tokio::test]
+async fn t963_agy_stop_waits_across_absent_and_incoherent_redraw_until_exact_composer() {
+    for incoherent in [false, true] {
+        let mut rig = agy_rig(true, &["owned queued agy input"]).await;
+        let epoch_control = if incoherent {
+            let (screen, epoch, tx) = super::t539_delivery::t963_epoch_screen(
+                rig.fake.clone(),
+                rig.fake.frame(AGY_TEST_COLS).into_bytes(),
+            );
+            wait_until(|| screen.input_screen_available()).await;
+            rig.screen = screen.clone();
+            rig.harness = Arc::new(AntigravityNativeHarness {
+                model_choice: Default::default(),
+                input: Arc::new(AntigravityRawPtyInput {
+                    input: Arc::new(LivenessProbeInput { alive: true }),
+                    terminal: screen.clone(),
+                    completion: rig.completion.clone(),
+                }),
+                completion: rig.completion.clone(),
+                terminal: Some(screen),
+            });
+            Some((epoch, tx))
+        } else {
+            None
+        };
+        let (rig, observer) = t963_prepare_agy_stop_rig(rig);
+        let offered = super::super::antigravity_stop_queue_row(&rig.screen).unwrap();
+        rig.fake.state.lock().unwrap().hide_composer_on_escape = !incoherent;
+        rig.harness.stop_active_turn().await.unwrap();
+        if let Some((epoch, _)) = &epoch_control {
+            epoch.require_epoch(2);
+        }
+        {
+            let mut state = rig.fake.state.lock().unwrap();
+            state.queue.clear();
+            state.composer = "owned queued agy input".into();
+            state.busy = false;
+            state.defer_submit_echo = true;
+        }
+        wait_until(|| {
+            super::super::antigravity_stop_queue_view(
+                &rig.screen,
+                "owned queued agy input",
+                &offered,
+            ) == super::super::StopQueueView::WaitForRedraw
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            rig.fake
+                .snapshot(|s| (s.enters, s.pastes.len(), s.send_now)),
+            (0, 0, 0)
+        );
+        rig.completion
+            .observe_hooks(&[agy_stop(rig.fake.next_offset())], None, true);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            rig.fake
+                .snapshot(|s| (s.enters, s.pastes.len(), s.send_now)),
+            (0, 0, 0),
+            "native Stop does not authorize a key on an incoherent or missing composer"
+        );
+        // Keep the epoch transport connected through the continuation assertions.
+        if let Some((_, tx)) = &epoch_control {
+            tx.send(nexus_pty::LosslessChunk::Seed {
+                epoch: 2,
+                cols: 120,
+                rows: 38,
+                bytes: rig.fake.frame(AGY_TEST_COLS).into_bytes(),
+            })
+            .await
+            .unwrap();
+        } else {
+            rig.fake.state.lock().unwrap().hide_composer = false;
+            rig.fake.paint();
+        }
+        wait_until(|| observer.count.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(
+            rig.fake
+                .snapshot(|s| (s.enters, s.pastes.len(), s.send_now)),
+            (1, 0, 0)
+        );
+        drop(epoch_control);
+    }
+}
+
+#[tokio::test]
+async fn t963_agy_stop_never_reacquires_text_after_explicit_edit_or_dialog() {
+    for dialog in [false, true] {
+        let (rig, observer) = t963_agy_stop_rig().await;
+        let offered = super::super::antigravity_stop_queue_row(&rig.screen).unwrap();
+        rig.harness.stop_active_turn().await.unwrap();
+        {
+            let mut state = rig.fake.state.lock().unwrap();
+            state.queue.clear();
+            state.composer = if dialog {
+                "owned queued agy input"
+            } else {
+                "changed operator draft"
+            }
+            .into();
+            state.dialog = dialog;
+        }
+        rig.fake.paint();
+        wait_until(|| {
+            super::super::antigravity_stop_queue_view(
+                &rig.screen,
+                "owned queued agy input",
+                &offered,
+            ) == super::super::StopQueueView::Refuse
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        {
+            let mut state = rig.fake.state.lock().unwrap();
+            state.dialog = false;
+            state.composer = "owned queued agy input".into();
+            state.busy = false;
+            state.defer_submit_echo = true;
+        }
+        rig.fake.paint();
+        rig.completion
+            .observe_hooks(&[agy_stop(rig.fake.next_offset())], None, true);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            rig.fake
+                .snapshot(|s| (s.enters, s.pastes.len(), s.send_now)),
+            (0, 0, 0)
+        );
+        assert_eq!(observer.count.load(Ordering::SeqCst), 0);
+        rig.completion.invalidate();
+    }
+}
+
+#[tokio::test]
+async fn t963_agy_stop_waits_for_native_terminal_then_uses_owned_offered_alt_m_once() {
+    let (rig, observer) = t963_agy_stop_rig().await;
+    tokio::time::timeout(Duration::from_secs(1), rig.harness.stop_active_turn())
+        .await
+        .expect("Stop acknowledgement precedes native terminal proof")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        rig.fake
+            .snapshot(|s| (s.enters, s.send_now, s.pastes.len())),
+        (0, 0, 0)
+    );
+    rig.completion
+        .observe_hooks(&[agy_stop(rig.fake.next_offset())], None, true);
+    wait_until(|| rig.fake.snapshot(|s| s.send_now) == 1).await;
+    assert_eq!(rig.fake.snapshot(|s| (s.enters, s.pastes.len())), (0, 0));
+    // The key is not a receipt. agy's own later input fact credits the original observer.
+    assert_eq!(observer.count.load(Ordering::SeqCst), 0);
+    rig.fake.drain_one(0).await;
+    wait_until(|| observer.count.load(Ordering::SeqCst) == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        rig.fake
+            .snapshot(|s| (s.enters, s.send_now, s.pastes.len())),
+        (0, 1, 0)
+    );
+}
+
+#[tokio::test]
+async fn t963_agy_stop_truncated_multiline_queue_reuses_native_admission_without_repaste() {
+    let rig = agy_rig(true, &[]).await;
+    let screen = rig.screen.clone();
+    rig.completion.set_stop_queue_probe(Arc::new(move || {
+        super::super::antigravity_stop_queue_row(&screen)
+    }));
+    let observer = Arc::new(CountAcceptance::default());
+    let text =
+        "this first line uniquely identifies an owned queued agy input\nsecond line\nthird line";
+    assert_eq!(
+        rig.harness
+            .admit_operator_prompt(text, observer.clone())
+            .await
+            .unwrap(),
+        nexus_contracts::OperatorPromptAdmission::NativeQueued
+    );
+    assert!(
+        super::super::antigravity_stop_queue_row(&rig.screen)
+            .unwrap()
+            .truncated
+    );
+    assert_eq!(rig.fake.snapshot(|s| (s.enters, s.pastes.len())), (1, 1));
+    rig.harness.stop_active_turn().await.unwrap();
+    assert_eq!(rig.fake.snapshot(|s| s.send_now), 0);
+    rig.completion
+        .observe_hooks(&[agy_stop(rig.fake.next_offset())], None, true);
+    wait_until(|| rig.fake.snapshot(|s| s.send_now) == 1).await;
+    assert_eq!(rig.fake.snapshot(|s| (s.enters, s.pastes.len())), (1, 1));
+    rig.fake.drain_one(0).await;
+    wait_until(|| observer.count.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(rig.fake.snapshot(|s| s.send_now), 1);
+}
+
+#[tokio::test]
+async fn t963_agy_stop_exact_returned_composer_waits_for_native_stop_then_submits_once() {
+    let (rig, observer) = t963_agy_stop_rig().await;
+    let offered = super::super::antigravity_stop_queue_row(&rig.screen).unwrap();
+    rig.harness.stop_active_turn().await.unwrap();
+    {
+        let mut state = rig.fake.state.lock().unwrap();
+        state.queue.clear();
+        state.composer = "owned queued agy input".into();
+        state.busy = false;
+        state.defer_submit_echo = true;
+    }
+    rig.fake.paint();
+    wait_until(|| {
+        antigravity_stop_queue_key(&rig.screen, "owned queued agy input", &offered)
+            == Some(b"\r".as_slice())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        rig.fake
+            .snapshot(|s| (s.enters, s.send_now, s.pastes.len())),
+        (0, 0, 0)
+    );
+    assert_eq!(observer.count.load(Ordering::SeqCst), 0);
+    rig.completion
+        .observe_hooks(&[agy_stop(rig.fake.next_offset())], None, true);
+    wait_until(|| observer.count.load(Ordering::SeqCst) == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        rig.fake
+            .snapshot(|s| (s.enters, s.send_now, s.pastes.len())),
+        (1, 0, 0)
+    );
+    assert!(rig.fake.snapshot(|s| s.composer.is_empty()));
+}
+
+#[tokio::test]
+async fn t963_agy_stop_never_guesses_enter_or_releases_changed_queue() {
+    for scenario in [
+        "selfdrain",
+        "draft",
+        "placeholder",
+        "unreadable",
+        "viewer",
+        "question",
+        "permission",
+        "replacement",
+        "successor",
+        "foreign",
+        "truncated",
+        "duplicate",
+        "prior-edit",
+    ] {
+        let (rig, observer) = t963_agy_stop_rig().await;
+        if scenario == "truncated" {
+            rig.fake.state.lock().unwrap().queue[0].push_str("...");
+            rig.fake.paint();
+            wait_until(|| {
+                super::super::antigravity_stop_queue_row(&rig.screen)
+                    .is_some_and(|row| row.truncated)
+            })
+            .await;
+        } else if scenario == "duplicate" {
+            assert!(rig
+                .completion
+                .register_accepted_input(
+                    "owned queued agy input",
+                    Arc::new(CountAcceptance::default()),
+                )
+                .retain_after_queue_admission());
+        } else if scenario == "prior-edit" {
+            rig.screen.record_key_input();
+        }
+        rig.harness.stop_active_turn().await.unwrap();
+        match scenario {
+            "selfdrain" => {
+                rig.fake.state.lock().unwrap().queue.clear();
+                rig.fake.paint();
+            }
+            "draft" => {
+                rig.fake.state.lock().unwrap().composer = "operator draft".into();
+                rig.fake.paint();
+            }
+            "placeholder" => {
+                let mut state = rig.fake.state.lock().unwrap();
+                state.queue.clear();
+                state.composer = "[Pasted text #1 +3 lines]".into();
+                drop(state);
+                rig.fake.paint();
+            }
+            "unreadable" => {
+                let mut state = rig.fake.state.lock().unwrap();
+                state.queue.clear();
+                state.composer = "owned queued agy input\nhidden tail".into();
+                state.open_composer = true;
+                drop(state);
+                rig.fake.paint();
+            }
+            "viewer" => rig.screen.record_human_input(),
+            "question" => rig.question.store(true, Ordering::SeqCst),
+            "permission" => {
+                rig.fake.state.lock().unwrap().dialog = true;
+                rig.fake.paint();
+            }
+            "replacement" => rig.completion.invalidate(),
+            "successor" => rig.completion.observe_hooks(
+                &[pre_invocation("successor", 0, rig.fake.next_offset())],
+                None,
+                true,
+            ),
+            "foreign" => {
+                let foreign = hook(
+                    serde_json::json!({"event":"Stop", "payload":{"hookEventName":"Stop", "conversationId":"other-conversation", "fullyIdle":true}}),
+                    rig.fake.next_offset(),
+                );
+                rig.completion.observe_hooks(&[foreign], None, true);
+            }
+            _ => {}
+        }
+        if matches!(
+            scenario,
+            "selfdrain" | "draft" | "placeholder" | "unreadable" | "permission"
+        ) {
+            wait_until(|| super::super::antigravity_stop_queue_row(&rig.screen).is_none()).await;
+        }
+        if scenario != "foreign" {
+            rig.completion
+                .observe_hooks(&[agy_stop(rig.fake.next_offset())], None, true);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            rig.fake
+                .snapshot(|s| (s.enters, s.send_now, s.pastes.len())),
+            (0, 0, 0),
+            "{scenario}"
+        );
+        assert_eq!(observer.count.load(Ordering::SeqCst), 0, "{scenario}");
+        rig.completion.invalidate();
+    }
 }
 
 #[tokio::test]

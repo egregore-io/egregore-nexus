@@ -74,9 +74,7 @@ impl AppState {
         diagnostic: &StopDiagnostic,
     ) -> FastStopObservation {
         self.agent.request_fast_turn_observation(session);
-        let Some(publisher) = self.ws.gateway_stream_publisher() else {
-            return FastStopObservation(None);
-        };
+        let publisher = self.ws.gateway_stream_publisher();
         if before.stamp.is_none() {
             return FastStopObservation(None);
         }
@@ -84,6 +82,15 @@ impl AppState {
         let session = session.clone();
         let before = before.clone();
         let shutdown = self.acp_channel_shutdown.clone();
+        let store = self.store.clone();
+        let wiring = self.loop_wiring.clone();
+        let queue_wake: StopQueueWake = Arc::new(move |session| {
+            // Wake the existing authoritative queues; never copy or re-enqueue input.
+            store.notify_command_intent_inserted();
+            if let Some(wiring) = &wiring {
+                wiring.ring(session);
+            }
+        });
         FastStopObservation(Some(tokio::spawn(watch_stop_observation(
             agent,
             session,
@@ -91,17 +98,21 @@ impl AppState {
             publisher,
             shutdown,
             Some(diagnostic.clone()),
+            Some(queue_wake),
         ))))
     }
 }
+
+pub(crate) type StopQueueWake = Arc<dyn Fn(&SessionId) + Send + Sync>;
 
 pub(crate) async fn watch_stop_observation(
     agent: Arc<dyn AgentTurnExecutionPort>,
     session: SessionId,
     before: TurnObservation,
-    publisher: GatewayStreamPublisher,
+    publisher: Option<GatewayStreamPublisher>,
     shutdown: CancellationToken,
     diagnostic: Option<StopDiagnostic>,
+    queue_wake: Option<StopQueueWake>,
 ) {
     let Some(expected) = before.stamp else {
         return;
@@ -130,13 +141,21 @@ pub(crate) async fn watch_stop_observation(
             if let Some(diagnostic) = &diagnostic {
                 diagnostic.record("stop.native_idle_observed");
             }
-            publisher.publish_turn_observation_with_stop_id(
-                &session.0,
-                current,
-                diagnostic.as_ref().map(|d| d.stop_id.clone()),
-            );
-            if let Some(diagnostic) = &diagnostic {
-                diagnostic.record("stop.idle_published");
+            if let Some(publisher) = &publisher {
+                publisher.publish_turn_observation_with_stop_id(
+                    &session.0,
+                    current,
+                    diagnostic.as_ref().map(|d| d.stop_id.clone()),
+                );
+                if let Some(diagnostic) = &diagnostic {
+                    diagnostic.record("stop.idle_published");
+                }
+            }
+            if let Some(wake) = &queue_wake {
+                wake(&session);
+                if let Some(diagnostic) = &diagnostic {
+                    diagnostic.record("stop.queued_work_woken");
+                }
             }
             return;
         }

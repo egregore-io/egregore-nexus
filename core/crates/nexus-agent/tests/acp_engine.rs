@@ -1157,6 +1157,245 @@ async fn cancelled_response_after_local_cancel_proves_idle_only_when_native_repl
     );
 }
 
+// T-963 controls use only disposable fake ACP sessions. The journal witnesses actual native
+// prompt requests independently of caller completion, output quiescence and local Stop ACK.
+fn native_prompt_count(dir: &std::path::Path) -> usize {
+    std::fs::read_to_string(dir.join("prompts"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+async fn explicit_stop_fixture(
+    harness: Option<&str>,
+    raw_response: Option<&str>,
+) -> (Arc<AcpEngine>, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(nexus_common::new_binding_id());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut command = fake_command();
+    command.env.extend([
+        (
+            "FAKE_ACP_PROMPT_JOURNAL".into(),
+            dir.join("prompts").display().to_string(),
+        ),
+        (
+            "FAKE_ACP_CANCELLED_ONCE".into(),
+            dir.join("cancelled").display().to_string(),
+        ),
+        (
+            if raw_response.is_some() {
+                "FAKE_ACP_PROMPT_RESPONSE_GATE"
+            } else {
+                "FAKE_ACP_RESPONSE_GATE"
+            }
+            .into(),
+            dir.join("response").display().to_string(),
+        ),
+    ]);
+    if let Some(raw) = raw_response {
+        command.env.push(("FAKE_ACP_RAW_PROMPT".into(), raw.into()));
+    }
+    let engine = Arc::new(match harness {
+        Some(harness) => AcpEngine::for_harness(HarnessId::new(harness).unwrap()),
+        None => AcpEngine::new(),
+    });
+    engine.spawn_and_initialize(&command).await.unwrap();
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    (engine, dir)
+}
+
+#[tokio::test]
+async fn explicit_stop_holds_queued_prompt_until_matching_native_cancelled_terminal() {
+    let (engine, dir) = explicit_stop_fixture(None, None).await;
+    let first = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.inject_completion_observed("A".into()).await }
+    });
+    wait_fixture_marker(&dir.join("response.entered")).await;
+    let submitted = engine.observe_turn();
+    let second = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.inject_completion_observed("B".into()).await }
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        engine.stop_active_turn_native(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // Parent cancellation cannot surrender the native Stop admission obligation.
+    first.abort();
+    let _ = first.await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let held_count = native_prompt_count(&dir);
+    let held_observation = engine.observe_turn();
+    let held_busy = engine.is_turn_busy();
+    let held_second = !second.is_finished();
+    std::fs::write(dir.join("response.release"), b"release").unwrap();
+    let completed = tokio::time::timeout(std::time::Duration::from_secs(3), second).await;
+    let final_count = native_prompt_count(&dir);
+    let final_state = engine.observe_turn().state;
+    engine.kill().await;
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(held_count, 1, "Stop ACK must not write queued B");
+    assert!(held_busy && held_second);
+    assert_eq!(held_observation, submitted, "Stop ACK cannot invent idle");
+    completed.unwrap().unwrap().unwrap();
+    assert_eq!(
+        final_count, 2,
+        "matching A terminal releases B exactly once"
+    );
+    assert_eq!(final_state, nexus_contracts::TurnState::VerifiedIdle);
+}
+
+#[tokio::test]
+async fn explicit_stop_disconnect_and_unknown_response_never_release_successor() {
+    // A malformed native response is not a terminal. Disconnection is not a terminal either.
+    for raw in [None, Some("{}")] {
+        let (engine, dir) = explicit_stop_fixture(None, raw).await;
+        let first = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.inject_completion_observed("A".into()).await }
+        });
+        wait_fixture_marker(&dir.join("response.entered")).await;
+        engine.stop_active_turn_native().await.unwrap();
+        first.abort();
+        let _ = first.await;
+        let second = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.inject_completion_observed("B".into()).await }
+        });
+        if raw.is_some() {
+            let revision = engine.observe_turn().stamp.unwrap().revision;
+            std::fs::write(dir.join("response.release"), b"release").unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while engine.observe_turn().stamp.as_ref().unwrap().revision == revision {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        } else {
+            engine.kill().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let count = native_prompt_count(&dir);
+        let busy = engine.is_turn_busy();
+        let pending = !second.is_finished();
+        second.abort();
+        let _ = second.await;
+        engine.kill().await;
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(count, 1);
+        assert!(
+            busy && pending,
+            "unresolved native Stop must retain admission"
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_stop_binding_replacement_and_late_old_terminal_cannot_release_successor() {
+    let (engine, dir) = explicit_stop_fixture(None, None).await;
+    let first = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.inject_completion_observed("A".into()).await }
+    });
+    wait_fixture_marker(&dir.join("response.entered")).await;
+    engine.stop_active_turn_native().await.unwrap();
+    first.abort();
+    let _ = first.await;
+    let old_owner = engine.observe_turn().stamp.unwrap().owner;
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    assert_ne!(engine.observe_turn().stamp.unwrap().owner, old_owner);
+    let second = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.inject_completion_observed("B".into()).await }
+    });
+    std::fs::write(dir.join("response.release"), b"release").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let count = native_prompt_count(&dir);
+    let pending = !second.is_finished();
+    let state = engine.observe_turn().state;
+    second.abort();
+    let _ = second.await;
+    engine.kill().await;
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(count, 1);
+    assert!(pending);
+    assert_eq!(state, nexus_contracts::TurnState::Unknown);
+}
+
+#[tokio::test]
+async fn explicit_stop_compatibility_quiescence_cannot_release_successor() {
+    // Existing environment-based quiescence configuration stays isolated from parallel tests.
+    if std::env::var_os("NEXUS_TEST_STOP_ACP_QUIESCENCE").is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "explicit_stop_compatibility_quiescence_cannot_release_successor",
+                "--nocapture",
+            ])
+            .env("NEXUS_TEST_STOP_ACP_QUIESCENCE", "1")
+            .env("NEXUS_ACP_QUIESCENCE_MS", "10")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    for harness in ["codex", "hermes"] {
+        let (engine, dir) = explicit_stop_fixture(Some(harness), None).await;
+        let first = tokio::spawn({
+            let engine = engine.clone();
+            async move {
+                engine
+                    .inject_with_accepted_event("A".into(), Some(StreamEvent::text("accepted A")))
+                    .await
+            }
+        });
+        wait_fixture_marker(&dir.join("response.entered")).await;
+        engine.stop_active_turn_native().await.unwrap();
+        // The compatibility parent may finish on content + silence. Its actual native request
+        // remains unanswered, so NativeTurnGuard must retain the same serialization mutex.
+        tokio::time::timeout(std::time::Duration::from_secs(3), first)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let second = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.inject_completion_observed("B".into()).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let count = native_prompt_count(&dir);
+        let pending = !second.is_finished();
+        std::fs::write(dir.join("response.release"), b"release").unwrap();
+        let completed = tokio::time::timeout(std::time::Duration::from_secs(3), second).await;
+        let final_count = native_prompt_count(&dir);
+        let state = engine.observe_turn().state;
+        engine.kill().await;
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(count, 1);
+        assert!(pending);
+        completed.unwrap().unwrap().unwrap();
+        assert_eq!(final_count, 2);
+        assert_eq!(state, nexus_contracts::TurnState::VerifiedIdle);
+    }
+}
+
 /// A newer cancelled terminal cannot erase an older unanswered native request.
 #[tokio::test]
 async fn unanswered_wire_request_followed_by_cancelled_turn_stays_unknown() {
