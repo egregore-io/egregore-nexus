@@ -121,15 +121,16 @@ impl AppState {
         Ok(restored)
     }
 
-    /// Build the launch context for an agent: the resolved working dir plus the identity env
-    /// (`NEXUS_NAME`/`NEXUS_CLIENT_KEY`/`NEXUS_PROJECT`/`NEXUS_AGENT` + `NEXUS_CLI` and a `PATH`
-    /// including the `nexus` binary). With that env the agent's own shell Nexus CLI authenticates
-    /// as itself —
-    /// its OUTBOUND. The client key is the stored per-runtime secret from [`AppState::bind_member`],
-    /// not the raw session id and not ambient shell state.
+    /// Build the launch context for an agent: the resolved working dir plus the shared runtime
+    /// identity env (`NEXUS_SESSION_ID`/`NEXUS_AGENT_ID`/`NEXUS_NAME`/`NEXUS_CLIENT_KEY`/
+    /// `NEXUS_PROJECT`/`NEXUS_AGENT` + `NEXUS_CLI` and a `PATH` including the `nexus` binary)
+    /// built via [`crate::daemon::pty_supervisor::nexus_runtime_env_with_home`] so headed and
+    /// headless launches never drift.
     #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
     pub fn agent_launch_ctx(
         &self,
+        session: &SessionId,
         agent_id: &str,
         name: Option<&str>,
         project: &str,
@@ -142,11 +143,6 @@ impl AppState {
             .ok()
             .and_then(|p| p.to_str().map(String::from))
             .unwrap_or_else(|| "nexus".to_string());
-        let exe_dir = std::path::Path::new(&nexus_bin)
-            .parent()
-            .and_then(|p| p.to_str())
-            .unwrap_or("")
-            .to_string();
 
         // Normal CLI launches send the operator's project cwd explicitly. If a non-CLI caller omits
         // cwd entirely, fall back to a stable agent-id keyed sidecar workspace rather than guessing
@@ -155,49 +151,23 @@ impl AppState {
         let (dir, private_cwd) = resolve_agent_launch_cwd(agent_id, name, cwd);
         ensure_agent_launch_cwd(&dir, private_cwd);
 
-        let path = {
-            let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-            if !exe_dir.is_empty() {
-                dirs.push(std::path::PathBuf::from(&exe_dir));
-            }
-            if let Some(existing) = std::env::var_os("PATH") {
-                dirs.extend(std::env::split_paths(&existing));
-            }
-            std::env::join_paths(dirs)
-                .map(|joined| joined.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| std::env::var("PATH").unwrap_or_else(|_| exe_dir.clone()))
-        };
-        let resolved_memory = self.resolved_agent_memory(harness_token(&kind), Some(agent_id));
-        let mut env: Vec<(String, String)> = resolved_memory
-            .env
-            .into_iter()
-            .filter(|(k, v)| nexus_common::validate_launch_env_entry(k, v).is_ok())
-            .collect();
-        env.extend([
-            ("NEXUS_AGENT_ID".to_string(), agent_id.to_string()),
-            ("NEXUS_CLIENT_KEY".to_string(), client_key.to_string()),
-            ("NEXUS_PROJECT".to_string(), project.to_string()),
-            ("NEXUS_AGENT".to_string(), harness_token(&kind).to_string()),
-            ("NEXUS_HOME".to_string(), self.nexus_home.clone()),
-            ("NEXUS_CLI".to_string(), nexus_bin),
-            ("PATH".to_string(), path),
-            // Agents are agents, never the operator: blank any inherited tier override so a
-            // daemon environment can never elevate a spawned agent (B21 — admin is assigned via
-            // `admin grant-tier`, never inherited or defaulted).
-            ("NEXUS_TIER".to_string(), String::new()),
-        ]);
-        if let Some(name) = name {
-            env.push(("NEXUS_NAME".to_string(), name.to_string()));
-        }
-        // Quota-constrained operators may cap Tokio on the daemon. Preserve that cap through the
-        // launch context because ACP clients and their sanitized MCP subprocesses otherwise see
-        // the host CPU count and each create a full-size runtime.
-        if let Some(workers) = std::env::var_os("TOKIO_WORKER_THREADS") {
-            env.push((
-                "TOKIO_WORKER_THREADS".to_string(),
-                workers.to_string_lossy().into_owned(),
-            ));
-        }
+        let harness = harness_token(&kind);
+        let resolved_memory = self.resolved_agent_memory(harness, Some(agent_id));
+        let mut env = crate::daemon::pty_supervisor::merge_agent_memory_env(
+            &resolved_memory,
+            crate::daemon::pty_supervisor::with_nexus_cli_path(
+                crate::daemon::pty_supervisor::nexus_runtime_env_with_home(
+                    session,
+                    agent_id,
+                    name,
+                    project,
+                    client_key,
+                    harness,
+                    Some(&self.nexus_home),
+                ),
+                &nexus_bin,
+            ),
+        );
         // The ACP engine scrubs inherited harness-home variables. Reapply only the canonical
         // machine provider authority for the selected harness; Nexus runtime homes never become
         // credential homes.

@@ -188,6 +188,7 @@ impl AppState {
         // Build the per-agent launch context before registration so the persisted runtime cwd
         // matches the actual adapter cwd, including the daemon default when `req.cwd` is omitted.
         let (cwd, env) = self.agent_launch_ctx(
+            &session,
             &identity.agent_id,
             identity.name.as_deref(),
             &identity.project,
