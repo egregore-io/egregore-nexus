@@ -182,6 +182,7 @@ struct AcpSwitchLog {
     opens: usize,
     kills: usize,
     extra_workspace_dirs: Vec<Vec<String>>,
+    initial_session_modes: Vec<Option<String>>,
     cwds: Vec<Option<String>>,
 }
 
@@ -399,6 +400,9 @@ async fn t663_agy_bidirectional_switch_preserves_identity_conversation_workspace
             guard
                 .extra_workspace_dirs
                 .push(ctx.extra_workspace_dirs.clone());
+            guard
+                .initial_session_modes
+                .push(ctx.initial_session_mode.clone());
             Arc::new(RecordingAgyAcpAdapter::new(
                 log_factory.clone(),
                 fail_factory.clone(),
@@ -505,6 +509,7 @@ async fn t663_agy_bidirectional_switch_preserves_identity_conversation_workspace
         assert_eq!(guard.opens, 0, "switch must never open a fresh ACP session");
         assert_eq!(guard.resumes, vec![native_key.to_string()]);
         assert_eq!(guard.extra_workspace_dirs, vec![vec![workspace_str.clone()]]);
+        assert_eq!(guard.initial_session_modes, vec![Some("auto".into())]);
     }
     // Split-authority tables must all agree on headless ACP + preserved identity/conversation.
     let session_row = Sessions::new(&store)
@@ -2265,6 +2270,258 @@ async fn t1168_headless_agy_switch_emits_resume_and_mode_switched_lifecycle_even
     assert!(
         lifecycles.contains(&"resume"),
         "expected ACP revive to emit resume lifecycle event (matching PTY/Codex/OpenCode), got {lifecycles:?}"
+    );
+
+    state.teardown_owned_transports_for_shutdown().await;
+}
+
+#[tokio::test]
+async fn t1167_headed_agy_idle_subagent_hook_does_not_poison_mode_switch() {
+    use std::io::Write;
+
+    let root = tempfile::tempdir().unwrap();
+    let nexus_home = root.path().join("nexus-home");
+    std::fs::create_dir_all(&nexus_home).unwrap();
+    let args_log = root.path().join("fake-agy-args.log");
+    let fake_agy = write_fake_agy_script(root.path(), &args_log);
+    let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
+
+    let daemon_store =
+        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+            .await
+            .unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+
+    let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
+    let fail_resume = Arc::new(AtomicBool::new(false));
+    let busy_turn = Arc::new(AtomicBool::new(false));
+    let log_f = log.clone();
+    let fail_f = fail_resume.clone();
+    let busy_f = busy_turn.clone();
+    let mut registry = AdapterRegistry::new();
+    registry.register_observed(
+        &hid("agy"),
+        Arc::new(move |_ctx| {
+            Arc::new(RecordingAgyAcpAdapter::new(
+                log_f.clone(),
+                fail_f.clone(),
+                busy_f.clone(),
+            ))
+        }),
+        AntigravityAdapter::model_reporting_profile(),
+    );
+
+    let state = AppState::wire_pty_with_registry(store.clone(), &Config::default(), registry)
+        .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    state.skip_revive_readiness_for_test();
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    let key = "11671167-aaaa-bbbb-cccc-000000000001";
+    let sid = register_split_agy_runtime(
+        &state,
+        "s_t1167_sub_hook",
+        "a_t1167_sub_hook",
+        "subhook",
+        root.path().to_str().unwrap(),
+        "pty",
+        "headed",
+        "mux",
+        Some(key),
+    )
+    .await;
+    Sessions::new(&store)
+        .set_presence(&sid, Presence::Offline)
+        .await
+        .unwrap();
+
+    let start_headed = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": false }),
+    )
+    .await;
+    assert!(start_headed.error.is_none(), "{:?}", start_headed.error);
+    emit_fake_agy_session_start_and_wait_idle(&state, &nexus_home, &sid, key).await;
+
+    // Emit a foreign subagent PreInvocation + Stop while root is already VerifiedIdle.
+    let paths = nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths::new(
+        &nexus_home,
+        &sid,
+    );
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&paths.hook_log_path)
+        .unwrap();
+    for ev in [
+        json!({
+            "event": "PreInvocation",
+            "payload": {
+                "hookEventName": "PreInvocation",
+                "conversationId": "subagent-conv-9999",
+                "invocationNum": 0,
+                "lastUserInput": "helper task"
+            }
+        }),
+        json!({
+            "event": "Stop",
+            "payload": {
+                "hookEventName": "Stop",
+                "conversationId": "subagent-conv-9999",
+                "fullyIdle": true
+            }
+        }),
+    ] {
+        writeln!(file, "{ev}").unwrap();
+    }
+    file.flush().unwrap();
+    // Wait for forwarder poll to ingest the subagent hooks.
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+
+    let switched = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": true }),
+    )
+    .await;
+    assert!(
+        switched.error.is_none(),
+        "completed foreign subagent hook while root is idle must not poison mode switch: {:?}",
+        switched.error
+    );
+    state.teardown_owned_transports_for_shutdown().await;
+}
+
+#[tokio::test]
+async fn t1167_mode_switch_waits_for_busy_turn_to_reach_idle_in_both_directions() {
+    let root = tempfile::tempdir().unwrap();
+    let nexus_home = root.path().join("nexus-home");
+    std::fs::create_dir_all(&nexus_home).unwrap();
+    let args_log = root.path().join("fake-agy-args.log");
+    let fake_agy = write_fake_agy_script(root.path(), &args_log);
+    let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
+
+    let daemon_store =
+        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+            .await
+            .unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+
+    let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
+    let fail_resume = Arc::new(AtomicBool::new(false));
+    let busy_turn = Arc::new(AtomicBool::new(false));
+    let log_f = log.clone();
+    let fail_f = fail_resume.clone();
+    let busy_f = busy_turn.clone();
+    let mut registry = AdapterRegistry::new();
+    registry.register_observed(
+        &hid("agy"),
+        Arc::new(move |_ctx| {
+            Arc::new(RecordingAgyAcpAdapter::new(
+                log_f.clone(),
+                fail_f.clone(),
+                busy_f.clone(),
+            ))
+        }),
+        AntigravityAdapter::model_reporting_profile(),
+    );
+
+    let state = AppState::wire_pty_with_registry(store.clone(), &Config::default(), registry)
+        .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    state.skip_revive_readiness_for_test();
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    let key = "11671167-aaaa-bbbb-cccc-000000000002";
+    let sid = register_split_agy_runtime(
+        &state,
+        "s_t1167_wait_idle",
+        "a_t1167_wait_idle",
+        "waiter",
+        root.path().to_str().unwrap(),
+        "pty",
+        "headed",
+        "mux",
+        Some(key),
+    )
+    .await;
+    Sessions::new(&store)
+        .set_presence(&sid, Presence::Offline)
+        .await
+        .unwrap();
+
+    // Start live headed agy (starts in TurnState::Unknown before SessionStart).
+    let start_headed = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": false }),
+    )
+    .await;
+    assert!(start_headed.error.is_none(), "{:?}", start_headed.error);
+    wait_for_headed_composer_ready(&state, &sid).await;
+    assert_eq!(state.agent.observe_turn(&sid).state, TurnState::Unknown);
+
+    // Direction 1 (headed -> headless): invoke switch while Unknown, emit SessionStart 250ms later.
+    // (The headed composer screen is already verified ready above; only write the SessionStart
+    // hook here so the background task does not race the switch tearing down the headed screen.)
+    let home_bg = nexus_home.clone();
+    let sid_bg = sid.clone();
+    let emitter = tokio::spawn(async move {
+        use std::io::Write;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let paths = nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths::new(
+            &home_bg, &sid_bg,
+        );
+        std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&paths.hook_log_path)
+            .unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({
+                "event": "SessionStart",
+                "payload": {
+                    "hookEventName": "SessionStart",
+                    "conversationId": key
+                }
+            })
+        )
+        .unwrap();
+        file.flush().unwrap();
+    });
+    let to_headless = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": true }),
+    )
+    .await;
+    emitter.await.unwrap();
+    assert!(
+        to_headless.error.is_none(),
+        "headed->headless switch must wait for idle instead of refusing immediately: {:?}",
+        to_headless.error
+    );
+
+    // Direction 2 (headless -> headed): mark ACP busy, invoke switch, clear busy 250ms later.
+    busy_turn.store(true, Ordering::SeqCst);
+    let busy_bg = busy_turn.clone();
+    let clearer = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        busy_bg.store(false, Ordering::SeqCst);
+    });
+    let to_headed = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": false }),
+    )
+    .await;
+    clearer.await.unwrap();
+    assert!(
+        to_headed.error.is_none(),
+        "headless->headed switch must wait for busy turn to reach idle instead of refusing immediately: {:?}",
+        to_headed.error
     );
 
     state.teardown_owned_transports_for_shutdown().await;

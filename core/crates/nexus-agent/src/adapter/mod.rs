@@ -757,6 +757,14 @@ pub trait Adapter: Send + Sync {
         None
     }
 
+    /// Positive idle check for destructive mode-switch teardown (called while the caller already
+    /// holds `try_lock_turn_for_teardown()`). Defaults to strict `TurnState::VerifiedIdle` so
+    /// test doubles and unproven adapters fail closed; real `AcpEngine`-backed adapters also
+    /// return `true` when freshly opened/resumed with zero active or unresolved prompt requests.
+    fn is_idle_for_teardown(&self) -> bool {
+        self.observe_turn().state == nexus_contracts::TurnState::VerifiedIdle
+    }
+
     /// Wait until any in-flight native turn lock has been released. Default no-op.
     async fn wait_for_turn_idle(&self) {}
 

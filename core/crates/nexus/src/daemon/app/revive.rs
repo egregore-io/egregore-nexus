@@ -164,7 +164,47 @@ impl AppState {
             ("pty", "headed", "mux")
         };
 
-        let initial_revocation_epoch = {
+        let switch_idle_wait_budget = || -> std::time::Duration {
+            std::env::var("NEXUS_SWITCH_IDLE_WAIT_MS")
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .map(std::time::Duration::from_millis)
+                .unwrap_or_else(|| std::time::Duration::from_secs(10))
+        };
+        let is_waitable_idle_conflict = |msg: &str| -> bool {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("unavailable")
+                || lower.contains("not bound")
+                || lower.contains("not registered")
+                || lower.contains("no longer alive")
+                || lower.contains("not ready")
+                || lower.contains("degraded")
+                || lower.contains("unresponsive")
+                || lower.contains("screen model")
+                || lower.contains("draft")
+                || lower.contains("human")
+                || lower.contains("typing")
+                || lower.contains("approval")
+                || lower.contains("permission")
+                || lower.contains("changed before")
+            {
+                return false;
+            }
+            lower.contains("active turn")
+                || lower.contains("active native turn")
+                || lower.contains("in flight")
+                || lower.contains("turn state is unknown")
+                || lower.contains("bus delivery or operator prompt is held")
+        };
+
+        let idle_wait_deadline = tokio::time::Instant::now() + switch_idle_wait_budget();
+        let initial_revocation_epoch = loop {
+            if self.startup_revive.shutdown.is_cancelled() {
+                return Err(ContractError {
+                    code: -32004,
+                    message: super::revive_headed::OPERATOR_STOPPED_REVIVE_MESSAGE.into(),
+                });
+            }
             let lease = self.acquire_revive_gate(&initial_row).await;
             let pre_row = Sessions::new(&self.store)
                 .find_by_session_id(session)
@@ -245,37 +285,68 @@ impl AppState {
                     switched: false,
                 });
             }
-            // Fast-fail obvious busy/unknown/draft/subagent states before running the readiness
-            // probe; authoritative teardown admission is re-acquired and held AFTER readiness.
-            {
+            // Wait (bounded) for transient busy / unknown / subagent / bus-hold states to settle
+            // to idle before running the readiness probe; non-waitable states (Unavailable,
+            // degraded input, human draft) fail closed immediately. Authoritative teardown
+            // admission is still re-acquired and held atomically AFTER readiness.
+            let pre_check: Result<(), ContractError> = (|| {
                 let _pre_guard = acquire_live_teardown_guard(pre_headless, pre_live)?;
                 if self.agent.bus_delivery_held(session) {
                     return Err(conflict(
                         "a bus delivery or operator prompt is held; wait until the agent is idle",
                     ));
                 }
+                Ok(())
+            })();
+            let pre_check = match pre_check {
+                Ok(()) => {
+                    let pre_roots: Vec<(String, u32)> = AgentRuntimes::new(&self.store)
+                        .find_by_runtime_id(&session.0)
+                        .await
+                        .map_err(|error| error.to_contract_error())?
+                        .and_then(|rt| rt.os_pid)
+                        .and_then(|pid| u32::try_from(pid).ok())
+                        .filter(|pid| *pid > 0)
+                        .map(|pid| vec![(session.0.clone(), pid)])
+                        .unwrap_or_default();
+                    if self
+                        .subagents
+                        .snapshot_for_runtime(&session.0, &pre_roots)
+                        .iter()
+                        .any(|sub| sub.live)
+                    {
+                        Err(conflict(
+                            "live subagents are running; wait until the agent and its subagents are idle",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            match pre_check {
+                Ok(()) => {
+                    // Drop `lease` before awaiting readiness so operator stop/remove can preempt cleanly.
+                    break lease.revocation_epoch();
+                }
+                Err(err)
+                    if is_waitable_idle_conflict(&err.message)
+                        && tokio::time::Instant::now() < idle_wait_deadline =>
+                {
+                    drop(lease);
+                    tokio::select! {
+                        biased;
+                        () = self.startup_revive.shutdown.cancelled() => {
+                            return Err(ContractError {
+                                code: -32004,
+                                message: super::revive_headed::OPERATOR_STOPPED_REVIVE_MESSAGE.into(),
+                            });
+                        }
+                        () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                    }
+                }
+                Err(err) => return Err(err),
             }
-            let pre_roots: Vec<(String, u32)> = AgentRuntimes::new(&self.store)
-                .find_by_runtime_id(&session.0)
-                .await
-                .map_err(|error| error.to_contract_error())?
-                .and_then(|rt| rt.os_pid)
-                .and_then(|pid| u32::try_from(pid).ok())
-                .filter(|pid| *pid > 0)
-                .map(|pid| vec![(session.0.clone(), pid)])
-                .unwrap_or_default();
-            if self
-                .subagents
-                .snapshot_for_runtime(&session.0, &pre_roots)
-                .iter()
-                .any(|sub| sub.live)
-            {
-                return Err(conflict(
-                    "live subagents are running; wait until the agent and its subagents are idle",
-                ));
-            }
-            lease.revocation_epoch()
-            // Drop `lease` before awaiting readiness so operator stop/remove can preempt cleanly.
         };
 
         // Verify harness revival prerequisites (e.g. desktop login keyring for agy) BEFORE final
@@ -437,6 +508,42 @@ impl AppState {
             });
         }
 
+        // Capture live ACP execution/approval mode BEFORE entering the zero-await teardown
+        // guard section so switching headless -> headed preserves live mode changes.
+        let captured_acp_mode: Option<String> =
+            if currently_headless && !req.headless && currently_live {
+                self.agent
+                    .acp_state(session)
+                    .await
+                    .ok()
+                    .and_then(|state| {
+                        state
+                            .pointer("/session/modes/currentModeId")
+                            .and_then(serde_json::Value::as_str)
+                            .or_else(|| {
+                                state
+                                    .pointer("/session/configOptions")
+                                    .and_then(serde_json::Value::as_array)
+                                    .and_then(|opts| {
+                                        opts.iter().find(|opt| {
+                                            opt.get("category").and_then(serde_json::Value::as_str)
+                                                == Some("mode")
+                                                || opt.get("id").and_then(serde_json::Value::as_str)
+                                                    == Some("mode")
+                                        })
+                                    })
+                                    .and_then(|opt| {
+                                        opt.get("currentValue").and_then(serde_json::Value::as_str)
+                                    })
+                            })
+                            .map(str::trim)
+                            .filter(|m| !m.is_empty())
+                            .map(ToOwned::to_owned)
+                    })
+            } else {
+                None
+            };
+
         // Final fenced teardown admission (ZERO awaits between guard acquisition and teardown):
         // hold exact turn/input exclusion, re-verify positive VerifiedIdle + empty composer +
         // no bus hold + no live subagents + no operator revocation, and retain the guard through
@@ -575,15 +682,21 @@ impl AppState {
                     &state_dir, session,
                 );
             let brain_root = nexus_harness_antigravity::native::bridge::default_brain_root();
-            nexus_harness_antigravity::storage::AntigravityRuntimeStateRepo::new(&self.store)
-                .advance_cursors_to_eof_for_mode_switch(
-                    session,
-                    &paths,
-                    &native_key,
-                    brain_root.as_deref(),
-                )
-                .await
-                .map_err(|error| error.to_contract_error())?;
+            let repo =
+                nexus_harness_antigravity::storage::AntigravityRuntimeStateRepo::new(&self.store);
+            repo.advance_cursors_to_eof_for_mode_switch(
+                session,
+                &paths,
+                &native_key,
+                brain_root.as_deref(),
+            )
+            .await
+            .map_err(|error| error.to_contract_error())?;
+            if let Some(mode) = captured_acp_mode.as_deref() {
+                repo.set_execution_mode(session, mode, Some(&state_dir))
+                    .await
+                    .map_err(|error| error.to_contract_error())?;
+            }
         }
 
         use nexus_store::repos::TransportModeSwitchOutcome;

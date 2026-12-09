@@ -209,6 +209,19 @@ impl AntigravityAdapter {
             .as_deref()
             .is_some_and(supports_prompt_steering_version)
     }
+
+    /// Apply the desired execution/approval mode (`initial_session_mode` or default `"auto"`)
+    /// after opening or resuming an `agy acp` session.
+    async fn apply_initial_session_mode(&self) {
+        let desired = self
+            .ctx
+            .initial_session_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(crate::headed::DEFAULT_HEADED_MODE);
+        let _ = self.engine.apply_session_mode(desired).await;
+    }
 }
 
 /// Returns true for semantic versions `>= 1.5.0`, where `agy acp` accepts a concurrent
@@ -343,7 +356,9 @@ impl Adapter for AntigravityAdapter {
         self.engine.spawn_and_initialize(&self.command).await?;
         self.engine
             .new_session(self.ctx.cwd.as_deref(), &self.ctx)
-            .await
+            .await?;
+        self.apply_initial_session_mode().await;
+        Ok(())
     }
 
     async fn resume(&self, resume_key: &str) -> Result<(), NexusError> {
@@ -359,7 +374,9 @@ impl Adapter for AntigravityAdapter {
         // the same live connection via `new_session_only()`.
         self.engine
             .resume_session(resume_key, self.ctx.cwd.as_deref(), &self.ctx)
-            .await
+            .await?;
+        self.apply_initial_session_mode().await;
+        Ok(())
     }
 
     async fn inject(&self, prompt: String) -> Result<(), AdapterInjectError> {
@@ -457,7 +474,9 @@ impl Adapter for AntigravityAdapter {
         }
         self.engine
             .new_session(self.ctx.cwd.as_deref(), &self.ctx)
-            .await
+            .await?;
+        self.apply_initial_session_mode().await;
+        Ok(())
     }
 
     fn is_turn_busy(&self) -> bool {
@@ -468,6 +487,10 @@ impl Adapter for AntigravityAdapter {
         self.engine
             .try_lock_turn_owned()
             .map(|guard| Box::new(guard) as Box<dyn std::any::Any + Send + Sync>)
+    }
+
+    fn is_idle_for_teardown(&self) -> bool {
+        self.engine.is_idle_for_teardown()
     }
 
     async fn wait_for_turn_idle(&self) {

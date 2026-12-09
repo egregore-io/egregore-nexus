@@ -386,6 +386,7 @@ pub(super) enum RevivePlan {
         Option<nexus_agent::adapter::ResumeConfiguredModel>,
         AcpResumeFallback,
         Vec<String>,
+        Option<String>,
     ),
     CodexAppServer(
         PlanMeta,
@@ -1076,13 +1077,14 @@ impl AppState {
                     fresh_ck,
                     fresh_row.cwd.clone(),
                 );
-                let extra_workspace_dirs = if fresh_kind.as_str() == "agy" {
-                    self.antigravity_sidecar_revive_spec(&fresh_row.session_id)
+                let (extra_workspace_dirs, initial_session_mode) = if fresh_kind.as_str() == "agy" {
+                    let (_, dirs, mode) = self
+                        .antigravity_sidecar_revive_spec(&fresh_row.session_id)
                         .await
-                        .map_err(PlanRejection::Ineligible)?
-                        .1
+                        .map_err(PlanRejection::Ineligible)?;
+                    (dirs, mode)
                 } else {
-                    Vec::new()
+                    (Vec::new(), None)
                 };
                 let mut acp_meta = meta(cwd.clone().unwrap_or_default(), None);
                 acp_meta.kind = fresh_kind;
@@ -1108,6 +1110,7 @@ impl AppState {
                     resume_model,
                     fallback,
                     extra_workspace_dirs,
+                    initial_session_mode,
                 ))
             }
             ReviveRoute::CodexAppServer => {
@@ -1728,6 +1731,7 @@ impl AppState {
                 resume_model,
                 fallback,
                 extra_workspace_dirs,
+                initial_session_mode,
             ) => {
                 let agent = self
                     .agent_concrete
@@ -1751,6 +1755,7 @@ impl AppState {
                             attempt,
                             mcp_hub,
                             extra_workspace_dirs,
+                            initial_session_mode,
                         )
                         .await
                 } else {
@@ -1768,6 +1773,7 @@ impl AppState {
                             fallback,
                             mcp_hub,
                             extra_workspace_dirs,
+                            initial_session_mode,
                         )
                         .await
                 };

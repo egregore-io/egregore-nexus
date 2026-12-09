@@ -759,6 +759,54 @@ impl<'a> AntigravityRuntimeStateRepo<'a> {
         Ok((session_id, add_dirs, execution_mode))
     }
 
+    /// Persist an updated Antigravity execution/approval mode (e.g. `"auto"`, `"plan"`,
+    /// `"accept-edits"`, `"default"`) in both `antigravity_runtime_state` and the bridge
+    /// `launch_settings.json` file so headless <-> headed switches preserve live mode changes.
+    pub async fn set_execution_mode(
+        &self,
+        runtime_id: &SessionId,
+        execution_mode: &str,
+        fallback_state_dir: Option<&Path>,
+    ) -> Result<(), NexusError> {
+        let mode = execution_mode.trim();
+        if mode.is_empty() {
+            return Ok(());
+        }
+        self.ensure_schema().await?;
+        let existing = self.find_by_runtime_id(runtime_id).await?;
+        let bridge_dir = existing
+            .as_ref()
+            .and_then(|s| s.bridge_dir.clone())
+            .or_else(|| {
+                fallback_state_dir.map(|root| {
+                    crate::native::bridge::AntigravityNativeBridgePaths::new(root, runtime_id)
+                        .bridge_dir
+                })
+            });
+        if let Some(dir) = bridge_dir.as_deref() {
+            if dir.exists() {
+                let mut merged = read_launch_settings_file(dir)?.unwrap_or_default();
+                merged.execution_mode = Some(mode.to_string());
+                write_launch_settings_file(dir, &merged)?;
+            }
+        }
+        let ts = now();
+        self.store
+            .conn
+            .execute(
+                "INSERT INTO antigravity_runtime_state (
+                    runtime_id, execution_mode, hook_cursor, transcript_cursor, created_at, updated_at
+                ) VALUES (?1, ?2, 0, 0, ?3, ?3)
+                ON CONFLICT(runtime_id) DO UPDATE SET
+                    execution_mode = excluded.execution_mode,
+                    updated_at = excluded.updated_at",
+                params![runtime_id.0.clone(), mode, ts],
+            )
+            .await
+            .map_err(store_err)?;
+        Ok(())
+    }
+
     /// Load the Antigravity sidecar state for one Nexus runtime id.
     pub async fn find_by_runtime_id(
         &self,
