@@ -16,8 +16,9 @@ import {
   type DaemonPushConnection,
 } from "../agui/daemonPushRelay.mjs";
 import { handleWs } from "../agui/ws.mjs";
+import { DeviceSessionHub } from "../devices/sessionHub";
 import { Kind, Tier } from "@shared/types";
-import type { GatewayCallerIdentity } from "../api/http";
+import type { DevicePrincipal, GatewayCallerIdentity } from "../api/http";
 import { GatewayProjectionService, type GatewayProjectionConnection } from "../projection/service";
 import { canonicalRuntimes } from "../read/canonical";
 import { startGatewayHotCache, stopGatewayHotCache } from "../recording/hotCacheRuntime";
@@ -1864,6 +1865,175 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     ).toBe(false);
 
     handleNarrow.close();
+  });
+
+  it("Batch6 P1: enforceDeviceResources invalidates #cachedCaller on live grant narrowing without nowStore authRevision bump", async () => {
+    const db = await testDb();
+    const meta = await getDurableQueueMeta(db);
+    const nowStore = createGatewayNowStore({ gatewayBootId: "gw-dp-enforce-1" });
+    nowStore.applyBootstrapSnapshot({
+      daemonBootId: "d-enf",
+      capturedAt: 1000,
+      agents: [
+        {
+          agentId: "agent-allowed",
+          name: "allowed",
+          owner: "owner",
+          metadata: { ownerAgentId: "u_owner", ownerName: "owner" },
+          state: "active",
+          status: "online",
+        },
+        {
+          agentId: "agent-narrowed",
+          name: "narrowed",
+          owner: "owner",
+          metadata: { ownerAgentId: "u_owner", ownerName: "owner" },
+          state: "active",
+          status: "online",
+        },
+      ],
+      runtimes: [
+        { runtimeId: "rt-allowed", agentId: "agent-allowed", sessionId: "ses-allowed", status: "running", startedAt: 1000 },
+        { runtimeId: "rt-narrowed", agentId: "agent-narrowed", sessionId: "ses-narrowed", status: "running", startedAt: 1000 },
+      ],
+    });
+
+    const hub = new DeviceSessionHub();
+    const makePrincipal = (agentIds: string[], grantRevision: number): DevicePrincipal => ({
+      deviceId: "dev-live-narrow",
+      sessionId: "dses-live-narrow",
+      scopes: new Set(["read"]),
+      resources: {
+        agentIds,
+        denyAgentIds: [],
+        threadIds: [],
+        denyThreadIds: [],
+        projectIds: [],
+        operateActions: [],
+      },
+      keyEpoch: 1,
+      policyRevision: 1,
+      grantRevision,
+      expiresAt: Date.now() + 60_000,
+      idleTimeoutMs: 60_000,
+      operateExpiresAt: null,
+    });
+
+    let activePrincipal = makePrincipal(["agent-allowed", "agent-narrowed"], 1);
+    const makeCaller = (): GatewayCallerIdentity => ({
+      agentId: "local:default:local-operator",
+      name: "local-operator",
+      project: "default",
+      kind: Kind.Human,
+      tier: Tier.Admin,
+      devicePrincipal: activePrincipal,
+    });
+
+    const sock = new FakeSocket();
+    const handle = handleWs(
+      sock,
+      new Request("http://localhost/ws", {
+        headers: { cookie: "nexus_device_session=nx_dev_live_narrow_token" },
+      }),
+      {
+        canonicalDb: () => db,
+        nowStore,
+        pushEvents: createGatewayPushEvents(),
+        deviceSessionHub: hub,
+        resolveDevicePrincipal: async () => ({ kind: "caller", caller: makeCaller() }),
+        resolveCaller: async () => makeCaller(),
+      } as never,
+    );
+
+    await waitFor(() => hub.activeCount("dev-live-narrow") === 1);
+    sock.emit("message", Buffer.from(JSON.stringify({ t: "subscribe", topic: "now.agent.status", afterSeq: 0 })));
+    sock.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({
+          t: "subscribe",
+          topic: "evt.delivery.settled",
+          streamEpoch: meta.durableEpoch,
+          afterSeq: 0,
+        }),
+      ),
+    );
+    await waitFor(() => sock.sent.filter((m) => m.t === "catchup.end").length >= 2);
+
+    // Populate #cachedCaller with initial grants allowing agent-narrowed.
+    nowStore.applyClassAProjectionEvent({
+      kind: "presence.changed",
+      occurredAt: 7000,
+      payload: { agentId: "agent-narrowed", runtimeId: "rt-narrowed", presence: "busy" },
+    });
+    notifyDurableEventCommitted({
+      seq: 1,
+      durableEpoch: meta.durableEpoch,
+      eventId: "enforce:1",
+      daemonEpoch: "d-enf",
+      daemonSeq: 1,
+      topic: "evt.delivery.settled",
+      kind: "delivery.settled",
+      occurredAt: 7001,
+      payload: { recipientAgentId: "agent-narrowed", recipientSessionId: "ses-narrowed", status: "delivered" },
+    });
+    await waitFor(
+      () =>
+        sock.sent.some((m) => m.t === "topic.event" && m.topic === "now.agent.status" && (m.data as { agentId?: string })?.agentId === "agent-narrowed")
+        && sock.sent.some((m) => m.t === "topic.event" && m.topic === "evt.delivery.settled" && Number(m.seq) === 1),
+    );
+
+    // Narrow device grants via DeviceSessionHub WITHOUT bumping nowStore.authRevision.
+    const authRevBefore = nowStore.authRevision;
+    const sentBeforeNarrow = sock.sent.length;
+    activePrincipal = makePrincipal(["agent-allowed"], 2);
+    expect(hub.notifyGrantsUpdated("dev-live-narrow", activePrincipal)).toBe(1);
+    expect(nowStore.authRevision).toBe(authRevBefore);
+
+    nowStore.applyClassAProjectionEvent({
+      kind: "presence.changed",
+      occurredAt: 7100,
+      payload: { agentId: "agent-narrowed", runtimeId: "rt-narrowed", presence: "idle" },
+    });
+    nowStore.applyClassAProjectionEvent({
+      kind: "presence.changed",
+      occurredAt: 7101,
+      payload: { agentId: "agent-allowed", runtimeId: "rt-allowed", presence: "busy" },
+    });
+    notifyDurableEventCommitted({
+      seq: 2,
+      durableEpoch: meta.durableEpoch,
+      eventId: "enforce:2",
+      daemonEpoch: "d-enf",
+      daemonSeq: 2,
+      topic: "evt.delivery.settled",
+      kind: "delivery.settled",
+      occurredAt: 7102,
+      payload: { recipientAgentId: "agent-narrowed", recipientSessionId: "ses-narrowed", status: "delivered" },
+    });
+    notifyDurableEventCommitted({
+      seq: 3,
+      durableEpoch: meta.durableEpoch,
+      eventId: "enforce:3",
+      daemonEpoch: "d-enf",
+      daemonSeq: 3,
+      topic: "evt.delivery.settled",
+      kind: "delivery.settled",
+      occurredAt: 7103,
+      payload: { recipientAgentId: "agent-allowed", recipientSessionId: "ses-allowed", status: "delivered" },
+    });
+
+    await waitFor(
+      () =>
+        sock.sent.slice(sentBeforeNarrow).some((m) => m.t === "topic.event" && m.topic === "now.agent.status" && (m.data as { agentId?: string })?.agentId === "agent-allowed")
+        && sock.sent.slice(sentBeforeNarrow).some((m) => m.t === "topic.event" && m.topic === "evt.delivery.settled" && Number(m.seq) === 3),
+    );
+    const afterNarrow = sock.sent.slice(sentBeforeNarrow);
+    expect(
+      afterNarrow.some((m) => m.t === "topic.event" && JSON.stringify(m.data).includes("agent-narrowed")),
+    ).toBe(false);
+
+    handle.close();
   });
 
   it("strips legacy-name: prefix when hydrating thread_members into NowStore on restart", async () => {

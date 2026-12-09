@@ -2971,6 +2971,7 @@ class DeveloperEventSubscriptions {
 
   enforceDeviceResources(nextPrincipal, boundAgentId) {
     if (this.#closed) return;
+    this.#invalidateCachedCaller();
     if (!nextPrincipal.scopes.has("read")) {
       for (const topic of [...this.#topics.keys()]) {
         this.#stopTopic(topic, false);
