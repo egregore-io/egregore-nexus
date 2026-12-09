@@ -2211,3 +2211,228 @@ async fn t1168_acp_streaming_coalesces_burst_text_deltas() {
     );
     adapter.kill().await;
 }
+
+#[tokio::test]
+async fn t1168_r2_steer_via_prompt_keeps_stream_and_turn_lock_open_when_req1_finishes_first() {
+    use nexus_agent::NativeSteerOutcome;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("t1168-r2-steer-fifo");
+    let script = tmp.path().join("fifo_steer_acp.py");
+    let log = tmp.path().join("frames.jsonl");
+    let req1_seen = tmp.path().join("req1.seen");
+    let req1_done = tmp.path().join("req1.done");
+    let req2_release = tmp.path().join("req2.release");
+    let py = r#"#!/usr/bin/env python3
+import json, os, sys, threading, time
+
+log_path = os.environ["TEST_FRAME_LOG"]
+req1_seen = os.environ["TEST_REQ1_SEEN"]
+req1_done = os.environ["TEST_REQ1_DONE"]
+req2_release = os.environ["TEST_REQ2_RELEASE"]
+lock = threading.Lock()
+prompts = []
+
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def finish_fifo(req1_id, req2_id):
+    # Answer req1 FIRST (FIFO), then stream steered output, then wait for gate before answering req2.
+    send({"jsonrpc": "2.0", "id": req1_id, "result": {"stopReason": "end_turn"}})
+    open(req1_done, "w").write("done")
+    time.sleep(0.08)
+    for chunk in ("steered-a ", "steered-b"):
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s_fifo_1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": chunk},
+                },
+            },
+        })
+    deadline = time.time() + 5.0
+    while not os.path.exists(req2_release) and time.time() < deadline:
+        time.sleep(0.01)
+    send({"jsonrpc": "2.0", "id": req2_id, "result": {"stopReason": "end_turn"}})
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    with open(log_path, "a") as f:
+        f.write(json.dumps(msg) + "\n")
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.14"},
+                "agentCapabilities": {"loadSession": True},
+            },
+        })
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "s_fifo_1"}})
+    elif method == "session/prompt":
+        prompts.append(req_id)
+        if len(prompts) == 1:
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s_fifo_1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "req1-part "},
+                    },
+                },
+            })
+            open(req1_seen, "w").write("1")
+        elif len(prompts) == 2:
+            threading.Thread(target=finish_fifo, args=(prompts[0], prompts[1]), daemon=True).start()
+"#;
+    std::fs::write(&script, py).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let cmd = HarnessCommand {
+        program: "python3".into(),
+        args: vec![script.display().to_string()],
+        cwd: Some(tmp.path().display().to_string()),
+        env: vec![
+            ("TEST_FRAME_LOG".into(), log.display().to_string()),
+            ("TEST_REQ1_SEEN".into(), req1_seen.display().to_string()),
+            ("TEST_REQ1_DONE".into(), req1_done.display().to_string()),
+            ("TEST_REQ2_RELEASE".into(), req2_release.display().to_string()),
+        ],
+    };
+    let adapter = DirectEngineAdapter::new(cmd, AcpEngine::new());
+    adapter.open_session().await.unwrap();
+
+    let sink = Arc::new(RecordingSink::default());
+    let agent = Agent::new(
+        AdapterRegistry::default(),
+        Arc::new(StubIdentity),
+        sink.clone(),
+    );
+    let sid = SessionId("s_t1168_r2_fifo".into());
+    agent.bind_session(sid.clone(), "a", "p", adapter.clone(), false);
+
+    let PromptAcceptanceOutcome::Submitted(receipt) = agent
+        .submit_prompt_for_acceptance(
+            &sid,
+            "turn 1".into(),
+            sink.clone(),
+            user_input_event(&sid, "turn 1", "cm_r2_1"),
+            TestFence::new(),
+        )
+        .await
+    else {
+        panic!("expected Submitted");
+    };
+    assert_eq!(receipt.wait().await, PromptTransportReceipt::AcceptedWritten);
+
+    // Wait until req1 is active inside the bridge.
+    let wait_seen = tokio::time::timeout(Duration::from_secs(3), async {
+        while !req1_seen.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(wait_seen.is_ok(), "req1 never reached bridge");
+
+    // Inject concurrent mid-turn steer via steer_via_prompt.
+    let steer_res = adapter
+        .engine
+        .steer_via_prompt("redirect in place".into())
+        .await
+        .expect("mid-turn steer_via_prompt must succeed");
+    assert_eq!(steer_res, NativeSteerOutcome::Injected);
+
+    // Wait until req1 has ALREADY been answered by the bridge while req2 is still in flight.
+    let wait_req1_done = tokio::time::timeout(Duration::from_secs(3), async {
+        while !req1_done.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(wait_req1_done.is_ok(), "req1 never answered");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Even AFTER req1 answered end_turn, turn_lock MUST stay held and TurnEnd MUST NOT have
+    // emitted while req2 is still running!
+    assert!(
+        adapter.is_turn_busy(),
+        "turn_lock must remain held after req1 answers until tracked req2 settles"
+    );
+    assert!(
+        !sink.snapshot().iter().any(|ev| matches!(
+            ev,
+            WsEvent::AgentUpdate {
+                kind: AgentUpdateKind::TurnEnd,
+                ..
+            }
+        )),
+        "TurnEnd must not emit while tracked steer req2 is still in flight"
+    );
+
+    // Release req2 -> turn completes cleanly and all steered text arrived BEFORE TurnEnd.
+    std::fs::write(&req2_release, "go").unwrap();
+    agent.wait_for_turn_completion(&sid).await.unwrap();
+    agent.flush_pending_projections(Duration::from_secs(2)).await;
+
+    let events = sink.snapshot();
+    let turn_end_idx = events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                WsEvent::AgentUpdate {
+                    kind: AgentUpdateKind::TurnEnd,
+                    ..
+                }
+            )
+        })
+        .expect("TurnEnd must emit once req2 completes");
+    let text_before_end: String = events[..turn_end_idx]
+        .iter()
+        .filter_map(|ev| match ev {
+            WsEvent::AgentUpdate {
+                kind: AgentUpdateKind::Text,
+                data,
+                ..
+            } => data.get("text").and_then(|v| v.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        text_before_end, "req1-part steered-a steered-b",
+        "all post-req1 steered chunks must stream before TurnEnd; got {text_before_end:?}"
+    );
+
+    // After turn completion, steer_via_prompt must return PromptRequired with 0 extra frames.
+    let frames_before = logged_prompt_frames(&log).len();
+    assert_eq!(frames_before, 2);
+    let after_idle = adapter
+        .engine
+        .steer_via_prompt("too late".into())
+        .await
+        .expect("idle steer_via_prompt must return PromptRequired");
+    assert_eq!(after_idle, NativeSteerOutcome::PromptRequired);
+    assert_eq!(
+        logged_prompt_frames(&log).len(),
+        2,
+        "idle steer_via_prompt must write 0 frames"
+    );
+
+    adapter.kill().await;
+}

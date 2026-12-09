@@ -1387,6 +1387,83 @@ impl PromptEvidence {
     }
 }
 
+enum SteerDrainOutcome {
+    Completed,
+    Cancelled,
+    TimedOut,
+}
+
+/// RAII guard for per-turn concurrent `steer_via_prompt` completion waiters.
+/// Armed when a primary turn starts and drained/disarmed atomically before closing
+/// `relay_guard`, emitting `TurnEnd`, or releasing `turn_lock`.
+struct ActiveTurnSteersGuard {
+    steers: Arc<Mutex<Option<Vec<oneshot::Receiver<()>>>>>,
+}
+
+impl ActiveTurnSteersGuard {
+    fn arm(steers: Arc<Mutex<Option<Vec<oneshot::Receiver<()>>>>>) -> Self {
+        *steers.lock().unwrap() = Some(Vec::new());
+        Self { steers }
+    }
+
+    async fn drain_and_disarm(
+        self,
+        updates: &Arc<TurnActivity>,
+        cancel_gen_ref: &Arc<std::sync::atomic::AtomicU64>,
+        cancel_notify: &Arc<tokio::sync::Notify>,
+        observed_cancel_gen: u64,
+        cancel_settle_grace: Duration,
+        timeout: Duration,
+    ) -> SteerDrainOutcome {
+        let mut cancelled = false;
+        loop {
+            let batch = {
+                let mut guard = self.steers.lock().unwrap();
+                let Some(list) = guard.as_mut() else {
+                    return if cancelled {
+                        SteerDrainOutcome::Cancelled
+                    } else {
+                        SteerDrainOutcome::Completed
+                    };
+                };
+                if list.is_empty() {
+                    *guard = None;
+                    return if cancelled {
+                        SteerDrainOutcome::Cancelled
+                    } else {
+                        SteerDrainOutcome::Completed
+                    };
+                }
+                std::mem::take(list)
+            };
+            for mut rx in batch {
+                if cancelled {
+                    let _ = tokio::time::timeout(cancel_settle_grace, &mut rx).await;
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut rx => {}
+                    () = wait_for_cancel_after_shared(cancel_gen_ref, cancel_notify, observed_cancel_gen) => {
+                        cancelled = true;
+                        let _ = tokio::time::timeout(cancel_settle_grace, &mut rx).await;
+                    }
+                    () = wait_for_inactivity_timeout(updates, timeout) => {
+                        *self.steers.lock().unwrap() = None;
+                        return SteerDrainOutcome::TimedOut;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ActiveTurnSteersGuard {
+    fn drop(&mut self) {
+        *self.steers.lock().unwrap() = None;
+    }
+}
+
 /// A live, initialized ACP connection plus the harness's assigned session id.
 struct LiveConn {
     protocol: Arc<super::session_protocol::Bridge>,
@@ -1497,6 +1574,11 @@ pub struct AcpEngine {
     /// Bounded grace period for an in-flight `session/prompt` RPC to answer after `session/cancel`
     /// before local fallback settles the turn.
     cancel_settle_grace: Duration,
+    /// Per-turn completion waiters for concurrent mid-turn `session/prompt` steers (`steer_via_prompt`).
+    /// `Some(vec)` while a primary turn is actively accepting steers; drained and cleared to `None`
+    /// before closing `relay_guard`, emitting `TurnEnd`, or releasing `turn_lock`.
+    /// Leaf lock — never held across `.await` or before any other engine mutex.
+    active_turn_steers: Arc<Mutex<Option<Vec<oneshot::Receiver<()>>>>>,
     /// Strict operator prompts waiting for `turn_lock`; durable bus turns that have not sent their
     /// prompt yield to them (Lens prompts go first).
     operator_waiting: Arc<std::sync::atomic::AtomicUsize>,
@@ -1823,6 +1905,7 @@ impl AcpEngine {
             prompt_dispatch_lock: Arc::new(AsyncMutex::new(())),
             cancel_in_flight: Arc::new(AsyncMutex::new(())),
             cancel_settle_grace: CANCEL_SETTLE_GRACE,
+            active_turn_steers: Arc::new(Mutex::new(None)),
             operator_waiting: Arc::default(),
             operator_released: Arc::default(),
             bridge_limits: AcpBridgeLimits::default(),
@@ -2120,13 +2203,24 @@ impl AcpEngine {
         use nexus_contracts::{codes, ContractError};
         use super::{NativeSteerError, NativeSteerOutcome};
 
-        if self.turn_lock.try_lock().is_ok() {
+        if self.active_turn_steers.lock().unwrap().is_none() {
             return Ok(NativeSteerOutcome::PromptRequired);
         }
         let _dispatch_guard = self.prompt_dispatch_lock.lock().await;
-        if self.turn_lock.try_lock().is_ok() {
-            return Ok(NativeSteerOutcome::PromptRequired);
-        }
+        // Register our completion waiter atomically BEFORE committing the write to stdin.
+        // If the primary turn already drained and disarmed `active_turn_steers`, return
+        // `PromptRequired` with zero wire frames written. If registration succeeds, the primary
+        // turn cannot drop `relay_guard`, emit `TurnEnd`, or release `turn_lock` until `done_tx`
+        // resolves or drops.
+        let done_tx = {
+            let mut active = self.active_turn_steers.lock().unwrap();
+            let Some(waiters) = active.as_mut() else {
+                return Ok(NativeSteerOutcome::PromptRequired);
+            };
+            let (tx, rx) = oneshot::channel();
+            waiters.push(rx);
+            tx
+        };
         let (connection, session_id, protocol) = {
             let guard = self.conn.lock().await;
             let live = guard.as_ref().ok_or_else(|| {
@@ -2176,9 +2270,11 @@ impl AcpEngine {
         match tokio::time::timeout(steer_timeout, write_admitted_rx).await {
             Ok(Ok(Ok(()))) => {
                 self.updates.touch();
-                // Drain the concurrent steer `session/prompt` RPC response in the background so
-                // the primary turn's supervisor stays responsible for `turn_lock` and `TurnEnd`.
+                // Keep `done_tx` alive until the concurrent steer `session/prompt` RPC settles so
+                // the primary turn keeps `relay_guard` and `turn_lock` open across all post-req1
+                // steered output until every steer response finishes.
                 tokio::spawn(async move {
+                    let _done = done_tx;
                     let _ = prompt_turn.block_task().await;
                 });
                 Ok(NativeSteerOutcome::Injected)
@@ -3208,6 +3304,7 @@ impl AcpEngine {
             let pending = PendingMetadataRequest::new(self.model_metadata.clone(), model_owner, id);
             (sent, pending)
         };
+        let steers_guard = ActiveTurnSteersGuard::arm(Arc::clone(&self.active_turn_steers));
         if let Some(event) = accepted_event {
             self.updates.push_event(event);
         }
@@ -3323,6 +3420,26 @@ impl AcpEngine {
                 }
             }
             () = wait_for_inactivity_timeout(&activity, timeout) => Err(()),
+        };
+        let outcome = if outcome.is_ok() {
+            match steers_guard
+                .drain_and_disarm(
+                    &activity,
+                    &self.cancel_generation,
+                    &self.cancel_notify,
+                    cancel_generation,
+                    self.cancel_settle_grace,
+                    timeout,
+                )
+                .await
+            {
+                SteerDrainOutcome::Completed => outcome,
+                SteerDrainOutcome::Cancelled => Ok(TurnEnd::Cancelled),
+                SteerDrainOutcome::TimedOut => Err(()),
+            }
+        } else {
+            drop(steers_guard);
+            outcome
         };
 
         let buffered = activity.buffered_len();
@@ -3751,6 +3868,7 @@ impl AcpEngine {
                 updates: Arc::clone(&self.updates),
                 token: relay_token,
             };
+            let steers_guard = ActiveTurnSteersGuard::arm(Arc::clone(&self.active_turn_steers));
             let updates = Arc::clone(&self.updates);
             let cancel_gen_ref = Arc::clone(&self.cancel_generation);
             let cancel_notify = Arc::clone(&self.cancel_notify);
@@ -3902,6 +4020,29 @@ impl AcpEngine {
                         }
                     }
                     () = wait_for_inactivity_timeout(&updates, timeout) => Err(()),
+                };
+                // Drain every registered mid-turn `steer_via_prompt` waiter and atomically disarm
+                // `active_turn_steers` BEFORE closing `relay_guard`, emitting `TurnEnd`, or
+                // releasing `turn_lock`.
+                let outcome = if outcome.is_ok() {
+                    match steers_guard
+                        .drain_and_disarm(
+                            &updates,
+                            &cancel_gen_ref,
+                            &cancel_notify,
+                            cancel_generation,
+                            cancel_settle_grace,
+                            timeout,
+                        )
+                        .await
+                    {
+                        SteerDrainOutcome::Completed => outcome,
+                        SteerDrainOutcome::Cancelled => Ok(TurnEnd::Cancelled),
+                        SteerDrainOutcome::TimedOut => Err(()),
+                    }
+                } else {
+                    drop(steers_guard);
+                    outcome
                 };
 
                 let model_events = updates.model_events().saturating_sub(model_events_before);
