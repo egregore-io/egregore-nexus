@@ -124,6 +124,9 @@ export interface AguiWsDeps {
   resolveFleetMember?: (target: { agentId?: string; sessionId?: string }) => Promise<Record<string, unknown> | null | undefined>;
   deviceSessionHub?: import("../devices/sessionHub").DeviceSessionHub;
   deviceDb?: () => Promise<import("@libsql/client").Client> | import("@libsql/client").Client;
+  canonicalDb?: () => Promise<import("@libsql/client").Client> | import("@libsql/client").Client;
+  authMode?: import("../auth/webAuthMode").WebAuthMode;
+  nexusHome?: string;
   now?: () => number;
   resolveDevicePrincipal?: (
     request: Request,

@@ -6,6 +6,8 @@ import type { ApiRequest, GatewayCallerIdentity } from "../api/http";
 import { bearerFromAuthorization, hasForwardedProxyHeaders } from "../auth/requestIdentity";
 import { parseCookies } from "../http/cookies";
 import { loadOrCreateNodeSigningIdentity, type NodeSigningIdentity } from "../peer/nodeIdentity";
+import { gatewayPeerLinkManager } from "../peer/registry";
+import { broadcastOwnerCredentialsToOwnerPeers } from "../peer/sessionProxy";
 import { gatewayTunnelClient } from "../remote/registry";
 import type { TunnelClient, TunnelStatusSnapshot } from "../remote/tunnelClient";
 import { buildTunnelPublicUrl } from "../remote/tunnelProtocol";
@@ -409,6 +411,12 @@ async function dispatchLocalDeviceAdmin(
       now,
       sync: deps.syncDeviceAuthority,
     });
+    const peerManager = gatewayPeerLinkManager();
+    if (peerManager) {
+      void broadcastOwnerCredentialsToOwnerPeers(peerManager, db, { deviceSessionHub: hub }).catch(
+        () => undefined,
+      );
+    }
     return json({ ok: true, ...result });
   }
 
@@ -450,6 +458,12 @@ async function dispatchLocalDeviceAdmin(
         });
       },
     });
+    const peerManager = gatewayPeerLinkManager();
+    if (peerManager) {
+      void broadcastOwnerCredentialsToOwnerPeers(peerManager, db, { deviceSessionHub: hub }).catch(
+        () => undefined,
+      );
+    }
     return json({ ok: true, ...result });
   }
 
@@ -467,6 +481,12 @@ async function dispatchLocalDeviceAdmin(
         hub.closeDevice(deviceId, "device_revoked");
       },
     });
+    const peerManager = gatewayPeerLinkManager();
+    if (peerManager) {
+      void broadcastOwnerCredentialsToOwnerPeers(peerManager, db, { deviceSessionHub: hub }).catch(
+        () => undefined,
+      );
+    }
     return json({ ok: true, ...result });
   }
 

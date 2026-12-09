@@ -2120,6 +2120,11 @@ async fn resolve_command_caller_with_kind(
                     "delegated peer command caller requires a verified entity kind",
                 )
             })?;
+        let access = if row.caller_tier.as_deref() == Some("peer_owner") {
+            "peer:owner"
+        } else {
+            "peer"
+        };
         return Ok((
             Caller {
                 agent_id: None,
@@ -2132,7 +2137,7 @@ async fn resolve_command_caller_with_kind(
                 project: row.project.clone(),
                 tier: Tier::Agent,
                 locality: Locality::Trusted,
-                access: Some("peer".into()),
+                access: Some(access.into()),
                 principal_id: row.caller_principal_id.clone(),
             },
             Some(kind),
@@ -2470,31 +2475,25 @@ fn is_gateway_delegated_peer_principal(row: &CommandIntentRow) -> bool {
     else {
         return false;
     };
-    is_gateway_delegated_peer_command(&row.kind)
+    let tier_and_kind_ok = match row.caller_tier.as_deref() {
+        Some("agent") => matches!(
+            row.caller_kind.as_deref(),
+            Some(kind)
+                if kind == entity_kind::dotted(Locality::Trusted, Kind::Human).as_str()
+                    || kind == entity_kind::dotted(Locality::Trusted, Kind::Agent).as_str()
+        ),
+        Some("peer_owner") => {
+            row.caller_kind.as_deref()
+                == Some(entity_kind::dotted(Locality::Trusted, Kind::Human).as_str())
+        }
+        _ => false,
+    };
+    tier_and_kind_ok
         && row.project == "default"
         && session_ns == principal_ns
         && row.caller_runtime_id == row.caller_session_id
         && row.caller_agent_id.is_none()
         && row.caller_client_key.is_none()
-        && matches!(
-            row.caller_kind.as_deref(),
-            Some(kind)
-                if kind == entity_kind::dotted(Locality::Trusted, Kind::Human).as_str()
-                    || kind == entity_kind::dotted(Locality::Trusted, Kind::Agent).as_str()
-        )
-        && row.caller_tier.as_deref() == Some("agent")
-}
-
-pub(super) fn is_gateway_delegated_peer_command(kind: &str) -> bool {
-    matches!(
-        kind,
-        command_kinds::message_post::SEND
-            | command_kinds::harness::PROMPT
-            | command_kinds::harness::INTERRUPT
-            | command_kinds::thread::CREATE
-            | command_kinds::thread::ADD_MEMBER
-            | command_kinds::thread::REMOVE_MEMBER
-    )
 }
 
 fn unauthorized_command_caller(message: impl Into<String>) -> ContractError {

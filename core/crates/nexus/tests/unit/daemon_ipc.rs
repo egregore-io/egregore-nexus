@@ -68,9 +68,14 @@ fn peer_ingress_requires_a_bound_non_admin_caller_and_supported_command() {
         send,
         &renamed_uuid_peer
     ));
-    assert!(!is_gateway_delegated_peer_principal(
-        command_kinds::thread::DELETE,
-        &uuid_peer
+    // T-1084 Gateway boundary rule: daemon validates structural delegated-peer identity shape
+    // and never duplicates outside peer command allowlists (enforced strictly in Gateway).
+    assert!(is_gateway_delegated_peer_principal(
+        command_kinds::harness::SWITCH_MODE,
+        &DaemonIpcCaller {
+            access: Some("peer:owner".into()),
+            ..uuid_peer.clone()
+        }
     ));
 
     for refused in [

@@ -238,7 +238,10 @@ function toDaemonIpcCaller(caller: GatewayCallerIdentity): DaemonIpcCaller {
   const runtimeId = nonEmptyString(caller.runtimeId);
   const agentId = nonEmptyString(caller.agentId);
   const clientKey = nonEmptyString(caller.clientKey);
-  const access = nonEmptyString(caller.access);
+  const access =
+    caller.access === "peer" && caller.peerLinkMode === "owner"
+      ? "peer:owner"
+      : nonEmptyString(caller.access);
   const principalId = nonEmptyString(caller.principalId);
   return {
     ...(name ? { name } : {}),

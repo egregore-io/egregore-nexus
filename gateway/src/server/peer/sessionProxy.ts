@@ -5,6 +5,17 @@ import { AGENT_ATTACH_SCOPE, principalHasScope } from "@server/auth/principal";
 import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
 import type { HookDecisionsClient } from "@server/hookDecisionsClient.mjs";
 import { sanitizeHookRequestItem } from "@server/hookDecisionsClient.mjs";
+import { gatewayPushEvents } from "@server/agui/pushEventsBus.mjs";
+import { sharedDeviceSessionHub, type DeviceSessionHub } from "@server/devices/sessionHub";
+import {
+  exportOwnerDevicesSnapshot,
+  mergeReplicatedOwnerDevices,
+} from "@server/devices/replication";
+import {
+  connectLocalTerminalSocket,
+  decodeStrictBase64,
+  validateTerminalDimensions,
+} from "@server/terminal/bridge";
 import {
   canonicalAgentSessionTarget,
   canonicalSessionRuntimeId,
@@ -36,14 +47,24 @@ export const PEER_SESSION_RPC_METHODS = {
   facts: "session.facts",
   prompt: "session.prompt",
   interrupt: "session.interrupt",
+  switchMode: "session.switchMode",
+  steer: "session.steer",
+  compact: "session.compact",
   acpRequestsList: "session.acpRequests.list",
   acpRequestsRespond: "session.acpRequests.respond",
   hitlStatus: "session.hitlStatus",
+  agentLifecycleSubmit: "agent.lifecycle.submit",
+  agentLifecycleStatus: "agent.lifecycle.status",
+  agentSpawn: "agent.spawn",
+  agentDelete: "agent.delete",
+  ownerCredentialsSync: "owner.credentials.sync",
 } as const;
 
 export const PEER_SESSION_STREAM_KINDS = {
   events: "session.events",
   acpRequests: "session.acpRequests",
+  terminal: "session.terminal",
+  push: "session.push",
 } as const;
 
 const TALK_ALLOWED_EVENT_VIEWS = new Set(["agui", "nexus"]);
@@ -88,7 +109,12 @@ export interface PeerSessionHomeDeps {
   apiV1: (request: Request, peerAuth: PeerHomeAuthorizedContext) => Promise<Response>;
   prompt: (request: Request, peerAuth: PeerHomeAuthorizedContext) => Promise<Response>;
   interrupt: (request: Request, peerAuth: PeerHomeAuthorizedContext) => Promise<Response>;
+  steer?: (request: Request, peerAuth: PeerHomeAuthorizedContext) => Promise<Response>;
+  compact?: (request: Request, peerAuth: PeerHomeAuthorizedContext) => Promise<Response>;
   hookDecisions?: () => HookDecisionsClient | undefined;
+  pushEvents?: typeof gatewayPushEvents;
+  deviceSessionHub?: DeviceSessionHub;
+  nexusHome?: string;
   localOrigin?: string;
 }
 
@@ -121,8 +147,8 @@ export function authorizeOriginRemoteSessionCaller(
   if (!caller || !caller.name?.trim()) {
     return { ok: false, status: 401, code: "unauthorized", message: "not logged in" };
   }
-  // Never allow external/guest callers to pivot across a peer link.
-  if (caller.locality === Locality.External || caller.access === "guest") {
+  // Never allow external/guest or remote-device callers to pivot across a peer link.
+  if (caller.devicePrincipal || caller.locality === Locality.External || caller.access === "guest") {
     return {
       ok: false,
       status: 403,
@@ -187,6 +213,7 @@ export function buildDelegatedPeerCaller(
   peerNode: string,
   caller: PeerCallerContext,
   linkNamespace?: string,
+  linkMode?: PeerLinkMode,
 ): GatewayCallerIdentity {
   const baseName = stripNodeSuffix(caller.name);
   const qualifiedName = formatQualifiedRemoteName(baseName, peerNode);
@@ -204,6 +231,7 @@ export function buildDelegatedPeerCaller(
     kind: caller.kind === "agent" ? Kind.Agent : Kind.Human,
     locality: Locality.Trusted,
     access: "peer",
+    ...(linkMode ? { peerLinkMode: linkMode } : {}),
     principalId,
     tier: Tier.Agent,
     credentialFacet: "remote-mcp",
@@ -450,7 +478,7 @@ export function registerPeerSessionHandlers(
     if (!link || link.generation !== ctx.linkGeneration || link.approvalState !== "approved" || !link.linkId) {
       throw new PeerLinkError("forbidden", "peer link is not approved or no longer active", 403);
     }
-    const delegated = buildDelegatedPeerCaller(ctx.peerNode, parsedCaller.data, link.linkId);
+    const delegated = buildDelegatedPeerCaller(ctx.peerNode, parsedCaller.data, link.linkId, ctx.linkMode);
     return {
       p,
       auth: {
@@ -915,6 +943,395 @@ export function registerPeerSessionHandlers(
       );
     },
   );
+
+  // ── T-1084 Owner-only peer RPCs (switchMode, steer, compact, lifecycle, spawn/delete, cred sync) ──
+
+  const authorizeOwnerNodeCall = async (
+    rawParams: unknown,
+    label: string,
+    operation: PeerAgentCapability,
+    ctx: PeerLinkRequestContext,
+  ): Promise<{ p: Record<string, unknown>; db: Client; auth: PeerHomeAuthorizedContext }> => {
+    if (ctx.linkMode !== "owner") {
+      throw new PeerLinkError(
+        "forbidden",
+        `${label} is restricted to owner links`,
+        403,
+      );
+    }
+    const p = asRecord(rawParams, label);
+    const parsedCaller = peerCallerContextSchema.safeParse(p.caller);
+    if (!parsedCaller.success) {
+      throw new PeerLinkError(
+        "unauthorized",
+        `${label} requires a verified delegated caller context`,
+        401,
+      );
+    }
+    const expectedWireNode = ctx.wireNodeName ?? ctx.peerNode;
+    if (parsedCaller.data.node !== expectedWireNode) {
+      throw new PeerLinkError(
+        "forbidden_caller",
+        `caller node ${parsedCaller.data.node} does not match authenticated peer ${expectedWireNode}`,
+        403,
+      );
+    }
+    const db = await Promise.resolve(home.db());
+    const link = await getPeerLink(db, ctx.peerNode);
+    if (!link || link.generation !== ctx.linkGeneration || link.approvalState !== "approved" || !link.linkId || link.mode !== "owner") {
+      throw new PeerLinkError("forbidden", "owner peer link is not approved or no longer active", 403);
+    }
+    const delegated = buildDelegatedPeerCaller(ctx.peerNode, parsedCaller.data, link.linkId, "owner");
+    const agentId = typeof p.agentId === "string" ? p.agentId.trim() : "";
+    const sessionId = typeof p.sessionId === "string" ? p.sessionId.trim() : "";
+    const runtimeId = typeof p.runtimeId === "string" ? p.runtimeId.trim() : sessionId;
+    return {
+      p,
+      db,
+      auth: {
+        peerNode: ctx.peerNode,
+        linkGeneration: ctx.linkGeneration,
+        linkMode: "owner",
+        operation,
+        caller: delegated,
+        target: { agentId, sessionId, runtimeId },
+      },
+    };
+  };
+
+  manager.registerRpcHandler(PEER_SESSION_RPC_METHODS.switchMode, async (rawParams, ctx) => {
+    if (ctx.linkMode !== "owner") {
+      throw new PeerLinkError("forbidden", "mode switch is restricted to owner links", 403);
+    }
+    const { p, auth } = await authorizeHomeCall(rawParams, "session.switchMode", "session.switchMode", ctx);
+    const mode = requireString(p.mode, "mode");
+    const url = new URL(`/api/v1/sessions/${encodeURIComponent(auth.target.sessionId)}/switch-mode`, origin);
+    const res = await home.apiV1(
+      new Request(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode, agentId: auth.target.agentId }),
+      }),
+      auth,
+    );
+    return serializeJsonResponse(res);
+  });
+
+  manager.registerRpcHandler(PEER_SESSION_RPC_METHODS.steer, async (rawParams, ctx) => {
+    if (ctx.linkMode !== "owner") {
+      throw new PeerLinkError("forbidden", "steer is restricted to owner links", 403);
+    }
+    const { p, auth } = await authorizeHomeCall(rawParams, "session.steer", "session.control", ctx);
+    const text = requireString(p.text, "text");
+    const payload = {
+      ...(typeof p.name === "string" && p.name ? { name: p.name } : {}),
+      agentId: auth.target.agentId,
+      expectedSessionId: auth.target.sessionId,
+      ...(typeof p.clientMessageId === "string" && p.clientMessageId
+        ? { clientMessageId: p.clientMessageId }
+        : {}),
+      text,
+    };
+    const req = new Request(new URL("/api/conversation/steer", origin), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-nexus-sender": auth.caller.name,
+      },
+      body: JSON.stringify(payload),
+    });
+    const res = home.steer
+      ? await home.steer(req, auth)
+      : await home.apiV1(
+          new Request(new URL(`/api/v1/sessions/${encodeURIComponent(auth.target.sessionId)}/steer`, origin), {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+          }),
+          auth,
+        );
+    return serializeJsonResponse(res);
+  });
+
+  manager.registerRpcHandler(PEER_SESSION_RPC_METHODS.compact, async (rawParams, ctx) => {
+    if (ctx.linkMode !== "owner") {
+      throw new PeerLinkError("forbidden", "compact is restricted to owner links", 403);
+    }
+    const { p, auth } = await authorizeHomeCall(rawParams, "session.compact", "session.control", ctx);
+    const payload = {
+      ...(typeof p.name === "string" && p.name ? { name: p.name } : {}),
+      agentId: auth.target.agentId,
+      expectedSessionId: auth.target.sessionId,
+      ...(typeof p.clientMessageId === "string" && p.clientMessageId
+        ? { clientMessageId: p.clientMessageId }
+        : {}),
+    };
+    const req = new Request(new URL("/api/conversation/compact", origin), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const res = home.compact
+      ? await home.compact(req, auth)
+      : await home.apiV1(
+          new Request(new URL(`/api/v1/sessions/${encodeURIComponent(auth.target.sessionId)}/compact`, origin), {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+          }),
+          auth,
+        );
+    return serializeJsonResponse(res);
+  });
+
+  manager.registerRpcHandler(PEER_SESSION_RPC_METHODS.agentLifecycleSubmit, async (rawParams, ctx) => {
+    const { p, auth } = await authorizeOwnerNodeCall(rawParams, "agent.lifecycle.submit", "agent.lifecycle", ctx);
+    const agentId = requireString(p.agentId, "agentId");
+    const sessionId = requireString(p.sessionId, "sessionId");
+    const action = requireString(p.action, "action");
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (typeof p.idempotencyKey === "string" && p.idempotencyKey.trim()) {
+      headers["idempotency-key"] = p.idempotencyKey.trim();
+    }
+    const url = new URL(`/api/v1/agents/${encodeURIComponent(agentId)}/lifecycle`, origin);
+    const res = await home.apiV1(
+      new Request(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sessionId, action }),
+      }),
+      { ...auth, target: { agentId, sessionId, runtimeId: sessionId } },
+    );
+    return serializeJsonResponse(res);
+  });
+
+  manager.registerRpcHandler(PEER_SESSION_RPC_METHODS.agentLifecycleStatus, async (rawParams, ctx) => {
+    const { p, auth } = await authorizeOwnerNodeCall(rawParams, "agent.lifecycle.status", "agent.lifecycle", ctx);
+    const agentId = requireString(p.agentId, "agentId");
+    const commandId = requireString(p.commandId, "commandId");
+    const sessionId = requireString(p.sessionId, "sessionId");
+    const url = new URL(
+      `/api/v1/agents/${encodeURIComponent(agentId)}/lifecycle/${encodeURIComponent(commandId)}`,
+      origin,
+    );
+    url.searchParams.set("sessionId", sessionId);
+    const res = await home.apiV1(new Request(url, { method: "GET" }), {
+      ...auth,
+      target: { agentId, sessionId, runtimeId: sessionId },
+    });
+    return serializeJsonResponse(res);
+  });
+
+  manager.registerRpcHandler(PEER_SESSION_RPC_METHODS.agentSpawn, async (rawParams, ctx) => {
+    const { p, auth } = await authorizeOwnerNodeCall(rawParams, "agent.spawn", "agent.lifecycle", ctx);
+    const body = p.body && typeof p.body === "object" ? { ...(p.body as Record<string, unknown>) } : {};
+    delete body.node;
+    const res = await home.apiV1(
+      new Request(new URL("/api/v1/agents", origin), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+      auth,
+    );
+    return serializeJsonResponse(res);
+  });
+
+  manager.registerRpcHandler(PEER_SESSION_RPC_METHODS.agentDelete, async (rawParams, ctx) => {
+    const { p, auth } = await authorizeOwnerNodeCall(rawParams, "agent.delete", "agent.lifecycle", ctx);
+    const agentId = requireString(p.agentId, "agentId");
+    const url = new URL(`/api/v1/agents/${encodeURIComponent(agentId)}`, origin);
+    if (p.kill === true) url.searchParams.set("kill", "1");
+    if (p.evict === true) url.searchParams.set("evict", "1");
+    if (p.delete === true) url.searchParams.set("delete", "1");
+    const res = await home.apiV1(new Request(url, { method: "DELETE" }), {
+      ...auth,
+      target: { agentId, sessionId: "", runtimeId: "" },
+    });
+    return serializeJsonResponse(res);
+  });
+
+  manager.registerRpcHandler(PEER_SESSION_RPC_METHODS.ownerCredentialsSync, async (rawParams, ctx) => {
+    const { p, db } = await authorizeOwnerNodeCall(rawParams, "owner.credentials.sync", "agent.lifecycle", ctx);
+    const incoming = Array.isArray(p.records) ? p.records : [];
+    const merged = await mergeReplicatedOwnerDevices(db, incoming, {
+      deviceSessionHub: home.deviceSessionHub ?? sharedDeviceSessionHub,
+    });
+    const records = await exportOwnerDevicesSnapshot(db);
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        applied: merged.applied,
+        revokedSessions: merged.revokedSessions,
+        records,
+      },
+    };
+  });
+
+  // Auto-sync Owner passkey credentials & revocations whenever an Owner Peer Link becomes ready/reconnects.
+  manager.onPeerConnected((connectedNode) => {
+    if (manager.currentLinkMode(connectedNode) !== "owner") return;
+    void Promise.resolve()
+      .then(() => home.db())
+      .then((db) =>
+        syncOwnerCredentialsWithPeer(
+          manager,
+          connectedNode,
+          localOwnerReplicationCaller(manager.localNodeName),
+          db,
+          { deviceSessionHub: home.deviceSessionHub ?? sharedDeviceSessionHub },
+        ),
+      )
+      .catch(() => undefined);
+  });
+
+  // ── T-1084 Owner-only interactive remote headed terminal stream ──
+  manager.registerStreamHandler(
+    PEER_SESSION_STREAM_KINDS.terminal,
+    async (rawParams, { emitter, signal, onInput, peerNode, wireNodeName, linkGeneration, linkMode }) => {
+      if (linkMode !== "owner") {
+        emitter.send({
+          t: "error",
+          code: "forbidden",
+          message: "interactive remote terminal attach is restricted to owner links",
+        });
+        emitter.close("forbidden");
+        return;
+      }
+      let authorized: { p: Record<string, unknown>; auth: PeerHomeAuthorizedContext };
+      try {
+        authorized = await authorizeHomeCall(rawParams, "session.terminal", "session.terminal", {
+          peerNode,
+          wireNodeName,
+          linkGeneration,
+          linkMode,
+        });
+      } catch (error) {
+        const peerErr = error instanceof PeerLinkError ? error : undefined;
+        emitter.send({
+          t: "error",
+          code: peerErr?.code ?? "forbidden",
+          message: peerErr?.message ?? "forbidden",
+        });
+        emitter.close(peerErr?.code ?? "forbidden");
+        return;
+      }
+      const { auth } = authorized;
+      try {
+        const termHandle = await connectLocalTerminalSocket(
+          auth.target.sessionId,
+          {
+            onHello: (sid) => {
+              emitter.send({ t: "hello", sessionId: sid });
+            },
+            onOutput: (chunk) => {
+              emitter.send({ t: "output", chunk: chunk.toString("base64") });
+            },
+            onResize: (cols, rows) => {
+              emitter.send({ t: "resize", cols, rows });
+            },
+            onExit: (message) => {
+              emitter.send({ t: "exit", ...(message ? { message } : {}) });
+              emitter.close(message ?? "terminal_exit");
+            },
+            onError: (message, code) => {
+              emitter.send({ t: "error", code: code ?? "terminal_error", message });
+              emitter.close(code ?? "terminal_error");
+            },
+          },
+          { nexusHome: home.nexusHome ?? manager.nexusHome, signal },
+        );
+
+        onInput((raw) => {
+          if (!raw || typeof raw !== "object") return;
+          const msg = raw as Record<string, unknown>;
+          if (msg.t === "input") {
+            const decoded = decodeStrictBase64(msg.chunk);
+            if (!decoded) {
+              emitter.send({ t: "error", code: "bad_request", message: "invalid or oversized base64 input chunk" });
+              return;
+            }
+            termHandle.sendInput(decoded);
+          } else if (msg.t === "resize") {
+            const dims = validateTerminalDimensions(msg.cols, msg.rows);
+            if (!dims) {
+              emitter.send({ t: "error", code: "bad_request", message: "invalid resize dimensions" });
+              return;
+            }
+            termHandle.sendResize(dims.cols, dims.rows);
+          } else if (msg.t === "detach") {
+            termHandle.close();
+            emitter.close("detached");
+          }
+        });
+
+        signal.addEventListener(
+          "abort",
+          () => {
+            termHandle.close();
+          },
+          { once: true },
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const code = (error as { code?: string })?.code ?? "terminal_unavailable";
+        emitter.send({ t: "error", code, message });
+        emitter.close(code);
+      }
+    },
+  );
+
+  // ── T-1084 Owner-only remote session push stream (agent.lifecycle, transcript.updated, session.model) ──
+  manager.registerStreamHandler(
+    PEER_SESSION_STREAM_KINDS.push,
+    async (rawParams, { emitter, signal, peerNode, wireNodeName, linkGeneration, linkMode }) => {
+      if (linkMode !== "owner") {
+        emitter.close("forbidden");
+        return;
+      }
+      let authorized: { p: Record<string, unknown>; auth: PeerHomeAuthorizedContext };
+      try {
+        authorized = await authorizeHomeCall(rawParams, "session.push", "session.read", {
+          peerNode,
+          wireNodeName,
+          linkGeneration,
+          linkMode,
+        });
+      } catch (error) {
+        const peerErr = error instanceof PeerLinkError ? error : undefined;
+        emitter.close(peerErr?.code ?? "forbidden");
+        return;
+      }
+      const { auth } = authorized;
+      if (signal.aborted) return;
+      const bus = home.pushEvents ?? gatewayPushEvents;
+      const unsubs = [
+        bus.subscribeAgentLifecycle((frame) => {
+          if (frame.agentId === auth.target.agentId) {
+            emitter.send({ kind: "frame", frame });
+          }
+        }),
+        bus.subscribeTranscriptUpdated((frame) => {
+          if (frame.sessionId === auth.target.sessionId) {
+            emitter.send({ kind: "frame", frame });
+          }
+        }),
+        bus.subscribeSessionModel((frame) => {
+          if (frame.agentId === auth.target.agentId && frame.sessionId === auth.target.sessionId) {
+            emitter.send({ kind: "frame", frame });
+          }
+        }),
+      ];
+      signal.addEventListener(
+        "abort",
+        () => {
+          for (const unsub of unsubs) unsub();
+        },
+        { once: true },
+      );
+    },
+  );
 }
 
 // ── Client-side Gateway proxy helpers ────────────────────────────────────────
@@ -1049,6 +1466,264 @@ export async function proxyRemoteSessionInterrupt(
     expectedSessionId: target.sessionId,
     ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
   });
+}
+
+export async function proxyRemoteSessionSwitchMode(
+  manager: PeerLinkManager,
+  target: RemoteSessionTarget,
+  caller: PeerCallerContext,
+  mode: "headed" | "headless",
+): Promise<Response> {
+  if (manager.currentLinkMode(target.node) !== "owner") {
+    return jsonResponse(
+      { error: { code: "forbidden", message: "mode switch is restricted to owner links" } },
+      403,
+    );
+  }
+  return callProxiedRpc(manager, target, PEER_SESSION_RPC_METHODS.switchMode, {
+    caller,
+    agentId: target.agentId,
+    sessionId: target.sessionId,
+    runtimeId: target.runtimeId,
+    expectedSessionId: target.sessionId,
+    mode,
+  });
+}
+
+export async function proxyRemoteSessionSteer(
+  manager: PeerLinkManager,
+  target: RemoteSessionTarget,
+  caller: PeerCallerContext,
+  input: { text: string; clientMessageId?: string },
+): Promise<Response> {
+  if (manager.currentLinkMode(target.node) !== "owner") {
+    return jsonResponse(
+      { error: { code: "forbidden", message: "steer is restricted to owner links" } },
+      403,
+    );
+  }
+  return callProxiedRpc(manager, target, PEER_SESSION_RPC_METHODS.steer, {
+    caller,
+    name: target.remoteName,
+    agentId: target.agentId,
+    runtimeId: target.runtimeId,
+    expectedSessionId: target.sessionId,
+    text: input.text,
+    ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
+  });
+}
+
+export async function proxyRemoteSessionCompact(
+  manager: PeerLinkManager,
+  target: RemoteSessionTarget,
+  caller: PeerCallerContext,
+  input: { clientMessageId?: string },
+): Promise<Response> {
+  if (manager.currentLinkMode(target.node) !== "owner") {
+    return jsonResponse(
+      { error: { code: "forbidden", message: "compact is restricted to owner links" } },
+      403,
+    );
+  }
+  return callProxiedRpc(manager, target, PEER_SESSION_RPC_METHODS.compact, {
+    caller,
+    name: target.remoteName,
+    agentId: target.agentId,
+    runtimeId: target.runtimeId,
+    expectedSessionId: target.sessionId,
+    ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
+  });
+}
+
+export async function proxyRemoteAgentLifecycleSubmit(
+  manager: PeerLinkManager,
+  node: string,
+  caller: PeerCallerContext,
+  input: { agentId: string; sessionId: string; action: string; idempotencyKey?: string },
+): Promise<Response> {
+  if (manager.currentLinkMode(node) !== "owner") {
+    return jsonResponse(
+      { error: { code: "forbidden", message: "agent lifecycle is restricted to owner links" } },
+      403,
+    );
+  }
+  return callProxiedNodeRpc(manager, node, PEER_SESSION_RPC_METHODS.agentLifecycleSubmit, {
+    caller,
+    ...input,
+  });
+}
+
+export async function proxyRemoteAgentLifecycleStatus(
+  manager: PeerLinkManager,
+  node: string,
+  caller: PeerCallerContext,
+  input: { agentId: string; commandId: string; sessionId: string },
+): Promise<Response> {
+  if (manager.currentLinkMode(node) !== "owner") {
+    return jsonResponse(
+      { error: { code: "forbidden", message: "agent lifecycle is restricted to owner links" } },
+      403,
+    );
+  }
+  return callProxiedNodeRpc(manager, node, PEER_SESSION_RPC_METHODS.agentLifecycleStatus, {
+    caller,
+    ...input,
+  });
+}
+
+export async function proxyRemoteAgentSpawn(
+  manager: PeerLinkManager,
+  node: string,
+  caller: PeerCallerContext,
+  body: Record<string, unknown>,
+): Promise<Response> {
+  if (manager.currentLinkMode(node) !== "owner") {
+    return jsonResponse(
+      { error: { code: "forbidden", message: "agent spawn is restricted to owner links" } },
+      403,
+    );
+  }
+  return callProxiedNodeRpc(manager, node, PEER_SESSION_RPC_METHODS.agentSpawn, {
+    caller,
+    body,
+  });
+}
+
+export async function proxyRemoteAgentDelete(
+  manager: PeerLinkManager,
+  node: string,
+  caller: PeerCallerContext,
+  input: { agentId: string; kill?: boolean; evict?: boolean; delete?: boolean },
+): Promise<Response> {
+  if (manager.currentLinkMode(node) !== "owner") {
+    return jsonResponse(
+      { error: { code: "forbidden", message: "agent delete/kill/evict is restricted to owner links" } },
+      403,
+    );
+  }
+  return callProxiedNodeRpc(manager, node, PEER_SESSION_RPC_METHODS.agentDelete, {
+    caller,
+    ...input,
+  });
+}
+
+export function localOwnerReplicationCaller(localNodeName: string): PeerCallerContext {
+  return {
+    name: "local-operator",
+    node: localNodeName,
+    kind: "human",
+    tier: "admin",
+    principalId: "local-operator",
+  };
+}
+
+/**
+ * Push Owner passkey credential & revocation state to all currently connected Owner peers.
+ * Non-blocking best-effort helper invoked after local enrollment, grant update, or revocation.
+ */
+export async function broadcastOwnerCredentialsToOwnerPeers(
+  manager: PeerLinkManager,
+  db: Client,
+  options: { deviceSessionHub?: DeviceSessionHub } = {},
+): Promise<void> {
+  const caller = localOwnerReplicationCaller(manager.localNodeName);
+  const ownerPeers = manager
+    .connectedPeers()
+    .filter((node) => manager.currentLinkMode(node) === "owner");
+  await Promise.allSettled(
+    ownerPeers.map((node) =>
+      syncOwnerCredentialsWithPeer(manager, node, caller, db, {
+        deviceSessionHub: options.deviceSessionHub ?? sharedDeviceSessionHub,
+      }),
+    ),
+  );
+}
+
+/**
+ * Bidirectional peer-to-peer Owner passkey credential & revocation sync over an Owner Peer Link.
+ * Decentralized by default (each Gateway stores & verifies locally); strictly refused on Talk links.
+ */
+export async function syncOwnerCredentialsWithPeer(
+  manager: PeerLinkManager,
+  node: string,
+  caller: PeerCallerContext,
+  db: Client,
+  options: { deviceSessionHub?: DeviceSessionHub } = {},
+): Promise<{ appliedLocal: number; appliedRemote: number; revokedLocalSessions: number }> {
+  if (manager.currentLinkMode(node) !== "owner") {
+    throw new PeerLinkError("forbidden", "owner credential sync is restricted to owner links", 403);
+  }
+  const localRecords = await exportOwnerDevicesSnapshot(db);
+  const result = await manager.callRpc<ProxiedHttpPayload>(
+    node,
+    PEER_SESSION_RPC_METHODS.ownerCredentialsSync,
+    { caller, records: localRecords },
+  );
+  const body = (result?.body ?? {}) as {
+    applied?: number;
+    records?: unknown[];
+  };
+  const remoteRecords = Array.isArray(body.records) ? body.records : [];
+  const localMerge = await mergeReplicatedOwnerDevices(db, remoteRecords, {
+    deviceSessionHub: options.deviceSessionHub,
+  });
+  return {
+    appliedLocal: localMerge.applied,
+    appliedRemote: typeof body.applied === "number" ? body.applied : 0,
+    revokedLocalSessions: localMerge.revokedSessions,
+  };
+}
+
+export function subscribeRemoteSessionPush(
+  manager: PeerLinkManager,
+  target: RemoteSessionTarget,
+  caller: PeerCallerContext,
+  onFrame: (frame: unknown) => void,
+): () => void {
+  if (manager.currentLinkMode(target.node) !== "owner") {
+    return () => {};
+  }
+  try {
+    const handle = manager.openStream(
+      target.node,
+      PEER_SESSION_STREAM_KINDS.push,
+      {
+        caller,
+        sessionId: target.sessionId,
+        agentId: target.agentId,
+        runtimeId: target.runtimeId,
+      },
+      {
+        onEvent: (raw) => {
+          if (raw && typeof raw === "object" && (raw as { kind?: unknown }).kind === "frame") {
+            onFrame((raw as { frame: unknown }).frame);
+          }
+        },
+      },
+    );
+    return () => handle.close("ws_unsubscribed");
+  } catch {
+    return () => {};
+  }
+}
+
+async function callProxiedNodeRpc(
+  manager: PeerLinkManager,
+  node: string,
+  method: string,
+  params: Record<string, unknown>,
+): Promise<Response> {
+  try {
+    const result = await manager.callRpc<ProxiedHttpPayload>(node, method, params);
+    const status = typeof result?.status === "number" ? result.status : 200;
+    const headers: Record<string, string> = { "x-nexus-remote-node": node };
+    if (status === 204) {
+      return new Response(null, { status: 204, headers });
+    }
+    return jsonResponse(result?.body ?? null, status, headers);
+  } catch (error) {
+    return peerErrorResponse(error);
+  }
 }
 
 /**

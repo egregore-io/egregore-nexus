@@ -921,6 +921,21 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
             },
           );
         },
+        steer: async (req, peerAuth) => {
+          const body = (await req.json()) as Record<string, unknown>;
+          log.push(`steer:${String(body.text ?? "")}`);
+          return Response.json(
+            { ok: true, host: tag },
+            {
+              status: 201,
+              headers: {
+                "x-nexus-agent-id": peerAuth.target.agentId,
+                "x-nexus-session-id": peerAuth.target.sessionId,
+                "x-nexus-runtime-id": peerAuth.target.runtimeId,
+              },
+            },
+          );
+        },
         hookDecisions: () =>
           ({
             list: async () => [],
@@ -1176,7 +1191,8 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
     });
     expect(unavailHitl.status).toBe(503);
 
-    // 5. Steer & SessionQueue explicitly refuse remote targets without mutating local state.
+    // 5. T-1084: Remote steer proxies strictly to the addressed peer (never local or box3) and
+    // fails closed with 503 when canonicalDb is unavailable; SessionQueue still refuses remote targets.
     const steerRemote = await handleConversationSteerPost(
       new Request("http://127.0.0.1/api/conversation/steer", {
         method: "POST",
@@ -1188,19 +1204,52 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
           text: "steer remote",
         }),
       }),
-      { env: { NEXUS_WEB_AUTH_MODE: "local-operator" }, getWriteDb: async () => desk.db },
+      {
+        env: { NEXUS_WEB_AUTH_MODE: "local-operator" },
+        getWriteDb: async () => desk.db,
+        canonicalDb: () => desk.db,
+        peerLinks: () => desk.manager,
+        commandIngress: { submit: localCommandMock } as never,
+      },
     );
-    expect(steerRemote.status).toBe(501);
+    expect(steerRemote.status).toBe(201);
+    expect(box2Calls).toContain("steer:steer remote");
+    expect(box3Calls).toHaveLength(0);
+    expect(localCommandMock).not.toHaveBeenCalled();
 
     const steerQualified = await handleConversationSteerPost(
       new Request("http://127.0.0.1/api/conversation/steer", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "shared-box2@box2", text: "steer remote" }),
+        body: JSON.stringify({ name: "shared-box2@box2", text: "steer qualified" }),
       }),
-      { env: { NEXUS_WEB_AUTH_MODE: "local-operator" }, getWriteDb: async () => desk.db },
+      {
+        env: { NEXUS_WEB_AUTH_MODE: "local-operator" },
+        getWriteDb: async () => desk.db,
+        canonicalDb: () => desk.db,
+        peerLinks: () => desk.manager,
+        commandIngress: { submit: localCommandMock } as never,
+      },
     );
-    expect(steerQualified.status).toBe(501);
+    expect(steerQualified.status).toBe(201);
+    expect(box2Calls).toContain("steer:steer qualified");
+    expect(box3Calls).toHaveLength(0);
+
+    const unavailSteer = await handleConversationSteerPost(
+      new Request("http://127.0.0.1/api/conversation/steer", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "shared-box2@box2", text: "steer unavail" }),
+      }),
+      {
+        env: { NEXUS_WEB_AUTH_MODE: "local-operator" },
+        getWriteDb: async () => desk.db,
+        canonicalDb: async () => {
+          throw new Error("canonical db down");
+        },
+      },
+    );
+    expect(unavailSteer.status).toBe(503);
 
     const queueGetRemote = await handleConversationQueueGet(
       new Request("http://127.0.0.1/api/conversation/prompt?agentId=a_shared&expectedSessionId=s_shared&node=box2"),
