@@ -38,6 +38,8 @@ import {
   principalMeetsTier,
 } from "@server/auth/principal";
 import { Kind, Locality, Tier, type RuntimeSubagentSummary } from "@shared/types";
+import { gatewayNowStore } from "@server/now/index";
+import type { GatewayNowStore } from "@server/now/nowStore.mjs";
 import {
   isLocalOperatorCaller,
   isLocalOperatorWebAuthMode,
@@ -376,6 +378,8 @@ export interface DispatchDeps {
   syncDeviceAuthority?: DeviceAuthoritySync;
   /** Optional outbound remote tunnel client status/policy hook. */
   tunnelClient?: () => TunnelClient | undefined;
+  /** Gateway-primary RAM NowStore for synchronous Class A reads. */
+  nowStore?: GatewayNowStore;
 }
 
 // ── lazy real webconsole DB (mirrors the lazy read-DB pattern) ────────────────
@@ -453,6 +457,7 @@ const realDispatchDeps: DispatchDeps = {
   resolveReplyTarget: resolveDaemonReplyTarget,
   recording: gatewayRecordingReader,
   tunnelClient: gatewayTunnelClient,
+  nowStore: gatewayNowStore,
   requireLocalSocket: true,
 };
 
@@ -1505,6 +1510,7 @@ export function makeDispatch(deps: DispatchDeps) {
       mcpHub: deps.mcpHub?.(),
       mcpAcl,
       mcpRoles,
+      nowStore: deps.nowStore,
     });
     // Null-body statuses (204 from the MCP provider proxy) must not carry a body.
     if (res.status === 204) return new Response(null, { status: 204, headers: res.headers ?? {} });

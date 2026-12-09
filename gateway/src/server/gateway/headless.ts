@@ -28,6 +28,7 @@ import {
   type SessionModelSource,
 } from "../agui/sessionModels";
 import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
+import { gatewayNowStore, hasDeviceReadScope, type GatewayNowStore, type NowStoreCaller } from "../now/index";
 import {
   canonicalAgentAccessGrantsByAgentId,
   canonicalAgentSessionTarget,
@@ -235,6 +236,7 @@ export interface HeadlessGatewayWsOptions {
   peerLinkManager?: PeerLinkManager;
   peerRelay?: PeerRelay;
   tunnelRelay?: TunnelRelay;
+  nowStore?: GatewayNowStore;
 }
 
 let pendingDefaultShutdown: Promise<void> | undefined;
@@ -658,6 +660,7 @@ export async function attachHeadlessGatewayWs(
   const runtimeSnapshots = options.runtimeSnapshots ?? createRuntimeSnapshotSource({fetchHandler:options.fetchHandler});
   const ownsSessionModels = !options.sessionModels;
   const sessionModels = options.sessionModels ?? createSessionModelSource({ fetchHandler: options.fetchHandler });
+  const nowStore = options.nowStore ?? gatewayNowStore;
   const resolveCanonicalDb = async (): Promise<Client | undefined> => {
     try {
       return options.canonicalDb ? await options.canonicalDb() : getGatewayStore();
@@ -665,22 +668,37 @@ export async function attachHeadlessGatewayWs(
       return undefined;
     }
   };
-  const authorizeObserve = async (
+  const resolveCaller = async (
     request: Request,
-    target: { agentId?: string; sessionId?: string },
-  ): Promise<boolean> => {
+  ): Promise<GatewayCallerIdentity | undefined> => {
     const whoamiRes = await options.fetchHandler(
       new Request(new URL("/api/v1/whoami", request.url), {
         method: "GET",
         headers: request.headers,
       }),
     ).catch(() => undefined);
-    if (!whoamiRes?.ok) return false;
-    if (!target.agentId && !target.sessionId) return true;
+    if (!whoamiRes?.ok) return undefined;
+    return (await whoamiRes.json().catch(() => undefined)) as GatewayCallerIdentity | undefined;
+  };
+  const authorizeObserve = async (
+    request: Request,
+    target: { agentId?: string; sessionId?: string },
+  ): Promise<boolean> => {
+    const caller = await resolveCaller(request);
+    if (!caller) return false;
+    if (!target.agentId && !target.sessionId) {
+      const dp = (caller as NowStoreCaller).devicePrincipal;
+      return dp ? hasDeviceReadScope(dp) : true;
+    }
+    if (nowStore.bootstrapping && !nowStore.hydrated) {
+      await nowStore.waitUntilHydrated(2_000);
+    }
+    if (nowStore.hydrated) {
+      return nowStore.canObserveSync(caller, target);
+    }
     const db = await resolveCanonicalDb();
     if (db) {
       try {
-        const caller = (await whoamiRes.json()) as GatewayCallerIdentity;
         const observeTarget = await canonicalAgentSessionTarget(db, {
           ...(target.sessionId ? { sessionId: target.sessionId } : {}),
           ...(target.agentId ? { agentId: target.agentId } : {}),
@@ -716,11 +734,20 @@ export async function attachHeadlessGatewayWs(
       sessionId: payload.sessionId,
       agentId: payload.agentId,
       rawState: payload.state,
+      nowStore,
     });
   });
   const resolveFleetMember = async (
     target: { agentId?: string; sessionId?: string },
   ): Promise<Record<string, unknown> | undefined> => {
+    if (nowStore.hydrated) {
+      const ramMember = nowStore.getMemberByTarget({
+        agentId: target.agentId,
+        sessionId: target.sessionId,
+        includeOffline: true,
+      });
+      return ramMember ? ({ ...ramMember } as Record<string, unknown>) : undefined;
+    }
     const db = await resolveCanonicalDb();
     if (!db) return undefined;
     const member = await canonicalMemberByTarget(db, {
@@ -744,7 +771,10 @@ export async function attachHeadlessGatewayWs(
       sessionModels,
       ...(options.daemonFleetStatusEvents !== undefined ? { daemonFleetStatusEvents: options.daemonFleetStatusEvents } : {}),
       authorizeObserve,
+      resolveCaller,
       resolveFleetMember,
+      canonicalDb: resolveCanonicalDb,
+      nowStore,
       pushEvents: gatewayPushEvents,
       acpTransport,
       acpLaneBridge,

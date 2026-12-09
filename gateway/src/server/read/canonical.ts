@@ -1,4 +1,5 @@
 import type { Client, Row } from "@libsql/client";
+import type { GatewayNowStore } from "../now/nowStore.mjs";
 import { readStoredModelReport } from "../projection/modelReport";
 import { readStoredSupervisionReport } from "../projection/supervisionReport";
 import { GatewayError } from "../api/http";
@@ -123,8 +124,12 @@ export async function canonicalMemberByTarget(
     sessionId?: string;
     includeOffline?: boolean;
     subagentsByRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
+    nowStore?: GatewayNowStore;
   },
 ): Promise<MemberRow | undefined> {
+  if (options.nowStore?.hydrated) {
+    return options.nowStore.getMemberByTarget(options);
+  }
   const agentId = optionalString(options.agentId);
   const sessionId = optionalString(options.sessionId);
   if (!agentId && !sessionId) return undefined;
@@ -176,8 +181,12 @@ export async function canonicalMembers(
     includeOffline?: boolean;
     project?: string;
     subagentsByRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
+    nowStore?: GatewayNowStore;
   } = {},
 ): Promise<MemberRow[]> {
+  if (options.nowStore?.hydrated) {
+    return options.nowStore.getMembers(options);
+  }
   const result = await db.execute(`
     SELECT i.agent_id, i.name, i.tier, i.metadata_json,
            r.runtime_id, r.session_id, r.harness, r.status, r.updated_at
@@ -244,7 +253,16 @@ export async function usesLegacyModelPrompt(db: Client, agentId: string, session
 }
 
 /** Last daemon observation for the exact runtime certified by the configuration read. */
-export async function canonicalSessionModelReport(db: Client, binding: { agentId: string; runtimeId: string; sessionId: string }) {
+export async function canonicalSessionModelReport(
+  db: Client,
+  binding: { agentId: string; runtimeId: string; sessionId: string },
+  nowStore?: GatewayNowStore,
+) {
+  if (nowStore?.hydrated) {
+    const cached = nowStore.getSessionModelReport(binding);
+    if (!cached) throw new Error("model report binding mismatch");
+    return cached;
+  }
   const { rows } = await db.execute({
     sql: "SELECT model_report_revision, model_report_json FROM runtime_descriptors WHERE agent_id=? AND runtime_id=? AND session_id=?",
     args: [binding.agentId, binding.runtimeId, binding.sessionId],
@@ -265,8 +283,12 @@ export async function canonicalRuntimes(
     includeStopped?: boolean;
     project?: string;
     subagentsByRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
+    nowStore?: GatewayNowStore;
   } = {},
 ): Promise<CanonicalRuntimeRow[]> {
+  if (options.nowStore?.hydrated) {
+    return options.nowStore.getRuntimes(options);
+  }
   const result = await db.execute(`
     SELECT r.*, i.name, i.metadata_json
     FROM runtime_descriptors r
@@ -282,6 +304,11 @@ export async function canonicalRuntimes(
     const active = String(row.status).toLowerCase() !== "stopped";
     if (options.includeStopped !== true && !active) return [];
     const updatedAt = Number(row.updated_at);
+    const rawStartedAt = optionalNumber(row.started_at);
+    const startedAt =
+      rawStartedAt !== undefined && Number.isFinite(rawStartedAt) && rawStartedAt > 0
+        ? rawStartedAt
+        : 0;
     const runtimeId = String(row.runtime_id);
     const subagents = liveSubagentsFor(options.subagentsByRuntimeId, runtimeId, active);
     return [{
@@ -296,7 +323,7 @@ export async function canonicalRuntimes(
       transport: canonicalRuntimeTransport(row.mode, row.backend),
       presence: canonicalPresence(row.status),
       active,
-      startedAt: updatedAt,
+      startedAt,
       stoppedAt: active ? undefined : updatedAt,
       lastHeartbeat: active ? updatedAt : undefined,
     }];
@@ -319,8 +346,12 @@ export async function canonicalAgentRuntimesFor(
     includeStopped?: boolean;
     project?: string;
     subagentsByRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
+    nowStore?: GatewayNowStore;
   } = {},
 ): Promise<{ agentId: string; runtimes: CanonicalRuntimeRow[] } | undefined> {
+  if (options.nowStore?.hydrated) {
+    return options.nowStore.getAgentRuntimesFor(id, options);
+  }
   const identity = await canonicalIdentity(db, id);
   if (identity) {
     const runtimes = await canonicalRuntimes(db, {
@@ -349,8 +380,12 @@ export async function canonicalAgentShow(
     includeStopped?: boolean;
     project?: string;
     subagentsByRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
+    nowStore?: GatewayNowStore;
   } = {},
 ): Promise<AgentShowRow | undefined> {
+  if (options.nowStore?.hydrated) {
+    return options.nowStore.getAgentShow(id, options) as AgentShowRow | undefined;
+  }
   const identity = await canonicalIdentity(db, id);
   if (identity) {
     const runtimeRows = await canonicalAgentRuntimesFor(db, id, options);
@@ -741,7 +776,11 @@ export async function canonicalExactSessionBinding(
 export async function canonicalAgentSessionTarget(
   db: Client,
   lookup: string | CanonicalAgentSessionLookup,
+  nowStore?: GatewayNowStore,
 ): Promise<CanonicalAgentSessionTarget | undefined> {
+  if (nowStore?.hydrated) {
+    return nowStore.getAgentSessionTarget(lookup);
+  }
   const exactAgentId = typeof lookup === "string" ? undefined : optionalString(lookup.agentId);
   const exactSessionId = typeof lookup === "string" ? undefined : optionalString(lookup.sessionId);
   const strict = typeof lookup !== "string" && lookup.exact === true;
@@ -830,7 +869,11 @@ export async function canonicalAgentSessionTarget(
 export async function canonicalAgentAccessGrantsByAgentId(
   db: Client,
   agentId: string,
+  nowStore?: GatewayNowStore,
 ): Promise<AgentAccessGrantRow[]> {
+  if (nowStore?.hydrated) {
+    return nowStore.getAccessGrantsByAgentId(agentId);
+  }
   const identity = await canonicalIdentityByAgentId(db, agentId);
   const raw = identity?.metadata.accessGrants;
   if (!Array.isArray(raw)) return [];

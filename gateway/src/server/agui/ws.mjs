@@ -1,6 +1,14 @@
 import { createHash } from "node:crypto";
 import { createDaemonPushDeveloperEventSource, sharedDaemonPushConnector } from "./daemonPushRelay.mjs";
 import { gatewayPushEvents, sessionModelContentFingerprint } from "./pushEventsBus.mjs";
+import {
+  gatewayNowStore,
+  hasDeviceReadScope,
+  isDeviceResourceAllowedSync,
+  isNowTopic,
+  subscribeDurableEventsCommitted,
+} from "../now/nowStore.mjs";
+import { isDurableEventTopic, readDurableEventsSince } from "../store/repos/durableEvents";
 import { gatewayChangeBus } from "../store/changeBus";
 import {
   closeSharedHookDecisionsClient,
@@ -38,6 +46,7 @@ const REMOTE_TUNNEL_WS_PATH = "/api/v1/remote/tunnel";
 const SESSION_EVENTS_PATH = /^\/api\/v1\/agent-sessions\/[^/]+\/events$/;
 const ACP_WS_PATH = /^\/api\/v1\/agents\/[^/]+\/acp$/;
 const MAX_BUFFERED_AMOUNT = 1024 * 1024;
+const MAX_PENDING_LIVE_DURABLE = 4096;
 const MAX_SESSION_CONTROL_FRAME_BYTES = 8 * 1024 * 1024;
 const SESSION_BACKPRESSURE_REASON = "session.bp:";
 const DEVELOPER_BACKPRESSURE_REASON = "developer.backpressure:";
@@ -2786,7 +2795,11 @@ class DeveloperEventSubscriptions {
   #closed = false;
   #deps;
   #pushEvents;
+  #nowStore;
   #sessionLane;
+  #cachedCaller;
+  #cachedCallerAuthRev = -1;
+  #callerResolvePromise;
 
   constructor(socket, request, deps, remoteNode, pushEvents = gatewayPushEvents, sessionLane = undefined) {
     this.#socket = socket;
@@ -2794,6 +2807,7 @@ class DeveloperEventSubscriptions {
     this.#sessionName = sessionNameFromRequest(request);
     this.#deps = deps;
     this.#pushEvents = pushEvents;
+    this.#nowStore = deps.nowStore ?? gatewayNowStore;
     this.#sessionLane = sessionLane;
     this.#source = deps.developerEvents;
     this.#daemonToolCallSource = Object.prototype.hasOwnProperty.call(deps, "daemonToolCallEvents")
@@ -2820,14 +2834,49 @@ class DeveloperEventSubscriptions {
 
   subscribe(frame, devicePrincipal, boundAgentId) {
     if (this.#closed) return;
-    const topic = normalizeDeveloperTopic(frame.topic);
+    const topic = normalizeSubscriptionTopic(frame.topic);
     if (!topic) {
-      sendJson(this.#socket, { t: "subscribe.err", error: "subscribe.topic must be a sys.* topic" });
+      sendJson(this.#socket, {
+        t: "subscribe.err",
+        error: "subscribe.topic must be a sys.* topic",
+      });
       return;
     }
     const afterSeq = nonNegativeInteger(frame.afterSeq);
     if (afterSeq === undefined) {
       sendJson(this.#socket, { t: "subscribe.err", topic, error: "subscribe.afterSeq must be a non-negative integer" });
+      return;
+    }
+
+    if (topic.startsWith("now.")) {
+      if (!isNowTopic(topic)) {
+        sendJson(this.#socket, { t: "subscribe.err", topic, error: `unsupported now topic: ${topic}` });
+        return;
+      }
+      const streamEpoch = frame.streamEpoch === undefined || frame.streamEpoch === null
+        ? null
+        : stringField(frame.streamEpoch);
+      if (frame.streamEpoch !== undefined && frame.streamEpoch !== null && !streamEpoch) {
+        sendJson(this.#socket, { t: "subscribe.err", topic, error: "subscribe.streamEpoch must be a non-empty string or null" });
+        return;
+      }
+      void this.#subscribeNowTopic(topic, streamEpoch, afterSeq);
+      return;
+    }
+
+    if (topic.startsWith("evt.")) {
+      if (!isDurableEventTopic(topic)) {
+        sendJson(this.#socket, { t: "subscribe.err", topic, error: `unsupported durable topic: ${topic}` });
+        return;
+      }
+      const streamEpoch = frame.streamEpoch === undefined || frame.streamEpoch === null
+        ? null
+        : stringField(frame.streamEpoch);
+      if (frame.streamEpoch !== undefined && frame.streamEpoch !== null && !streamEpoch) {
+        sendJson(this.#socket, { t: "subscribe.err", topic, error: "subscribe.streamEpoch must be a non-empty string or null" });
+        return;
+      }
+      void this.#subscribeDurableTopic(topic, streamEpoch, afterSeq);
       return;
     }
 
@@ -2915,7 +2964,7 @@ class DeveloperEventSubscriptions {
   }
 
   unsubscribe(frame) {
-    const topic = normalizeDeveloperTopic(frame.topic);
+    const topic = normalizeSubscriptionTopic(frame.topic);
     if (!topic) return;
     this.#stopTopic(topic, true);
   }
@@ -3159,6 +3208,24 @@ class DeveloperEventSubscriptions {
     if (data.member && typeof data.member === "object" && !Array.isArray(data.member)) {
       return event;
     }
+    if (this.#nowStore?.hydrated) {
+      const member = this.#nowStore.getMemberByTarget({
+        agentId: stringField(data.agentId),
+        sessionId: stringField(event.sessionId),
+        includeOffline: true,
+      });
+      if (member) {
+        return {
+          ...event,
+          data: {
+            ...data,
+            ...(member.agentId ? { agentId: member.agentId } : {}),
+            ...(member.presence ? { presence: member.presence } : {}),
+            member,
+          },
+        };
+      }
+    }
     if (typeof this.#deps.resolveFleetMember !== "function") return event;
     const member = await this.#deps.resolveFleetMember({
       agentId: stringField(data.agentId),
@@ -3176,12 +3243,68 @@ class DeveloperEventSubscriptions {
     };
   }
 
+  #invalidateCachedCaller() {
+    this.#cachedCaller = undefined;
+    this.#cachedCallerAuthRev = -1;
+    this.#callerResolvePromise = undefined;
+  }
+
+  async #resolveSocketCaller() {
+    if (this.#deps.caller) return this.#deps.caller;
+    const currentRev = this.#nowStore ? this.#nowStore.authRevision : 0;
+    if (this.#cachedCaller !== undefined && this.#cachedCallerAuthRev === currentRev) {
+      return this.#cachedCaller;
+    }
+    if (this.#callerResolvePromise) {
+      return this.#callerResolvePromise;
+    }
+    const promise = (async () => {
+      try {
+        const resolvingRev = this.#nowStore ? this.#nowStore.authRevision : 0;
+        let resolved;
+        if (typeof this.#deps.resolveCaller === "function") {
+          resolved = await this.#deps.resolveCaller(this.#request).catch(() => undefined);
+        } else if (typeof this.#deps.fetchHandler === "function") {
+          const res = await this.#deps.fetchHandler(
+            new Request(new URL("/api/v1/whoami", this.#request.url), {
+              method: "GET",
+              headers: this.#request.headers,
+            }),
+          ).catch(() => undefined);
+          if (res?.ok) {
+            resolved = await res.json().catch(() => undefined);
+          }
+        }
+        const nextCaller = resolved ?? null;
+        if (this.#callerResolvePromise === promise) {
+          this.#cachedCaller = nextCaller;
+          this.#cachedCallerAuthRev = resolvingRev;
+        }
+        return nextCaller;
+      } finally {
+        if (this.#callerResolvePromise === promise) {
+          this.#callerResolvePromise = undefined;
+        }
+      }
+    })();
+    this.#callerResolvePromise = promise;
+    return promise;
+  }
+
   async #authorizeObserveGate(target) {
     if (target?.sessionId && this.#boundTarget?.expectedSessionId === target.sessionId) {
       return true;
     }
     if (target?.agentId && this.#boundTarget?.agentId === target.agentId) {
       return true;
+    }
+    if (
+      this.#nowStore?.hydrated
+      && (this.#deps.caller || typeof this.#deps.resolveCaller === "function")
+    ) {
+      const caller = await this.#resolveSocketCaller();
+      if (!caller) return false;
+      return this.#nowStore.canObserveSync(caller, target ?? {});
     }
     if (typeof this.#deps.authorizeObserve === "function") {
       try {
@@ -3371,6 +3494,505 @@ class DeveloperEventSubscriptions {
     if (current) sendTranscript(current);
   }
 
+  #sendTopicFrame(frame) {
+    const payload = JSON.stringify(frame);
+    const bufferedAmount = this.#socket.bufferedAmount ?? 0;
+    if (bufferedAmount + Buffer.byteLength(payload, "utf8") > MAX_BUFFERED_AMOUNT) {
+      this.#socket.close?.(1013, "topic.backpressure");
+      return false;
+    }
+    this.#socket.send(payload);
+    return true;
+  }
+
+  async #subscribeNowTopic(topic, streamEpoch, afterSeq) {
+    const nowStore = this.#nowStore;
+    if (!nowStore) {
+      sendJson(this.#socket, { t: "subscribe.err", topic, error: "Gateway NowStore is unavailable" });
+      return;
+    }
+    if (nowStore.bootstrapping && !nowStore.hydrated) {
+      await nowStore.waitUntilHydrated(2_000);
+      if (this.#closed) return;
+    }
+    const caller = await this.#resolveSocketCaller();
+    if (this.#closed) return;
+    if (!caller) {
+      sendJson(this.#socket, { t: "subscribe.err", topic, error: "agent access authentication required" });
+      return;
+    }
+
+    this.#stopTopic(topic, false);
+    const resolution = nowStore.resolveSubscription(topic, streamEpoch, afterSeq, caller);
+    const state = {
+      topic,
+      cursor: resolution.currentSeq,
+      active: true,
+      ephemeral: true,
+      daemonUnsubscribe: undefined,
+    };
+    this.#topics.set(topic, state);
+
+    sendJson(this.#socket, {
+      t: "subscribe.ack",
+      topic,
+      streamEpoch: resolution.streamEpoch,
+      afterSeq,
+      resumed: resolution.kind === "deltas",
+    });
+
+    if (resolution.kind === "gap") {
+      if (!this.#sendTopicFrame({
+        t: "subscribe.gap",
+        topic,
+        streamEpoch: resolution.streamEpoch,
+        afterSeq,
+        currentSeq: resolution.currentSeq,
+        reason: resolution.reason,
+      })) return;
+      if (!this.#sendTopicFrame({
+        t: "snapshot",
+        topic,
+        streamEpoch: resolution.streamEpoch,
+        seq: resolution.currentSeq,
+        items: resolution.snapshotItems,
+      })) return;
+      if (!this.#sendTopicFrame({
+        t: "catchup.end",
+        topic,
+        streamEpoch: resolution.streamEpoch,
+        seq: resolution.currentSeq,
+      })) return;
+    } else if (resolution.kind === "snapshot") {
+      if (!this.#sendTopicFrame({
+        t: "snapshot",
+        topic,
+        streamEpoch: resolution.streamEpoch,
+        seq: resolution.currentSeq,
+        items: resolution.snapshotItems,
+      })) return;
+      if (!this.#sendTopicFrame({
+        t: "catchup.end",
+        topic,
+        streamEpoch: resolution.streamEpoch,
+        seq: resolution.currentSeq,
+      })) return;
+    } else {
+      for (const delta of resolution.deltas) {
+        if (!state.active || this.#closed) return;
+        if (!this.#sendTopicFrame({
+          t: "topic.event",
+          topic,
+          streamEpoch: resolution.streamEpoch,
+          seq: delta.liveSeq,
+          entityKey: delta.entityKey,
+          ts: delta.ts,
+          data: delta.data,
+        })) return;
+      }
+      if (!this.#sendTopicFrame({
+        t: "catchup.end",
+        topic,
+        streamEpoch: resolution.streamEpoch,
+        seq: resolution.currentSeq,
+      })) return;
+    }
+
+    const deliverLiveDelta = async (delta) => {
+      if (!state.active || this.#closed || delta.topic !== topic) return;
+      if (delta.liveSeq <= state.cursor) return;
+      let activeCaller = this.#deps.caller ?? this.#cachedCaller ?? caller;
+      if (!this.#deps.caller && (!this.#cachedCaller || this.#cachedCallerAuthRev !== nowStore.authRevision)) {
+        activeCaller = await this.#resolveSocketCaller();
+        if (!state.active || this.#closed || !activeCaller) return;
+      }
+      if (!nowStore.canObserveTopicPayloadSync(activeCaller, topic, delta.data)) return;
+      state.cursor = delta.liveSeq;
+      this.#sendTopicFrame({
+        t: "topic.event",
+        topic,
+        streamEpoch: nowStore.gatewayBootId,
+        seq: delta.liveSeq,
+        entityKey: delta.entityKey,
+        ts: delta.ts,
+        data: delta.data,
+      });
+    };
+
+    let liveChain = Promise.resolve();
+    let livePending = 0;
+    state.daemonUnsubscribe = nowStore.subscribeDeltas((delta) => {
+      if (!state.active || this.#closed || delta.topic !== topic) return;
+      if (delta.liveSeq <= state.cursor) return;
+      if (
+        (this.#deps.caller
+          || (this.#cachedCaller && this.#cachedCallerAuthRev === nowStore.authRevision && !this.#callerResolvePromise))
+        && livePending === 0
+      ) {
+        if (!nowStore.canObserveTopicPayloadSync(this.#deps.caller ?? this.#cachedCaller ?? caller, topic, delta.data)) return;
+        state.cursor = delta.liveSeq;
+        this.#sendTopicFrame({
+          t: "topic.event",
+          topic,
+          streamEpoch: nowStore.gatewayBootId,
+          seq: delta.liveSeq,
+          entityKey: delta.entityKey,
+          ts: delta.ts,
+          data: delta.data,
+        });
+        return;
+      }
+      livePending += 1;
+      liveChain = liveChain
+        .then(() => deliverLiveDelta(delta))
+        .catch(() => {})
+        .finally(() => { livePending -= 1; });
+    });
+  }
+
+  #canObserveDurableEvent(caller, topic, payload) {
+    if (!caller) return false;
+    const dp = caller.devicePrincipal;
+    if (dp && !hasDeviceReadScope(dp)) return false;
+    const isHumanAdmin = caller.tier === "admin" && caller.kind !== "agent" && !dp;
+    const data = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
+    if (topic === "evt.message.accepted") {
+      return this.#nowStore.canObserveThreadHeadSync(caller, {
+        scope: stringField(data.scope) ?? "dm",
+        from: stringField(data.fromName),
+        fromAgentId: stringField(data.fromAgentId),
+        toName: stringField(data.toName),
+        toAgentId: stringField(data.toAgentId),
+        threadId: stringField(data.threadId),
+        threadName: stringField(data.threadName ?? data.thread ?? data.toName),
+      });
+    }
+    if (topic === "evt.delivery.settled") {
+      if (isHumanAdmin) return true;
+      const agentId = stringField(data.recipientAgentId);
+      const sessionId = stringField(data.recipientSessionId);
+      return Boolean((agentId || sessionId) && this.#nowStore.canObserveSync(caller, {
+        ...(agentId ? { agentId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+      }));
+    }
+    if (topic === "evt.notification.emitted") {
+      if (isHumanAdmin) return true;
+      if (dp) {
+        let toAgentId = stringField(data.toAgentId);
+        if (!toAgentId) {
+          const toName = stringField(data.toName);
+          if (toName) {
+            try {
+              toAgentId = this.#nowStore.getAgentSessionTarget({ name: toName })?.owner?.agentId;
+            } catch {
+              toAgentId = undefined;
+            }
+          }
+        }
+        return Boolean(toAgentId && isDeviceResourceAllowedSync(dp, "agent", toAgentId));
+      }
+      return (
+        (caller.agentId && data.toAgentId === caller.agentId)
+        || (caller.name && data.toName === caller.name)
+      );
+    }
+    if (topic === "evt.identity.lifecycle") {
+      if (isHumanAdmin) return true;
+      const agentId = stringField(data.agentId);
+      return Boolean(agentId && this.#nowStore.canObserveSync(caller, { agentId }));
+    }
+    if (topic === "evt.thread.membership") {
+      if (isHumanAdmin) return true;
+      return this.#nowStore.canObserveThreadHeadSync(caller, {
+        scope: data.topic ? "topic" : "thread",
+        threadId: stringField(data.threadId),
+        threadName: stringField(data.name ?? data.threadName),
+      });
+    }
+    if (topic === "evt.grant.audit") {
+      if (isHumanAdmin) return true;
+      const agentId = stringField(data.agentId);
+      return Boolean(agentId && this.#nowStore.canObserveSync(caller, { agentId }));
+    }
+    return false;
+  }
+
+  async #subscribeDurableTopic(topic, streamEpoch, afterSeq) {
+    const caller = await this.#resolveSocketCaller();
+    if (this.#closed) return;
+    if (!caller) {
+      sendJson(this.#socket, { t: "subscribe.err", topic, error: "agent access authentication required" });
+      return;
+    }
+    if (typeof this.#deps.canonicalDb !== "function") {
+      sendJson(this.#socket, { t: "subscribe.err", topic, error: "durable event store is unavailable" });
+      return;
+    }
+
+    this.#stopTopic(topic, false);
+    const state = {
+      topic,
+      cursor: afterSeq,
+      active: true,
+      ephemeral: false,
+      daemonUnsubscribe: undefined,
+    };
+    this.#topics.set(topic, state);
+
+    const cleanupIfCurrent = () => {
+      state.active = false;
+      state.daemonUnsubscribe?.();
+      state.daemonUnsubscribe = undefined;
+      if (this.#topics.get(topic) === state) {
+        this.#topics.delete(topic);
+      }
+    };
+
+    const resolveActiveCaller = async () => {
+      if (this.#deps.caller) return this.#deps.caller;
+      if (!this.#cachedCaller || (this.#nowStore && this.#cachedCallerAuthRev !== this.#nowStore.authRevision)) {
+        return this.#resolveSocketCaller();
+      }
+      return this.#cachedCaller ?? caller;
+    };
+
+    let catchingUp = true;
+    let liveOverflow = false;
+    const pendingLive = [];
+    let durableLiveChain = Promise.resolve();
+    let durableLivePending = 0;
+
+    const deliverLiveDurable = async (committed) => {
+      if (!state.active || this.#closed || committed.topic !== topic) return;
+      if (committed.seq <= state.cursor) return;
+      const activeCaller = await resolveActiveCaller();
+      if (!state.active || this.#closed || !activeCaller) return;
+      if (!this.#canObserveDurableEvent(activeCaller, topic, committed.payload)) return;
+      state.cursor = committed.seq;
+      if (!this.#sendTopicFrame({
+        t: "topic.event",
+        topic,
+        streamEpoch: committed.durableEpoch,
+        seq: committed.seq,
+        eventId: committed.eventId,
+        kind: committed.kind,
+        occurredAt: committed.occurredAt,
+        data: committed.payload,
+      })) {
+        cleanupIfCurrent();
+      }
+    };
+
+    state.daemonUnsubscribe = subscribeDurableEventsCommitted((committed) => {
+      if (!state.active || this.#closed || committed.topic !== topic) return;
+      if (catchingUp) {
+        if (pendingLive.length >= MAX_PENDING_LIVE_DURABLE) {
+          liveOverflow = true;
+          return;
+        }
+        pendingLive.push(committed);
+        return;
+      }
+      if (committed.seq <= state.cursor) return;
+      if (
+        (this.#deps.caller
+          || (this.#cachedCaller
+            && (!this.#nowStore || this.#cachedCallerAuthRev === this.#nowStore.authRevision)
+            && !this.#callerResolvePromise))
+        && durableLivePending === 0
+      ) {
+        const activeCaller = this.#deps.caller ?? this.#cachedCaller ?? caller;
+        if (!this.#canObserveDurableEvent(activeCaller, topic, committed.payload)) return;
+        state.cursor = committed.seq;
+        if (!this.#sendTopicFrame({
+          t: "topic.event",
+          topic,
+          streamEpoch: committed.durableEpoch,
+          seq: committed.seq,
+          eventId: committed.eventId,
+          kind: committed.kind,
+          occurredAt: committed.occurredAt,
+          data: committed.payload,
+        })) {
+          cleanupIfCurrent();
+        }
+        return;
+      }
+      durableLivePending += 1;
+      durableLiveChain = durableLiveChain
+        .then(() => deliverLiveDurable(committed))
+        .catch(() => {})
+        .finally(() => { durableLivePending -= 1; });
+    });
+
+    try {
+      const db = await this.#deps.canonicalDb();
+      if (!state.active || this.#closed) {
+        cleanupIfCurrent();
+        return;
+      }
+
+      let pageAfterSeq = afterSeq;
+      let pageEpoch = streamEpoch;
+      let replayedMaxSeq = afterSeq;
+      let ackSent = false;
+      let catchupCursor = afterSeq;
+      let catchupEpoch = streamEpoch;
+      const pageSize = this.#deps.durableCatchupPageSize;
+
+      while (true) {
+        const read = await readDurableEventsSince(db, {
+          topic,
+          streamEpoch: pageEpoch,
+          afterSeq: pageAfterSeq,
+          ...(pageSize !== undefined ? { limit: pageSize } : {}),
+        });
+        if (!state.active || this.#closed) {
+          cleanupIfCurrent();
+          return;
+        }
+        catchupEpoch = read.durableEpoch;
+
+        if (!ackSent) {
+          ackSent = true;
+          sendJson(this.#socket, {
+            t: "subscribe.ack",
+            topic,
+            streamEpoch: read.durableEpoch,
+            afterSeq,
+            resumed: !read.gap && (streamEpoch !== null || afterSeq > 0),
+          });
+        }
+
+        if (read.gap) {
+          catchupCursor = read.currentSeq;
+          if (!this.#sendTopicFrame({
+            t: "subscribe.gap",
+            topic,
+            streamEpoch: read.durableEpoch,
+            afterSeq: pageAfterSeq,
+            currentSeq: read.currentSeq,
+            reason: read.gap,
+            ...(read.firstRetainedSeq !== undefined ? { firstRetainedSeq: read.firstRetainedSeq } : {}),
+          })) {
+            cleanupIfCurrent();
+            return;
+          }
+          break;
+        }
+
+        for (const row of read.events) {
+          if (!state.active || this.#closed) {
+            cleanupIfCurrent();
+            return;
+          }
+          if (row.seq > replayedMaxSeq) replayedMaxSeq = row.seq;
+          const activeCaller = await resolveActiveCaller();
+          if (!state.active || this.#closed || !activeCaller) {
+            cleanupIfCurrent();
+            return;
+          }
+          if (!this.#canObserveDurableEvent(activeCaller, topic, row.payload)) continue;
+          if (!this.#sendTopicFrame({
+            t: "topic.event",
+            topic,
+            streamEpoch: read.durableEpoch,
+            seq: row.seq,
+            eventId: row.eventId,
+            kind: row.kind,
+            occurredAt: row.occurredAt,
+            data: row.payload,
+          })) {
+            cleanupIfCurrent();
+            return;
+          }
+        }
+
+        if (!read.hasMore) {
+          catchupCursor = Math.max(read.currentSeq, replayedMaxSeq);
+          break;
+        }
+        pageAfterSeq = read.lastReturnedSeq;
+        pageEpoch = read.durableEpoch;
+      }
+
+      if (liveOverflow) {
+        if (this.#sendTopicFrame({
+          t: "subscribe.gap",
+          topic,
+          streamEpoch: catchupEpoch ?? "",
+          afterSeq: catchupCursor,
+          currentSeq: catchupCursor,
+          reason: "live_buffer_overflow",
+        })) {
+          this.#sendTopicFrame({
+            t: "catchup.end",
+            topic,
+            streamEpoch: catchupEpoch ?? "",
+            seq: catchupCursor,
+          });
+        }
+        cleanupIfCurrent();
+        return;
+      }
+
+      if (!this.#sendTopicFrame({
+        t: "catchup.end",
+        topic,
+        streamEpoch: catchupEpoch ?? "",
+        seq: catchupCursor,
+      })) {
+        cleanupIfCurrent();
+        return;
+      }
+
+      state.cursor = catchupCursor;
+      while (pendingLive.length > 0) {
+        if (!state.active || this.#closed) {
+          cleanupIfCurrent();
+          return;
+        }
+        if (liveOverflow) {
+          this.#sendTopicFrame({
+            t: "subscribe.gap",
+            topic,
+            streamEpoch: catchupEpoch ?? "",
+            afterSeq: state.cursor,
+            currentSeq: state.cursor,
+            reason: "live_buffer_overflow",
+          });
+          cleanupIfCurrent();
+          return;
+        }
+        const committed = pendingLive.shift();
+        if (!committed || committed.seq <= state.cursor) continue;
+        if (catchupEpoch && committed.durableEpoch !== catchupEpoch) {
+          if (!this.#sendTopicFrame({
+            t: "subscribe.gap",
+            topic,
+            streamEpoch: committed.durableEpoch,
+            afterSeq: state.cursor,
+            currentSeq: committed.seq,
+            reason: "epoch_changed",
+          })) {
+            cleanupIfCurrent();
+            return;
+          }
+          catchupEpoch = committed.durableEpoch;
+          state.cursor = committed.seq;
+          continue;
+        }
+        await deliverLiveDurable(committed);
+      }
+      catchingUp = false;
+    } catch (error) {
+      cleanupIfCurrent();
+      if (this.#closed) return;
+      sendJson(this.#socket, { t: "subscribe.err", topic, error: messageForError(error) });
+    }
+  }
+
   #sendEvent(state, event) {
     const payload = JSON.stringify({ type: "developer.event", event });
     const bufferedAmount = this.#socket.bufferedAmount ?? 0;
@@ -3450,10 +4072,11 @@ class DeveloperEventSubscriptions {
   }
 }
 
-function normalizeDeveloperTopic(value) {
+function normalizeSubscriptionTopic(value) {
   const topic = stringField(value);
-  if (!topic || !topic.startsWith("sys.")) return undefined;
-  return topic;
+  if (!topic) return undefined;
+  if (topic.startsWith("sys.") || topic.startsWith("now.") || topic.startsWith("evt.")) return topic;
+  return undefined;
 }
 
 function sessionNameFromRequest(request) {

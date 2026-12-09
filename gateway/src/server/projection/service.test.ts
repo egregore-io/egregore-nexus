@@ -108,7 +108,8 @@ describe("Gateway projection service", () => {
     await service.close();
     expect(acks).toEqual(Array.from({ length: 96 }, (_, i) => i + 1));
     console.info("96 canonical descriptors committed in", transactions.mock.calls.length, "write transactions");
-    expect((await db.execute("SELECT count(*) AS n FROM projection_events")).rows[0]?.n).toBe(96);
+    expect((await db.execute("SELECT count(*) AS n FROM projection_events")).rows[0]?.n).toBe(0);
+    expect((await db.execute("SELECT count(*) AS n FROM durable_events")).rows[0]?.n).toBe(0);
     expect(transactions.mock.calls.length).toBeLessThan(12);
     expect(transactions.mock.calls.length).toBeGreaterThan(1);
     expect((await db.execute("SELECT count(*) AS n FROM identity_writes")).rows[0]?.n).toBeLessThan(12);
@@ -130,7 +131,8 @@ describe("Gateway projection service", () => {
     }
     await service.close();
     expect(acks).toEqual([1, 2, 3, 4, 5, 6]);
-    expect((await db.execute("SELECT seq FROM projection_events ORDER BY seq")).rows.map(row => row.seq)).toEqual([1, 2, 3, 5, 6]);
+    expect((await db.execute("SELECT seq FROM projection_events ORDER BY seq")).rows.map(row => row.seq)).toEqual([]);
+    expect((await db.execute("SELECT seq FROM projection_dead_letters ORDER BY seq")).rows.map(row => row.seq)).toEqual([4]);
     expect((await db.execute("SELECT name FROM identities")).rows[0]?.name).toBe("6");
   });
 

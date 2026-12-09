@@ -398,12 +398,20 @@ async function loadSubagentsByRuntimeId(
   }
 }
 
+async function waitIfBootstrapping(deps: ApiDeps): Promise<void> {
+  if (deps.nowStore?.bootstrapping && !deps.nowStore.hydrated) {
+    await deps.nowStore.waitUntilHydrated(2_000);
+  }
+}
+
 export const getMembers: Handler = async ({ deps, req }) => {
+  await waitIfBootstrapping(deps);
   const rows = deps.canonicalDb
     ? await canonicalMembers(await deps.canonicalDb(), {
       includeOffline: boolParam(req.query.includeOffline) ?? false,
       project: req.query.project,
       subagentsByRuntimeId: await loadSubagentsByRuntimeId(deps),
+      nowStore: deps.nowStore,
     })
     : await listMembers(await deps.db(), {
       includeOffline: boolParam(req.query.includeOffline) ?? false,
@@ -1502,9 +1510,11 @@ export const getAgent: Handler = async ({ deps, params, req }) => {
       return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
     }
   }
+  await waitIfBootstrapping(deps);
   const row = deps.canonicalDb ? await canonicalAgentShow(await deps.canonicalDb(), params.id!, {
     includeStopped: boolParam(req.query.includeStopped) ?? true,
     subagentsByRuntimeId: await loadSubagentsByRuntimeId(deps),
+    nowStore: deps.nowStore,
   }) : await agentShow(await deps.db(), params.id!, {
     includeStopped: boolParam(req.query.includeStopped) ?? true,
   });
@@ -1519,9 +1529,11 @@ export const getAgentRuntimes: Handler = async ({ deps, params, req }) => {
       return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
     }
   }
+  await waitIfBootstrapping(deps);
   const row = deps.canonicalDb ? await canonicalAgentRuntimesFor(await deps.canonicalDb(), params.id!, {
     includeStopped: boolParam(req.query.includeStopped) ?? false,
     subagentsByRuntimeId: await loadSubagentsByRuntimeId(deps),
+    nowStore: deps.nowStore,
   }) : await agentRuntimesFor(await deps.db(), {
     id: params.id!,
     includeStopped: boolParam(req.query.includeStopped) ?? false,
@@ -1530,6 +1542,7 @@ export const getAgentRuntimes: Handler = async ({ deps, params, req }) => {
 };
 
 export const getRuntimes: Handler = async ({ deps, req }) => {
+  await waitIfBootstrapping(deps);
   const dp = req.caller?.devicePrincipal;
   const id = req.query.agentId ?? req.query.agent ?? req.query.name;
   // No target query = the fleet view: every runtime across all agents.
@@ -1538,6 +1551,7 @@ export const getRuntimes: Handler = async ({ deps, req }) => {
       project: req.query.project,
       includeStopped: boolParam(req.query.includeStopped) ?? false,
       subagentsByRuntimeId: await loadSubagentsByRuntimeId(deps),
+      nowStore: deps.nowStore,
     }) : await listRuntimes(await deps.db(), {
       project: req.query.project,
       includeStopped: boolParam(req.query.includeStopped) ?? false,
@@ -1558,6 +1572,7 @@ export const getRuntimes: Handler = async ({ deps, req }) => {
   const row = deps.canonicalDb ? await canonicalAgentRuntimesFor(await deps.canonicalDb(), id, {
     includeStopped: boolParam(req.query.includeStopped) ?? false,
     subagentsByRuntimeId: await loadSubagentsByRuntimeId(deps),
+    nowStore: deps.nowStore,
   }) : await agentRuntimesFor(await deps.db(), {
     id,
     includeStopped: boolParam(req.query.includeStopped) ?? false,
