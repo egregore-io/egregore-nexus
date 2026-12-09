@@ -4807,7 +4807,9 @@ async fn t1165_2a_transcript_queue_operation_drives_send_now_ready_without_scree
         "matching remove must clear transcript queue"
     );
 
-    // Enqueue + dequeue cycle.
+    // Enqueue + dequeue cycle. The earlier internal `<task-notification>` still occupies FIFO
+    // slot 0, so the first `dequeue` pops only that internal slot and leaves "second queued prompt"
+    // queued (P1-1); the second `dequeue` pops "second queued prompt".
     append_and_forward(serde_json::json!({
         "type": "queue-operation",
         "operation": "enqueue",
@@ -4819,6 +4821,18 @@ async fn t1165_2a_transcript_queue_operation_drives_send_now_ready_without_scree
     assert_eq!(
         claude_send_queued_now_ready(&native.rig.screen, native.completion.as_ref()),
         Ok(true)
+    );
+    append_and_forward(serde_json::json!({
+        "type": "queue-operation",
+        "operation": "dequeue",
+        "sessionId": "native",
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        claude_send_queued_now_ready(&native.rig.screen, native.completion.as_ref()),
+        Ok(true),
+        "first dequeue must pop leading internal <task-notification> without dropping user prompt"
     );
     append_and_forward(serde_json::json!({
         "type": "queue-operation",

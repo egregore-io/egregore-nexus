@@ -779,8 +779,24 @@ fn t1165_2a_unwrap_pasted_content_and_transcript_queue_state() {
     let seeded_text = format!("{line1}\n{line2}\n");
     std::fs::write(&path, &seeded_text).unwrap();
 
-    state.bind_source(&path, Some("fid_1"));
+    state.bind_source(&path, Some("fid_1"), seeded_text.len() as u64);
     assert_eq!(state.entries(), Some(vec!["seeded prompt".to_string()]));
+
+    // P1-1: Dequeue must pop the internal <task-notification> FIFO slot ahead of "seeded prompt",
+    // leaving "seeded prompt" intact until a second Dequeue or reconcile consumes it!
+    let mut deq_internal = transcript_queue_operation(&json!({
+        "type": "queue-operation",
+        "operation": "dequeue",
+        "sessionId": "s1"
+    }))
+    .unwrap();
+    deq_internal.end_offset = seeded_text.len() as u64 + 10;
+    state.apply_operation(&deq_internal);
+    assert_eq!(
+        state.entries(),
+        Some(vec!["seeded prompt".to_string()]),
+        "dequeue of leading <task-notification> must not pop the user prompt behind it"
+    );
 
     // Re-applying seeded record at its exact end_offset must be deduplicated (no duplicate).
     let mut dup_op = transcript_queue_operation(&line2).unwrap();
@@ -805,6 +821,29 @@ fn t1165_2a_unwrap_pasted_content_and_transcript_queue_state() {
     );
     assert_eq!(state.entries(), Some(Vec::new()));
 
+    // P1-1: Remove of an internal <task-notification> removes that slot without disturbing a
+    // user prompt queued behind it.
+    let mut enq_notif = transcript_queue_operation(&line1).unwrap();
+    enq_notif.end_offset = seeded_text.len() as u64 + 60;
+    assert!(!state.apply_operation(&enq_notif));
+    let mut enq_user = transcript_queue_operation(&json!({
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "content": "after notif"
+    }))
+    .unwrap();
+    enq_user.end_offset = seeded_text.len() as u64 + 80;
+    assert!(state.apply_operation(&enq_user));
+    let mut rm_notif = transcript_queue_operation(&json!({
+        "type": "queue-operation",
+        "operation": "remove",
+        "content": "<task-notification>\n<task-id>bg1</task-id>\n</task-notification>"
+    }))
+    .unwrap();
+    rm_notif.end_offset = seeded_text.len() as u64 + 90;
+    state.apply_operation(&rm_notif);
+    assert_eq!(state.entries(), Some(vec!["after notif".to_string()]));
+
     // Rotation resets tracked queue state cleanly.
     let mut enq2 = transcript_queue_operation(&json!({
         "type": "queue-operation",
@@ -814,11 +853,50 @@ fn t1165_2a_unwrap_pasted_content_and_transcript_queue_state() {
     .unwrap();
     enq2.end_offset = seeded_text.len() as u64 + 100;
     assert!(state.apply_operation(&enq2));
-    assert_eq!(state.entries(), Some(vec!["before rotation".to_string()]));
+    assert_eq!(
+        state.entries(),
+        Some(vec!["after notif".to_string(), "before rotation".to_string()])
+    );
 
     let path2 = tmp_dir.join("transcript-rotated.jsonl");
     std::fs::write(&path2, "").unwrap();
-    state.bind_source(&path2, Some("fid_2"));
+    assert!(!state.bind_source(&path2, Some("fid_2"), 0));
     assert_eq!(state.entries(), Some(Vec::new()));
+
+    // P1-2a: Missing/NotFound transcript (`file_id = None`) unbinds so cold-boot screen fallback stays active.
+    assert!(!state.bind_source(&tmp_dir.join("missing.jsonl"), None, 0));
+    assert_eq!(state.entries(), None);
+
+    // P1-2b + P2-1: Same-`file_id` in-place truncation (`file_len < last_end_offset`) resets watermark
+    // and re-seeds / accepts lower-offset ops, returning `true` when visible entries are seeded.
+    let seeded_after_trunc = format!("{line2}\n");
+    std::fs::write(&path2, &seeded_after_trunc).unwrap();
+    assert!(state.bind_source(&path2, Some("fid_2"), seeded_after_trunc.len() as u64));
+    assert_eq!(state.entries(), Some(vec!["seeded prompt".to_string()]));
+
+    // Advance watermark to 1000, then truncate file in-place to 0 bytes with same fid_2.
+    let mut high_op = transcript_queue_operation(&json!({
+        "type": "queue-operation",
+        "operation": "dequeue"
+    }))
+    .unwrap();
+    high_op.end_offset = 1000;
+    state.apply_operation(&high_op);
+    assert_eq!(state.entries(), Some(Vec::new()));
+
+    std::fs::write(&path2, "").unwrap();
+    assert!(!state.bind_source(&path2, Some("fid_2"), 0));
+    let mut low_op = transcript_queue_operation(&json!({
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "content": "post-truncation prompt"
+    }))
+    .unwrap();
+    low_op.end_offset = 42;
+    assert!(state.apply_operation(&low_op));
+    assert_eq!(
+        state.entries(),
+        Some(vec!["post-truncation prompt".to_string()])
+    );
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

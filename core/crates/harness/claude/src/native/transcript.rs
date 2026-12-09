@@ -950,6 +950,9 @@ fn is_internal_task_notification(raw: &str) -> bool {
 struct TrackedQueueEntry {
     raw: String,
     normalized: String,
+    /// True for Claude internal queue items (e.g. `<task-notification>` or content-less slots)
+    /// that occupy a FIFO slot for `dequeue` alignment but are never exposed as user prompts.
+    internal: bool,
 }
 
 /// Tail window (bytes) seeded on first bind of an existing transcript so already-queued entries
@@ -972,18 +975,30 @@ impl ClaudeTranscriptQueueState {
         self.bound_source.is_some()
     }
 
-    /// Bind (or switch on rotation) to a live transcript file. On first bind or rotation, resets
-    /// tracked entries and seeds from the last 64 KiB of the file, recording `last_end_offset` so
-    /// subsequent forwarder passes never double-apply records already seeded.
-    pub fn bind_source(&mut self, path: &Path, file_id: Option<&str>) {
-        let key = (path.to_path_buf(), file_id.map(str::to_owned));
-        if self.bound_source.as_ref() == Some(&key) {
-            return;
+    /// Bind (or switch on rotation / in-place truncation) to a live transcript file.
+    ///
+    /// - When `file_id` is `None` (transcript file does not exist yet / `NotFound`), unbinds so
+    ///   [`entries`](Self::entries) stays `None` and cold-boot screen fallback remains active.
+    /// - On first bind, rotation, or same-`file_id` in-place truncation (`file_len < last_end_offset`),
+    ///   resets tracked entries and seeds from the last 64 KiB of the file, recording
+    ///   `last_end_offset` so subsequent forwarder passes never double-apply seeded records.
+    /// - Returns `true` if seeding discovered at least one user-visible queued entry.
+    pub fn bind_source(&mut self, path: &Path, file_id: Option<&str>, file_len: u64) -> bool {
+        let Some(fid) = file_id else {
+            self.bound_source = None;
+            self.entries.clear();
+            self.last_end_offset = 0;
+            return false;
+        };
+        let key = (path.to_path_buf(), Some(fid.to_owned()));
+        if self.bound_source.as_ref() == Some(&key) && file_len >= self.last_end_offset {
+            return false;
         }
         self.bound_source = Some(key);
         self.entries.clear();
         self.last_end_offset = 0;
         self.seed_from_tail(path);
+        self.entries.iter().any(|e| !e.internal)
     }
 
     fn seed_from_tail(&mut self, path: &Path) {
@@ -1048,32 +1063,25 @@ impl ClaudeTranscriptQueueState {
         }
         match op.kind {
             TranscriptQueueOperationKind::Enqueue => {
-                let Some(raw) = op.content.as_deref() else {
-                    return false;
-                };
-                if raw.trim().is_empty() || is_internal_task_notification(raw) {
-                    return false;
-                }
+                let raw = op.content.as_deref().unwrap_or("");
                 let normalized = unwrap_claude_pasted_content(raw);
-                if normalized.trim().is_empty() {
-                    return false;
-                }
+                let internal = raw.trim().is_empty()
+                    || is_internal_task_notification(raw)
+                    || normalized.trim().is_empty();
                 self.entries.push_back(TrackedQueueEntry {
                     raw: raw.to_owned(),
                     normalized,
+                    internal,
                 });
-                true
+                !internal
             }
             TranscriptQueueOperationKind::Remove => {
                 if let Some(content) = op.content.as_deref() {
-                    if is_internal_task_notification(content) {
-                        return false;
-                    }
                     let norm = unwrap_claude_pasted_content(content);
                     if let Some(pos) = self
                         .entries
                         .iter()
-                        .position(|e| e.raw == content || e.normalized == norm)
+                        .position(|e| e.raw == content || (!e.internal && e.normalized == norm))
                     {
                         self.entries.remove(pos);
                     }
@@ -1104,16 +1112,23 @@ impl ClaudeTranscriptQueueState {
         if let Some(pos) = self
             .entries
             .iter()
-            .position(|e| e.raw == text || e.normalized == norm)
+            .position(|e| !e.internal && (e.raw == text || e.normalized == norm))
         {
             self.entries.remove(pos);
         }
     }
 
-    /// Authoritative native queue entries when a transcript is bound, or `None` before bind.
+    /// Authoritative user-visible native queue entries when a transcript is bound, or `None`
+    /// before bind.
     pub fn entries(&self) -> Option<Vec<String>> {
         self.bound_source.as_ref()?;
-        Some(self.entries.iter().map(|e| e.normalized.clone()).collect())
+        Some(
+            self.entries
+                .iter()
+                .filter(|e| !e.internal)
+                .map(|e| e.normalized.clone())
+                .collect(),
+        )
     }
 }
 

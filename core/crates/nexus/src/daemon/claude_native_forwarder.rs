@@ -2689,10 +2689,15 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
     fn observe_transcript_source(&self, path: &Path, file_id: Option<&str>, file_len: u64) {
         *self.transcript_source.lock().unwrap() =
             Some((path.to_path_buf(), file_id.map(str::to_owned), file_len));
-        self.transcript_queue
+        let seeded_visible = self
+            .transcript_queue
             .lock()
             .unwrap()
-            .bind_source(path, file_id);
+            .bind_source(path, file_id, file_len);
+        if seeded_visible {
+            self.submission_notify.notify_waiters();
+            self.notify.notify_waiters();
+        }
     }
     fn observe_queue_operations(&self, ops: &[TranscriptQueueOperation]) {
         let mut enqueued = false;
