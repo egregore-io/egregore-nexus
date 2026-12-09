@@ -206,3 +206,44 @@ describe("GET /api/v1/whoami", () => {
     expect(await res.json()).toMatchObject({ kind: Kind.Human, tier: Tier.Admin, scopes });
   });
 });
+
+// T-795 live finding (Earl, batch7): Lens reads status once after submit, then re-reads only on a
+// pushed `agent.lifecycle` frame (T-1161, no polling). A Resume of an already-live runtime finishes
+// with no presence change, so no frame ever came and Lens stayed on "Resuming session…". The route
+// must push one frame for its own command when that command settles.
+describe("lifecycle completion push", () => {
+  async function waitForFrame(frames: Array<Record<string, unknown>>, commandId: string) {
+    await vi.waitFor(() => {
+      expect(frames.some((f) => f.commandId === commandId && f.phase !== "queued")).toBe(true);
+    }, { timeout: 4000, interval: 25 });
+    return frames.find((f) => f.commandId === commandId && f.phase !== "queued")!;
+  }
+
+  it.each([
+    ["resume", "harness.revive", "done", "completed"],
+    ["stop", "harness.stop", "done", "stopped"],
+    ["restart", "harness.restart", "error", "failed"],
+  ] as const)("pushes agent.lifecycle when the accepted %s command settles", async (action, kind, settled, phase) => {
+    const { gatewayPushEvents } = await import("@server/agui/pushEventsBus.mjs");
+    const frames: Array<Record<string, unknown>> = [];
+    const stop = gatewayPushEvents.subscribeAgentLifecycle((frame) => { frames.push({ ...frame }); });
+    try {
+      const f = await fixture();
+      // Each accepted command has its own id (production ids are unique UUIDs).
+      const commandId = `cmd_settle_${action}`;
+      f.enqueue.mockResolvedValueOnce({ commandId, status: "pending", createdAt: 100, revision: 1, seq: 0 });
+      await f.insertIntent(commandId, kind, "claimed", { sessionId: "s_ben" });
+      expect((await f.dispatch(post("a_ben", { sessionId: "s_ben", action }))).status).toBe(202);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(frames.filter((fr) => fr.commandId === commandId && fr.phase !== "queued")).toHaveLength(0);
+      await f.db.$client.execute({
+        sql: "UPDATE command_intents SET status = ? WHERE command_id = ?",
+        args: [settled, commandId],
+      });
+      const frame = await waitForFrame(frames, commandId);
+      expect(frame).toMatchObject({ t: "agent.lifecycle", agentId: "a_ben", sessionId: "s_ben", phase });
+    } finally {
+      stop();
+    }
+  });
+});
