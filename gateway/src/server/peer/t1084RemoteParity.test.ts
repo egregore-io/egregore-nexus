@@ -1,0 +1,500 @@
+import { createServer, type Server } from "node:http";
+import { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { Client } from "@libsql/client";
+import { WebSocket } from "ws";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { createGatewayStore } from "@server/store/client";
+import { GatewayChangeBus } from "@server/store/changeBus";
+import { canonicalMembers } from "@server/read/canonical";
+import { makeDispatch } from "../../routes/api/v1/$";
+import { handleConversationSteerPost } from "../../routes/api/conversation.steer";
+import { handleConversationCompactPost } from "../../routes/api/conversation.compact";
+import { attachAguiWsUpgrade } from "@server/agui/ws.mjs";
+import { PeerLinkManager } from "./manager";
+import { PEER_WS_PATH } from "./protocol";
+import { registerPeerSessionHandlers } from "./sessionProxy";
+
+interface ParityNode {
+  folder: string;
+  db: Client;
+  bus: GatewayChangeBus;
+  manager: PeerLinkManager;
+  server: Server;
+  url: string;
+  port: number;
+  close: () => Promise<void>;
+}
+
+const cleanupFns: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanupFns.length > 0) {
+    const fn = cleanupFns.pop()!;
+    await fn().catch(() => undefined);
+  }
+});
+
+async function createNode(name: string, opts?: { allowTalkMode?: boolean }): Promise<ParityNode> {
+  const folder = await mkdtemp(join(tmpdir(), `nexus-t1084-${name}-`));
+  const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
+  const bus = new GatewayChangeBus();
+  const manager = new PeerLinkManager({
+    db: () => db,
+    localNodeName: name,
+    nexusHome: folder,
+    machineIdReader: () => `test-machine-${folder}`,
+    changeBus: bus,
+    allowTalkMode: opts?.allowTalkMode ?? true,
+    reconnectInitialMs: 80,
+    reconnectMaxMs: 200,
+    pingIntervalMs: 5_000,
+    rosterDebounceMs: 15,
+  });
+  await manager.start();
+  const server = createServer((_req, res) => {
+    res.statusCode = 404;
+    res.end();
+  });
+  server.on("upgrade", (req, socket, head) => {
+    if (new URL(req.url ?? "/", "http://127.0.0.1").pathname === PEER_WS_PATH) {
+      void manager.handleUpgrade(req, socket, head);
+      return;
+    }
+    socket.destroy();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const port = (server.address() as AddressInfo).port;
+  const node: ParityNode = {
+    folder,
+    db,
+    bus,
+    manager,
+    server,
+    url: `http://127.0.0.1:${port}`,
+    port,
+    async close() {
+      await manager.stop();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
+      await rm(folder, { recursive: true, force: true });
+    },
+  };
+  cleanupFns.push(() => node.close());
+  return node;
+}
+
+async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 4_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`timed out after ${timeoutMs}ms`);
+}
+
+function encodeTerminalFrame(kind: number, payload: Buffer): Buffer {
+  const header = Buffer.alloc(5);
+  header.writeUInt8(kind, 0);
+  header.writeUInt32BE(payload.length, 1);
+  return Buffer.concat([header, payload]);
+}
+
+async function startFakeTerminalSocket(nexusHome: string, sessionId: string) {
+  const sockPath = join(nexusHome, `nexus-terminal-${sessionId}.sock`);
+  const token = `tok_${sessionId}`;
+  const receivedInputs: Buffer[] = [];
+  const receivedResizes: Array<{ cols: number; rows: number }> = [];
+  const sockets = new Set<Socket>();
+
+  const netServer = createNetServer((conn) => {
+    sockets.add(conn);
+    conn.on("close", () => sockets.delete(conn));
+    let buf = Buffer.alloc(0);
+    let authed = false;
+    conn.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 5) {
+        const kind = buf.readUInt8(0);
+        const len = buf.readUInt32BE(1);
+        if (buf.length < 5 + len) break;
+        const payload = buf.subarray(5, 5 + len);
+        buf = buf.subarray(5 + len);
+        if (!authed) {
+          if (kind === 0x01 && payload.toString("utf8") === token) {
+            authed = true;
+            conn.write(encodeTerminalFrame(0x10, Buffer.from(sessionId, "utf8")));
+            conn.write(encodeTerminalFrame(0x11, Buffer.from("welcome to box PTY\r\n", "utf8")));
+          } else {
+            conn.write(encodeTerminalFrame(0x7f, Buffer.from("unauthorized", "utf8")));
+            conn.end();
+          }
+          continue;
+        }
+        if (kind === 0x02) {
+          receivedInputs.push(Buffer.from(payload));
+          conn.write(encodeTerminalFrame(0x11, Buffer.concat([Buffer.from("echo:"), payload])));
+        } else if (kind === 0x03 && payload.length === 4) {
+          receivedResizes.push({ cols: payload.readUInt16BE(0), rows: payload.readUInt16BE(2) });
+        }
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => netServer.listen(sockPath, () => resolve()));
+  const manifestDir = join(nexusHome, "terminal-endpoints");
+  await mkdir(manifestDir, { recursive: true });
+  await writeFile(
+    join(manifestDir, `${sessionId}.json`),
+    JSON.stringify({ session_id: sessionId, path: sockPath, token }),
+  );
+  cleanupFns.push(async () => {
+    for (const s of sockets) s.destroy();
+    await new Promise<void>((resolve) => netServer.close(() => resolve()));
+  });
+
+  return { sockPath, token, receivedInputs, receivedResizes };
+}
+
+async function seedRemoteAgent(db: Client, agentId: string, name: string, sessionId: string) {
+  const now = Date.now();
+  await db.batch(
+    [
+      {
+        sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
+              VALUES (?, ?, 'earl', 'agent', 'agent', '{"kind":"local.agent","project":"default"}', ?)`,
+        args: [agentId, name, now],
+      },
+      {
+        sql: `INSERT INTO runtime_descriptors
+              (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at)
+              VALUES (?, ?, ?, 'claude', 'headed', 'pty', '/work/repo', NULL, 'online', ?)`,
+        args: [sessionId, agentId, sessionId, now],
+      },
+    ],
+    "write",
+  );
+}
+
+describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and interactive terminal WS", () => {
+  it("proxies switch-mode, steer, compact, and lifecycle over Owner links while denying Talk links", async () => {
+    const desk = await createNode("desk");
+    const box = await createNode("box");
+    const talkPeer = await createNode("talker");
+
+    await seedRemoteAgent(box.db, "a_box_claude", "claude", "s_box_claude");
+
+    const boxDispatch = makeDispatch({
+      db: async () => box.db,
+      canonicalDb: () => box.db,
+      authMode: "local-operator",
+      commands: {
+        submit: async (kind, params) => {
+          const p = (params ?? {}) as Record<string, unknown>;
+          if (kind === "harness.switch_mode") {
+            return {
+              sessionId: String(p.sessionId ?? "s_box_claude"),
+              agentId: "a_box_claude",
+              name: "claude",
+              headless: Boolean(p.headless),
+              transport: p.headless ? "acp" : "pty",
+              nativeSessionId: "nat_1",
+              attachCommand: "nexus attach claude",
+              switched: true,
+            };
+          }
+          if (kind === "admin.spawn") {
+            return {
+              agentId: "a_box_new",
+              sessionId: "s_box_new",
+              name: String(p.name ?? "worker"),
+              status: "spawned",
+            };
+          }
+          if (kind === "admin.remove") {
+            return { name: String(p.name ?? "claude"), status: "removed" };
+          }
+          if (kind === "harness.revive") {
+            return { sessionId: String(p.sessionId ?? "s_box_claude"), status: "revived" };
+          }
+          return { ok: true, kind, params };
+        },
+      },
+    });
+
+    registerPeerSessionHandlers(box.manager, {
+      db: () => box.db,
+      apiV1: (req, peerAuth) => boxDispatch(req, peerAuth),
+      prompt: async () => Response.json({ ok: true }, { status: 201 }),
+      interrupt: async () => Response.json({ ok: true, result: { interrupted: true } }, { status: 201 }),
+    });
+
+    const ownerLink = await box.manager.createInboundLink("desk", undefined, "owner");
+    await desk.manager.addOutboundLink("box", box.url, ownerLink.token, "owner");
+    await waitFor(async () =>
+      (await canonicalMembers(desk.db)).some((m) => m.name === "claude@box" && m.presence === "online"),
+    );
+
+    const talkLink = await box.manager.createInboundLink("talker", undefined, "talk");
+    await talkPeer.manager.addOutboundLink("box", box.url, talkLink.token, "talk");
+    await waitFor(async () =>
+      (await canonicalMembers(talkPeer.db)).some((m) => m.name === "claude@box" && m.presence === "online"),
+    );
+
+    const deskDispatch = makeDispatch({
+      db: async () => desk.db,
+      canonicalDb: () => desk.db,
+      authMode: "local-operator",
+      peerLinks: () => desk.manager,
+    });
+    const talkDispatch = makeDispatch({
+      db: async () => talkPeer.db,
+      canonicalDb: () => talkPeer.db,
+      authMode: "local-operator",
+      peerLinks: () => talkPeer.manager,
+    });
+
+    // 1. POST /api/v1/sessions/:sessionId/switch-mode (Owner = 200, Talk = 403)
+    const switchRes = await deskDispatch(
+      new Request("http://127.0.0.1/api/v1/sessions/s_box_claude/switch-mode", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "headless", agentId: "a_box_claude", node: "box" }),
+      }),
+    );
+    expect(switchRes.status).toBe(200);
+    expect(await switchRes.json()).toMatchObject({
+      ok: true,
+      sessionId: "s_box_claude",
+      agentId: "a_box_claude",
+      mode: "headless",
+      transportMode: "acp",
+    });
+
+    const talkSwitchRes = await talkDispatch(
+      new Request("http://127.0.0.1/api/v1/sessions/s_box_claude/switch-mode", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "headless", agentId: "a_box_claude", node: "box" }),
+      }),
+    );
+    expect(talkSwitchRes.status).toBe(403);
+
+    // 2. POST /api/v1/agents/:agentId/lifecycle + GET status (Owner = 202 + 200, Talk = 403)
+    const lifecyclePost = await deskDispatch(
+      new Request("http://127.0.0.1/api/v1/agents/a_box_claude/lifecycle", {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": "idem-t1084-1" },
+        body: JSON.stringify({ sessionId: "s_box_claude", action: "stop", node: "box" }),
+      }),
+    );
+    expect(lifecyclePost.status).toBe(202);
+    const receipt = (await lifecyclePost.json()) as { commandId: string; status: string; sessionId?: string };
+    expect(receipt.commandId).toBeTruthy();
+    expect(receipt.sessionId).toBe("s_box_claude");
+
+    const lifecycleGet = await deskDispatch(
+      new Request(
+        `http://127.0.0.1/api/v1/agents/a_box_claude/lifecycle/${encodeURIComponent(receipt.commandId)}?sessionId=s_box_claude&node=box`,
+      ),
+    );
+    expect(lifecycleGet.status).toBe(200);
+    expect(await lifecycleGet.json()).toMatchObject({
+      commandId: receipt.commandId,
+      agentId: "a_box_claude",
+      sessionId: "s_box_claude",
+      action: "stop",
+    });
+
+    const talkLifecyclePost = await talkDispatch(
+      new Request("http://127.0.0.1/api/v1/agents/a_box_claude/lifecycle", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId: "s_box_claude", action: "stop", node: "box" }),
+      }),
+    );
+    expect(talkLifecyclePost.status).toBe(403);
+
+    // 3. Remote POST /api/v1/agents (spawn) and DELETE /api/v1/agents/:id?kill=1&node=box
+    const spawnRes = await deskDispatch(
+      new Request("http://127.0.0.1/api/v1/agents", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind: "claude", name: "worker", cwd: "/tmp", node: "box" }),
+      }),
+    );
+    expect(spawnRes.status).toBe(201);
+
+    const deleteRes = await deskDispatch(
+      new Request("http://127.0.0.1/api/v1/agents/a_box_claude?kill=1&node=box", {
+        method: "DELETE",
+      }),
+    );
+    expect(deleteRes.status).toBe(200);
+
+    // 4. Remote steer & compact (must NOT return 501 / local-only error)
+    const steerRes = await handleConversationSteerPost(
+      new Request("http://127.0.0.1/api/conversation/steer", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          name: "claude@box",
+          agentId: "a_box_claude",
+          expectedSessionId: "s_box_claude",
+          node: "box",
+          text: "steer remote turn",
+        }),
+      }),
+      {
+        canonicalDb: () => desk.db,
+        env: { ...process.env, NEXUS_WEB_AUTH: "local-operator" },
+      },
+    );
+    expect(steerRes.status).not.toBe(501);
+
+    const compactRes = await handleConversationCompactPost(
+      new Request("http://127.0.0.1/api/conversation/compact", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          name: "claude@box",
+          agentId: "a_box_claude",
+          expectedSessionId: "s_box_claude",
+          node: "box",
+        }),
+      }),
+    );
+    expect(compactRes.status).not.toBe(501);
+  });
+
+  it("bridges interactive headed terminal WS over Owner peer link to remote terminal_socket.rs and denies Talk links", async () => {
+    const desk = await createNode("desk");
+    const box = await createNode("box");
+    const talkPeer = await createNode("talker");
+
+    await seedRemoteAgent(box.db, "a_box_term", "claude", "s_box_term");
+    const fakeTerm = await startFakeTerminalSocket(box.folder, "s_box_term");
+
+    registerPeerSessionHandlers(box.manager, {
+      db: () => box.db,
+      apiV1: async () => Response.json({ ok: true }),
+      prompt: async () => Response.json({ ok: true }, { status: 201 }),
+      interrupt: async () => Response.json({ ok: true, result: { interrupted: true } }, { status: 201 }),
+    });
+
+    const ownerLink = await box.manager.createInboundLink("desk", undefined, "owner");
+    await desk.manager.addOutboundLink("box", box.url, ownerLink.token, "owner");
+    await waitFor(async () =>
+      (await canonicalMembers(desk.db)).some((m) => m.name === "claude@box" && m.presence === "online"),
+    );
+
+    const talkLink = await box.manager.createInboundLink("talker", undefined, "talk");
+    await talkPeer.manager.addOutboundLink("box", box.url, talkLink.token, "talk");
+    await waitFor(async () =>
+      (await canonicalMembers(talkPeer.db)).some((m) => m.name === "claude@box" && m.presence === "online"),
+    );
+
+    // Mount WS upgrade server on desk & talker for /api/v1/agent-sessions/:id/terminal
+    const deskWsServer = createServer((_req, res) => {
+      res.statusCode = 404;
+      res.end();
+    });
+    const deskWss = await attachAguiWsUpgrade(deskWsServer, {
+      peerLinkManager: desk.manager,
+      canonicalDb: () => desk.db,
+      authMode: "local-operator",
+    });
+    await new Promise<void>((resolve) => deskWsServer.listen(0, "127.0.0.1", () => resolve()));
+    const deskWsPort = (deskWsServer.address() as AddressInfo).port;
+    cleanupFns.push(async () => {
+      await deskWss.shutdown().catch(() => undefined);
+      deskWsServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => deskWsServer.close(() => resolve()));
+    });
+
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${deskWsPort}/api/v1/agent-sessions/s_box_term/terminal?node=box&agentId=a_box_term`,
+    );
+    cleanupFns.push(async () => {
+      try { ws.terminate(); } catch {}
+    });
+    const frames: Array<Record<string, unknown>> = [];
+    ws.on("message", (raw) => {
+      frames.push(JSON.parse(String(raw)) as Record<string, unknown>);
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+      ws.once("close", (code, reason) => reject(new Error(`closed early: ${code} ${reason.toString()}`)));
+    });
+
+    await waitFor(() => frames.some((f) => f.t === "hello"));
+    expect(frames.find((f) => f.t === "hello")).toMatchObject({
+      t: "hello",
+      sessionId: "s_box_term",
+    });
+
+    await waitFor(() =>
+      frames.some(
+        (f) => f.t === "output" && Buffer.from(String(f.chunk ?? ""), "base64").toString("utf8").includes("welcome to box PTY"),
+      ),
+    );
+
+    // Send interactive typing + resize
+    ws.send(JSON.stringify({ t: "resize", cols: 120, rows: 40 }));
+    ws.send(JSON.stringify({ t: "input", chunk: Buffer.from("ls -la\r", "utf8").toString("base64") }));
+
+    await waitFor(() =>
+      frames.some(
+        (f) => f.t === "output" && Buffer.from(String(f.chunk ?? ""), "base64").toString("utf8").includes("echo:ls -la\r"),
+      ),
+    );
+    expect(fakeTerm.receivedInputs.map((b) => b.toString("utf8"))).toContain("ls -la\r");
+    expect(fakeTerm.receivedResizes).toContainEqual({ cols: 120, rows: 40 });
+
+    ws.send(JSON.stringify({ t: "detach" }));
+    await new Promise<void>((resolve) => ws.once("close", () => resolve()));
+
+    // Talk link must be denied (403)
+    const talkWsServer = createServer((_req, res) => {
+      res.statusCode = 404;
+      res.end();
+    });
+    const talkWss = await attachAguiWsUpgrade(talkWsServer, {
+      peerLinkManager: talkPeer.manager,
+      canonicalDb: () => talkPeer.db,
+      authMode: "local-operator",
+    });
+    await new Promise<void>((resolve) => talkWsServer.listen(0, "127.0.0.1", () => resolve()));
+    const talkWsPort = (talkWsServer.address() as AddressInfo).port;
+    cleanupFns.push(async () => {
+      await talkWss.shutdown().catch(() => undefined);
+      talkWsServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => talkWsServer.close(() => resolve()));
+    });
+
+    const talkOutcome = await new Promise<{ status?: number; closeCode?: number; errorFrame?: Record<string, unknown> }>((resolve) => {
+      const tws = new WebSocket(
+        `ws://127.0.0.1:${talkWsPort}/api/v1/agent-sessions/s_box_term/terminal?node=box&agentId=a_box_term`,
+      );
+      tws.once("unexpected-response", (_req, res) => resolve({ status: res.statusCode }));
+      tws.on("message", (raw) => {
+        const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+        if (msg.t === "error") resolve({ errorFrame: msg });
+      });
+      tws.once("close", (code) => resolve({ closeCode: code }));
+      tws.once("error", () => {});
+    });
+    expect(
+      talkOutcome.status === 403 ||
+        talkOutcome.closeCode === 4403 ||
+        talkOutcome.errorFrame?.t === "error",
+    ).toBe(true);
+  });
+});
