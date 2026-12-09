@@ -13,7 +13,7 @@ import {
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { createConnection as netConnect, createServer as createTcpServer, type AddressInfo, type Socket } from "node:net";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as tls from "node:tls";
@@ -37,6 +37,7 @@ import { DeviceSessionHub } from "../devices/sessionHub";
 import { readRemoteAccessPolicy } from "../devices/store";
 import {
   buildTunnelPublicUrl,
+  MAX_REQ_BODY_BYTES,
   REMOTE_TUNNEL_WS_PATH,
 } from "./tunnelProtocol";
 import { TunnelRelay } from "./tunnelRelay";
@@ -1204,5 +1205,503 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
     const x509 = new X509Certificate(alpnCertPem);
     expect(x509.checkHost("example-node.node.egregorelabs.io")).toBeTruthy();
     expect(cryptoVerify("sha256", Buffer.alloc(0), keys.publicKey, Buffer.alloc(0))).toBe(false);
+  });
+
+  async function startSpyBlindNode() {
+    const { dir: nodeDir, db: nodeDb } = await createTempDb("nexus-blind-r2-");
+    const signing = loadOrCreateNodeSigningIdentity({
+      nexusHome: nodeDir,
+      readMachineId: () => `r2-machine-${nodeDir}`,
+    });
+    await nodeDb.execute({
+      sql: `UPDATE remote_access_policy
+            SET enabled = 1, carrier_mode = 'relay', relay_url = 'https://node.egregorelabs.io'
+            WHERE id = 1`,
+      args: [],
+    });
+
+    const tlsStorageDir = join(nodeDir, "remote-tls");
+    const tlsCertManager = new NodeTlsCertManager({
+      storageDir: tlsStorageDir,
+      nodeId: signing.nodeId,
+    });
+    cleanups.push(() => tlsCertManager.close());
+    const ca = createTestCa();
+    const leafKeys = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const host = `${signing.nodeId}.node.egregorelabs.io`;
+    tlsCertManager.setManualLeafCertForTests(
+      host,
+      ca.signLeafSpki(host, leafKeys.publicKey.export({ format: "der", type: "spki" }) as Buffer),
+      leafKeys.privateKey.export({ format: "pem", type: "pkcs8" }) as string,
+    );
+
+    const { WebSocketServer } = await import("ws");
+    const relayWss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    cleanups.push(() => new Promise<void>((resolve) => relayWss.close(() => resolve())));
+    await new Promise<void>((resolve) => relayWss.once("listening", resolve));
+    const relayPort = (relayWss.address() as AddressInfo).port;
+
+    let controlWs: WebSocket | null = null;
+    const tcpSockets = new Map<string, Socket>();
+    const closedTcpStreams: Array<{ streamId: string; reason?: string }> = [];
+    let streamSeq = 0;
+
+    relayWss.on("connection", (ws) => {
+      controlWs = ws;
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
+        if (msg.t === "tunnel.register") {
+          ws.send(
+            JSON.stringify({
+              t: "tunnel.registered",
+              nodeId: signing.nodeId,
+              publicUrl: `https://${host}`,
+              heartbeatIntervalMs: 5_000,
+              relayBlind: true,
+            }),
+          );
+          return;
+        }
+        if (msg.t === "tcp.data") {
+          const sock = tcpSockets.get(msg.streamId as string);
+          if (sock && !sock.destroyed) {
+            sock.write(Buffer.from(msg.chunkB64 as string, "base64"));
+          }
+          return;
+        }
+        if (msg.t === "tcp.close") {
+          closedTcpStreams.push({
+            streamId: msg.streamId as string,
+            reason: msg.reason as string | undefined,
+          });
+          const sock = tcpSockets.get(msg.streamId as string);
+          if (sock && !sock.destroyed) sock.destroy();
+          tcpSockets.delete(msg.streamId as string);
+        }
+      });
+      ws.send(JSON.stringify({ t: "tunnel.challenge", nonce: "nonce-r2" }));
+    });
+
+    const tcpBridge = createTcpServer((sock) => {
+      const streamId = `s-${++streamSeq}`;
+      tcpSockets.set(streamId, sock);
+      controlWs?.send(
+        JSON.stringify({ t: "tcp.open", streamId, sni: host, remoteIp: "203.0.113.9" }),
+      );
+      sock.on("data", (chunk) => {
+        if (controlWs?.readyState === WebSocket.OPEN) {
+          controlWs.send(
+            JSON.stringify({
+              t: "tcp.data",
+              streamId,
+              chunkB64: Buffer.from(chunk).toString("base64"),
+            }),
+          );
+        }
+      });
+      sock.on("close", () => {
+        tcpSockets.delete(streamId);
+        if (controlWs?.readyState === WebSocket.OPEN) {
+          controlWs.send(
+            JSON.stringify({ t: "tcp.close", streamId, reason: "client_closed" }),
+          );
+        }
+      });
+      sock.on("error", () => {
+        tcpSockets.delete(streamId);
+      });
+    });
+    await new Promise<void>((resolve) => tcpBridge.listen(0, "127.0.0.1", resolve));
+    const tcpPort = (tcpBridge.address() as AddressInfo).port;
+    cleanups.push(async () => {
+      for (const s of tcpSockets.values()) s.destroy();
+      await new Promise<void>((resolve) => tcpBridge.close(() => resolve()));
+    });
+
+    const fetchCalls: Array<{ method: string; path: string; headers: Record<string, string>; bodyLen: number }> = [];
+    const fetchSpy = vi.fn(async (req: Request) => {
+      const headers: Record<string, string> = {};
+      req.headers.forEach((v, k) => {
+        headers[k] = v;
+      });
+      const bodyLen = req.body ? (await req.arrayBuffer()).byteLength : 0;
+      fetchCalls.push({
+        method: req.method,
+        path: new URL(req.url).pathname,
+        headers,
+        bodyLen,
+      });
+      return Response.json({ ok: true });
+    });
+
+    const wsServer = new WebSocketServer({ noServer: true });
+    cleanups.push(() => new Promise<void>((resolve) => wsServer.close(() => resolve())));
+    const wsUpgradeCalls: Array<{ url: string; headers: IncomingMessage["headers"] }> = [];
+    const wsUpgradeSpy = vi.fn((req: IncomingMessage, socket: import("node:stream").Duplex, head: Buffer) => {
+      wsUpgradeCalls.push({ url: req.url ?? "", headers: { ...req.headers } });
+      wsServer.handleUpgrade(req, socket, head, (ws) => {
+        ws.send("upgraded-ok");
+        ws.close(1000);
+      });
+    });
+
+    const client = new TunnelClient({
+      db: () => nodeDb,
+      nodeSigningIdentity: () => signing,
+      fetchHandler: fetchSpy,
+      wsUpgradeHandler: wsUpgradeSpy,
+      tlsCertManager,
+      resolveControlWsUrl: () => `ws://127.0.0.1:${relayPort}${REMOTE_TUNNEL_WS_PATH}`,
+    });
+    await client.start();
+    cleanups.push(() => client.stop());
+
+    await vi.waitFor(() => {
+      expect(client.getStatus().relayBlind).toBe(true);
+    }, { timeout: 3_000 });
+
+    return {
+      host,
+      caCertPem: ca.caCertPem,
+      tcpPort,
+      tlsStorageDir,
+      nodeId: signing.nodeId,
+      fetchSpy,
+      fetchCalls,
+      wsUpgradeSpy,
+      wsUpgradeCalls,
+      closedTcpStreams,
+      sendControlFrame: (frame: Record<string, unknown>) => {
+        controlWs?.send(JSON.stringify(frame));
+      },
+    };
+  }
+
+  it("R2-P0-1: rejects denied routes, disallowed/missing auth, and >MAX_REQ_BODY_BYTES bodies at TunnelClient before fetchHandler", async () => {
+    const spy = await startSpyBlindNode();
+
+    // 1. Denied routes -> 403 without invoking fetchHandler
+    for (const deniedPath of ["/api/v1/peer/links", "/api/v1/relay/status"]) {
+      const res = await httpsOverSniTap({
+        tapPort: spy.tcpPort,
+        hostname: spy.host,
+        caCertPem: spy.caCertPem,
+        path: deniedPath,
+        headers: { authorization: "Bearer nx_dev_valid_token" },
+      });
+      expect(res.status).toBe(403);
+      expect(JSON.parse(res.body)).toMatchObject({ error: { code: "forbidden" } });
+    }
+    expect(spy.fetchSpy).not.toHaveBeenCalled();
+
+    // 2. Non-device auth on device_auth route -> 403 without invoking fetchHandler
+    const humanCookieRes = await httpsOverSniTap({
+      tapPort: spy.tcpPort,
+      hostname: spy.host,
+      caCertPem: spy.caCertPem,
+      path: "/api/v1/whoami",
+      headers: { cookie: "nexus_human=human-session-secret" },
+    });
+    expect(humanCookieRes.status).toBe(403);
+
+    const nonDeviceBearerRes = await httpsOverSniTap({
+      tapPort: spy.tcpPort,
+      hostname: spy.host,
+      caCertPem: spy.caCertPem,
+      path: "/api/v1/whoami",
+      headers: { authorization: "Bearer admin-secret-token" },
+    });
+    expect(nonDeviceBearerRes.status).toBe(403);
+
+    const unauthRes = await httpsOverSniTap({
+      tapPort: spy.tcpPort,
+      hostname: spy.host,
+      caCertPem: spy.caCertPem,
+      path: "/api/v1/whoami",
+    });
+    expect(unauthRes.status).toBe(401);
+    expect(spy.fetchSpy).not.toHaveBeenCalled();
+
+    // 3. Oversized body (> MAX_REQ_BODY_BYTES) with Content-Length -> 413 without invoking fetchHandler
+    const oversizedPayload = "x".repeat(MAX_REQ_BODY_BYTES + 1024);
+    const oversizedStatus = await new Promise<number>((resolve, reject) => {
+      const req = httpsRequest(
+        {
+          host: "127.0.0.1",
+          port: spy.tcpPort,
+          servername: spy.host,
+          ca: spy.caCertPem,
+          method: "POST",
+          path: "/api/v1/messages",
+          headers: {
+            host: spy.host,
+            authorization: "Bearer nx_dev_valid_token",
+            "content-type": "application/json",
+            "content-length": String(Buffer.byteLength(oversizedPayload)),
+          },
+        },
+        (res) => {
+          res.resume();
+          res.once("end", () => resolve(res.statusCode ?? 0));
+        },
+      );
+      req.on("error", (err) => {
+        // If server closed socket after flushing 413 while body is still writing, ignore ECONNRESET only if response arrived
+        reject(err);
+      });
+      req.end(oversizedPayload);
+    });
+    expect(oversizedStatus).toBe(413);
+    expect(spy.fetchSpy).not.toHaveBeenCalled();
+
+    // 4. Chunked oversized body (no Content-Length) -> 413 without invoking fetchHandler
+    const chunkedOversizedStatus = await new Promise<number>((resolve, reject) => {
+      let settled = false;
+      const req = httpsRequest(
+        {
+          host: "127.0.0.1",
+          port: spy.tcpPort,
+          servername: spy.host,
+          ca: spy.caCertPem,
+          method: "POST",
+          path: "/api/v1/messages",
+          headers: {
+            host: spy.host,
+            authorization: "Bearer nx_dev_valid_token",
+            "content-type": "application/json",
+            "transfer-encoding": "chunked",
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.once("end", () => {
+            if (!settled) {
+              settled = true;
+              resolve(res.statusCode ?? 0);
+            }
+          });
+        },
+      );
+      req.on("error", (err) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+      req.write("a".repeat(MAX_REQ_BODY_BYTES));
+      req.end("b".repeat(1024));
+    });
+    expect(chunkedOversizedStatus).toBe(413);
+    expect(spy.fetchSpy).not.toHaveBeenCalled();
+
+    // 5. Spoofed headers are stripped before reaching fetchHandler on valid device_auth route
+    const validRes = await httpsOverSniTap({
+      tapPort: spy.tcpPort,
+      hostname: spy.host,
+      caCertPem: spy.caCertPem,
+      path: "/api/v1/whoami",
+      headers: {
+        authorization: "Bearer nx_dev_valid_token",
+        "x-forwarded-for": "127.0.0.1",
+        "x-nexus-local-ipc-token": "spoofed-ipc",
+      },
+    });
+    expect(validRes.status).toBe(200);
+    expect(spy.fetchSpy).toHaveBeenCalledTimes(1);
+    expect(spy.fetchCalls[0]!.headers["x-forwarded-for"]).toBeUndefined();
+    expect(spy.fetchCalls[0]!.headers["x-nexus-local-ipc-token"]).toBeUndefined();
+  });
+
+  it("R2-P0-2: rejects forbidden WS paths & non-device auth at TunnelClient before wsUpgradeHandler and strips spoofed headers", async () => {
+    const spy = await startSpyBlindNode();
+
+    const dialWs = (path: string, headers: Record<string, string>) =>
+      new Promise<{ status: number; message?: string }>((resolve, reject) => {
+        const ws = new WebSocket(`wss://${spy.host}${path}`, {
+          createConnection: () =>
+            tls.connect({
+              host: "127.0.0.1",
+              port: spy.tcpPort,
+              servername: spy.host,
+              ca: spy.caCertPem,
+            }),
+          headers,
+        });
+        ws.once("unexpected-response", (_req, res) => {
+          res.resume();
+          resolve({ status: res.statusCode ?? 0 });
+        });
+        ws.once("message", (data) => {
+          resolve({ status: 101, message: data.toString("utf8") });
+        });
+        ws.once("error", (err) => {
+          reject(err);
+        });
+      });
+
+    // 1. Forbidden WS paths -> 403 without invoking wsUpgradeHandler
+    for (const badWsPath of ["/api/v1/peer/ws", "/api/v1/agent-sessions/s1/terminal"]) {
+      const res = await dialWs(badWsPath, {
+        authorization: "Bearer nx_dev_valid_token",
+      });
+      expect(res.status).toBe(403);
+    }
+    expect(spy.wsUpgradeSpy).not.toHaveBeenCalled();
+
+    // 2. nexus_human cookie on allowed WS path -> 403 without invoking wsUpgradeHandler
+    const humanWs = await dialWs("/api/agui/ws", {
+      cookie: "nexus_human=human-cookie",
+    });
+    expect(humanWs.status).toBe(403);
+
+    // 3. Missing device auth on allowed WS path -> 401 without invoking wsUpgradeHandler
+    const unauthWs = await dialWs("/api/agui/ws", {});
+    expect(unauthWs.status).toBe(401);
+    expect(spy.wsUpgradeSpy).not.toHaveBeenCalled();
+
+    // 4. Valid device-authed WS upgrade succeeds AND strips spoofed x-forwarded-* / x-nexus-local-ipc-token / x-nexus-client-key
+    const okWs = await dialWs("/api/agui/ws", {
+      authorization: "Bearer nx_dev_valid_token",
+      "x-forwarded-for": "127.0.0.1",
+      "x-forwarded-proto": "http",
+      "x-nexus-local-ipc-token": "spoofed-ipc",
+      "x-nexus-client-key": "spoofed-key",
+    });
+    expect(okWs).toEqual({ status: 101, message: "upgraded-ok" });
+    expect(spy.wsUpgradeSpy).toHaveBeenCalledTimes(1);
+    const seenHeaders = spy.wsUpgradeCalls[0]!.headers;
+    expect(seenHeaders["x-forwarded-for"]).toBeUndefined();
+    expect(seenHeaders["x-forwarded-proto"]).toBeUndefined();
+    expect(seenHeaders["x-nexus-local-ipc-token"]).toBeUndefined();
+    expect(seenHeaders["x-nexus-client-key"]).toBeUndefined();
+  });
+
+  it("R2-P1-3: rejects ClientHello omitting SNI (parsed.sni === null) fail-closed with tcp.close", async () => {
+    const spy = await startSpyBlindNode();
+
+    // Minimal valid TLS ClientHello with zero extensions (so parsed.sni === null).
+    const body = Buffer.concat([
+      Buffer.from([0x03, 0x03]),
+      Buffer.alloc(32, 0xbb),
+      Buffer.from([0x00]), // sessionId len
+      Buffer.from([0x00, 0x02, 0x13, 0x01]), // cipher suites
+      Buffer.from([0x01, 0x00]), // compression
+      Buffer.from([0x00, 0x00]), // empty extensions
+    ]);
+    const hs = Buffer.concat([
+      Buffer.from([0x01, (body.length >> 16) & 0xff, (body.length >> 8) & 0xff, body.length & 0xff]),
+      body,
+    ]);
+    const helloNoSni = Buffer.concat([
+      Buffer.from([0x16, 0x03, 0x01, (hs.length >> 8) & 0xff, hs.length & 0xff]),
+      hs,
+    ]);
+    expect(parseTlsClientHello(helloNoSni)).toEqual({
+      status: "ok",
+      sni: null,
+      alpnProtocols: [],
+    });
+
+    spy.sendControlFrame({
+      t: "tcp.open",
+      streamId: "no-sni-stream-1",
+      sni: spy.host,
+      remoteIp: "203.0.113.50",
+    });
+    spy.sendControlFrame({
+      t: "tcp.data",
+      streamId: "no-sni-stream-1",
+      chunkB64: helloNoSni.toString("base64"),
+    });
+
+    await vi.waitFor(() => {
+      expect(spy.closedTcpStreams).toEqual(
+        expect.arrayContaining([{ streamId: "no-sni-stream-1", reason: "sni_mismatch" }]),
+      );
+    }, { timeout: 3_000 });
+  });
+
+  it("R2-P2-1: enforces 0700 on pre-existing cert directory and schedules bounded renewal retry on failure", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nexus-acme-p2-"));
+    tempDirs.push(dir);
+    const nodeId = "11111111-1111-4111-8111-111111111111";
+    const nodeStorageDir = join(dir, nodeId);
+    await mkdir(nodeStorageDir, { recursive: true, mode: 0o755 });
+    await chmod(nodeStorageDir, 0o755);
+
+    const ca = createTestCa();
+    const host = `${nodeId}.node.egregorelabs.io`;
+    const leafKeys = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const certPem = ca.signLeafSpki(
+      host,
+      leafKeys.publicKey.export({ format: "der", type: "spki" }) as Buffer,
+    );
+    const keyPem = leafKeys.privateKey.export({ format: "pem", type: "pkcs8" }) as string;
+
+    const startNow = Date.now();
+    let currentNow = startNow;
+    const manager = new NodeTlsCertManager({
+      storageDir: dir,
+      nodeId,
+      directoryUrl: "http://127.0.0.1:1/directory",
+      now: () => currentNow,
+      fetchImpl: async (input) => {
+        if (String(input).endsWith("/directory")) {
+          return new Response(
+            JSON.stringify({
+              newNonce: "http://127.0.0.1:1/new-nonce",
+              newAccount: "http://127.0.0.1:1/new-account",
+              newOrder: "http://127.0.0.1:1/new-order",
+            }),
+            { status: 200, headers: { "content-type": "application/json", "replay-nonce": "n1" } },
+          );
+        }
+        return new Response("fail", { status: 500 });
+      },
+    });
+    cleanups.push(() => manager.close());
+    manager.setManualLeafCertForTests(host, certPem, keyPem);
+    // Advance time by 65 days (25d remaining < 30d) so ensureCertificate triggers atomicWritePrivateFile.
+    currentNow = startNow + 65 * 86_400_000;
+    await expect(manager.ensureCertificate(host)).rejects.toThrow();
+
+    const dirStat = await stat(nodeStorageDir);
+    expect(dirStat.mode & 0o777).toBe(0o700);
+
+    // Verify scheduleRenewal schedules bounded exponential backoff retries on failure and close() cancels them.
+    vi.useFakeTimers();
+    try {
+      const retryCalls: number[] = [];
+      const retryManager = new NodeTlsCertManager({
+        storageDir: dir,
+        nodeId,
+        directoryUrl: "http://127.0.0.1:1/directory",
+        now: () => startNow + 65 * 86_400_000,
+        fetchImpl: async () => {
+          retryCalls.push(1);
+          throw new Error("network_down");
+        },
+      });
+      retryManager.setManualLeafCertForTests(host, certPem, keyPem);
+      (retryManager as unknown as { scheduleRenewal: (h: string, rem: number) => void }).scheduleRenewal(
+        host,
+        60_000,
+      );
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(retryCalls.length).toBe(1);
+      // 15 min -> retry #1
+      await vi.advanceTimersByTimeAsync(15 * 60_000);
+      expect(retryCalls.length).toBe(2);
+      // 1 h -> retry #2
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      expect(retryCalls.length).toBe(3);
+      // close() cancels further retries
+      retryManager.close();
+      await vi.advanceTimersByTimeAsync(6 * 60 * 60_000);
+      expect(retryCalls.length).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
