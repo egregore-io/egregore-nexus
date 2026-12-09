@@ -61,19 +61,37 @@ async fn invoke_switch(state: &AppState, caller: Option<Caller>, params: Value) 
 
 struct EnvGuard {
     _lock: tokio::sync::MutexGuard<'static, ()>,
-    previous: [(&'static str, Option<std::ffi::OsString>); 2],
+    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
 
 impl EnvGuard {
     async fn set(nexus_home: &Path, bin_env: &'static str, fake_bin: &Path) -> Self {
+        Self::set_with_wait_ms(nexus_home, bin_env, fake_bin, None).await
+    }
+
+    async fn set_with_wait_ms(
+        nexus_home: &Path,
+        bin_env: &'static str,
+        fake_bin: &Path,
+        wait_ms: Option<&str>,
+    ) -> Self {
         static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
         let lock = LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
-        let previous = [
+        let mut previous = vec![
             ("NEXUS_HOME", std::env::var_os("NEXUS_HOME")),
             (bin_env, std::env::var_os(bin_env)),
+            (
+                "NEXUS_SWITCH_IDLE_WAIT_MS",
+                std::env::var_os("NEXUS_SWITCH_IDLE_WAIT_MS"),
+            ),
         ];
         std::env::set_var("NEXUS_HOME", nexus_home);
         std::env::set_var(bin_env, fake_bin);
+        match wait_ms {
+            Some(ms) => std::env::set_var("NEXUS_SWITCH_IDLE_WAIT_MS", ms),
+            None => std::env::remove_var("NEXUS_SWITCH_IDLE_WAIT_MS"),
+        }
+        previous.reverse();
         Self {
             _lock: lock,
             previous,
@@ -655,4 +673,344 @@ async fn t1166_opencode_mode_switch_headed_to_headless_preserves_session_and_rol
     assert_eq!(back, TransportModeSwitchOutcome::Committed);
 
     state.teardown_owned_transports_for_shutdown().await;
+}
+
+fn claude_switch_registry(
+    log: Arc<Mutex<AcpSwitchLog>>,
+    fail_resume: Arc<AtomicBool>,
+    busy_turn: Arc<AtomicBool>,
+) -> AdapterRegistry {
+    let mut registry = AdapterRegistry::new();
+    registry.register_observed(
+        &hid("claude"),
+        Arc::new(move |_ctx| {
+            Arc::new(RecordingAcpAdapter::new(
+                log.clone(),
+                fail_resume.clone(),
+                busy_turn.clone(),
+            ))
+        }),
+        ClaudeAdapter::model_reporting_profile(),
+    );
+    registry
+}
+
+async fn wait_for_headed_claude_composer_ready(state: &AppState, sid: &SessionId) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(pty) = state.pty_supervisor_for_test() {
+            if let Some(screen) = pty.terminal_screen_for_test(sid) {
+                if let Some((full, non_dim)) =
+                    screen.composer_panes_for_input(nexus_pty::TuiSubmitStrategy::Claude)
+                {
+                    if nexus_pty::TuiSubmitStrategy::Claude.inspect_composer_draft(&full, &non_dim)
+                        == nexus_pty::ComposerDraftState::Empty
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for fake headed Claude empty composer screen on {sid}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// T-1166 r2: A live headed Claude runtime whose `hooks.jsonl` ends with a verified completed
+/// turn (even after `PreCompact` + `SubagentStop` + `SessionStart(source="compact")`, matching
+/// Pliny's live log) must switch cleanly to headless ACP after one or two daemon restarts.
+#[tokio::test]
+async fn t1166_adopted_claude_after_daemon_restarts_switches_to_headless() {
+    let root = tempfile::tempdir().unwrap();
+    let nexus_home = root.path().join("nexus-home");
+    std::fs::create_dir_all(&nexus_home).unwrap();
+    let args_log = root.path().join("fake-claude-args.log");
+    let fake_claude = write_fake_claude_script(root.path(), &args_log);
+    let _env =
+        EnvGuard::set_with_wait_ms(&nexus_home, "NEXUS_CLAUDE_BIN", &fake_claude, Some("400"))
+            .await;
+
+    let daemon_store =
+        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+            .await
+            .unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+
+    let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
+    let fail_resume = Arc::new(AtomicBool::new(false));
+    let busy_turn = Arc::new(AtomicBool::new(false));
+
+    // Daemon 1: start live headed Claude inside a real mux-host.
+    let state1 = AppState::wire_pty_with_registry(
+        store.clone(),
+        &Config::default(),
+        claude_switch_registry(log.clone(), fail_resume.clone(), busy_turn.clone()),
+    )
+    .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    state1.skip_revive_readiness_for_test();
+    state1.wait_for_runtime_identity_ready().await.unwrap();
+
+    let key = "f3d10746-f717-4ff4-af99-15e569b603ba";
+    let sid = register_split_runtime(
+        &state1,
+        "claude",
+        "s_t1166_pliny_restart",
+        "a_t1166_pliny_restart",
+        "pliny-restart",
+        root.path().to_str().unwrap(),
+        "pty",
+        "headed",
+        "mux",
+        key,
+    )
+    .await;
+
+    let start_headed = invoke_switch(
+        &state1,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": false }),
+    )
+    .await;
+    assert!(
+        start_headed.error.is_none(),
+        "initial headed Claude launch must succeed: {:?}",
+        start_headed.error
+    );
+    wait_for_headed_claude_composer_ready(&state1, &sid).await;
+
+    // Write Pliny's exact hooks.jsonl sequence ending with a completed turn after compaction.
+    let paths =
+        nexus_harness_claude::native::bridge::ClaudeNativeBridgePaths::new(&nexus_home, &sid);
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+    let hooks_body = [
+        json!({"event":"SessionStart","payload":{"session_id":key,"hook_event_name":"SessionStart","source":"startup"}}),
+        json!({"event":"UserPromptSubmit","payload":{"session_id":key,"prompt_id":"p1","hook_event_name":"UserPromptSubmit","prompt":"earlier turn"}}),
+        json!({"event":"Stop","payload":{"session_id":key,"prompt_id":"p1","hook_event_name":"Stop","stop_hook_active":false}}),
+        json!({"event":"PreCompact","payload":{"session_id":key,"prompt_id":"pc1","hook_event_name":"PreCompact"}}),
+        json!({"event":"SubagentStop","payload":{"session_id":key,"prompt_id":"pc1","hook_event_name":"SubagentStop"}}),
+        json!({"event":"SessionStart","payload":{"session_id":key,"prompt_id":"pc1","hook_event_name":"SessionStart","source":"compact"}}),
+        json!({"event":"UserPromptSubmit","payload":{"session_id":key,"prompt_id":"p2","hook_event_name":"UserPromptSubmit","prompt":"just message trisha"}}),
+        json!({"event":"Stop","payload":{"session_id":key,"prompt_id":"p2","hook_event_name":"Stop","stop_hook_active":false}}),
+    ]
+    .into_iter()
+    .map(|v| format!("{v}\n"))
+    .collect::<String>();
+    std::fs::write(&paths.hook_log_path, hooks_body).unwrap();
+
+    // Daemon restart #1: detach without killing mux-host, boot fresh Daemon 2, adopt live mux.
+    state1
+        .pty_supervisor_for_test()
+        .unwrap()
+        .detach_for_shutdown(&sid, false)
+        .await;
+    drop(state1);
+
+    let state2 = AppState::wire_pty_with_registry(
+        store.clone(),
+        &Config::default(),
+        claude_switch_registry(log.clone(), fail_resume.clone(), busy_turn.clone()),
+    )
+    .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    state2.skip_revive_readiness_for_test();
+    state2.wait_for_runtime_identity_ready().await.unwrap();
+    state2.adopt_active_pty_runtimes().await;
+    wait_for_headed_claude_composer_ready(&state2, &sid).await;
+
+    // Daemon restart #2 (matching batch6 -> batch6.1 two-restart sequence with no new hooks).
+    state2
+        .pty_supervisor_for_test()
+        .unwrap()
+        .detach_for_shutdown(&sid, false)
+        .await;
+    drop(state2);
+
+    let state3 = AppState::wire_pty_with_registry(
+        store.clone(),
+        &Config::default(),
+        claude_switch_registry(log.clone(), fail_resume.clone(), busy_turn.clone()),
+    )
+    .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    state3.skip_revive_readiness_for_test();
+    state3.wait_for_runtime_identity_ready().await.unwrap();
+    state3.adopt_active_pty_runtimes().await;
+    wait_for_headed_claude_composer_ready(&state3, &sid).await;
+
+    // Mode switch must recognize verified idle evidence from hooks.jsonl and switch cleanly.
+    let switched = invoke_switch(
+        &state3,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": true }),
+    )
+    .await;
+    assert!(
+        switched.error.is_none(),
+        "adopted idle headed Claude after daemon restarts must switch to headless: {:?}",
+        switched.error
+    );
+    let resp: SwitchModeResponse = serde_json::from_value(switched.result.unwrap()).unwrap();
+    assert!(resp.switched);
+    assert!(resp.headless);
+    assert_eq!(resp.transport, "acp");
+    assert_eq!(resp.native_session_id, key);
+    assert_eq!(log.lock().unwrap().resumes, vec![key.to_string()]);
+
+    state3.teardown_owned_transports_for_shutdown().await;
+}
+
+/// T-1166 r2 + T-1167 wait-for-idle parity: when an adopted headed Claude runtime has an open
+/// pre-restart turn (no trailing Stop yet), `switchMode` must WAIT up to the idle budget instead
+/// of flat-refusing with `"unknown or unavailable"`, fail closed with `"turn state is unknown"`
+/// if it stays open, and succeed as soon as the matching `Stop` lands during the wait.
+#[tokio::test]
+async fn t1166_adopted_claude_unknown_turn_waits_for_stop_and_fails_closed_when_stuck() {
+    use std::io::Write;
+
+    let root = tempfile::tempdir().unwrap();
+    let nexus_home = root.path().join("nexus-home");
+    std::fs::create_dir_all(&nexus_home).unwrap();
+    let args_log = root.path().join("fake-claude-args.log");
+    let fake_claude = write_fake_claude_script(root.path(), &args_log);
+    let _env =
+        EnvGuard::set_with_wait_ms(&nexus_home, "NEXUS_CLAUDE_BIN", &fake_claude, Some("300"))
+            .await;
+
+    let daemon_store =
+        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+            .await
+            .unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+
+    let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
+    let fail_resume = Arc::new(AtomicBool::new(false));
+    let busy_turn = Arc::new(AtomicBool::new(false));
+
+    let state1 = AppState::wire_pty_with_registry(
+        store.clone(),
+        &Config::default(),
+        claude_switch_registry(log.clone(), fail_resume.clone(), busy_turn.clone()),
+    )
+    .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    state1.skip_revive_readiness_for_test();
+    state1.wait_for_runtime_identity_ready().await.unwrap();
+
+    let key = "f3d10746-f717-4ff4-af99-15e569b603bb";
+    let sid = register_split_runtime(
+        &state1,
+        "claude",
+        "s_t1166_pliny_wait",
+        "a_t1166_pliny_wait",
+        "pliny-wait",
+        root.path().to_str().unwrap(),
+        "pty",
+        "headed",
+        "mux",
+        key,
+    )
+    .await;
+
+    let start_headed = invoke_switch(
+        &state1,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": false }),
+    )
+    .await;
+    assert!(start_headed.error.is_none(), "{:?}", start_headed.error);
+    wait_for_headed_claude_composer_ready(&state1, &sid).await;
+
+    // Open turn (UserPromptSubmit with no Stop yet) before daemon restart.
+    let paths =
+        nexus_harness_claude::native::bridge::ClaudeNativeBridgePaths::new(&nexus_home, &sid);
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+    let open_hooks = format!(
+        "{}\n{}\n",
+        json!({"event":"SessionStart","payload":{"session_id":key,"hook_event_name":"SessionStart","source":"startup"}}),
+        json!({"event":"UserPromptSubmit","payload":{"session_id":key,"prompt_id":"p_open","hook_event_name":"UserPromptSubmit","prompt":"still running"}}),
+    );
+    std::fs::write(&paths.hook_log_path, open_hooks).unwrap();
+
+    state1
+        .pty_supervisor_for_test()
+        .unwrap()
+        .detach_for_shutdown(&sid, false)
+        .await;
+    drop(state1);
+
+    let state2 = AppState::wire_pty_with_registry(
+        store.clone(),
+        &Config::default(),
+        claude_switch_registry(log.clone(), fail_resume.clone(), busy_turn.clone()),
+    )
+    .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    state2.skip_revive_readiness_for_test();
+    state2.wait_for_runtime_identity_ready().await.unwrap();
+    state2.adopt_active_pty_runtimes().await;
+    wait_for_headed_claude_composer_ready(&state2, &sid).await;
+
+    // 1. With no Stop arriving, switch must WAIT for the idle budget (not flat-refuse via
+    //    "unknown or unavailable") and then fail closed with "turn state is unknown".
+    let started = std::time::Instant::now();
+    let stuck = invoke_switch(
+        &state2,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": true }),
+    )
+    .await
+    .error
+    .expect("open pre-restart Claude turn must fail closed once wait budget expires");
+    let elapsed = started.elapsed();
+    assert_eq!(stuck.code, codes::CONFLICT);
+    assert!(
+        stuck.message.contains("native Claude turn state is unknown"),
+        "unexpected error: {}",
+        stuck.message
+    );
+    assert!(
+        !stuck.message.to_ascii_lowercase().contains("unavailable"),
+        "Unknown state must not include 'unavailable' (breaks T-1167 wait-for-idle): {}",
+        stuck.message
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(200),
+        "Unknown adopted Claude turn must wait for idle budget before refusing (elapsed={elapsed:?})"
+    );
+
+    // 2. Now give a 2.5s budget and emit the matching Stop 150ms after switch starts: switch
+    //    must wait and succeed cleanly as soon as the Stop arrives.
+    std::env::set_var("NEXUS_SWITCH_IDLE_WAIT_MS", "2500");
+    let hook_log_bg = paths.hook_log_path.clone();
+    let emitter = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&hook_log_bg)
+            .unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"event":"Stop","payload":{"session_id":key,"prompt_id":"p_open","hook_event_name":"Stop","stop_hook_active":false}})
+        )
+        .unwrap();
+        file.flush().unwrap();
+    });
+    let switched = invoke_switch(
+        &state2,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": true }),
+    )
+    .await;
+    emitter.await.unwrap();
+    assert!(
+        switched.error.is_none(),
+        "adopted Claude switch must wait for matching Stop and succeed: {:?}",
+        switched.error
+    );
+    let resp: SwitchModeResponse = serde_json::from_value(switched.result.unwrap()).unwrap();
+    assert!(resp.switched);
+    assert!(resp.headless);
+    assert_eq!(resp.native_session_id, key);
+
+    state2.teardown_owned_transports_for_shutdown().await;
 }
