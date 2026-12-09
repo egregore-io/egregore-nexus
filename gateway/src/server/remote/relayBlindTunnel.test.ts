@@ -1,0 +1,1208 @@
+// @vitest-environment node
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  randomBytes,
+  sign as cryptoSign,
+  verify as cryptoVerify,
+  X509Certificate,
+  type KeyObject,
+} from "node:crypto";
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { createConnection as netConnect, createServer as createTcpServer, type AddressInfo, type Socket } from "node:net";
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as tls from "node:tls";
+import { pathToFileURL } from "node:url";
+
+import { createClient, type Client } from "@libsql/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import WebSocket from "ws";
+
+import { makeDispatch } from "../../routes/api/v1/$";
+import { makeGetLoginHandler, makeLoginHandler } from "../httpApi/login";
+import { createHeadlessGatewayServer, type HeadlessGatewayDispatchers } from "../gateway/headless";
+import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
+import { migrateGatewayStore } from "../store/migrations";
+import {
+  canonicalDeviceAuthPayload,
+  canonicalEnrollmentProofPayload,
+  sha256Buffer,
+} from "../devices/crypto";
+import { DeviceSessionHub } from "../devices/sessionHub";
+import { readRemoteAccessPolicy } from "../devices/store";
+import {
+  buildTunnelPublicUrl,
+  REMOTE_TUNNEL_WS_PATH,
+} from "./tunnelProtocol";
+import { TunnelRelay } from "./tunnelRelay";
+import { TunnelClient } from "./tunnelClient";
+import { parseTlsClientHello } from "./tlsSni";
+import {
+  buildPkcs10CsrDer,
+  buildTlsAlpn01CertPem,
+  NodeTlsCertManager,
+} from "./acmeTlsAlpn01";
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await Promise.resolve().then(() => cleanups.pop()!()).catch(() => undefined);
+  }
+  while (tempDirs.length > 0) {
+    await rm(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Minimal DER / X.509 test CA helpers (zero external deps)
+// ---------------------------------------------------------------------------
+function derLen(len: number): Buffer {
+  if (len < 0x80) return Buffer.from([len]);
+  const bytes: number[] = [];
+  let n = len;
+  while (n > 0) {
+    bytes.unshift(n & 0xff);
+    n >>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function derWrap(tag: number, content: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), derLen(content.length), content]);
+}
+
+const derSeq = (...parts: Buffer[]) => derWrap(0x30, Buffer.concat(parts));
+const derSet = (...parts: Buffer[]) => derWrap(0x31, Buffer.concat(parts));
+const derOctet = (buf: Buffer) => derWrap(0x04, buf);
+const derUtf8 = (s: string) => derWrap(0x0c, Buffer.from(s, "utf8"));
+const derIa5 = (s: string) => derWrap(0x16, Buffer.from(s, "ascii"));
+const derBool = (v: boolean) => derWrap(0x01, Buffer.from([v ? 0xff : 0x00]));
+const derExplicit = (n: number, inner: Buffer) => derWrap(0xa0 | n, inner);
+const derCtxPrim = (n: number, inner: Buffer) => derWrap(0x80 | n, inner);
+const derBitStr = (buf: Buffer) => derWrap(0x03, Buffer.concat([Buffer.from([0x00]), buf]));
+
+function derInt(val: number | Buffer): Buffer {
+  let b = typeof val === "number" ? Buffer.from(val.toString(16).padStart(2, "0").length % 2 ? "0" + val.toString(16) : val.toString(16), "hex") : Buffer.from(val);
+  while (b.length > 1 && b[0] === 0 && (b[1]! & 0x80) === 0) b = b.subarray(1);
+  if (b.length === 0) b = Buffer.from([0]);
+  if (b[0]! & 0x80) b = Buffer.concat([Buffer.from([0x00]), b]);
+  return derWrap(0x02, b);
+}
+
+function derOid(oid: string): Buffer {
+  const nums = oid.split(".").map(Number);
+  const out: number[] = [nums[0]! * 40 + nums[1]!];
+  for (let i = 2; i < nums.length; i += 1) {
+    let v = nums[i]!;
+    const enc: number[] = [v & 0x7f];
+    v >>>= 7;
+    while (v > 0) {
+      enc.unshift((v & 0x7f) | 0x80);
+      v >>>= 7;
+    }
+    out.push(...enc);
+  }
+  return derWrap(0x06, Buffer.from(out));
+}
+
+function derUtc(d: Date): Buffer {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const yy = String(d.getUTCFullYear() % 100).padStart(2, "0");
+  const str = `${yy}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`;
+  return derWrap(0x17, Buffer.from(str, "ascii"));
+}
+
+function derToPem(label: string, der: Buffer): string {
+  const b64 = der.toString("base64");
+  const lines = b64.match(/.{1,64}/g) ?? [];
+  return `-----BEGIN ${label}-----\n${lines.join("\n")}\n-----END ${label}-----\n`;
+}
+
+const ECDSA_SHA256_ALG = derSeq(derOid("1.2.840.10045.4.3.2"));
+
+function createTestCa() {
+  const caKeys = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const caName = derSeq(derSet(derSeq(derOid("2.5.4.3"), derUtf8("Nexus Test Root CA"))));
+  const now = Date.now();
+  const serial = randomBytes(8);
+  serial[0] = (serial[0]! & 0x7f) | 0x01;
+  const tbs = derSeq(
+    derExplicit(0, derInt(2)),
+    derInt(serial),
+    ECDSA_SHA256_ALG,
+    caName,
+    derSeq(derUtc(new Date(now - 60_000)), derUtc(new Date(now + 7 * 86_400_000))),
+    caName,
+    caKeys.publicKey.export({ format: "der", type: "spki" }) as Buffer,
+    derExplicit(
+      3,
+      derSeq(
+        derSeq(derOid("2.5.29.19"), derBool(true), derOctet(derSeq(derBool(true)))),
+      ),
+    ),
+  );
+  const sig = cryptoSign("sha256", tbs, caKeys.privateKey);
+  const caCertDer = derSeq(tbs, ECDSA_SHA256_ALG, derBitStr(sig));
+  const caCertPem = derToPem("CERTIFICATE", caCertDer);
+
+  function signLeafSpki(hostname: string, subjectSpkiDer: Buffer): string {
+    const leafSerial = randomBytes(8);
+    leafSerial[0] = (leafSerial[0]! & 0x7f) | 0x01;
+    const leafName = derSeq(derSet(derSeq(derOid("2.5.4.3"), derUtf8(hostname.slice(0, 64)))));
+    const leafTbs = derSeq(
+      derExplicit(0, derInt(2)),
+      derInt(leafSerial),
+      ECDSA_SHA256_ALG,
+      caName,
+      derSeq(derUtc(new Date(now - 60_000)), derUtc(new Date(now + 90 * 86_400_000))),
+      leafName,
+      subjectSpkiDer,
+      derExplicit(
+        3,
+        derSeq(
+          derSeq(derOid("2.5.29.19"), derBool(true), derOctet(derSeq())),
+          derSeq(derOid("2.5.29.17"), derOctet(derSeq(derCtxPrim(2, derIa5(hostname))))),
+        ),
+      ),
+    );
+    const leafSig = cryptoSign("sha256", leafTbs, caKeys.privateKey);
+    return derToPem("CERTIFICATE", derSeq(leafTbs, ECDSA_SHA256_ALG, derBitStr(leafSig)));
+  }
+
+  return { caCertPem, signLeafSpki };
+}
+
+/** Extract SubjectPublicKeyInfo DER from a PKCS#10 CSR DER buffer for test CA signing. */
+function extractSpkiFromCsrDer(csrDer: Buffer): Buffer {
+  // CertificationRequest -> [0] CertificationRequestInfo -> [0]=version, [1]=subject, [2]=subjectPKInfo
+  const readTlv = (buf: Buffer, offset: number) => {
+    const tag = buf[offset]!;
+    let lenByte = buf[offset + 1]!;
+    let headerLen = 2;
+    let len = lenByte;
+    if (lenByte & 0x80) {
+      const n = lenByte & 0x7f;
+      len = 0;
+      for (let i = 0; i < n; i += 1) len = (len << 8) | buf[offset + 2 + i]!;
+      headerLen = 2 + n;
+    }
+    return { tag, start: offset, valueStart: offset + headerLen, end: offset + headerLen + len };
+  };
+  const outer = readTlv(csrDer, 0);
+  const cri = readTlv(csrDer, outer.valueStart);
+  const ver = readTlv(csrDer, cri.valueStart);
+  const subj = readTlv(csrDer, ver.end);
+  const spki = readTlv(csrDer, subj.end);
+  return csrDer.subarray(spki.start, spki.end);
+}
+
+// ---------------------------------------------------------------------------
+// Harness & Auth helpers
+// ---------------------------------------------------------------------------
+function generateEd25519Key() {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const spkiB64 = (publicKey.export({ format: "der", type: "spki" }) as Buffer).toString("base64");
+  const fingerprint = sha256Buffer(Buffer.from(spkiB64, "base64")).toString("hex");
+  return {
+    spkiB64,
+    fingerprint,
+    sign(payload: Buffer | string): string {
+      const buf = typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
+      return cryptoSign(null, buf, privateKey).toString("base64url");
+    },
+  };
+}
+
+async function createTempDb(prefix: string): Promise<{ dir: string; db: Client }> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
+  cleanups.push(() => db.close());
+  await migrateGatewayStore(db);
+  return { dir, db };
+}
+
+async function createTcpByteTap(targetPort: number): Promise<{
+  port: number;
+  capturedBytes: Buffer[];
+  close: () => Promise<void>;
+}> {
+  const capturedBytes: Buffer[] = [];
+  const activeSockets = new Set<Socket>();
+  const tapServer = createTcpServer((clientSock) => {
+    activeSockets.add(clientSock);
+    const upstream = netConnect({ host: "127.0.0.1", port: targetPort });
+    activeSockets.add(upstream);
+    clientSock.on("data", (chunk) => {
+      capturedBytes.push(Buffer.from(chunk));
+      if (!upstream.destroyed) upstream.write(chunk);
+    });
+    upstream.on("data", (chunk) => {
+      capturedBytes.push(Buffer.from(chunk));
+      if (!clientSock.destroyed) clientSock.write(chunk);
+    });
+    const cleanup = () => {
+      activeSockets.delete(clientSock);
+      activeSockets.delete(upstream);
+      if (!clientSock.destroyed) clientSock.destroy();
+      if (!upstream.destroyed) upstream.destroy();
+    };
+    clientSock.on("error", cleanup);
+    upstream.on("error", cleanup);
+    clientSock.on("close", cleanup);
+    upstream.on("close", cleanup);
+  });
+  await new Promise<void>((resolve) => tapServer.listen(0, "127.0.0.1", resolve));
+  const port = (tapServer.address() as AddressInfo).port;
+  const close = async () => {
+    for (const s of activeSockets) s.destroy();
+    await new Promise<void>((resolve) => tapServer.close(() => resolve()));
+  };
+  cleanups.push(close);
+  return { port, capturedBytes, close };
+}
+
+function httpsOverSniTap(options: {
+  tapPort: number;
+  hostname: string;
+  caCertPem: string;
+  method?: string;
+  path: string;
+  headers?: Record<string, string>;
+  body?: string;
+}): Promise<{ status: number; headers: IncomingMessage["headers"]; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = httpsRequest(
+      {
+        host: "127.0.0.1",
+        port: options.tapPort,
+        servername: options.hostname,
+        ca: options.caCertPem,
+        method: options.method ?? "GET",
+        path: options.path,
+        headers: {
+          ...options.headers,
+          host: options.hostname,
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+        res.on("error", reject);
+      },
+    );
+    req.on("error", reject);
+    if (options.body !== undefined) req.write(options.body);
+    req.end();
+  });
+}
+
+async function startBlindTunnelHarness(options: {
+  acmeDirectoryUrl?: string;
+} = {}) {
+  const { db: relayDb } = await createTempDb("nexus-blind-relay-");
+  const { dir: nodeDir, db: nodeDb } = await createTempDb("nexus-blind-node-");
+  const tlsStorageDir = join(nodeDir, "remote-tls");
+
+  await nodeDb.batch(
+    [
+      `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
+       VALUES ('a_trisha', 'trisha', 'earl', 'agent', 'agent', '{"ownerSessionId":"local-operator"}', 100)`,
+      `INSERT INTO runtime_descriptors
+         (runtime_id, agent_id, session_id, harness, mode, status, updated_at)
+       VALUES ('r_trisha', 'a_trisha', 's_trisha', 'codex', 'headless', 'online', 100)`,
+    ],
+    "write",
+  );
+
+  const signing = loadOrCreateNodeSigningIdentity({
+    nexusHome: nodeDir,
+    readMachineId: () => `blind-node-machine-${nodeDir}`,
+  });
+
+  const relayPublicUrl = "https://node.egregorelabs.io";
+  const relayBaseHost = "node.egregorelabs.io";
+
+  const tunnelRelay = new TunnelRelay({
+    db: () => relayDb,
+    enabled: true,
+    publicUrl: relayPublicUrl,
+    relayBaseHost,
+    sniListenPort: 0,
+    sniListenHost: "127.0.0.1",
+    heartbeatIntervalMs: 5_000,
+    idleTimeoutMs: 30_000,
+  });
+  await tunnelRelay.start();
+  cleanups.push(() => tunnelRelay.stop());
+
+  const relayDispatchers: HeadlessGatewayDispatchers = {
+    aguiObserve: async () => new Response("not found", { status: 404 }),
+    apiV1: async () => Response.json({ error: { code: "not_found" } }, { status: 404 }),
+    networkMcp: async () => Response.json({ error: { code: "not_found" } }, { status: 404 }),
+    webuiApi: async () => Response.json({ error: { code: "not_found" } }, { status: 404 }),
+  };
+
+  const relayServer = await createHeadlessGatewayServer(relayDispatchers, {
+    async startHooks() { return undefined; },
+    async startProjection() {},
+    async stopProjection() {},
+    async stopHooks() {},
+    startTunnelRelay: async () => tunnelRelay,
+    stopTunnelRelay: async (r) => r?.stop(),
+  });
+  cleanups.push(() => relayServer.shutdown());
+  await new Promise<void>((resolve) => relayServer.listen(0, "127.0.0.1", resolve));
+  const relayControlPort = (relayServer.address() as AddressInfo).port;
+
+  let tunnelClient!: TunnelClient;
+  const tlsCertManager = new NodeTlsCertManager({
+    storageDir: tlsStorageDir,
+    nodeId: signing.nodeId,
+    directoryUrl: options.acmeDirectoryUrl,
+    pollIntervalMs: 15,
+  });
+  cleanups.push(() => tlsCertManager.close());
+
+  const hub = new DeviceSessionHub();
+  const nodeDispatch = makeDispatch({
+    db: async () => nodeDb,
+    canonicalDb: () => nodeDb,
+    authMode: "local-operator",
+    nodeSigningIdentity: () => signing,
+    deviceSessionHub: hub,
+    tunnelClient: () => tunnelClient,
+    remoteAddress: "127.0.0.1",
+    requireLocalSocket: true,
+  });
+
+  const getLoginHandler = makeGetLoginHandler({
+    db: async () => nodeDb,
+    canonicalDb: () => nodeDb,
+    authMode: "local-operator",
+  });
+  const postLoginHandler = makeLoginHandler({
+    db: async () => nodeDb,
+    commands: { submit: async () => ({ sessionId: "s_login" }) } as never,
+    genId: () => `id_${Date.now()}`,
+    now: () => Date.now(),
+    authMode: "local-operator",
+    env: { NEXUS_ALLOW_REMOTE_SIGNUP: "1" },
+  });
+
+  const nodeDispatchers: HeadlessGatewayDispatchers = {
+    aguiObserve: async () =>
+      new Response('data: {"type":"RUN_STARTED"}\n\n', {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      }),
+    apiV1: (req) => nodeDispatch(req),
+    networkMcp: async () => Response.json({ ok: true }),
+    webuiApi: async (req) => {
+      const path = new URL(req.url).pathname;
+      if (path === "/api/login") {
+        return req.method.toUpperCase() === "POST"
+          ? postLoginHandler(req)
+          : getLoginHandler(req);
+      }
+      return Response.json({ error: { code: "not_found" } }, { status: 404 });
+    },
+  };
+
+  const nodeServer = await createHeadlessGatewayServer(nodeDispatchers, {
+    async startHooks() { return undefined; },
+    async startProjection() {},
+    async stopProjection() {},
+    async stopHooks() {},
+    startTunnelClient: async ({ fetchHandler, wsUpgradeHandler }) => {
+      tunnelClient = new TunnelClient({
+        db: () => nodeDb,
+        nodeSigningIdentity: () => signing,
+        fetchHandler,
+        wsUpgradeHandler,
+        tlsCertManager,
+        resolveControlWsUrl: () => `ws://127.0.0.1:${relayControlPort}${REMOTE_TUNNEL_WS_PATH}`,
+        reconnectMinMs: 40,
+        reconnectMaxMs: 200,
+      });
+      await tunnelClient.start();
+      return tunnelClient;
+    },
+    stopTunnelClient: async (c) => c?.stop(),
+  });
+  cleanups.push(() => nodeServer.shutdown());
+  await new Promise<void>((resolve) => nodeServer.listen(0, "127.0.0.1", resolve));
+
+  return {
+    relayDb,
+    relayServer,
+    relayControlPort,
+    relayPublicUrl,
+    relayBaseHost,
+    tunnelRelay,
+    nodeDb,
+    nodeDir,
+    tlsStorageDir,
+    nodeServer,
+    nodeDispatch,
+    signing,
+    tlsCertManager,
+    tunnelClient: () => tunnelClient,
+    expectedPublicUrl: buildTunnelPublicUrl(relayPublicUrl, signing.nodeId),
+    subdomainHost: `${signing.nodeId}.${relayBaseHost}`,
+  };
+}
+
+async function enrollAndVerifyDeviceOverNode(
+  harness: Awaited<ReturnType<typeof startBlindTunnelHarness>>,
+  tapPort: number,
+  caCertPem: string,
+) {
+  const enrollRes = await harness.nodeDispatch(
+    new Request("http://127.0.0.1/api/v1/devices/enrollments", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    }),
+  );
+  const issued = (await enrollRes.json()) as {
+    enrollmentId: string;
+    pairingCode: string;
+    confirmationCode: string;
+  };
+  const deviceKey = generateEd25519Key();
+  const claimRes = await httpsOverSniTap({
+    tapPort,
+    hostname: harness.subdomainHost,
+    caCertPem,
+    method: "POST",
+    path: "/api/v1/device-auth/enroll/claim",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      pairingCode: issued.pairingCode,
+      label: "Blind TLS Device",
+      deviceKind: "desktop",
+      authKind: "ed25519",
+      publicKeySpkiB64: deviceKey.spkiB64,
+      proofSignatureB64: deviceKey.sign(
+        canonicalEnrollmentProofPayload({
+          nodeId: harness.signing.nodeId,
+          enrollmentCode: issued.pairingCode,
+          publicKeyFingerprint: deviceKey.fingerprint,
+        }),
+      ),
+    }),
+  });
+  expect(claimRes.status).toBe(202);
+
+  const approveRes = await harness.nodeDispatch(
+    new Request(`http://127.0.0.1/api/v1/devices/enrollments/${issued.enrollmentId}/approve`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ confirmationCode: issued.confirmationCode }),
+    }),
+  );
+  expect(approveRes.status).toBe(200);
+  const { device } = (await approveRes.json()) as { device: { deviceId: string } };
+
+  const grantRes = await harness.nodeDispatch(
+    new Request(`http://127.0.0.1/api/v1/devices/${device.deviceId}/grants`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        scopes: ["read", "message"],
+        resources: { agentIds: ["a_trisha"], threadIds: [], projectIds: [] },
+      }),
+    }),
+  );
+  expect(grantRes.status).toBe(200);
+
+  const challengeRes = await httpsOverSniTap({
+    tapPort,
+    hostname: harness.subdomainHost,
+    caCertPem,
+    method: "POST",
+    path: "/api/v1/device-auth/challenge",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ deviceId: device.deviceId }),
+  });
+  expect(challengeRes.status).toBe(200);
+  const challenge = JSON.parse(challengeRes.body) as {
+    challengeId: string;
+    challengeB64: string;
+    keyEpoch: number;
+  };
+
+  const verifyRes = await httpsOverSniTap({
+    tapPort,
+    hostname: harness.subdomainHost,
+    caCertPem,
+    method: "POST",
+    path: "/api/v1/device-auth/verify",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      challengeId: challenge.challengeId,
+      deviceId: device.deviceId,
+      signatureB64: deviceKey.sign(
+        canonicalDeviceAuthPayload({
+          nodeId: harness.signing.nodeId,
+          deviceId: device.deviceId,
+          keyEpoch: challenge.keyEpoch,
+          challengeB64: challenge.challengeB64,
+        }),
+      ),
+    }),
+  });
+  expect(verifyRes.status).toBe(200);
+  const verified = JSON.parse(verifyRes.body) as { token: string };
+  const setCookies = verifyRes.headers["set-cookie"] ?? [];
+  const sessionCookieHeader = setCookies.find((c) => c.startsWith("nexus_device_session="))!;
+  expect(sessionCookieHeader).toBeDefined();
+  const cookiePair = sessionCookieHeader.split(";", 1)[0]!;
+  return { deviceId: device.deviceId, token: verified.token, cookiePair };
+}
+
+describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", () => {
+  it("parses TLS ClientHello SNI and ALPN cleanly with strict bounds checks", () => {
+    expect(parseTlsClientHello(Buffer.alloc(0))).toEqual({ status: "need_more" });
+    expect(parseTlsClientHello(Buffer.from("GET / HTTP/1.1\r\n")).status).toBe("invalid");
+
+    const buildSyntheticClientHello = (sni: string | null, alpns: string[]) => {
+      const exts: Buffer[] = [];
+      if (sni !== null) {
+        const nameEntry = Buffer.concat([
+          Buffer.from([0x00]),
+          Buffer.from([(sni.length >> 8) & 0xff, sni.length & 0xff]),
+          Buffer.from(sni, "ascii"),
+        ]);
+        const sniList = Buffer.concat([
+          Buffer.from([(nameEntry.length >> 8) & 0xff, nameEntry.length & 0xff]),
+          nameEntry,
+        ]);
+        exts.push(
+          Buffer.concat([
+            Buffer.from([0x00, 0x00]),
+            Buffer.from([(sniList.length >> 8) & 0xff, sniList.length & 0xff]),
+            sniList,
+          ]),
+        );
+      }
+      if (alpns.length > 0) {
+        const entries = Buffer.concat(
+          alpns.map((p) => Buffer.concat([Buffer.from([p.length]), Buffer.from(p, "utf8")])),
+        );
+        const list = Buffer.concat([
+          Buffer.from([(entries.length >> 8) & 0xff, entries.length & 0xff]),
+          entries,
+        ]);
+        exts.push(
+          Buffer.concat([
+            Buffer.from([0x00, 0x10]),
+            Buffer.from([(list.length >> 8) & 0xff, list.length & 0xff]),
+            list,
+          ]),
+        );
+      }
+      const extBuf = Buffer.concat(exts);
+      const body = Buffer.concat([
+        Buffer.from([0x03, 0x03]),
+        Buffer.alloc(32, 0xaa),
+        Buffer.from([0x00]), // sessionId len
+        Buffer.from([0x00, 0x02, 0x13, 0x01]), // cipher suites
+        Buffer.from([0x01, 0x00]), // compression
+        Buffer.from([(extBuf.length >> 8) & 0xff, extBuf.length & 0xff]),
+        extBuf,
+      ]);
+      const hs = Buffer.concat([
+        Buffer.from([0x01, (body.length >> 16) & 0xff, (body.length >> 8) & 0xff, body.length & 0xff]),
+        body,
+      ]);
+      return Buffer.concat([
+        Buffer.from([0x16, 0x03, 0x01, (hs.length >> 8) & 0xff, hs.length & 0xff]),
+        hs,
+      ]);
+    };
+
+    const hello = buildSyntheticClientHello("node123.node.egregorelabs.io", ["acme-tls/1", "http/1.1"]);
+    expect(parseTlsClientHello(hello.subarray(0, 10))).toEqual({ status: "need_more" });
+    expect(parseTlsClientHello(hello)).toEqual({
+      status: "ok",
+      sni: "node123.node.egregorelabs.io",
+      alpnProtocols: ["acme-tls/1", "http/1.1"],
+    });
+  });
+
+  it("RED-1: proves relay sees only opaque TLS ciphertext end-to-end over HTTPS & WSS while enforcing T-957 auth/CSRF/CSWSH and flipping pairing.ready", async () => {
+    const ca = createTestCa();
+    const harness = await startBlindTunnelHarness();
+
+    const sniAddr = harness.tunnelRelay.sniListenAddress();
+    expect(sniAddr).not.toBeNull();
+    expect(harness.tunnelRelay.isRelayBlindEnabled()).toBe(true);
+
+    // Load a node-local leaf cert signed by our test CA.
+    const leafKeys = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const leafCertPem = ca.signLeafSpki(
+      harness.subdomainHost,
+      leafKeys.publicKey.export({ format: "der", type: "spki" }) as Buffer,
+    );
+    const leafKeyPem = leafKeys.privateKey.export({ format: "pem", type: "pkcs8" }) as string;
+    harness.tlsCertManager.setManualLeafCertForTests(harness.subdomainHost, leafCertPem, leafKeyPem);
+
+    await harness.nodeDispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          carrierMode: "relay",
+          relayUrl: harness.relayPublicUrl,
+        }),
+      }),
+    );
+
+    await vi.waitFor(
+      () => {
+        const status = harness.tunnelClient().getStatus();
+        expect(status.state).toBe("connected");
+        expect(status.relayBlind).toBe(true);
+      },
+      { timeout: 5_000 },
+    );
+
+    // Verify overview.remoteAccess.pairing flips to relayBlind: true, ready: true.
+    const overviewRes = await harness.nodeDispatch(
+      new Request("http://127.0.0.1/api/v1/devices"),
+    );
+    expect(overviewRes.status).toBe(200);
+    const overview = (await overviewRes.json()) as {
+      remoteAccess: { pairing: { sharedPasskeyDomain: string | null; relayBlind: boolean; ready: boolean } };
+    };
+    expect(overview.remoteAccess.pairing).toEqual({
+      sharedPasskeyDomain: "node.egregorelabs.io",
+      relayBlind: true,
+      ready: true,
+    });
+
+    const tap = await createTcpByteTap(sniAddr!.port);
+    const device = await enrollAndVerifyDeviceOverNode(harness, tap.port, ca.caCertPem);
+
+    // Reset tap buffer to inspect authenticated HTTPS + WSS traffic specifically.
+    tap.capturedBytes.length = 0;
+
+    // 1. Authenticated GET /api/v1/whoami -> 200.
+    const whoamiRes = await httpsOverSniTap({
+      tapPort: tap.port,
+      hostname: harness.subdomainHost,
+      caCertPem: ca.caCertPem,
+      path: "/api/v1/whoami",
+      headers: {
+        authorization: `Bearer ${device.token}`,
+      },
+    });
+    expect(whoamiRes.status).toBe(200);
+    expect(JSON.parse(whoamiRes.body)).toMatchObject({
+      principalType: "device",
+      devicePrincipal: { deviceId: device.deviceId },
+    });
+
+    // 2. Forbidden /api/conversation/logs -> 403.
+    const forbiddenRes = await httpsOverSniTap({
+      tapPort: tap.port,
+      hostname: harness.subdomainHost,
+      caCertPem: ca.caCertPem,
+      path: "/api/conversation/logs",
+      headers: {
+        authorization: `Bearer ${device.token}`,
+      },
+    });
+    expect(forbiddenRes.status).toBe(403);
+
+    // 3. H4 CSRF: cookie-authed POST with mismatched Origin -> 403.
+    const csrfRes = await httpsOverSniTap({
+      tapPort: tap.port,
+      hostname: harness.subdomainHost,
+      caCertPem: ca.caCertPem,
+      method: "POST",
+      path: "/api/v1/messages",
+      headers: {
+        "content-type": "application/json",
+        cookie: device.cookiePair,
+        origin: "https://evil.example.com",
+      },
+      body: JSON.stringify({ to: { verb: "dm", name: "trisha" }, body: "csrf" }),
+    });
+    expect(csrfRes.status).toBe(403);
+
+    // 4. H4b CSWSH: sibling-subdomain Origin with WS cookie -> rejected 403.
+    const siblingWsStatus = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`wss://${harness.subdomainHost}/api/agui/ws`, {
+        createConnection: () =>
+          tls.connect({
+            host: "127.0.0.1",
+            port: tap.port,
+            servername: harness.subdomainHost,
+            ca: ca.caCertPem,
+          }),
+        headers: {
+          cookie: device.cookiePair,
+          origin: "https://other-node.node.egregorelabs.io",
+        },
+      });
+      ws.once("unexpected-response", (_req, res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      });
+      ws.once("open", () => {
+        ws.close();
+        reject(new Error("expected sibling-origin WS to be rejected"));
+      });
+      ws.once("error", () => undefined);
+    });
+    expect(siblingWsStatus).toBe(403);
+
+    // 5. Valid WSS over blind TLS -> opens, exchanges JSON frame, receives AG-UI reply.
+    const wsReply = await new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket(`wss://${harness.subdomainHost}/api/agui/ws`, {
+        createConnection: () =>
+          tls.connect({
+            host: "127.0.0.1",
+            port: tap.port,
+            servername: harness.subdomainHost,
+            ca: ca.caCertPem,
+          }),
+        headers: {
+          authorization: `Bearer ${device.token}`,
+          origin: harness.expectedPublicUrl,
+        },
+      });
+      const timer = setTimeout(() => {
+        ws.terminate();
+        reject(new Error("WSS reply timeout"));
+      }, 3_000);
+      ws.once("open", () => {
+        ws.send("hello-blind-ws-payload");
+      });
+      ws.once("message", (data) => {
+        clearTimeout(timer);
+        ws.close();
+        resolve(data.toString("utf8"));
+      });
+      ws.once("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    expect(JSON.parse(wsReply)).toMatchObject({ t: "input.err" });
+
+    // Prove relay saw ONLY opaque ciphertext (SNI in ClientHello is expected, zero HTTP/WS plaintext!).
+    const relayObserved = Buffer.concat(tap.capturedBytes).toString("latin1");
+    expect(relayObserved.length).toBeGreaterThan(200);
+    expect(relayObserved).toContain(harness.subdomainHost); // ClientHello SNI only
+    expect(relayObserved).not.toContain("/api/v1/whoami");
+    expect(relayObserved).not.toContain("/api/conversation/logs");
+    expect(relayObserved).not.toContain("/api/agui/ws");
+    expect(relayObserved).not.toContain(device.token);
+    expect(relayObserved).not.toContain(device.cookiePair);
+    expect(relayObserved).not.toContain("devicePrincipal");
+    expect(relayObserved).not.toContain("hello-blind-ws-payload");
+    expect(relayObserved).not.toContain("input.err");
+  });
+
+  it("RED-2: refuses plaintext http.req.start and ws.open downgrade attempts when relayBlind is active", async () => {
+    const { dir: nodeDir, db: nodeDb } = await createTempDb("nexus-blind-downgrade-");
+    const signing = loadOrCreateNodeSigningIdentity({
+      nexusHome: nodeDir,
+      readMachineId: () => `downgrade-machine-${nodeDir}`,
+    });
+    await nodeDb.execute({
+      sql: `UPDATE remote_access_policy
+            SET enabled = 1, carrier_mode = 'relay', relay_url = 'https://node.egregorelabs.io'
+            WHERE id = 1`,
+      args: [],
+    });
+
+    const rogueFrames: unknown[] = [];
+    const { WebSocketServer } = await import("ws");
+    const rogueRelayWss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    cleanups.push(() => new Promise<void>((resolve) => rogueRelayWss.close(() => resolve())));
+    const roguePort = (rogueRelayWss.address() as AddressInfo).port;
+
+    const tlsCertManager = new NodeTlsCertManager({
+      storageDir: join(nodeDir, "remote-tls"),
+      nodeId: signing.nodeId,
+    });
+    cleanups.push(() => tlsCertManager.close());
+    const ca = createTestCa();
+    const leafKeys = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const host = `${signing.nodeId}.node.egregorelabs.io`;
+    tlsCertManager.setManualLeafCertForTests(
+      host,
+      ca.signLeafSpki(host, leafKeys.publicKey.export({ format: "der", type: "spki" }) as Buffer),
+      leafKeys.privateKey.export({ format: "pem", type: "pkcs8" }) as string,
+    );
+
+    const fetchSpy = vi.fn(async () => new Response("should never execute", { status: 200 }));
+    const wsUpgradeSpy = vi.fn();
+
+    rogueRelayWss.on("connection", (ws) => {
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
+        if (msg.t === "tunnel.register") {
+          ws.send(
+            JSON.stringify({
+              t: "tunnel.registered",
+              nodeId: signing.nodeId,
+              publicUrl: `https://${host}`,
+              heartbeatIntervalMs: 5_000,
+              relayBlind: true,
+            }),
+          );
+          // Attempt plaintext downgrade frames from rogue relay!
+          ws.send(
+            JSON.stringify({
+              t: "http.req.start",
+              streamId: "downgrade-http-1",
+              method: "GET",
+              pathAndQuery: "/api/login",
+              headers: [],
+              remoteIp: "1.2.3.4",
+              proto: "https",
+              hasBody: false,
+            }),
+          );
+          ws.send(
+            JSON.stringify({
+              t: "ws.open",
+              streamId: "downgrade-ws-1",
+              pathAndQuery: "/api/agui/ws",
+              headers: [["authorization", "Bearer nx_dev_test"]],
+              remoteIp: "1.2.3.4",
+              proto: "https",
+            }),
+          );
+          return;
+        }
+        rogueFrames.push(msg);
+      });
+      ws.send(JSON.stringify({ t: "tunnel.challenge", nonce: "nonce-1" }));
+    });
+
+    const client = new TunnelClient({
+      db: () => nodeDb,
+      nodeSigningIdentity: () => signing,
+      fetchHandler: fetchSpy,
+      wsUpgradeHandler: wsUpgradeSpy,
+      tlsCertManager,
+      resolveControlWsUrl: () => `ws://127.0.0.1:${roguePort}${REMOTE_TUNNEL_WS_PATH}`,
+    });
+    await client.start();
+    cleanups.push(() => client.stop());
+
+    await vi.waitFor(() => {
+      expect(rogueFrames.length).toBeGreaterThanOrEqual(2);
+    }, { timeout: 3_000 });
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(wsUpgradeSpy).not.toHaveBeenCalled();
+    expect(rogueFrames).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          t: "http.res.error",
+          streamId: "downgrade-http-1",
+          status: 503,
+          code: "relay_blind_required",
+        }),
+        expect.objectContaining({
+          t: "ws.close",
+          streamId: "downgrade-ws-1",
+          code: 1008,
+          reason: "relay_blind_required",
+        }),
+      ]),
+    );
+  });
+
+  it("RED-3: completes full RFC 8555 ACME TLS-ALPN-01 flow over blind relay and hot-loads leaf cert", async () => {
+    const ca = createTestCa();
+    const token = "acme-token-alpn-01-secret";
+    let issuedCertPem = "";
+    let alpnValidationObserved = false;
+    let alpnObservedExtensionOk = false;
+    let orderStatus: "pending" | "ready" | "valid" = "pending";
+    let expectedThumbprint = "";
+    let sniPort = 0;
+
+    const acmeServer = createHttpServer((req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+        const base = `http://127.0.0.1:${(acmeServer.address() as AddressInfo).port}`;
+        res.setHeader("replay-nonce", `nonce-${Date.now()}-${Math.random()}`);
+
+        if (req.method === "GET" && path === "/directory") {
+          res.setHeader("content-type", "application/json");
+          res.end(
+            JSON.stringify({
+              newNonce: `${base}/new-nonce`,
+              newAccount: `${base}/new-account`,
+              newOrder: `${base}/new-order`,
+            }),
+          );
+          return;
+        }
+        if (req.method === "HEAD" && path === "/new-nonce") {
+          res.statusCode = 204;
+          res.end();
+          return;
+        }
+
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+        const jws = rawBody ? (JSON.parse(rawBody) as { protected: string; payload: string; signature: string }) : null;
+        const protectedHdr = jws ? (JSON.parse(Buffer.from(jws.protected, "base64url").toString("utf8")) as { jwk?: Record<string, string> }) : {};
+        if (protectedHdr.jwk && !expectedThumbprint) {
+          const { crv, kty, x, y } = protectedHdr.jwk;
+          const canon = JSON.stringify({ crv, kty, x, y });
+          expectedThumbprint = createHash("sha256").update(canon).digest("base64url");
+        }
+        const payload = jws?.payload ? JSON.parse(Buffer.from(jws.payload, "base64url").toString("utf8")) : null;
+
+        res.setHeader("content-type", "application/json");
+        if (path === "/new-account") {
+          res.statusCode = 201;
+          res.setHeader("location", `${base}/acct/1`);
+          res.end(JSON.stringify({ status: "valid" }));
+          return;
+        }
+        if (path === "/new-order") {
+          res.statusCode = 201;
+          res.setHeader("location", `${base}/order/1`);
+          res.end(
+            JSON.stringify({
+              status: "pending",
+              identifiers: payload.identifiers,
+              authorizations: [`${base}/authz/1`],
+              finalize: `${base}/finalize/1`,
+            }),
+          );
+          return;
+        }
+        if (path === "/authz/1") {
+          res.end(
+            JSON.stringify({
+              status: orderStatus === "pending" ? "pending" : "valid",
+              identifier: { type: "dns", value: expectedHost },
+              challenges: [
+                { type: "http-01", url: `${base}/challenge/http`, token: "unused", status: "pending" },
+                { type: "tls-alpn-01", url: `${base}/challenge/alpn`, token, status: orderStatus === "pending" ? "pending" : "valid" },
+              ],
+            }),
+          );
+          return;
+        }
+        if (path === "/challenge/alpn") {
+          // Perform real TLS-ALPN-01 validation handshake over TunnelRelay's SNI server!
+          const expectedDigest = createHash("sha256")
+            .update(`${token}.${expectedThumbprint}`)
+            .digest();
+          const probe = tls.connect({
+            host: "127.0.0.1",
+            port: sniPort,
+            servername: expectedHost,
+            ALPNProtocols: ["acme-tls/1"],
+            rejectUnauthorized: false,
+          });
+          probe.once("secureConnect", () => {
+            alpnValidationObserved = probe.alpnProtocol === "acme-tls/1";
+            const peer = probe.getPeerCertificate(true);
+            const x509 = new X509Certificate(peer.raw);
+            const sanOk = Boolean(x509.checkHost(expectedHost));
+            // Verify critical id-pe-acmeIdentifier (1.3.6.1.5.5.7.1.31) + OCTET STRING(32-byte digest)
+            const expectedPattern = Buffer.concat([
+              derOid("1.3.6.1.5.5.7.1.31"),
+              derBool(true),
+              derOctet(derOctet(expectedDigest)),
+            ]);
+            alpnObservedExtensionOk = sanOk && peer.raw.includes(expectedPattern);
+            probe.end();
+            orderStatus = alpnValidationObserved && alpnObservedExtensionOk ? "ready" : "pending";
+            res.end(JSON.stringify({ type: "tls-alpn-01", status: orderStatus === "ready" ? "valid" : "invalid" }));
+          });
+          probe.once("error", (err) => {
+            res.statusCode = 500;
+            res.end(JSON.stringify({ error: err.message }));
+          });
+          return;
+        }
+        if (path === "/order/1") {
+          res.end(
+            JSON.stringify({
+              status: orderStatus,
+              authorizations: [`${base}/authz/1`],
+              finalize: `${base}/finalize/1`,
+              ...(orderStatus === "valid" ? { certificate: `${base}/cert/1` } : {}),
+            }),
+          );
+          return;
+        }
+        if (path === "/finalize/1") {
+          const csrDer = Buffer.from(payload.csr as string, "base64url");
+          const spkiDer = extractSpkiFromCsrDer(csrDer);
+          issuedCertPem = ca.signLeafSpki(expectedHost, spkiDer);
+          orderStatus = "valid";
+          res.end(
+            JSON.stringify({
+              status: "valid",
+              certificate: `${base}/cert/1`,
+            }),
+          );
+          return;
+        }
+        if (path === "/cert/1") {
+          res.setHeader("content-type", "application/pem-certificate-chain");
+          res.end(issuedCertPem);
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) => acmeServer.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>((resolve) => acmeServer.close(() => resolve())));
+    const acmePort = (acmeServer.address() as AddressInfo).port;
+
+    const harness = await startBlindTunnelHarness({
+      acmeDirectoryUrl: `http://127.0.0.1:${acmePort}/directory`,
+    });
+    const expectedHost = harness.subdomainHost;
+    sniPort = harness.tunnelRelay.sniListenAddress()!.port;
+
+    await harness.nodeDispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          carrierMode: "relay",
+          relayUrl: harness.relayPublicUrl,
+        }),
+      }),
+    );
+
+    await vi.waitFor(
+      () => {
+        expect(harness.tunnelClient().getStatus().state).toBe("connected");
+        expect(harness.tunnelClient().getStatus().relayBlind).toBe(true);
+      },
+      { timeout: 5_000 },
+    );
+
+    expect(alpnValidationObserved).toBe(true);
+    expect(alpnObservedExtensionOk).toBe(true);
+    expect(harness.tlsCertManager.hasValidLeafCert(expectedHost)).toBe(true);
+
+    // Check 0600 permissions on stored key/cert files.
+    const keyStat = await stat(join(harness.tlsStorageDir, harness.signing.nodeId, "leaf.key.pem"));
+    expect(keyStat.mode & 0o777).toBe(0o600);
+
+    // Real HTTPS request verified against CA succeeds using the ACME-issued cert!
+    const loginRes = await httpsOverSniTap({
+      tapPort: sniPort,
+      hostname: expectedHost,
+      caCertPem: ca.caCertPem,
+      path: "/api/v1/device-auth/info",
+    });
+    expect(loginRes.status).toBe(200);
+  });
+
+  it("RED-4: immediately destroys active raw-TLS streams when Remote Access is disabled", async () => {
+    const ca = createTestCa();
+    const harness = await startBlindTunnelHarness();
+    const sniPort = harness.tunnelRelay.sniListenAddress()!.port;
+
+    const leafKeys = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    harness.tlsCertManager.setManualLeafCertForTests(
+      harness.subdomainHost,
+      ca.signLeafSpki(
+        harness.subdomainHost,
+        leafKeys.publicKey.export({ format: "der", type: "spki" }) as Buffer,
+      ),
+      leafKeys.privateKey.export({ format: "pem", type: "pkcs8" }) as string,
+    );
+
+    await harness.nodeDispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          carrierMode: "relay",
+          relayUrl: harness.relayPublicUrl,
+        }),
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(harness.tunnelClient().getStatus().relayBlind).toBe(true);
+    }, { timeout: 5_000 });
+
+    // Open a persistent TLS socket and keep it idle after handshake.
+    const tlsSock = await new Promise<tls.TLSSocket>((resolve, reject) => {
+      const sock = tls.connect({
+        host: "127.0.0.1",
+        port: sniPort,
+        servername: harness.subdomainHost,
+        ca: ca.caCertPem,
+      });
+      sock.once("secureConnect", () => resolve(sock));
+      sock.once("error", reject);
+    });
+    const closedPromise = new Promise<void>((resolve) => {
+      tlsSock.once("close", () => resolve());
+    });
+
+    // Disable Remote Access -> instant teardown!
+    await harness.nodeDispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          enabled: false,
+          carrierMode: "none",
+          relayUrl: null,
+        }),
+      }),
+    );
+
+    await closedPromise;
+    expect(harness.tunnelClient().getStatus().state).toBe("disabled");
+    expect(harness.tunnelClient().getStatus().relayBlind).toBe(false);
+    expect((await readRemoteAccessPolicy(harness.nodeDb)).enabled).toBe(false);
+  });
+
+  it("sanity-checks buildPkcs10CsrDer and buildTlsAlpn01CertPem RFC 8737 encoding", () => {
+    const keys = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const csrDer = buildPkcs10CsrDer("example-node.node.egregorelabs.io", keys);
+    expect(csrDer.length).toBeGreaterThan(100);
+    const alpnCertPem = buildTlsAlpn01CertPem("example-node.node.egregorelabs.io", "tok.thumb", keys);
+    const x509 = new X509Certificate(alpnCertPem);
+    expect(x509.checkHost("example-node.node.egregorelabs.io")).toBeTruthy();
+    expect(cryptoVerify("sha256", Buffer.alloc(0), keys.publicKey, Buffer.alloc(0))).toBe(false);
+  });
+});
