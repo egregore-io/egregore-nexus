@@ -1529,6 +1529,80 @@ mod tests {
     }
 
     #[test]
+    fn install_codex_dedup_does_not_false_match_client_key_prefix_or_other_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks_json = dir.path().join("hooks.json");
+        // Pre-existing hooks:
+        // 1) A different agent whose client_key has `mcp:desk-cx` as a prefix (`mcp:desk-cx-2`).
+        // 2) A different agent whose `--as` happens to contain `mcp:desk-cx`, with a different `--client-key`.
+        std::fs::write(
+            &hooks_json,
+            r#"{"hooks":{"SessionStart":[
+                {"hooks":[{"type":"command","command":"'/usr/local/bin/nexus' desktop codex-session-start --as 'desk-cx-2' --project 'default' --client-key 'mcp:desk-cx-2'"}]},
+                {"hooks":[{"type":"command","command":"'/usr/local/bin/nexus' desktop codex-session-start --as 'mcp:desk-cx' --project 'default' --client-key 'mcp:other'"}]}
+            ]}}"#,
+        )
+        .unwrap();
+
+        let args = InstallArgs {
+            app: DesktopApp::Codex,
+            name: "desk-cx".into(),
+            project: "default".into(),
+            client_key: Some("mcp:desk-cx".into()),
+            config_dir: Some(dir.path().to_path_buf()),
+            directory: None,
+            nexus_bin: Some("/usr/local/bin/nexus".into()),
+            dry_run: false,
+        };
+        install_desktop_config(&args).unwrap();
+        // Second call for the same exact client_key must still be idempotent.
+        install_desktop_config(&args).unwrap();
+
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_json).unwrap()).unwrap();
+        let list = parsed["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(
+            list.len(),
+            3,
+            "must add hook for exact client_key 'mcp:desk-cx' without false-matching prefix or --as: {parsed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_via_codex_app_server_does_not_deadlock_on_large_stderr_output() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake_codex = dir.path().join("fake-codex.sh");
+        // Emit 256 KiB (> OS pipe buffer) to stderr before responding on stdout.
+        std::fs::write(
+            &fake_codex,
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             python3 -c 'import sys; sys.stderr.write(\"X\" * 262144); sys.stderr.flush()'\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"id\":1'*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}' ;;\n\
+                 *'\"id\":2'*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"t1\"}}}' ;;\n\
+                 *'\"id\":3'*) echo '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"turn_1\"}}}' ; break ;;\n\
+               esac\n\
+             done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            push_via_codex_app_server(fake_codex.to_str().unwrap(), "t1", "hello", None),
+        )
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => panic!("push_via_codex_app_server returned error: {e}"),
+            Err(_) => panic!("push_via_codex_app_server deadlocked on stderr pipe buffer"),
+        }
+    }
+
+    #[test]
     fn install_claude_desktop_preserves_existing_mcp_servers() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("claude_desktop_config.json");
