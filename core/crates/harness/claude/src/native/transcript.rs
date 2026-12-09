@@ -281,6 +281,13 @@ pub enum TurnBoundary {
         /// Last assistant message from a `StopFailure` hook record, when present.
         last_assistant_message: Option<String>,
     },
+    /// The turn was interrupted mid-reply (Esc). Claude fires no `Stop` hook for it; its only
+    /// native record is the structured interrupted `user` transcript row, recognised by
+    /// [`super::turn_observation::parse_native_turn_record`] (never by its text) (T-1050).
+    Interrupted {
+        /// Claude prompt id of the interrupted turn.
+        prompt_id: String,
+    },
 }
 
 /// A compaction marker recovered from hook or transcript records.
@@ -368,7 +375,8 @@ pub fn parse_transcript_value(value: &Value) -> Option<TranscriptRecord> {
     let user_prompt = user_prompt(payload, event.as_deref());
     let assistant_text = assistant_text(payload);
     let tool_updates = tool_updates(payload, event.as_deref());
-    let boundary = boundary(payload, event.as_deref());
+    let boundary = boundary(payload, event.as_deref())
+        .or_else(|| interrupted_row_boundary(value, payload, event.as_deref()));
     let compaction = compaction(payload, event.as_deref());
     let sidechain = sidechain_mark(payload);
 
@@ -681,6 +689,25 @@ fn tool_result_content(value: &Value) -> Option<String> {
         None
     } else {
         Some(value.to_string())
+    }
+}
+
+/// Claude's own structured interrupted `user` row in its transcript (T-1050). Only an unwrapped
+/// transcript row qualifies: never a hook record or any wrapper carrying such a row as payload.
+fn interrupted_row_boundary(
+    value: &Value,
+    payload: &Value,
+    event: Option<&str>,
+) -> Option<TurnBoundary> {
+    if event.is_some() || !std::ptr::eq(value, payload) {
+        return None;
+    }
+    use super::turn_observation::{parse_native_turn_record, ClaudeNativeTurnRecordKind};
+    match parse_native_turn_record(value)?.kind {
+        ClaudeNativeTurnRecordKind::Interrupted { prompt_id, .. } => {
+            Some(TurnBoundary::Interrupted { prompt_id })
+        }
+        _ => None,
     }
 }
 

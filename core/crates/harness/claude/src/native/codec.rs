@@ -298,6 +298,10 @@ pub fn turn_boundary_event(boundary: &TurnBoundary) -> ClaudeNativeEvent {
         } => {
             json!({ "status": "failed", "error": error, "errorDetails": error_details })
         }
+        // Same shape the PTY transport publishes for an interrupted turn.
+        TurnBoundary::Interrupted { .. } => {
+            json!({ "status": "interrupted", "reason": "interrupted" })
+        }
     };
     ClaudeNativeEvent {
         kind: AgentUpdateKind::TurnEnd,

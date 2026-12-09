@@ -955,6 +955,32 @@ impl TurnAcceptanceObserver for Observer {
             None
         });
     }
+
+    /// T-1050: an interrupted Claude turn fires no `Stop` hook, so no `TurnEnd` follows; the
+    /// daemon settles it from the transcript's structured interrupted record. That record ends
+    /// this prompt as `cancelled`, whether the interrupt came from `session/cancel` or elsewhere.
+    async fn input_interrupted(&self, reason: &str, delivered: bool) -> Result<(), String> {
+        self.with_prompt(|scope, state, prompt| {
+            tracing::info!(
+                session_id = %scope.session_id,
+                runtime_id = %scope.runtime_id,
+                transport = "structured-bridge",
+                msg_id = %prompt.id,
+                stage = "prompt",
+                action = "turn_end",
+                outcome = "cancelled",
+                cancel_requested = prompt.cancel_requested,
+                delivered,
+                %reason,
+                "headed ACP prompt interrupted by native record"
+            );
+            let result = json!({"stopReason": "cancelled",
+                "_meta": {"nexus": {"evidence": "native-interrupted-record"}}});
+            scope.result_locked(state, &prompt.id, result);
+            None
+        });
+        Ok(())
+    }
 }
 
 struct Sender(Arc<Scope>);
