@@ -34,9 +34,8 @@ use std::sync::Arc;
 use nexus_harness_core::{
     AcpMapping, CapabilitySupport, DetectedScreenApproval, DetectedScreenElicitation,
     ElicitationDecisionOutcome, HarnessHookCapabilities, HarnessHookRecord, HarnessMode,
-    HookCapabilityEntry, HookKind, LiveScreenSubagentRow, LiveScreenSubagentSnapshot,
-    PermissionDecisionOutcome, PermissionOptionKindSpec, PermissionOptionSpec,
-    PermissionRequestRecord, ScreenApprovalDetector, ScreenWriteStep,
+    HookCapabilityEntry, HookKind, PermissionDecisionOutcome, PermissionOptionKindSpec,
+    PermissionOptionSpec, PermissionRequestRecord, ScreenApprovalDetector, ScreenWriteStep,
     HOOK_CONTRACT_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
@@ -198,22 +197,6 @@ impl ScreenApprovalDetector for AgyScreenApprovalDetector {
         outcome: &ElicitationDecisionOutcome,
     ) -> Result<Vec<ScreenWriteStep>, String> {
         crate::native::ask_question::agy_ask_question_answer_plan(live, outcome)
-    }
-
-    fn detect_live_subagents(&self, screen: &str) -> Option<LiveScreenSubagentSnapshot> {
-        let parsed = parse_agy_live_subagents(screen);
-        Some(LiveScreenSubagentSnapshot {
-            kind: nexus_contracts::RuntimeSubagentKind::AgySubagent,
-            active_count: parsed.active_count,
-            rows: parsed
-                .rows
-                .into_iter()
-                .map(|row| LiveScreenSubagentRow {
-                    who: row.who,
-                    model: row.model,
-                })
-                .collect(),
-        })
     }
 }
 

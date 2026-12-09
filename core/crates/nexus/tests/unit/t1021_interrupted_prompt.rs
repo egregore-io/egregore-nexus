@@ -209,6 +209,7 @@ impl TerminalWriter for T1021FakeClaude {
                                 model: None,
                                 task: None,
                                 model_switch: None,
+                                background_tasks: None,
                             };
                             completion.observe_hooks(&[hook], Some(offset), true);
                             if auto_accept {
@@ -428,6 +429,7 @@ async fn submit_claude_transcript(
         model: None,
         task: None,
         model_switch: None,
+        background_tasks: None,
     };
     completion.observe_hooks(&[hook], Some(offset), true);
     let row = TranscriptUserInputRow {
@@ -596,6 +598,7 @@ async fn t1021_completed_reply_clears_interrupted_eligibility_for_identical_draf
         model: None,
         task: None,
         model_switch: None,
+        background_tasks: None,
     };
     rig.completion.observe_hooks(&[stop], Some(20), true);
 
@@ -1372,6 +1375,7 @@ async fn t1021_genuine_human_draft_after_completed_reply_is_preserved_around_b()
             model: None,
             task: None,
             model_switch: None,
+            background_tasks: None,
         }],
         Some(999),
         true,
@@ -3856,6 +3860,7 @@ async fn t1029_r3_b_hook_jsonl_reply_before_delayed_a_paint_preserves_interrupte
             model: None,
             task: None,
             model_switch: None,
+            background_tasks: None,
         }],
         Some(900),
         true,
@@ -3880,6 +3885,7 @@ async fn t1029_r3_b_hook_jsonl_reply_before_delayed_a_paint_preserves_interrupte
             model: None,
             task: None,
             model_switch: None,
+            background_tasks: None,
         }],
         Some(910),
         true,

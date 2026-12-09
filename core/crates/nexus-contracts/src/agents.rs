@@ -278,6 +278,7 @@ pub enum RuntimeSubagentKind {
     CodexThread,
     CodexExec,
     AgySubagent,
+    OpenCodeSubagent,
 }
 
 /// Live subagent or spawned worker currently attached to a runtime.

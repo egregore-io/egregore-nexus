@@ -155,6 +155,7 @@ impl TerminalWriter for FakeClaudeWriter {
                         model: None,
                         task: None,
                         model_switch: None,
+                        background_tasks: None,
                     };
                     let stop_record = ClaudeHookRecord {
                         end_offset: stop_offset,
@@ -170,6 +171,7 @@ impl TerminalWriter for FakeClaudeWriter {
                         model: None,
                         task: None,
                         model_switch: None,
+                        background_tasks: None,
                     };
                     let transcript_input = TranscriptUserInput {
                         session_id: submit_record.session_id.clone(),

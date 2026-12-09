@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nexus_contracts::{GatewayProjectionKind, RuntimeSubagentKind, RuntimeSubagentSummary};
-use nexus_harness_core::LiveScreenSubagentSnapshot;
 use nexus_store::repos::AgentRuntimes;
 use nexus_store::Store;
 use serde_json::json;
@@ -40,6 +39,110 @@ impl RuntimeSubagentBucket {
             self.items.values().map(|e| e.summary.clone()).collect();
         sort_and_dedupe(&mut out);
         out
+    }
+}
+
+/// Unified per-harness subagent accounting sink.
+///
+/// Each harness translates its own native lifecycle signals (hooks, app-server notifications,
+/// plugin child streams) into live subagent updates through this interface — never via shared
+/// terminal screen parsing.
+pub trait SubagentSourceSink: Send + Sync {
+    fn source_id(&self) -> &'static str;
+    fn kind(&self) -> RuntimeSubagentKind;
+    fn upsert_live(&self, runtime_id: &str, agent_id: Option<&str>, entry: RuntimeSubagentSummary);
+    fn remove_live(&self, runtime_id: &str, subagent_id: &str) -> bool;
+    fn reconcile_live(
+        &self,
+        runtime_id: &str,
+        agent_id: Option<&str>,
+        entries: Vec<RuntimeSubagentSummary>,
+    );
+    fn clear_all(&self, runtime_id: &str);
+}
+
+/// Concrete per-harness sink scoped to one `(source, RuntimeSubagentKind)` namespace inside
+/// [`RuntimeSubagentRegistry`].
+#[derive(Clone)]
+pub struct HarnessSubagentSink {
+    registry: Arc<RuntimeSubagentRegistry>,
+    source: &'static str,
+    kind: RuntimeSubagentKind,
+}
+
+impl HarnessSubagentSink {
+    pub fn claude(registry: Arc<RuntimeSubagentRegistry>) -> Self {
+        Self {
+            registry,
+            source: "claude_hook",
+            kind: RuntimeSubagentKind::ClaudeSubagent,
+        }
+    }
+
+    pub fn antigravity(registry: Arc<RuntimeSubagentRegistry>) -> Self {
+        Self {
+            registry,
+            source: "agy_hook",
+            kind: RuntimeSubagentKind::AgySubagent,
+        }
+    }
+
+    pub fn codex(registry: Arc<RuntimeSubagentRegistry>) -> Self {
+        Self {
+            registry,
+            source: "codex_appserver",
+            kind: RuntimeSubagentKind::CodexThread,
+        }
+    }
+
+    pub fn opencode(registry: Arc<RuntimeSubagentRegistry>) -> Self {
+        Self {
+            registry,
+            source: "opencode_plugin",
+            kind: RuntimeSubagentKind::OpenCodeSubagent,
+        }
+    }
+
+    pub fn registry(&self) -> &Arc<RuntimeSubagentRegistry> {
+        &self.registry
+    }
+}
+
+impl SubagentSourceSink for HarnessSubagentSink {
+    fn source_id(&self) -> &'static str {
+        self.source
+    }
+
+    fn kind(&self) -> RuntimeSubagentKind {
+        self.kind
+    }
+
+    fn upsert_live(&self, runtime_id: &str, agent_id: Option<&str>, mut entry: RuntimeSubagentSummary) {
+        entry.kind = self.kind;
+        self.registry
+            .upsert_with_source(runtime_id, agent_id, self.source, entry);
+    }
+
+    fn remove_live(&self, runtime_id: &str, subagent_id: &str) -> bool {
+        self.registry.remove(runtime_id, subagent_id)
+    }
+
+    fn reconcile_live(
+        &self,
+        runtime_id: &str,
+        agent_id: Option<&str>,
+        mut entries: Vec<RuntimeSubagentSummary>,
+    ) {
+        for entry in &mut entries {
+            entry.kind = self.kind;
+        }
+        self.registry
+            .replace_source(runtime_id, agent_id, self.source, entries);
+    }
+
+    fn clear_all(&self, runtime_id: &str) {
+        self.registry.clear_source(runtime_id, self.source);
+        self.registry.clear_kind(runtime_id, self.kind);
     }
 }
 
@@ -132,6 +235,12 @@ impl RuntimeSubagentRegistry {
                 {
                     entry.started_at = existing.summary.started_at;
                 }
+                if (entry.who.trim().is_empty() || entry.who == "subagent")
+                    && !existing.summary.who.trim().is_empty()
+                    && existing.summary.who != "subagent"
+                {
+                    entry.who = existing.summary.who.clone();
+                }
                 if entry.task.is_none() {
                     entry.task = existing.summary.task.clone();
                 }
@@ -212,7 +321,8 @@ impl RuntimeSubagentRegistry {
     }
 
     /// Atomically replace every tracked entry for `(runtime_id, source)` with `entries`,
-    /// preserving `started_at` on surviving entry IDs.
+    /// preserving earlier `started_at` and already-known `who`/`task`/`model` metadata on
+    /// surviving entry IDs when the replacement leaves them generic or unset.
     pub fn replace_source(
         &self,
         runtime_id: &str,
@@ -227,20 +337,34 @@ impl RuntimeSubagentRegistry {
                 bucket.agent_id = Some(aid.to_string());
             }
             let before = bucket.sorted_summaries();
-            let mut preserved_starts: HashMap<String, i64> = HashMap::new();
+            let mut preserved: HashMap<String, RuntimeSubagentSummary> = HashMap::new();
             bucket.items.retain(|id, item| {
                 if item.source.as_deref() == Some(source) {
-                    if item.summary.started_at > 0 {
-                        preserved_starts.insert(id.clone(), item.summary.started_at);
-                    }
+                    preserved.insert(id.clone(), item.summary.clone());
                     false
                 } else {
                     true
                 }
             });
             for mut entry in entries {
-                if let Some(&prev_start) = preserved_starts.get(&entry.id) {
-                    entry.started_at = prev_start;
+                if let Some(prev) = preserved.get(&entry.id) {
+                    if prev.started_at > 0
+                        && (entry.started_at <= 0 || entry.started_at > prev.started_at)
+                    {
+                        entry.started_at = prev.started_at;
+                    }
+                    if (entry.who.trim().is_empty() || entry.who == "subagent")
+                        && !prev.who.trim().is_empty()
+                        && prev.who != "subagent"
+                    {
+                        entry.who = prev.who.clone();
+                    }
+                    if entry.task.is_none() {
+                        entry.task = prev.task.clone();
+                    }
+                    if entry.model.is_none() {
+                        entry.model = prev.model.clone();
+                    }
                 }
                 bucket.items.insert(
                     entry.id.clone(),
@@ -250,133 +374,6 @@ impl RuntimeSubagentRegistry {
                     },
                 );
             }
-            let after = bucket.sorted_summaries();
-            (before != after).then(|| bucket.agent_id.clone()).flatten()
-        };
-
-        if let Some(aid) = notify_agent {
-            self.publish_changed(runtime_id, &aid);
-        }
-    }
-
-    /// Reconcile a live screen-visible subagent snapshot against hook-tracked entries for
-    /// `runtime_id`, enriching `who`/`model` on hook entries and dropping screen-only entries when
-    /// the footer count drops to `0` or disappears.
-    pub fn reconcile_screen_subagents(
-        &self,
-        runtime_id: &str,
-        agent_id: Option<&str>,
-        snapshot: &LiveScreenSubagentSnapshot,
-        now_ms: i64,
-    ) {
-        const SCREEN_SOURCE: &str = "screen";
-        const HOOK_SOURCE: &str = "hook";
-
-        let notify_agent = {
-            let mut buckets = self.buckets.lock().unwrap();
-            let bucket = buckets.entry(runtime_id.to_string()).or_default();
-            if let Some(aid) = agent_id.filter(|id| !id.trim().is_empty()) {
-                bucket.agent_id = Some(aid.to_string());
-            }
-            let before = bucket.sorted_summaries();
-
-            if snapshot.active_count.unwrap_or(0) == 0 {
-                bucket
-                    .items
-                    .retain(|_, item| item.source.as_deref() != Some(SCREEN_SOURCE));
-            } else {
-                let active_count = snapshot.active_count.unwrap_or(0);
-                // Collect existing hook-tracked entries in deterministic order so screen rows can
-                // enrich their `who` and `model`.
-                let mut hook_ids: Vec<String> = bucket
-                    .items
-                    .iter()
-                    .filter(|(_, item)| {
-                        item.summary.kind == snapshot.kind
-                            && item.source.as_deref() == Some(HOOK_SOURCE)
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                hook_ids.sort_by_key(|id| {
-                    let s = &bucket.items[id].summary;
-                    (s.started_at, id.clone())
-                });
-
-                let mut row_iter = snapshot.rows.iter();
-                for hook_id in &hook_ids {
-                    let Some(row) = row_iter.next() else {
-                        break;
-                    };
-                    if let Some(entry) = bucket.items.get_mut(hook_id) {
-                        if !row.who.is_empty() && entry.summary.who == "subagent" {
-                            entry.summary.who = row.who.clone();
-                        }
-                        if entry.summary.model.is_none() {
-                            entry.summary.model = row.model.clone();
-                        }
-                    }
-                }
-
-                // Preserve start timestamps across polls for screen-only rows.
-                let mut prev_screen_starts: HashMap<String, i64> = HashMap::new();
-                bucket.items.retain(|id, item| {
-                    if item.source.as_deref() == Some(SCREEN_SOURCE) {
-                        if item.summary.started_at > 0 {
-                            prev_screen_starts.insert(id.clone(), item.summary.started_at);
-                        }
-                        false
-                    } else {
-                        true
-                    }
-                });
-
-                let mut screen_idx = 0usize;
-                for extra_row in row_iter {
-                    let id = format!("screen-{screen_idx}");
-                    screen_idx += 1;
-                    let started_at = prev_screen_starts.get(&id).copied().unwrap_or(now_ms);
-                    bucket.items.insert(
-                        id.clone(),
-                        TrackedEntry {
-                            source: Some(SCREEN_SOURCE.to_string()),
-                            summary: RuntimeSubagentSummary {
-                                id,
-                                who: extra_row.who.clone(),
-                                kind: snapshot.kind,
-                                task: None,
-                                started_at,
-                                model: extra_row.model.clone(),
-                                live: true,
-                            },
-                        },
-                    );
-                }
-
-                // If the status bar reports more active subagents than we have hook + detailed
-                // screen rows for, surface generic live screen entries up to `active_count`.
-                let current_total = hook_ids.len() + screen_idx;
-                for _ in current_total..active_count {
-                    let id = format!("screen-{screen_idx}");
-                    screen_idx += 1;
-                    let started_at = prev_screen_starts.get(&id).copied().unwrap_or(now_ms);
-                    bucket.items.insert(
-                        id.clone(),
-                        TrackedEntry {
-                            source: Some(SCREEN_SOURCE.to_string()),
-                            summary: RuntimeSubagentSummary {
-                                id,
-                                who: "subagent".to_string(),
-                                kind: snapshot.kind,
-                                task: None,
-                                started_at,
-                                model: None,
-                                live: true,
-                            },
-                        },
-                    );
-                }
-            }
-
             let after = bucket.sorted_summaries();
             (before != after).then(|| bucket.agent_id.clone()).flatten()
         };

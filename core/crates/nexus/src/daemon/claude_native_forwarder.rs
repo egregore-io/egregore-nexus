@@ -44,7 +44,7 @@ use nexus_harness_claude::native::{
     statusline_capture::StatuslineSnapshot,
     transcript::{ClaudeHookRecord, TranscriptUserInput, TranscriptUserInputRow},
     transcript_watch::TranscriptFileWatcher,
-    turn_observation::{ClaudeNativeTurnRecord, ClaudeNativeTurnRecordKind},
+    turn_observation::ClaudeNativeTurnRecordKind,
 };
 use nexus_harness_claude::storage::ClaudeRuntimeStateRepo;
 use nexus_pty::TurnAcceptanceObserver;
@@ -54,7 +54,7 @@ use nexus_transcript::ToolCallObservation;
 use super::adopted_idle::{AdoptedIdleProof, Boundary};
 
 use crate::daemon::gateway_stream_socket::GatewayStreamPublisher;
-use crate::daemon::subagents::RuntimeSubagentRegistry;
+use crate::daemon::subagents::{HarnessSubagentSink, RuntimeSubagentRegistry, SubagentSourceSink};
 use crate::daemon::transcript_archive::archive_claude_once;
 
 /// Default polling cadence for launch-local Claude hook JSONL files.
@@ -186,7 +186,7 @@ pub struct ClaudeTurnCompletion {
 struct ClaudeSubagentTracker {
     runtime_id: String,
     agent_id: Option<String>,
-    registry: Arc<RuntimeSubagentRegistry>,
+    sink: HarnessSubagentSink,
 }
 
 pub(super) struct ClaudeActivity {
@@ -1224,15 +1224,13 @@ impl ClaudeTurnCompletion {
         *self.subagents.lock().unwrap() = Some(ClaudeSubagentTracker {
             runtime_id,
             agent_id,
-            registry,
+            sink: HarnessSubagentSink::claude(registry),
         });
     }
 
     pub fn clear_tracked_subagents(&self) {
         if let Some(tracker) = self.subagents.lock().unwrap().clone() {
-            tracker
-                .registry
-                .clear_kind(&tracker.runtime_id, RuntimeSubagentKind::ClaudeSubagent);
+            tracker.sink.clear_all(&tracker.runtime_id);
         }
     }
 
@@ -2581,6 +2579,33 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                             hook_key_mark,
                         );
                     }
+                    // Claude Code includes the authoritative `background_tasks` array on every
+                    // `Stop` hook. Because no foreground subagent can still be running once the
+                    // parent turn stops, reconciling against running `type == "subagent"` entries
+                    // prunes any cancelled/killed subagents that never emitted `SubagentStop`
+                    // while excluding background `type == "shell"` tasks.
+                    if let Some(bg_subagents) = record.background_tasks.as_ref() {
+                        let fallback_started = record
+                            .hook_at_ms
+                            .and_then(|ms| i64::try_from(ms).ok())
+                            .unwrap_or_else(nexus_common::now);
+                        let summaries = bg_subagents
+                            .iter()
+                            .map(|bg| RuntimeSubagentSummary {
+                                id: format!("claude-subagent-{}", bg.id),
+                                who: bg
+                                    .agent_type
+                                    .clone()
+                                    .unwrap_or_else(|| "subagent".to_string()),
+                                kind: RuntimeSubagentKind::ClaudeSubagent,
+                                task: bg.description.clone(),
+                                started_at: fallback_started,
+                                model: None,
+                                live: true,
+                            })
+                            .collect();
+                        subagent_actions.push(SubagentHookAction::Reconcile(summaries));
+                    }
                 }
                 Some(
                     "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionRequest",
@@ -2630,10 +2655,28 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                 }
                 Some("SubagentStop") => {
                     saw_subagent_stop = true;
-                    if let Some(agent_id) = record.agent_id.as_deref().filter(|s| !s.is_empty()) {
+                    let stopping_id = record
+                        .agent_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty());
+                    if let Some(agent_id) = stopping_id {
                         subagent_actions.push(SubagentHookAction::Remove(format!(
                             "claude-subagent-{agent_id}"
                         )));
+                    }
+                    if let Some(bg_subagents) = record.background_tasks.as_ref() {
+                        for bg in bg_subagents {
+                            if Some(bg.id.as_str()) == stopping_id {
+                                continue;
+                            }
+                            if let Some(desc) = bg.description.clone() {
+                                subagent_actions.push(SubagentHookAction::Enrich {
+                                    id: format!("claude-subagent-{}", bg.id),
+                                    task: Some(desc),
+                                    model: None,
+                                });
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -3093,15 +3136,19 @@ enum SubagentHookAction {
         transcript_path: Option<String>,
     },
     Remove(String),
+    Reconcile(Vec<RuntimeSubagentSummary>),
+    Enrich {
+        id: String,
+        task: Option<String>,
+        model: Option<String>,
+    },
 }
 
 fn apply_subagent_hook_actions(tracker: &ClaudeSubagentTracker, actions: Vec<SubagentHookAction>) {
     for action in actions {
         match action {
             SubagentHookAction::ClearAll => {
-                tracker
-                    .registry
-                    .clear_kind(&tracker.runtime_id, RuntimeSubagentKind::ClaudeSubagent);
+                tracker.sink.clear_all(&tracker.runtime_id);
             }
             SubagentHookAction::Upsert {
                 summary,
@@ -3109,13 +3156,15 @@ fn apply_subagent_hook_actions(tracker: &ClaudeSubagentTracker, actions: Vec<Sub
             } => {
                 let id = summary.id.clone();
                 let needs_enrichment = summary.task.is_none() || summary.model.is_none();
-                tracker
-                    .registry
-                    .upsert(&tracker.runtime_id, tracker.agent_id.as_deref(), summary);
+                tracker.sink.upsert_live(
+                    &tracker.runtime_id,
+                    tracker.agent_id.as_deref(),
+                    summary,
+                );
                 if needs_enrichment {
                     if let Some(path) = transcript_path {
                         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                            let registry = tracker.registry.clone();
+                            let registry = tracker.sink.registry().clone();
                             let runtime_id = tracker.runtime_id.clone();
                             handle.spawn_blocking(move || {
                                 let (task, model) = read_subagent_transcript_head(Path::new(&path));
@@ -3126,7 +3175,22 @@ fn apply_subagent_hook_actions(tracker: &ClaudeSubagentTracker, actions: Vec<Sub
                 }
             }
             SubagentHookAction::Remove(id) => {
-                tracker.registry.remove(&tracker.runtime_id, &id);
+                tracker.sink.remove_live(&tracker.runtime_id, &id);
+            }
+            SubagentHookAction::Reconcile(summaries) => {
+                tracker.sink.reconcile_live(
+                    &tracker.runtime_id,
+                    tracker.agent_id.as_deref(),
+                    summaries,
+                );
+            }
+            SubagentHookAction::Enrich { id, task, model } => {
+                tracker.sink.registry().update_metadata_if_present(
+                    &tracker.runtime_id,
+                    &id,
+                    task,
+                    model,
+                );
             }
         }
     }

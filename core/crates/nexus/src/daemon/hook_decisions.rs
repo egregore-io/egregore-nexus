@@ -3950,15 +3950,6 @@ pub struct ScreenApprovalTracker {
     deadline_ms: Option<u64>,
     cwd: Option<String>,
     active: Option<ActiveScreenPrompt>,
-    subagents: Option<Arc<crate::daemon::subagents::RuntimeSubagentRegistry>>,
-}
-
-impl Drop for ScreenApprovalTracker {
-    fn drop(&mut self) {
-        if let Some(registry) = &self.subagents {
-            registry.clear_source(&self.runtime_id, "screen");
-        }
-    }
 }
 
 impl ScreenApprovalTracker {
@@ -3980,18 +3971,7 @@ impl ScreenApprovalTracker {
             deadline_ms: None,
             cwd: None,
             active: None,
-            subagents: None,
         }
-    }
-
-    /// Attach a [`RuntimeSubagentRegistry`] for live screen-visible subagent reconciliation.
-    pub fn with_subagents(
-        mut self,
-        subagents: Arc<crate::daemon::subagents::RuntimeSubagentRegistry>,
-    ) -> Self {
-        subagents.bind_agent(&self.runtime_id, &self.agent_id);
-        self.subagents = Some(subagents);
-        self
     }
 
     /// Attach the session working directory so emitted ACP `toolCall.rawInput.cwd` is populated
@@ -4019,16 +3999,6 @@ impl ScreenApprovalTracker {
     pub async fn poll_once(&mut self) {
         self.broker.sweep_expired();
         let screen = self.surface.screen_contents();
-        if let Some(registry) = &self.subagents {
-            if let Some(snapshot) = self.detector.detect_live_subagents(&screen) {
-                registry.reconcile_screen_subagents(
-                    &self.runtime_id,
-                    Some(&self.agent_id),
-                    &snapshot,
-                    nexus_common::now(),
-                );
-            }
-        }
 
         // 1. Check live approval chrome first.
         if let Some(detected) = self.detector.detect_screen_approval(&screen) {

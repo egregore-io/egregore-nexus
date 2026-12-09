@@ -1463,7 +1463,6 @@ impl AppState {
                     screen,
                     nexus_harness_antigravity::native::approval::agy_screen_approval_detector(),
                 )
-                .with_subagents(self.subagents.clone())
                 .with_cwd(
                     launch_cwd
                         .as_ref()

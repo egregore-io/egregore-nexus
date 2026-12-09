@@ -46,7 +46,7 @@ use sha2::{Digest, Sha256};
 use super::adopted_idle::{AdoptedIdleProof, Boundary};
 
 use crate::daemon::gateway_stream_socket::GatewayStreamPublisher;
-use crate::daemon::subagents::RuntimeSubagentRegistry;
+use crate::daemon::subagents::{HarnessSubagentSink, RuntimeSubagentRegistry, SubagentSourceSink};
 use crate::daemon::transcript_archive::archive_antigravity_once;
 
 /// Default polling cadence for launch-local Antigravity hook & transcript JSONL files.
@@ -158,7 +158,7 @@ pub struct AntigravityTurnCompletion {
 struct AntigravitySubagentTracker {
     runtime_id: String,
     agent_id: Option<String>,
-    registry: Arc<RuntimeSubagentRegistry>,
+    sink: HarnessSubagentSink,
 }
 
 #[derive(Default)]
@@ -1204,15 +1204,13 @@ impl AntigravityTurnCompletion {
         *self.subagents.lock().unwrap() = Some(AntigravitySubagentTracker {
             runtime_id,
             agent_id,
-            registry,
+            sink: HarnessSubagentSink::antigravity(registry),
         });
     }
 
     pub fn clear_tracked_subagents(&self) {
         if let Some(tracker) = self.subagents.lock().unwrap().clone() {
-            tracker
-                .registry
-                .clear_kind(&tracker.runtime_id, RuntimeSubagentKind::AgySubagent);
+            tracker.sink.clear_all(&tracker.runtime_id);
         }
     }
 
@@ -2328,8 +2326,14 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
             }
             if state.native_session != record.conversation_id {
                 if let Some(conv_id) = record.conversation_id.as_deref() {
-                    if let Some(action) = subagent_action_for_foreign_hook(conv_id, record) {
-                        subagent_actions.push(action);
+                    let belongs_to_this_root = match record.root_conversation_id.as_deref() {
+                        Some(root) => state.native_session.as_deref() == Some(root),
+                        None => true,
+                    };
+                    if belongs_to_this_root {
+                        if let Some(action) = subagent_action_for_foreign_hook(conv_id, record) {
+                            subagent_actions.push(action);
+                        }
                     }
                 } else {
                     record_degraded_once(&mut state, record);
@@ -2403,7 +2407,52 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                         }
                     }
                 }
+                Some("PostToolUse") => {
+                    if let Some(event) = record.subagent_event.as_ref() {
+                        match event {
+                            nexus_harness_antigravity::native::transcript::AntigravitySubagentToolEvent::Invoked {
+                                conversation_id,
+                                who,
+                                task,
+                                model,
+                            } => {
+                                subagent_actions.push(AgySubagentHookAction::Upsert(
+                                    RuntimeSubagentSummary {
+                                        id: format!("subagent-{conversation_id}"),
+                                        who: who.clone(),
+                                        kind: RuntimeSubagentKind::AgySubagent,
+                                        task: task.clone(),
+                                        started_at: record
+                                            .hook_at_ms
+                                            .and_then(|ms| i64::try_from(ms).ok())
+                                            .unwrap_or_else(nexus_common::now),
+                                        model: model.clone(),
+                                        live: true,
+                                    },
+                                ));
+                            }
+                            nexus_harness_antigravity::native::transcript::AntigravitySubagentToolEvent::Killed {
+                                conversation_ids,
+                            } => {
+                                for cid in conversation_ids {
+                                    subagent_actions.push(AgySubagentHookAction::Remove(format!(
+                                        "subagent-{cid}"
+                                    )));
+                                }
+                            }
+                            nexus_harness_antigravity::native::transcript::AntigravitySubagentToolEvent::KilledAll => {
+                                subagent_actions.push(AgySubagentHookAction::ClearAll);
+                            }
+                        }
+                    }
+                }
                 Some("Stop") => {
+                    if record.is_terminal_stop() {
+                        // `fullyIdle == true` on the parent conversation certifies that both the
+                        // parent turn and all background subagents are idle, retiring any stale
+                        // subagent whose own `Stop` hook was omitted.
+                        subagent_actions.push(AgySubagentHookAction::ClearAll);
+                    }
                     if record.is_turn_stop() {
                         let singleton = (!state.ambiguous)
                             .then(|| state.open.as_ref().map(|open| open.end_offset))
@@ -2753,6 +2802,7 @@ fn default_nexus_state_dir() -> PathBuf {
 enum AgySubagentHookAction {
     Upsert(RuntimeSubagentSummary),
     Remove(String),
+    ClearAll,
 }
 
 fn subagent_action_for_foreign_hook(
@@ -2795,7 +2845,7 @@ fn subagent_action_for_foreign_hook(
                 live: true,
             }))
         }
-        Some("Stop") if record.is_terminal_stop() => Some(AgySubagentHookAction::Remove(id)),
+        Some("Stop") if record.fully_idle != Some(false) => Some(AgySubagentHookAction::Remove(id)),
         _ => None,
     }
 }
@@ -2807,15 +2857,17 @@ fn apply_agy_subagent_actions(
     for action in actions {
         match action {
             AgySubagentHookAction::Upsert(summary) => {
-                tracker.registry.upsert_with_source(
+                tracker.sink.upsert_live(
                     &tracker.runtime_id,
                     tracker.agent_id.as_deref(),
-                    "hook",
                     summary,
                 );
             }
             AgySubagentHookAction::Remove(id) => {
-                tracker.registry.remove(&tracker.runtime_id, &id);
+                tracker.sink.remove_live(&tracker.runtime_id, &id);
+            }
+            AgySubagentHookAction::ClearAll => {
+                tracker.sink.clear_all(&tracker.runtime_id);
             }
         }
     }

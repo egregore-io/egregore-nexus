@@ -512,6 +512,7 @@ export enum RuntimeSubagentKind {
 	CodexThread = "codex_thread",
 	CodexExec = "codex_exec",
 	AgySubagent = "agy_subagent",
+	OpenCodeSubagent = "opencode_subagent",
 }
 
 /** Live subagent or spawned worker currently attached to a runtime. */

@@ -75,7 +75,7 @@ use crate::daemon::opencode_plugin_bridge::{
     OpenCodePluginBridgeOptions,
 };
 use crate::daemon::pty_transport::{HeadedBinding, PtyTransport};
-use crate::daemon::subagents::RuntimeSubagentRegistry;
+use crate::daemon::subagents::{HarnessSubagentSink, RuntimeSubagentRegistry, SubagentSourceSink};
 use crate::daemon::terminal_socket::{
     CtrlCInterruptGuard, CtrlCOutcome, TerminalSocketEndpoint, TerminalSocketRegistry,
 };
@@ -5933,7 +5933,7 @@ impl HarnessInput for HermesMuxHarness {
     }
 }
 
-struct RegistryCodexChildObserver(Arc<RuntimeSubagentRegistry>);
+struct RegistryCodexChildObserver(HarnessSubagentSink);
 
 impl CodexChildObserver for RegistryCodexChildObserver {
     fn observe_child(&self, session: &SessionId, event: CodexChildEvent) {
@@ -5945,7 +5945,7 @@ impl CodexChildObserver for RegistryCodexChildObserver {
                 model,
                 started_at_ms,
             } => {
-                self.0.upsert(
+                self.0.upsert_live(
                     &session.0,
                     None,
                     RuntimeSubagentSummary {
@@ -5961,14 +5961,13 @@ impl CodexChildObserver for RegistryCodexChildObserver {
             }
             CodexChildEvent::Ended { thread_id } => {
                 self.0
-                    .remove(&session.0, &format!("codex-thread-{thread_id}"));
+                    .remove_live(&session.0, &format!("codex-thread-{thread_id}"));
             }
         }
     }
 
     fn clear_children(&self, session: &SessionId) {
-        self.0
-            .clear_kind(&session.0, RuntimeSubagentKind::CodexThread);
+        self.0.clear_all(&session.0);
     }
 }
 
@@ -5977,7 +5976,9 @@ impl Default for PtySupervisor {
         let transport = PtyTransport::default();
         let codex_bridge = CodexBridge::new();
         let subagents = Arc::new(RuntimeSubagentRegistry::new());
-        codex_bridge.set_child_observer(Arc::new(RegistryCodexChildObserver(subagents.clone())));
+        codex_bridge.set_child_observer(Arc::new(RegistryCodexChildObserver(
+            HarnessSubagentSink::codex(subagents.clone()),
+        )));
         let ctrl_c_guard = Arc::new(PtySupervisorCtrlCGuard::new(
             transport.clone(),
             codex_bridge.transport(),
@@ -6338,7 +6339,9 @@ impl PtySupervisor {
     /// Attach a shared [`RuntimeSubagentRegistry`] owned by [`crate::daemon::AppState`].
     pub fn with_subagents(mut self, subagents: Arc<RuntimeSubagentRegistry>) -> Self {
         self.codex_bridge
-            .set_child_observer(Arc::new(RegistryCodexChildObserver(subagents.clone())));
+            .set_child_observer(Arc::new(RegistryCodexChildObserver(
+                HarnessSubagentSink::codex(subagents.clone()),
+            )));
         self.subagents = subagents;
         self
     }
@@ -10307,6 +10310,7 @@ impl PtySupervisor {
         if let Some(broker) = self.hook_decisions.get().cloned() {
             bridge.attach_hook_record_port(broker as Arc<dyn nexus_harness_core::HookRecordPort>);
         }
+        bridge.attach_subagent_registry(Some(t.agent_id.to_owned()), self.subagents.clone());
         if let Some(publisher) = self.gateway_stream.clone() {
             let session_id = t.session.0.clone();
             let agent_id = t.agent_id.to_owned();
