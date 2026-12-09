@@ -6,12 +6,16 @@ import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
 import type { HookDecisionsClient } from "@server/hookDecisionsClient.mjs";
 import { sanitizeHookRequestItem } from "@server/hookDecisionsClient.mjs";
 import { gatewayPushEvents } from "@server/agui/pushEventsBus.mjs";
-import type { DeviceSessionHub } from "@server/devices/sessionHub";
+import { sharedDeviceSessionHub, type DeviceSessionHub } from "@server/devices/sessionHub";
 import {
   exportOwnerDevicesSnapshot,
   mergeReplicatedOwnerDevices,
 } from "@server/devices/replication";
-import { connectLocalTerminalSocket } from "@server/terminal/bridge";
+import {
+  connectLocalTerminalSocket,
+  decodeStrictBase64,
+  validateTerminalDimensions,
+} from "@server/terminal/bridge";
 import {
   canonicalAgentSessionTarget,
   canonicalSessionRuntimeId,
@@ -1151,7 +1155,7 @@ export function registerPeerSessionHandlers(
     const { p, db } = await authorizeOwnerNodeCall(rawParams, "owner.credentials.sync", "agent.lifecycle", ctx);
     const incoming = Array.isArray(p.records) ? p.records : [];
     const merged = await mergeReplicatedOwnerDevices(db, incoming, {
-      deviceSessionHub: home.deviceSessionHub,
+      deviceSessionHub: home.deviceSessionHub ?? sharedDeviceSessionHub,
     });
     const records = await exportOwnerDevicesSnapshot(db);
     return {
@@ -1163,6 +1167,23 @@ export function registerPeerSessionHandlers(
         records,
       },
     };
+  });
+
+  // Auto-sync Owner passkey credentials & revocations whenever an Owner Peer Link becomes ready/reconnects.
+  manager.onPeerConnected((connectedNode) => {
+    if (manager.currentLinkMode(connectedNode) !== "owner") return;
+    void Promise.resolve()
+      .then(() => home.db())
+      .then((db) =>
+        syncOwnerCredentialsWithPeer(
+          manager,
+          connectedNode,
+          localOwnerReplicationCaller(manager.localNodeName),
+          db,
+          { deviceSessionHub: home.deviceSessionHub ?? sharedDeviceSessionHub },
+        ),
+      )
+      .catch(() => undefined);
   });
 
   // ── T-1084 Owner-only interactive remote headed terminal stream ──
@@ -1207,6 +1228,9 @@ export function registerPeerSessionHandlers(
             onOutput: (chunk) => {
               emitter.send({ t: "output", chunk: chunk.toString("base64") });
             },
+            onResize: (cols, rows) => {
+              emitter.send({ t: "resize", cols, rows });
+            },
             onExit: (message) => {
               emitter.send({ t: "exit", ...(message ? { message } : {}) });
               emitter.close(message ?? "terminal_exit");
@@ -1222,14 +1246,20 @@ export function registerPeerSessionHandlers(
         onInput((raw) => {
           if (!raw || typeof raw !== "object") return;
           const msg = raw as Record<string, unknown>;
-          if (msg.t === "input" && typeof msg.chunk === "string") {
-            termHandle.sendInput(Buffer.from(msg.chunk, "base64"));
-          } else if (
-            msg.t === "resize" &&
-            typeof msg.cols === "number" &&
-            typeof msg.rows === "number"
-          ) {
-            termHandle.sendResize(msg.cols, msg.rows);
+          if (msg.t === "input") {
+            const decoded = decodeStrictBase64(msg.chunk);
+            if (!decoded) {
+              emitter.send({ t: "error", code: "bad_request", message: "invalid or oversized base64 input chunk" });
+              return;
+            }
+            termHandle.sendInput(decoded);
+          } else if (msg.t === "resize") {
+            const dims = validateTerminalDimensions(msg.cols, msg.rows);
+            if (!dims) {
+              emitter.send({ t: "error", code: "bad_request", message: "invalid resize dimensions" });
+              return;
+            }
+            termHandle.sendResize(dims.cols, dims.rows);
           } else if (msg.t === "detach") {
             termHandle.close();
             emitter.close("detached");
@@ -1274,6 +1304,7 @@ export function registerPeerSessionHandlers(
         return;
       }
       const { auth } = authorized;
+      if (signal.aborted) return;
       const bus = home.pushEvents ?? gatewayPushEvents;
       const unsubs = [
         bus.subscribeAgentLifecycle((frame) => {
@@ -1574,6 +1605,38 @@ export async function proxyRemoteAgentDelete(
     caller,
     ...input,
   });
+}
+
+export function localOwnerReplicationCaller(localNodeName: string): PeerCallerContext {
+  return {
+    name: "local-operator",
+    node: localNodeName,
+    kind: "human",
+    tier: "admin",
+    principalId: "local-operator",
+  };
+}
+
+/**
+ * Push Owner passkey credential & revocation state to all currently connected Owner peers.
+ * Non-blocking best-effort helper invoked after local enrollment, grant update, or revocation.
+ */
+export async function broadcastOwnerCredentialsToOwnerPeers(
+  manager: PeerLinkManager,
+  db: Client,
+  options: { deviceSessionHub?: DeviceSessionHub } = {},
+): Promise<void> {
+  const caller = localOwnerReplicationCaller(manager.localNodeName);
+  const ownerPeers = manager
+    .connectedPeers()
+    .filter((node) => manager.currentLinkMode(node) === "owner");
+  await Promise.allSettled(
+    ownerPeers.map((node) =>
+      syncOwnerCredentialsWithPeer(manager, node, caller, db, {
+        deviceSessionHub: options.deviceSessionHub ?? sharedDeviceSessionHub,
+      }),
+    ),
+  );
 }
 
 /**

@@ -517,7 +517,12 @@ export function makeDispatch(deps: DispatchDeps) {
     if (idemKey) lifecycleIdemKeys.set(idemKey, rec.commandId);
     if (lifecycleJobs.size > 256) {
       const oldest = lifecycleJobs.keys().next().value;
-      if (oldest) lifecycleJobs.delete(oldest);
+      if (oldest) {
+        lifecycleJobs.delete(oldest);
+        for (const [k, v] of lifecycleIdemKeys) {
+          if (v === oldest) lifecycleIdemKeys.delete(k);
+        }
+      }
     }
   };
 
@@ -1623,7 +1628,15 @@ export function makeDispatch(deps: DispatchDeps) {
       if (peerAuth.linkMode !== "owner" || peerAuth.operation !== "session.control") {
         return json({ error: { code: "forbidden", message: "session control is restricted to owner links" } }, 403);
       }
-      const sessionId = decodeURIComponent(sessionControlMatch[1]!);
+      let sessionId: string;
+      try {
+        sessionId = decodeURIComponent(sessionControlMatch[1]!).trim();
+      } catch {
+        return json({ error: { code: "bad_request", message: "invalid sessionId encoding" } }, 400);
+      }
+      if (!sessionId || sessionId !== peerAuth.target.sessionId) {
+        return json({ error: { code: "forbidden", message: "sessionId does not match authorized peer target" } }, 403);
+      }
       const action = sessionControlMatch[2]!;
       const body =
         apiReq.body && typeof apiReq.body === "object" && !Array.isArray(apiReq.body)
@@ -1798,6 +1811,9 @@ export function makeDispatch(deps: DispatchDeps) {
       const commandId = decodeURIComponent(lifecycleGetMatch[2]!).trim();
       const query = new URL(request.url).searchParams;
       const sessionId = query.get("sessionId")?.trim() || "";
+      if (query.has("node") && !(query.get("node") ?? "").trim()) {
+        return json({ error: { code: "bad_request", message: "invalid node selector" } }, 400);
+      }
       const remoteNode = query.get("node")?.trim() || undefined;
       if (!agentId || !commandId || !sessionId) {
         return json({ error: { code: "bad_request", message: "agentId, commandId, and sessionId are required" } }, 400);
@@ -1891,6 +1907,9 @@ export function makeDispatch(deps: DispatchDeps) {
     const deleteAgentMatch = /^\/api\/v1\/agents\/([^/]+)$/.exec(apiReq.path);
     if (deleteAgentMatch && apiReq.method.toUpperCase() === "DELETE") {
       const query = new URL(request.url).searchParams;
+      if (query.has("node") && !(query.get("node") ?? "").trim()) {
+        return json({ error: { code: "bad_request", message: "invalid node selector" } }, 400);
+      }
       const remoteNode = query.get("node")?.trim() || undefined;
       if (!peerAuth && remoteNode) {
         if (!apiReq.caller) {

@@ -155,111 +155,133 @@ export async function mergeReplicatedOwnerDevices(
     if (!rec) continue;
     const current = byId.get(rec.deviceId);
     if (!current) {
-      await db.execute({
-        sql: `INSERT OR IGNORE INTO owner_devices (
-          device_id, label, device_kind, auth_kind, public_key_spki_b64,
-          credential_id, key_epoch, grant_revision,
-          status, resources_json, operate_expires_at,
-          created_at, approved_at, last_seen_at, revoked_at, revoked_reason
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [
-          rec.deviceId,
-          rec.label,
-          rec.deviceKind,
-          rec.authKind,
-          rec.publicKeySpkiB64,
-          rec.credentialId,
-          rec.keyEpoch,
-          rec.grantRevision,
-          rec.status,
-          JSON.stringify(rec.resources),
-          rec.operateExpiresAt,
-          rec.createdAt,
-          rec.approvedAt,
-          rec.lastSeenAt,
-          rec.revokedAt,
-          rec.revokedReason,
+      await db.batch(
+        [
+          {
+            sql: `INSERT OR IGNORE INTO owner_devices (
+              device_id, label, device_kind, auth_kind, public_key_spki_b64,
+              credential_id, key_epoch, grant_revision,
+              status, resources_json, operate_expires_at,
+              created_at, approved_at, last_seen_at, revoked_at, revoked_reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            args: [
+              rec.deviceId,
+              rec.label,
+              rec.deviceKind,
+              rec.authKind,
+              rec.publicKeySpkiB64,
+              rec.credentialId,
+              rec.keyEpoch,
+              rec.grantRevision,
+              rec.status,
+              JSON.stringify(rec.resources),
+              rec.operateExpiresAt,
+              rec.createdAt,
+              rec.approvedAt,
+              rec.lastSeenAt,
+              rec.revokedAt,
+              rec.revokedReason,
+            ],
+          },
+          ...rec.scopes.map((scope) => ({
+            sql: `INSERT OR REPLACE INTO device_grants (device_id, scope, granted_at, updated_at) VALUES (?, ?, ?, ?)`,
+            args: [rec.deviceId, scope, rec.approvedAt, nowMs] as Array<string | number | null>,
+          })),
         ],
-      });
-      for (const scope of rec.scopes) {
-        await db.execute({
-          sql: `INSERT OR REPLACE INTO device_grants (device_id, scope, granted_at, updated_at) VALUES (?, ?, ?, ?)`,
-          args: [rec.deviceId, scope, rec.approvedAt, nowMs],
-        });
-      }
+        "write",
+      );
       byId.set(rec.deviceId, rec);
       applied += 1;
       continue;
     }
 
-    // Revocation is strictly monotonic: never resurrect a revoked device at the same or older epoch.
+    // Revocation is a permanent monotonic tombstone: once revoked, a deviceId can NEVER be
+    // resurrected to active (even at a higher keyEpoch); conversely, an incoming revocation
+    // unconditionally wins at any rec.keyEpoch >= current.keyEpoch regardless of grantRevision.
     const incomingNewerEpoch = rec.keyEpoch > current.keyEpoch;
     const sameEpoch = rec.keyEpoch === current.keyEpoch;
     const incomingNewerGrant = sameEpoch && rec.grantRevision > current.grantRevision;
     const incomingRevokesCurrent =
       rec.status === "revoked" &&
       current.status !== "revoked" &&
-      (incomingNewerEpoch || (sameEpoch && rec.grantRevision >= current.grantRevision));
+      rec.keyEpoch >= current.keyEpoch;
 
+    if (current.status === "revoked" && rec.status === "active") {
+      continue;
+    }
     if (!incomingNewerEpoch && !incomingNewerGrant && !incomingRevokesCurrent) {
       continue;
     }
-    if (current.status === "revoked" && rec.status === "active" && !incomingNewerEpoch) {
-      continue;
-    }
 
-    const nextStatus = incomingRevokesCurrent || rec.status === "revoked" ? "revoked" : rec.status;
+    const nextStatus =
+      current.status === "revoked" || incomingRevokesCurrent || rec.status === "revoked"
+        ? "revoked"
+        : rec.status;
+    const nextKeyEpoch = Math.max(current.keyEpoch, rec.keyEpoch);
+    const nextGrantRevision = Math.max(current.grantRevision, rec.grantRevision);
     const nextRevokedAt = nextStatus === "revoked" ? rec.revokedAt ?? current.revokedAt ?? nowMs : null;
     const nextRevokedReason =
       nextStatus === "revoked" ? rec.revokedReason ?? current.revokedReason ?? "replicated_revocation" : null;
 
-    await db.execute({
-      sql: `UPDATE owner_devices
-            SET label = ?,
-                public_key_spki_b64 = ?,
-                credential_id = COALESCE(?, credential_id),
-                key_epoch = ?,
-                grant_revision = ?,
-                status = ?,
-                resources_json = ?,
-                operate_expires_at = ?,
-                revoked_at = ?,
-                revoked_reason = ?
-            WHERE device_id = ?`,
-      args: [
-        rec.label,
-        rec.publicKeySpkiB64,
-        rec.credentialId,
-        Math.max(current.keyEpoch, rec.keyEpoch),
-        Math.max(current.grantRevision, rec.grantRevision),
-        nextStatus,
-        JSON.stringify(rec.resources),
-        rec.operateExpiresAt,
-        nextRevokedAt,
-        nextRevokedReason,
-        rec.deviceId,
-      ],
-    });
-    await db.execute({
-      sql: `DELETE FROM device_grants WHERE device_id = ?`,
-      args: [rec.deviceId],
-    });
-    for (const scope of rec.scopes) {
-      await db.execute({
+    const batchStatements: Array<{ sql: string; args: Array<string | number | null> }> = [
+      {
+        sql: `UPDATE owner_devices
+              SET label = ?,
+                  public_key_spki_b64 = ?,
+                  credential_id = COALESCE(?, credential_id),
+                  key_epoch = ?,
+                  grant_revision = ?,
+                  status = ?,
+                  resources_json = ?,
+                  operate_expires_at = ?,
+                  revoked_at = ?,
+                  revoked_reason = ?
+              WHERE device_id = ?`,
+        args: [
+          rec.label,
+          rec.publicKeySpkiB64,
+          rec.credentialId,
+          nextKeyEpoch,
+          nextGrantRevision,
+          nextStatus,
+          JSON.stringify(rec.resources),
+          rec.operateExpiresAt,
+          nextRevokedAt,
+          nextRevokedReason,
+          rec.deviceId,
+        ],
+      },
+      {
+        sql: `DELETE FROM device_grants WHERE device_id = ?`,
+        args: [rec.deviceId],
+      },
+      ...rec.scopes.map((scope) => ({
         sql: `INSERT OR REPLACE INTO device_grants (device_id, scope, granted_at, updated_at) VALUES (?, ?, ?, ?)`,
-        args: [rec.deviceId, scope, rec.approvedAt, nowMs],
-      });
-    }
-    applied += 1;
-
+        args: [rec.deviceId, scope, rec.approvedAt, nowMs] as Array<string | number | null>,
+      })),
+    ];
     if (nextStatus === "revoked") {
-      const revoked = await db.execute({
+      batchStatements.push({
         sql: `UPDATE device_sessions
               SET revoked_at = COALESCE(revoked_at, ?)
               WHERE device_id = ? AND revoked_at IS NULL`,
         args: [nowMs, rec.deviceId],
       });
-      revokedSessions += Number(revoked.rowsAffected ?? 0);
+    }
+    const results = await db.batch(batchStatements, "write");
+    byId.set(rec.deviceId, {
+      ...rec,
+      keyEpoch: nextKeyEpoch,
+      grantRevision: nextGrantRevision,
+      status: nextStatus,
+      revokedAt: nextRevokedAt,
+      revokedReason: nextRevokedReason,
+    });
+    applied += 1;
+
+    if (nextStatus === "revoked") {
+      const revokedRes = results[results.length - 1];
+      revokedSessions += Number(revokedRes?.rowsAffected ?? 0);
       options.deviceSessionHub?.closeDevice(rec.deviceId, nextRevokedReason ?? "replicated_revocation");
     }
   }

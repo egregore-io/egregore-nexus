@@ -98,6 +98,9 @@ export async function handleConversationSteerPost(
 
   const selectorError = exactSessionError(body);
   if (selectorError) return json({ error: selectorError }, 400);
+  if (body.node !== undefined && (typeof body.node !== "string" || !body.node.trim())) {
+    return json({ error: "invalid node selector" }, 400);
+  }
   const hasRemoteHint =
     body.node !== undefined ||
     (typeof body.name === "string" && Boolean(parseQualifiedRemoteAddress(body.name)));

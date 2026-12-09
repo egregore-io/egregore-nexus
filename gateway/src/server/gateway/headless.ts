@@ -92,6 +92,7 @@ import {
   publishGatewayPeerLinkManager,
   publishGatewayPeerRelay,
 } from "../peer/registry";
+import { sharedDeviceSessionHub } from "../devices/sessionHub";
 import { registerPeerSessionHandlers } from "../peer/sessionProxy";
 import { TunnelClient, type TunneledWsUpgradeHandler } from "../remote/tunnelClient";
 import { classifyTunnelHttpRoute, inspectTunnelAuthHeaders } from "../remote/tunnelProtocol";
@@ -289,6 +290,7 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
       compact: (req, peerAuth) => handleConversationCompactPost(req, { peerAuth }),
       hookDecisions: () => getSharedHookDecisionsClient(),
       pushEvents: gatewayPushEvents,
+      deviceSessionHub: sharedDeviceSessionHub,
       nexusHome: resolveNexusHome(),
     });
     await manager.start();

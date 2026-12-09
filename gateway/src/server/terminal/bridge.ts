@@ -33,8 +33,34 @@ export interface LocalTerminalManifest {
 export interface LocalTerminalBridgeCallbacks {
   onHello?: (sessionId: string) => void;
   onOutput?: (chunk: Buffer) => void;
+  onResize?: (cols: number, rows: number) => void;
   onExit?: (message?: string) => void;
   onError?: (message: string, code?: string) => void;
+}
+
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+export function decodeStrictBase64(raw: unknown, maxBytes = MAX_INPUT_CHUNK_BYTES): Buffer | null {
+  if (typeof raw !== "string") return null;
+  if (raw.length === 0) return Buffer.alloc(0);
+  if (raw.length % 4 !== 0 || !STRICT_BASE64_RE.test(raw)) return null;
+  const approxBytes = (raw.length / 4) * 3;
+  if (approxBytes > maxBytes + 2) return null;
+  const buf = Buffer.from(raw, "base64");
+  if (buf.length > maxBytes) return null;
+  return buf;
+}
+
+export function validateTerminalDimensions(
+  cols: unknown,
+  rows: unknown,
+): { cols: number; rows: number } | null {
+  if (typeof cols !== "number" || typeof rows !== "number") return null;
+  if (!Number.isFinite(cols) || !Number.isFinite(rows)) return null;
+  const c = Math.trunc(cols);
+  const r = Math.trunc(rows);
+  if (c < 1 || c > 65535 || r < 1 || r > 65535) return null;
+  return { cols: c, rows: r };
 }
 
 export interface LocalTerminalBridgeHandle {
@@ -102,11 +128,14 @@ export async function connectLocalTerminalSocket(
   const sock: Socket = net.createConnection({ path: manifest.path });
   let closed = false;
   let sawHello = false;
+  let authSent = false;
+  const pendingOutbound: Buffer[] = [];
   let buffer = Buffer.alloc(0);
 
   const cleanup = () => {
     if (closed) return;
     closed = true;
+    pendingOutbound.length = 0;
     options.signal?.removeEventListener("abort", cleanup);
     try {
       sock.destroy();
@@ -126,6 +155,11 @@ export async function connectLocalTerminalSocket(
   sock.on("connect", () => {
     if (closed) return;
     sock.write(encodeFrame(FRAME_AUTH, Buffer.from(manifest.token, "utf8")));
+    authSent = true;
+    while (pendingOutbound.length > 0 && !closed && sock.writable) {
+      const next = pendingOutbound.shift()!;
+      sock.write(next);
+    }
   });
 
   sock.on("data", (chunk: Buffer) => {
@@ -147,6 +181,12 @@ export async function connectLocalTerminalSocket(
         callbacks.onHello?.(payload.toString("utf8") || sessionId);
       } else if (kind === FRAME_OUTPUT) {
         callbacks.onOutput?.(payload);
+      } else if (kind === FRAME_RESIZE && payload.length >= 4) {
+        const cols = payload.readUInt16BE(0);
+        const rows = payload.readUInt16BE(2);
+        if (cols >= 1 && rows >= 1) {
+          callbacks.onResize?.(cols, rows);
+        }
       } else if (kind === FRAME_ERROR) {
         callbacks.onError?.(payload.toString("utf8") || "terminal error", "terminal_error");
       }
@@ -162,6 +202,7 @@ export async function connectLocalTerminalSocket(
   sock.on("close", () => {
     if (closed) return;
     closed = true;
+    pendingOutbound.length = 0;
     options.signal?.removeEventListener("abort", cleanup);
     if (!sawHello) {
       callbacks.onError?.("terminal socket closed before hello", "terminal_closed");
@@ -170,19 +211,31 @@ export async function connectLocalTerminalSocket(
     }
   });
 
+  const enqueueOrWrite = (frame: Buffer) => {
+    if (closed) return;
+    if (!authSent) {
+      if (pendingOutbound.length < 256) {
+        pendingOutbound.push(frame);
+      }
+      return;
+    }
+    if (!sock.writable) return;
+    sock.write(frame);
+  };
+
   return {
     sendInput(chunk: Buffer) {
-      if (closed || !sock.writable || chunk.length === 0) return;
-      sock.write(encodeFrame(FRAME_INPUT, chunk));
+      if (closed || chunk.length === 0 || chunk.length > MAX_INPUT_CHUNK_BYTES) return;
+      enqueueOrWrite(encodeFrame(FRAME_INPUT, chunk));
     },
     sendResize(cols: number, rows: number) {
-      if (closed || !sock.writable) return;
-      const c = Math.max(1, Math.min(65535, Math.trunc(cols)));
-      const r = Math.max(1, Math.min(65535, Math.trunc(rows)));
+      if (closed) return;
+      const dims = validateTerminalDimensions(cols, rows);
+      if (!dims) return;
       const payload = Buffer.allocUnsafe(4);
-      payload.writeUInt16BE(c, 0);
-      payload.writeUInt16BE(r, 2);
-      sock.write(encodeFrame(FRAME_RESIZE, payload));
+      payload.writeUInt16BE(dims.cols, 0);
+      payload.writeUInt16BE(dims.rows, 2);
+      enqueueOrWrite(encodeFrame(FRAME_RESIZE, payload));
     },
     close: cleanup,
   };
@@ -307,22 +360,21 @@ export async function handleTerminalWs(
         sendJson(ws, { t: "error", code: "bad_request", message: "input.chunk must be base64 string" });
         return;
       }
-      const buf = Buffer.from(frame.chunk, "base64");
-      if (buf.length > MAX_INPUT_CHUNK_BYTES) {
-        sendJson(ws, { t: "error", code: "payload_too_large", message: "input chunk too large" });
+      const buf = decodeStrictBase64(frame.chunk, MAX_INPUT_CHUNK_BYTES);
+      if (buf === null) {
+        sendJson(ws, { t: "error", code: "bad_request", message: "invalid or oversized base64 input chunk" });
         return;
       }
       actions.onInput(buf);
       return;
     }
     if (frame.t === "resize") {
-      const cols = Number(frame.cols);
-      const rows = Number(frame.rows);
-      if (!Number.isFinite(cols) || !Number.isFinite(rows) || cols < 1 || rows < 1) {
+      const dims = validateTerminalDimensions(Number(frame.cols), Number(frame.rows));
+      if (!dims) {
         sendJson(ws, { t: "error", code: "bad_request", message: "invalid resize dimensions" });
         return;
       }
-      actions.onResize(Math.trunc(cols), Math.trunc(rows));
+      actions.onResize(dims.cols, dims.rows);
       return;
     }
     if (frame.t === "detach") {
@@ -475,6 +527,10 @@ export async function handleTerminalWs(
         onOutput: (chunk) => {
           seq += 1;
           sendJson(ws, { t: "output", seq, chunk: chunk.toString("base64") });
+        },
+        onResize: (cols, rows) => {
+          seq += 1;
+          sendJson(ws, { t: "resize", seq, cols, rows });
         },
         onExit: (message) => {
           seq += 1;

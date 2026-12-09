@@ -755,6 +755,7 @@ export async function attachAguiWsUpgrade(server, options = {}) {
         request,
         {
           authMode,
+          db: options.db ?? options.canonicalDb,
           canonicalDb: options.canonicalDb,
         },
         { rejectInvalidExplicit: true, requireIdentity: false },

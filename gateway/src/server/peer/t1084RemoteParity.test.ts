@@ -640,4 +640,172 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
       ),
     ).rejects.toMatchObject({ code: "forbidden", status: 403 });
   });
+
+  it("r2: terminal socket buffers early input/resize behind FRAME_AUTH, forwards FRAME_RESIZE, validates base64/dims, and revocation tombstone is permanent", async () => {
+    const {
+      connectLocalTerminalSocket,
+      decodeStrictBase64,
+      validateTerminalDimensions,
+    } = await import("../terminal/bridge");
+    const { mergeReplicatedOwnerDevices } = await import("../devices/replication");
+    const { DeviceSessionHub } = await import("../devices/sessionHub");
+
+    // P1-3: strict base64 + bounded finite terminal dimensions
+    expect(decodeStrictBase64("not!!valid*b64")).toBeNull();
+    expect(decodeStrictBase64("a".repeat(400_000))).toBeNull();
+    expect(decodeStrictBase64(Buffer.from("ok").toString("base64"))?.toString("utf8")).toBe("ok");
+    expect(validateTerminalDimensions(Number.NaN, 24)).toBeNull();
+    expect(validateTerminalDimensions(Number.POSITIVE_INFINITY, 24)).toBeNull();
+    expect(validateTerminalDimensions(0, 24)).toBeNull();
+    expect(validateTerminalDimensions(70_000, 24)).toBeNull();
+    expect(validateTerminalDimensions(120, 40)).toEqual({ cols: 120, rows: 40 });
+
+    // P1-2 + P1-4: early sendInput/sendResize before connect must arrive STRICTLY AFTER FRAME_AUTH,
+    // and incoming FRAME_RESIZE (0x03) from terminal_socket.rs must invoke onResize(cols, rows).
+    const sockDir = await mkdtemp(join(tmpdir(), "t1084-r2-term-"));
+    const sockPath = join(sockDir, "s_r2.sock");
+    const token = "tok_r2_auth_first";
+    await writeFile(
+      join(sockDir, "s_r2.json"),
+      JSON.stringify({ session_id: "s_r2", path: sockPath, token }),
+    );
+    const receivedFrames: Array<{ kind: number; payload: Buffer }> = [];
+    const server = createNetServer((conn) => {
+      let buf = Buffer.alloc(0);
+      conn.on("data", (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.length >= 5) {
+          const kind = buf.readUInt8(0);
+          const len = buf.readUInt32BE(1);
+          if (buf.length < 5 + len) break;
+          const payload = Buffer.from(buf.subarray(5, 5 + len));
+          buf = buf.subarray(5 + len);
+          receivedFrames.push({ kind, payload });
+          if (kind === 0x01) {
+            const hello = Buffer.from("s_r2", "utf8");
+            const h = Buffer.alloc(5 + hello.length);
+            h.writeUInt8(0x10, 0);
+            h.writeUInt32BE(hello.length, 1);
+            hello.copy(h, 5);
+            conn.write(h);
+            const rsz = Buffer.alloc(9);
+            rsz.writeUInt8(0x03, 0);
+            rsz.writeUInt32BE(4, 1);
+            rsz.writeUInt16BE(132, 5);
+            rsz.writeUInt16BE(43, 7);
+            conn.write(rsz);
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    try {
+      const seenResizes: Array<{ cols: number; rows: number }> = [];
+      let sawHello = false;
+      const handle = await connectLocalTerminalSocket(
+        "s_r2",
+        {
+          onHello: () => {
+            sawHello = true;
+          },
+          onResize: (cols, rows) => {
+            seenResizes.push({ cols, rows });
+          },
+        },
+        { manifestDir: sockDir },
+      );
+      // Immediately queue input + resize BEFORE connect fires!
+      handle.sendInput(Buffer.from("early\n", "utf8"));
+      handle.sendResize(100, 30);
+
+      await waitFor(() => sawHello && seenResizes.length === 1 && receivedFrames.length >= 3);
+      expect(receivedFrames[0]?.kind).toBe(0x01); // FRAME_AUTH strictly first!
+      expect(receivedFrames[0]?.payload.toString("utf8")).toBe(token);
+      expect(receivedFrames[1]?.kind).toBe(0x02); // FRAME_INPUT second
+      expect(receivedFrames[1]?.payload.toString("utf8")).toBe("early\n");
+      expect(receivedFrames[2]?.kind).toBe(0x03); // FRAME_RESIZE third
+      expect(seenResizes[0]).toEqual({ cols: 132, rows: 43 });
+      handle.close();
+    } finally {
+      server.close();
+      await rm(sockDir, { recursive: true, force: true });
+    }
+
+    // P1-5c: Revocation wins even when grantRevision < current.grantRevision, closes live
+    // DeviceSessionHub connections, and higher keyEpoch NEVER resurrects a revoked deviceId.
+    const box = await createNode("boxrev");
+    const { publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const spkiB64 = (publicKey.export({ type: "spki", format: "der" }) as Buffer).toString("base64");
+    const { spkiB64: normalizedSpki } = normalizeAndValidateDevicePublicKey("webauthn_es256", spkiB64);
+    const now = Date.now();
+    await box.db.execute({
+      sql: `INSERT INTO owner_devices (
+        device_id, label, device_kind, auth_kind, public_key_spki_b64,
+        credential_id, key_epoch, grant_revision,
+        status, resources_json, operate_expires_at,
+        created_at, approved_at, last_seen_at, revoked_at, revoked_reason
+      ) VALUES ('dev_tomb', 'Tomb Phone', 'phone', 'webauthn_es256', ?, 'cred_t', 1, 5, 'active', '{"agentIds":[],"threadIds":[],"projectIds":[]}', NULL, ?, ?, NULL, NULL, NULL)`,
+      args: [normalizedSpki, now, now],
+    });
+    const hub = new DeviceSessionHub();
+    let closedReason: string | undefined;
+    hub.register("dev_tomb", (_code, reason) => {
+      closedReason = reason;
+    });
+
+    // Incoming revocation with LOWER grantRevision (2 < 5) must still win unconditionally!
+    const res1 = await mergeReplicatedOwnerDevices(
+      box.db,
+      [
+        {
+          deviceId: "dev_tomb",
+          label: "Tomb Phone",
+          deviceKind: "phone",
+          authKind: "webauthn_es256",
+          publicKeySpkiB64: normalizedSpki,
+          credentialId: "cred_t",
+          keyEpoch: 1,
+          grantRevision: 2,
+          status: "revoked",
+          scopes: ["read"],
+          resources: { agentIds: [], threadIds: [], projectIds: [] },
+          operateExpiresAt: null,
+          createdAt: now,
+          approvedAt: now,
+          lastSeenAt: null,
+          revokedAt: now + 5,
+          revokedReason: "stolen",
+        },
+      ],
+      { deviceSessionHub: hub },
+    );
+    expect(res1.applied).toBe(1);
+    expect(closedReason).toBe("stolen");
+    expect((await listOwnerDevices(box.db))[0]?.status).toBe("revoked");
+
+    // Incoming active record at HIGHER keyEpoch (99 > 1) MUST NOT resurrect revoked deviceId!
+    const res2 = await mergeReplicatedOwnerDevices(box.db, [
+      {
+        deviceId: "dev_tomb",
+        label: "Tomb Phone",
+        deviceKind: "phone",
+        authKind: "webauthn_es256",
+        publicKeySpkiB64: normalizedSpki,
+        credentialId: "cred_t",
+        keyEpoch: 99,
+        grantRevision: 99,
+        status: "active",
+        scopes: ["read"],
+        resources: { agentIds: [], threadIds: [], projectIds: [] },
+        operateExpiresAt: null,
+        createdAt: now,
+        approvedAt: now,
+        lastSeenAt: null,
+        revokedAt: null,
+        revokedReason: null,
+      },
+    ]);
+    expect(res2.applied).toBe(0);
+    expect((await listOwnerDevices(box.db))[0]?.status).toBe("revoked");
+  });
 });
