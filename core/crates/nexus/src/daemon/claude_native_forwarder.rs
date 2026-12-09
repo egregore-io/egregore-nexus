@@ -2783,6 +2783,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                             session.as_deref(),
                             stop_prompt_id.as_deref(),
                             hook_key_mark,
+                            None,
                         );
                     } else {
                         state.interrupted.update_prompts_on_stop(
