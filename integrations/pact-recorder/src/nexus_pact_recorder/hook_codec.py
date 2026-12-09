@@ -39,6 +39,12 @@ def recording_identity(binding: dict) -> str:
     return "nexus_hook_" + source_identity(binding).split(":", 1)[1]
 
 
+def agent_recording_identity(gateway: str, agent_id: str) -> str:
+    validate_binding({"gateway": gateway, "agentId": agent_id, "sessionId": "configuration"})
+    digest = hashlib.sha256(encode_response({"gateway": gateway, "agentId": agent_id})).hexdigest()
+    return "nexus_agent_" + digest
+
+
 def batch_identity(binding: dict, event: dict) -> str:
     return "hook_" + hashlib.sha256(encode_response([source_identity(binding), event["invocationId"]])).hexdigest()
 
