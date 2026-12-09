@@ -18,3 +18,7 @@ fn shared_chrome_is_available_through_the_real_hub_command() {
     );
     assert!(home.path().read_dir().unwrap().next().is_none());
 }
+
+#[cfg(unix)]
+#[path = "support/t913_chrome_native.rs"]
+mod native;
