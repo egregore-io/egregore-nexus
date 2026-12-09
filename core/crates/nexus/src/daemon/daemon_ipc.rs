@@ -5,6 +5,7 @@
 //! wake. Query calls will use the same local frame boundary without creating command rows.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use nexus_common::now;
 use nexus_contracts::{
@@ -29,6 +30,10 @@ mod peer_visibility_group;
 use crate::daemon::AppState;
 use crate::local_operator::{
     display_name as local_operator_display_name, LOCAL_OPERATOR_SESSION_ID,
+};
+use crate::operator_provenance::{
+    verify_operator_provenance_with_probe, OsProcessProvenanceProbe, PeerProvenance,
+    ProcessProvenanceProbe,
 };
 
 /// Maximum encoded local IPC frame. Large transcripts are paginated domain responses; one caller
@@ -138,6 +143,22 @@ pub fn spawn_daemon_ipc(
     daemon_boot_id: String,
     nexus_home: &Path,
 ) -> std::io::Result<DaemonIpcHandle> {
+    spawn_daemon_ipc_with_provenance_probe(
+        state,
+        daemon_boot_id,
+        nexus_home,
+        Arc::new(OsProcessProvenanceProbe),
+    )
+}
+
+/// Bind the daemon's local request socket/pipe using an explicit peer provenance probe.
+#[doc(hidden)]
+pub fn spawn_daemon_ipc_with_provenance_probe(
+    state: AppState,
+    daemon_boot_id: String,
+    nexus_home: &Path,
+    probe: Arc<dyn ProcessProvenanceProbe>,
+) -> std::io::Result<DaemonIpcHandle> {
     std::fs::create_dir_all(nexus_home)?;
     let node_id = match nexus_common::derive_node_id() {
         Ok(id) => Some(id),
@@ -155,7 +176,7 @@ pub fn spawn_daemon_ipc(
         node_id,
     };
     cleanup_socket_path(&endpoint.path);
-    let task = spawn_socket_listener(endpoint.clone(), state.clone())?;
+    let task = spawn_socket_listener(endpoint.clone(), state.clone(), probe)?;
     let manifest_path = daemon_ipc_endpoint_manifest_path(nexus_home);
     if let Err(error) = write_daemon_ipc_endpoint(&manifest_path, &endpoint) {
         task.abort();
@@ -291,6 +312,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 fn spawn_socket_listener(
     endpoint: DaemonIpcEndpoint,
     state: AppState,
+    probe: Arc<dyn ProcessProvenanceProbe>,
 ) -> std::io::Result<JoinHandle<()>> {
     let listener = UnixListener::bind(&endpoint.path)?;
     use std::os::unix::fs::PermissionsExt as _;
@@ -306,10 +328,20 @@ fn spawn_socket_listener(
             let Ok((stream, _)) = accepted else {
                 break;
             };
+            let provenance = match stream.peer_cred() {
+                Ok(cred) => PeerProvenance::UnixSocket {
+                    pid: cred.pid().and_then(|p| u32::try_from(p).ok()),
+                    uid: Some(cred.uid()),
+                },
+                Err(_) => PeerProvenance::Missing,
+            };
             let state = state.clone();
             let token = endpoint.token.clone();
+            let probe = probe.clone();
             connections.spawn(async move {
-                if let Err(error) = serve_connection(stream, state, token).await {
+                if let Err(error) =
+                    serve_connection_with_provenance(stream, state, token, provenance, probe).await
+                {
                     tracing::debug!(%error, "daemon IPC connection closed with error");
                 }
             });
@@ -322,6 +354,7 @@ fn spawn_socket_listener(
 fn spawn_socket_listener(
     endpoint: DaemonIpcEndpoint,
     state: AppState,
+    probe: Arc<dyn ProcessProvenanceProbe>,
 ) -> std::io::Result<JoinHandle<()>> {
     use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
     let name = endpoint.path.to_string_lossy().into_owned();
@@ -347,8 +380,17 @@ fn spawn_socket_listener(
             };
             let state = state.clone();
             let token = endpoint.token.clone();
+            let probe = probe.clone();
             connections.spawn(async move {
-                if let Err(error) = serve_connection(connected, state, token).await {
+                if let Err(error) = serve_connection_with_provenance(
+                    connected,
+                    state,
+                    token,
+                    PeerProvenance::Unknown,
+                    probe,
+                )
+                .await
+                {
                     tracing::debug!(%error, "daemon IPC pipe closed with error");
                 }
             });
@@ -363,6 +405,7 @@ fn spawn_socket_listener(
 fn spawn_socket_listener(
     _endpoint: DaemonIpcEndpoint,
     _state: AppState,
+    _probe: Arc<dyn ProcessProvenanceProbe>,
 ) -> std::io::Result<JoinHandle<()>> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -383,9 +426,30 @@ mod daemon_ipc_contracts;
 
 /// Serve exactly one request/response exchange on a connected local stream.
 pub async fn serve_connection<S>(
+    stream: S,
+    state: AppState,
+    expected_token: String,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_connection_with_provenance(
+        stream,
+        state,
+        expected_token,
+        PeerProvenance::InProcessTest,
+        Arc::new(OsProcessProvenanceProbe),
+    )
+    .await
+}
+
+/// Serve one request/response exchange with verified socket/pipe peer provenance.
+pub async fn serve_connection_with_provenance<S>(
     mut stream: S,
     state: AppState,
     expected_token: String,
+    provenance: PeerProvenance,
+    probe: Arc<dyn ProcessProvenanceProbe>,
 ) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -397,8 +461,22 @@ where
     if matches!(&request.call,DaemonIpcCall::Query {method,..} if method=="agent.acp.channel.open")
     {
         if request.version != DAEMON_IPC_PROTOCOL_VERSION || request.token != expected_token {
-            let response = handle_request(&state, &expected_token, request).await;
+            let response = handle_request_with_provenance(
+                &state,
+                &expected_token,
+                request,
+                &provenance,
+                probe.as_ref(),
+            )
+            .await;
             return write_connection_response(&mut stream, &state, &response).await;
+        }
+        if request.caller.as_ref().is_some_and(is_local_operator) {
+            if let Err(denial) = verify_operator_provenance_with_probe(&provenance, probe.as_ref())
+            {
+                let response = failure(request.request_id, codes::UNAUTHORIZED, denial.message());
+                return write_connection_response(&mut stream, &state, &response).await;
+            }
         }
         let DaemonIpcCall::Query { params, .. } = request.call else {
             unreachable!()
@@ -432,7 +510,7 @@ where
     let shutdown = matches!(&request.call, DaemonIpcCall::Query { method, .. }
         if method == "local.daemon.shutdown");
     let response = tokio::select! {
-        response=handle_request(&state,&expected_token,request)=>response,
+        response=handle_request_with_provenance(&state,&expected_token,request,&provenance,probe.as_ref())=>response,
         _=state.acp_channel_shutdown.cancelled()=>return Ok(()),
     };
     let written = tokio::select! {
@@ -534,12 +612,31 @@ fn invalid_data(error: serde_json::Error) -> std::io::Error {
 
 /// Validate and execute one already-decoded local IPC request.
 ///
-/// The socket server calls this function after reading one bounded frame. Keeping durable ingress
-/// here makes the command semantics directly testable without a filesystem socket or live daemon.
+/// The socket server calls [`handle_request_with_provenance`] after extracting kernel peer
+/// credentials. Keeping this thin wrapper preserves in-process non-socket unit tests without
+/// bypassing peer checks on any real socket or pipe connection.
 pub async fn handle_request(
     state: &AppState,
     expected_token: &str,
     request: DaemonIpcRequest,
+) -> DaemonIpcResponse {
+    handle_request_with_provenance(
+        state,
+        expected_token,
+        request,
+        &PeerProvenance::InProcessTest,
+        &OsProcessProvenanceProbe,
+    )
+    .await
+}
+
+/// Validate peer provenance and execute one decoded local IPC request.
+pub async fn handle_request_with_provenance(
+    state: &AppState,
+    expected_token: &str,
+    request: DaemonIpcRequest,
+    provenance: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe,
 ) -> DaemonIpcResponse {
     let request_id = request.request_id.clone();
     if request.version != DAEMON_IPC_PROTOCOL_VERSION {
@@ -559,6 +656,11 @@ pub async fn handle_request(
             "stale or invalid daemon IPC token",
         );
     }
+    if request.caller.as_ref().is_some_and(is_local_operator) {
+        if let Err(denial) = verify_operator_provenance_with_probe(provenance, probe) {
+            return failure(request_id, codes::UNAUTHORIZED, denial.message());
+        }
+    }
 
     match request.call {
         DaemonIpcCall::Command {
@@ -571,6 +673,7 @@ pub async fn handle_request(
                 state,
                 request_id,
                 request.caller,
+                provenance,
                 command_id,
                 kind,
                 params,
@@ -588,6 +691,7 @@ pub async fn handle_request(
                 state,
                 request_id,
                 request.caller,
+                provenance,
                 command_id,
                 kind,
                 params,
@@ -602,10 +706,12 @@ pub async fn handle_request(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn handle_command_boxed<'a>(
     state: &'a AppState,
     request_id: String,
     caller: Option<DaemonIpcCaller>,
+    provenance: &'a PeerProvenance,
     command_id: String,
     kind: String,
     params: Value,
@@ -615,6 +721,7 @@ fn handle_command_boxed<'a>(
         state,
         request_id,
         caller,
+        provenance,
         command_id,
         kind,
         params,
@@ -623,10 +730,12 @@ fn handle_command_boxed<'a>(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn handle_enqueue_boxed<'a>(
     state: &'a AppState,
     request_id: String,
     caller: Option<DaemonIpcCaller>,
+    provenance: &'a PeerProvenance,
     command_id: String,
     kind: String,
     params: Value,
@@ -636,6 +745,7 @@ fn handle_enqueue_boxed<'a>(
         state,
         request_id,
         caller,
+        provenance,
         command_id,
         kind,
         params,
@@ -654,18 +764,28 @@ fn handle_query_boxed<'a>(
     Box::pin(handle_query(state, request_id, caller, method, params))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_enqueue(
     state: &AppState,
     request_id: String,
     caller: Option<DaemonIpcCaller>,
+    provenance: &PeerProvenance,
     command_id: String,
     kind: String,
     params: Value,
     idempotency_key: Option<String>,
 ) -> DaemonIpcResponse {
     let (row, caller_validated_boot_epoch, caller_device_authority_json) =
-        match command_row_for_acceptance(state, caller, command_id, kind, params, idempotency_key)
-            .await
+        match command_row_for_acceptance(
+            state,
+            caller,
+            provenance,
+            command_id,
+            kind,
+            params,
+            idempotency_key,
+        )
+        .await
         {
             Ok(row) => row,
             Err(error) => return store_failure(request_id, error),
@@ -2655,10 +2775,12 @@ async fn handle_local_runtime_subagents_query(
     DaemonIpcResponse::success(request_id, json!({ "byRuntimeId": by_runtime_id }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_command(
     state: &AppState,
     request_id: String,
     caller: Option<DaemonIpcCaller>,
+    provenance: &PeerProvenance,
     command_id: String,
     kind: String,
     params: Value,
@@ -2668,6 +2790,7 @@ async fn handle_command(
         match command_row_for_acceptance(
             state,
             caller,
+            provenance,
             command_id.clone(),
             kind.clone(),
             params,
@@ -2793,6 +2916,7 @@ async fn insert_before_shutdown_fence(
 async fn command_row_for_acceptance(
     state: &AppState,
     caller: Option<DaemonIpcCaller>,
+    provenance: &PeerProvenance,
     command_id: String,
     kind: String,
     params: Value,
@@ -2815,6 +2939,13 @@ async fn command_row_for_acceptance(
     }
     super::slash_commands::reject_queued_model_switch(&state.store, &kind, &params).await?;
     let Some(evidence) = caller else {
+        if !matches!(provenance, PeerProvenance::InProcessTest)
+            && command_requires_registered_caller(&kind)
+        {
+            return Err(unauthorized(
+                "daemon IPC command requires an authenticated caller",
+            ));
+        }
         return Ok((
             command_row(None, command_id, kind, params, idempotency_key),
             None,

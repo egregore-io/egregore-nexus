@@ -32,6 +32,7 @@ fn main() -> ExitCode {
     // works for both `nexus daemon --help` and `nexus <client-cmd> --help`.
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("mux-host") {
+        let _ = nexus_common::isolate_child_session_keyring_for_pre_exec();
         let runtime = match nexus::daemon::memory::build_tokio_runtime(
             nexus::daemon::memory::ProcessRuntimeMode::MuxHost,
         ) {

@@ -24,6 +24,7 @@ pub(crate) mod lifecycle_process;
 pub(crate) mod local_operator;
 pub mod mcp_hub_service;
 pub mod names;
+pub mod operator_provenance;
 pub mod spawn_spec;
 pub mod service_upgrade;
 pub mod update;

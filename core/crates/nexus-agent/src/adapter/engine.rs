@@ -2371,7 +2371,14 @@ impl AcpEngine {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         #[cfg(unix)]
-        command.process_group(0);
+        {
+            command.process_group(0);
+            #[cfg(target_os = "linux")]
+            // SAFETY: `isolate_child_session_keyring_for_pre_exec` issues a single async-signal-safe `SYS_keyctl` syscall.
+            unsafe {
+                command.pre_exec(nexus_common::isolate_child_session_keyring_for_pre_exec);
+            }
+        }
         if let Some(cwd) = &cmd.cwd {
             command.current_dir(cwd);
         }

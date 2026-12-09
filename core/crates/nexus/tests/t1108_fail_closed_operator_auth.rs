@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use nexus::cli::ambient::with_test_env_vars;
 use nexus::daemon::{daemon_ipc, AppState};
+use nexus::operator_provenance::{ProcessProvenanceProbe, ProcessSnapshot};
 use nexus_common::Config;
 use nexus_contracts::{
     codes, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DaemonIpcResponse, Kind, Locality,
@@ -294,7 +295,10 @@ async fn red1_socket_peer_under_harness_cannot_claim_local_operator() {
     for harness in ["claude", "codex", "opencode", "agy"] {
         let out_path = temp.path().join(format!("ipc-{harness}.json"));
         let mut child = spawn_harness_child(harness, "ipc_probe", &out_path, Some(temp.path()));
-        let status = child.wait().unwrap();
+        let status = tokio::task::spawn_blocking(move || child.wait())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(status.success(), "{harness} child helper exited {status}");
 
         let output: IpcProbeOutput =
@@ -366,7 +370,10 @@ async fn red2_cli_ambient_refuses_harness_process_and_extended_markers() {
     let temp = tempfile::tempdir().unwrap();
     let out_path = temp.path().join("cli-ambient.json");
     let mut child = spawn_harness_child("claude", "cli_ambient_probe", &out_path, None);
-    let status = child.wait().unwrap();
+    let status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(status.success(), "cli_ambient_probe child exited {status}");
 
     let output: CliAmbientOutput =
@@ -520,4 +527,309 @@ async fn clean_terminal_socket_peer_allows_local_operator() {
     assert_eq!(whoami["tier"], "admin");
 
     ipc.shutdown().await;
+}
+
+struct SyntheticPeerProbe {
+    peer_pid: u32,
+    euid: u32,
+    cgroup_text: String,
+    ancestors: Vec<(u32, String, Vec<String>)>,
+}
+
+impl ProcessProvenanceProbe for SyntheticPeerProbe {
+    fn current_euid(&self) -> Option<u32> {
+        Some(self.euid)
+    }
+
+    fn inspect_process(&self, pid: u32) -> Result<ProcessSnapshot, String> {
+        if pid == self.peer_pid {
+            let (first_comm, first_cmd) = self
+                .ancestors
+                .first()
+                .map(|(_, c, cmd)| (c.clone(), cmd.clone()))
+                .unwrap_or_else(|| ("nexus".into(), vec!["nexus".into(), "whoami".into()]));
+            let ppid = self.ancestors.get(1).map(|(p, _, _)| *p);
+            return Ok(ProcessSnapshot {
+                pid,
+                ppid,
+                comm: Some(first_comm),
+                cmdline: first_cmd,
+                cgroup_text: Some(self.cgroup_text.clone()),
+            });
+        }
+        if let Some(pos) = self.ancestors.iter().position(|(p, _, _)| *p == pid) {
+            let ppid = self.ancestors.get(pos + 1).map(|(p, _, _)| *p);
+            let (_, comm, cmdline) = &self.ancestors[pos];
+            return Ok(ProcessSnapshot {
+                pid,
+                ppid,
+                comm: Some(comm.clone()),
+                cmdline: cmdline.clone(),
+                cgroup_text: Some(self.cgroup_text.clone()),
+            });
+        }
+        Err(format!("unknown synthetic pid {pid}"))
+    }
+}
+
+#[tokio::test]
+async fn socket_peer_in_managed_nexus_mux_scope_is_refused() {
+    let state = test_state().await;
+    let temp = tempfile::tempdir().unwrap();
+    let my_pid = std::process::id();
+    let my_uid = unsafe { libc::geteuid() };
+    let probe = Arc::new(SyntheticPeerProbe {
+        peer_pid: my_pid,
+        euid: my_uid,
+        cgroup_text:
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-mux-s_trisha-1538-5.scope\n"
+                .into(),
+        ancestors: vec![
+            (my_pid, "nexus".into(), vec!["nexus".into(), "whoami".into()]),
+            (1, "systemd".into(), vec!["/sbin/init".into()]),
+        ],
+    });
+    let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
+        state,
+        "boot-t1108-mux-scope".into(),
+        temp.path(),
+        probe,
+    )
+    .unwrap();
+
+    for call in [
+        DaemonIpcCall::Query {
+            method: "whoami".into(),
+            params: serde_json::json!({}),
+        },
+        DaemonIpcCall::Command {
+            command_id: "cmd-t1108-mux-scope-send".into(),
+            kind: nexus_store::command_kinds::message_post::SEND.into(),
+            params: serde_json::json!({
+                "target": "general",
+                "text": "forged from managed scope"
+            }),
+            idempotency_key: None,
+        },
+    ] {
+        let resp = daemon_ipc::call_daemon_ipc(
+            temp.path(),
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: String::new(),
+                request_id: "t1108-mux-scope".into(),
+                caller: Some(local_operator_caller()),
+                call,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let err = resp.error.expect("managed scope must be refused");
+        assert_eq!(err.code, codes::UNAUTHORIZED);
+        assert!(err.message.contains("nexus-mux-s_trisha-1538-5.scope"));
+        assert!(err.message.contains("restore agent credentials"));
+    }
+
+    ipc.shutdown().await;
+}
+
+#[tokio::test]
+async fn socket_peer_in_kitty_under_claude_ancestor_is_refused_with_adoption_hint() {
+    let state = test_state().await;
+    let temp = tempfile::tempdir().unwrap();
+    let my_pid = std::process::id();
+    let my_uid = unsafe { libc::geteuid() };
+    let probe = Arc::new(SyntheticPeerProbe {
+        peer_pid: my_pid,
+        euid: my_uid,
+        cgroup_text:
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-10729.scope\n"
+                .into(),
+        ancestors: vec![
+            (my_pid, "nexus".into(), vec!["nexus".into(), "whoami".into()]),
+            (9001, "claude".into(), vec!["claude".into()]),
+            (9000, "zsh".into(), vec!["-zsh".into()]),
+            (8999, "tmux".into(), vec!["tmux".into()]),
+            (8998, "kitty".into(), vec!["/usr/bin/kitty".into()]),
+            (1, "systemd".into(), vec!["/sbin/init".into()]),
+        ],
+    });
+    let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
+        state,
+        "boot-t1108-kitty-claude".into(),
+        temp.path(),
+        probe,
+    )
+    .unwrap();
+
+    let resp = daemon_ipc::call_daemon_ipc(
+        temp.path(),
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: String::new(),
+            request_id: "t1108-kitty-claude".into(),
+            caller: Some(local_operator_caller()),
+            call: DaemonIpcCall::Query {
+                method: "whoami".into(),
+                params: serde_json::json!({}),
+            },
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    let err = resp
+        .error
+        .expect("kitty terminal running claude must refuse ambient operator");
+    assert_eq!(err.code, codes::UNAUTHORIZED);
+    assert!(err.message.contains("AI harness 'claude'"));
+    assert!(err.message.contains("nexus adopt"));
+
+    ipc.shutdown().await;
+}
+
+#[tokio::test]
+async fn socket_peer_in_kitty_and_gateway_service_allows_local_operator() {
+    let my_pid = std::process::id();
+    let my_uid = unsafe { libc::geteuid() };
+
+    for (cgroup_text, ancestors) in [
+        (
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-10729.scope\n",
+            vec![
+                (my_pid, "nexus".into(), vec!["nexus".into(), "whoami".into()]),
+                (9000, "zsh".into(), vec!["-zsh".into()]),
+                (8999, "tmux".into(), vec!["tmux".into()]),
+                (8998, "kitty".into(), vec!["/usr/bin/kitty".into()]),
+                (1, "systemd".into(), vec!["/sbin/init".into()]),
+            ],
+        ),
+        (
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-gateway.service\n",
+            vec![
+                (
+                    my_pid,
+                    "node".into(),
+                    vec!["node".into(), "/usr/lib/nexus-gateway/dist/index.js".into()],
+                ),
+                (1414, "systemd".into(), vec!["/lib/systemd/systemd".into(), "--user".into()]),
+                (1, "systemd".into(), vec!["/sbin/init".into()]),
+            ],
+        ),
+    ] {
+        let state = test_state().await;
+        let temp = tempfile::tempdir().unwrap();
+        let probe = Arc::new(SyntheticPeerProbe {
+            peer_pid: my_pid,
+            euid: my_uid,
+            cgroup_text: cgroup_text.into(),
+            ancestors,
+        });
+        let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
+            state,
+            "boot-t1108-allowed".into(),
+            temp.path(),
+            probe,
+        )
+        .unwrap();
+
+        let resp = daemon_ipc::call_daemon_ipc(
+            temp.path(),
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: String::new(),
+                request_id: "t1108-allowed-whoami".into(),
+                caller: Some(local_operator_caller()),
+                call: DaemonIpcCall::Query {
+                    method: "whoami".into(),
+                    params: serde_json::json!({}),
+                },
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(resp.error.is_none(), "allowed peer should succeed: {resp:?}");
+        let whoami = resp.result.unwrap();
+        assert_eq!(whoami["sessionId"], "local-operator");
+        assert_eq!(whoami["tier"], "admin");
+
+        ipc.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn socket_peer_with_uid_mismatch_is_refused() {
+    let state = test_state().await;
+    let temp = tempfile::tempdir().unwrap();
+    let my_pid = std::process::id();
+    let my_uid = unsafe { libc::geteuid() };
+    let probe = Arc::new(SyntheticPeerProbe {
+        peer_pid: my_pid,
+        euid: my_uid.wrapping_add(1),
+        cgroup_text: "0::/user.slice/session-2.scope\n".into(),
+        ancestors: vec![(my_pid, "nexus".into(), vec!["nexus".into(), "whoami".into()])],
+    });
+    let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
+        state,
+        "boot-t1108-uid".into(),
+        temp.path(),
+        probe,
+    )
+    .unwrap();
+
+    let resp = daemon_ipc::call_daemon_ipc(
+        temp.path(),
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: String::new(),
+            request_id: "t1108-uid-mismatch".into(),
+            caller: Some(local_operator_caller()),
+            call: DaemonIpcCall::Query {
+                method: "whoami".into(),
+                params: serde_json::json!({}),
+            },
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let err = resp.error.expect("uid mismatch must fail closed");
+    assert_eq!(err.code, codes::UNAUTHORIZED);
+    assert!(err.message.contains("does not match daemon uid"));
+
+    ipc.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pre_exec_keyring_isolation_gives_child_distinct_keyring() {
+    let parent_ses_id =
+        linux_keyctl::get_session_keyring_id(true).expect("parent session keyring");
+    linux_keyctl::add_user_key_to_session("nexus-t1108-parent-secret", "super-secret-token")
+        .expect("add secret key to parent session keyring");
+
+    let temp = tempfile::tempdir().unwrap();
+    let out_path = temp.path().join("pre-exec-keyring.json");
+    let exe = std::env::current_exe().unwrap();
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["t1108_child_helper", "--exact", "--nocapture"]);
+    cmd.env("NEXUS_T1108_CHILD_ROLE", "keyring_probe");
+    cmd.env("NEXUS_T1108_OUT", &out_path);
+    unsafe {
+        cmd.pre_exec(nexus_common::isolate_child_session_keyring_for_pre_exec);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "pre_exec child exited {status}");
+
+    let output: KeyringProbeOutput =
+        serde_json::from_slice(&std::fs::read(&out_path).unwrap()).unwrap();
+    assert_ne!(output.child_ses_id, parent_ses_id);
+    assert!(output.search_rc < 0 && output.search_errno == libc::ENOKEY);
 }
