@@ -2188,6 +2188,9 @@ impl AppState {
                 }
                 self.make_live_agent_wakeable(&m.row.session_id, &m.row.project, m.row.paused)
                     .await;
+                let _ = self
+                    .append_agent_lifecycle_for_session(&m.row.session_id, "resume")
+                    .await;
                 m.disarm_mcp_hub_guard();
                 Ok(EnsureOutcome::Respawned {
                     fallback_reason: None,

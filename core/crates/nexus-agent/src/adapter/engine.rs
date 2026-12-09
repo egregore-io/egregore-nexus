@@ -141,6 +141,11 @@ const PROCESS_TREE_TERM_GRACE: Duration = Duration::from_secs(5);
 /// orphaned descendants once they exit.
 const PROCESS_TREE_REAP_GRACE: Duration = Duration::from_secs(2);
 
+/// Bounded grace window for an active `session/prompt` RPC to settle with
+/// `StopReason::Cancelled` after `session/cancel` is sent before falling back to local
+/// cancellation. Keeps real harnesses serialized without stranding silent/wedged bridges.
+const CANCEL_SETTLE_GRACE: Duration = Duration::from_millis(1500);
+
 /// Grace period used by the daemon boot orphan sweep. These are already detached ACP process
 /// trees whose supervising daemon died, so the sweep is intentionally shorter than a normal
 /// engine-owned shutdown.
@@ -1483,6 +1488,15 @@ pub struct AcpEngine {
     /// concurrently. Holding `conn` across the prompt response used to make cancellation
     /// impossible: the cancel notification waited behind the very turn it needed to stop.
     turn_lock: Arc<AsyncMutex<()>>,
+    /// Serializes prompt/steer dispatch writes against `session/cancel` settlement so a new
+    /// prompt or steer never races an in-flight Stop.
+    /// Global lock order: `cancel_in_flight` -> `prompt_dispatch_lock` -> `turn_lock` -> `conn`.
+    prompt_dispatch_lock: Arc<AsyncMutex<()>>,
+    /// Serializes concurrent `cancel_active_turn` calls (e.g., repeated Stop clicks).
+    cancel_in_flight: Arc<AsyncMutex<()>>,
+    /// Bounded grace period for an in-flight `session/prompt` RPC to answer after `session/cancel`
+    /// before local fallback settles the turn.
+    cancel_settle_grace: Duration,
     /// Strict operator prompts waiting for `turn_lock`; durable bus turns that have not sent their
     /// prompt yield to them (Lens prompts go first).
     operator_waiting: Arc<std::sync::atomic::AtomicUsize>,
@@ -1806,6 +1820,9 @@ impl AcpEngine {
             evidence: Arc::new(Mutex::new(PromptEvidence::new())),
             conn: Arc::new(AsyncMutex::new(None)),
             turn_lock: Arc::new(AsyncMutex::new(())),
+            prompt_dispatch_lock: Arc::new(AsyncMutex::new(())),
+            cancel_in_flight: Arc::new(AsyncMutex::new(())),
+            cancel_settle_grace: CANCEL_SETTLE_GRACE,
             operator_waiting: Arc::default(),
             operator_released: Arc::default(),
             bridge_limits: AcpBridgeLimits::default(),
@@ -1958,6 +1975,25 @@ impl AcpEngine {
         self
     }
 
+    /// Override the bounded grace period for `session/cancel` prompt settlement (hermetic tests).
+    #[doc(hidden)]
+    pub fn with_cancel_settle_grace(mut self, grace: Duration) -> Self {
+        self.cancel_settle_grace = grace;
+        self
+    }
+
+    /// Return the ACP server version advertised in `initialize.agentInfo.version` (if present).
+    pub fn agent_info_version(&self) -> Option<String> {
+        let state = self.native_state.lock().unwrap();
+        let init = state.initialize.as_ref()?;
+        init.pointer("/agentInfo/version")
+            .or_else(|| init.pointer("/agent_info/version"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned)
+    }
+
     /// Whether the connected ACP child advertised `_meta.steering.supported == true` during
     /// `initialize` and has not since refused `_session/steering` with `-32601`.
     pub fn supports_native_steer(&self) -> bool {
@@ -2070,6 +2106,94 @@ impl AcpEngine {
         }
     }
 
+    /// Inject a non-destructive mid-turn steer by sending a concurrent `session/prompt` request
+    /// on the live ACP session WITHOUT sending `session/cancel` and WITHOUT acquiring `turn_lock`.
+    ///
+    /// Used by adapters whose ACP server natively accepts a concurrent `session/prompt` during an
+    /// active turn to redirect the running agent in-place (keeping running tools/subagents alive).
+    /// Returns `Ok(NativeSteerOutcome::PromptRequired)` with zero side effects when no turn is
+    /// active so callers fall back cleanly to normal idle prompt submission.
+    pub async fn steer_via_prompt(
+        &self,
+        prompt: String,
+    ) -> Result<super::NativeSteerOutcome, super::NativeSteerError> {
+        use nexus_contracts::{codes, ContractError};
+        use super::{NativeSteerError, NativeSteerOutcome};
+
+        if self.turn_lock.try_lock().is_ok() {
+            return Ok(NativeSteerOutcome::PromptRequired);
+        }
+        let _dispatch_guard = self.prompt_dispatch_lock.lock().await;
+        if self.turn_lock.try_lock().is_ok() {
+            return Ok(NativeSteerOutcome::PromptRequired);
+        }
+        let (connection, session_id, protocol) = {
+            let guard = self.conn.lock().await;
+            let live = guard.as_ref().ok_or_else(|| {
+                NativeSteerError::RejectedBeforeWrite(ContractError {
+                    code: codes::INTERNAL_ERROR,
+                    message: "acp engine not connected".into(),
+                })
+            })?;
+            let session_id = live.session_id.clone().ok_or_else(|| {
+                NativeSteerError::RejectedBeforeWrite(ContractError {
+                    code: codes::INTERNAL_ERROR,
+                    message: "no active session (open or resume first)".into(),
+                })
+            })?;
+            (live.connection.clone(), session_id, live.protocol.clone())
+        };
+        let acp_session = session_id.0.clone();
+        let request = PromptRequest::new(
+            session_id,
+            vec![ContentBlock::Text(TextContent::new(prompt))],
+        );
+        let prepared = protocol
+            .prepare_legacy_prompt_write(&request)
+            .map_err(|message| {
+                NativeSteerError::RejectedBeforeWrite(ContractError {
+                    code: codes::INTERNAL_ERROR,
+                    message,
+                })
+            })?;
+        let (prompt_turn, write_admitted_rx) = protocol
+            .commit_legacy_prompt_write(&connection, &acp_session, request, prepared, || true)
+            .map_err(|err| {
+                let message = match err {
+                    super::session_protocol::PromptCommitError::AttemptClosed => {
+                        "steer prompt attempt closed before adapter entry".into()
+                    }
+                    super::session_protocol::PromptCommitError::DisconnectedOrStaleRoot(m)
+                    | super::session_protocol::PromptCommitError::Serialization(m) => m,
+                };
+                NativeSteerError::RejectedBeforeWrite(ContractError {
+                    code: codes::INTERNAL_ERROR,
+                    message,
+                })
+            })?;
+
+        let steer_timeout = self.steer_timeout_override.unwrap_or(STEER_RPC_TIMEOUT);
+        match tokio::time::timeout(steer_timeout, write_admitted_rx).await {
+            Ok(Ok(Ok(()))) => {
+                self.updates.touch();
+                // Drain the concurrent steer `session/prompt` RPC response in the background so
+                // the primary turn's supervisor stays responsible for `turn_lock` and `TurnEnd`.
+                tokio::spawn(async move {
+                    let _ = prompt_turn.block_task().await;
+                });
+                Ok(NativeSteerOutcome::Injected)
+            }
+            Ok(Ok(Err(message))) => Err(NativeSteerError::Uncertain(message)),
+            Ok(Err(_)) => Err(NativeSteerError::Uncertain(
+                "native ACP connection closed before steer prompt write completed".into(),
+            )),
+            Err(_) => Err(NativeSteerError::Uncertain(format!(
+                "concurrent session/prompt steer write timed out after {}s",
+                steer_timeout.as_secs()
+            ))),
+        }
+    }
+
     /// Nonblocking busy check over `turn_lock`, covering both internal and public ACP turns.
     async fn lock_turn(&self, operator: bool) -> tokio::sync::MutexGuard<'_, ()> {
         use std::sync::atomic::Ordering;
@@ -2171,58 +2295,68 @@ impl AcpEngine {
 
     /// Cancel the active ACP turn for this engine's current session.
     ///
-    /// `session/cancel` is a notification and therefore returns once it is accepted by the SDK
-    /// connection. Advancing `cancel_generation` then closes the exact locally active prompt wait:
-    /// bridges that answer only after receiving a replacement cannot otherwise release
-    /// `turn_lock`, making the replacement structurally impossible to send.
+    /// Serializes concurrent cancel calls and prompt/steer writes, sends the `session/cancel`
+    /// notification, advances `cancel_generation`, and waits up to a bounded grace window for
+    /// any active turn supervisor to observe the cancelled `session/prompt` response and release
+    /// `turn_lock` before returning.
     pub async fn cancel_active_turn(&self) -> Result<(), NexusError> {
-        // Keep the captured connection installed through this synchronous boundary. A delayed
-        // cancel must not revoke a replacement connection's prompt. Raw replies and new prompt
-        // registration use the same metadata exclusion; no future poll/Drop is needed to revoke.
-        let guard = self.conn.lock().await;
-        let (connection, session_id, model_owner, protocol) = {
-            let live = guard
-                .as_ref()
-                .ok_or_else(|| NexusError::Adapter("acp engine not connected".into()))?;
-            let session_id = live.session_id.clone().ok_or_else(|| {
-                NexusError::Adapter("no active session (open or resume first)".into())
-            })?;
-            (
-                live.connection.clone(),
-                session_id,
-                live.model_connection_owner.clone(),
-                live.protocol.clone(),
-            )
-        };
-        let mut metadata = self.model_metadata.lock().unwrap();
-        protocol
-            .send_legacy_notification(&connection, CancelNotification::new(session_id.clone()))
-            .map_err(|e| NexusError::Adapter(format!("session/cancel failed: {e}")))?;
+        let _cancel_guard = self.cancel_in_flight.lock().await;
+        let _dispatch_guard = self.prompt_dispatch_lock.lock().await;
         {
-            let facts = self.evidence.lock().unwrap();
-            if facts.connection == model_owner {
-                // Request IDs are protocol values, not necessarily safe log strings.
-                let request_id_hash = facts.current_request.as_ref().map(|id| {
-                    nexus_common::input_receipt::sha256_hex_parts(&[
-                        "acp-session-prompt",
-                        &id.to_string(),
-                    ])
-                });
-                info!(
-                    phase = "stop.acp_cancel_enqueued",
-                    at_ms = nexus_common::now(),
-                    observation_owner = %facts.owner,
-                    observation_revision = facts.revision,
-                    request_id_hash = request_id_hash.as_deref().unwrap_or("none"),
-                    "ACP cancel notification locally enqueued; native completion still required"
-                );
+            // Keep the captured connection installed through this synchronous boundary. A delayed
+            // cancel must not revoke a replacement connection's prompt. Raw replies and new prompt
+            // registration use the same metadata exclusion; no future poll/Drop is needed to revoke.
+            let guard = self.conn.lock().await;
+            let (connection, session_id, model_owner, protocol) = {
+                let live = guard
+                    .as_ref()
+                    .ok_or_else(|| NexusError::Adapter("acp engine not connected".into()))?;
+                let session_id = live.session_id.clone().ok_or_else(|| {
+                    NexusError::Adapter("no active session (open or resume first)".into())
+                })?;
+                (
+                    live.connection.clone(),
+                    session_id,
+                    live.model_connection_owner.clone(),
+                    live.protocol.clone(),
+                )
+            };
+            let mut metadata = self.model_metadata.lock().unwrap();
+            protocol
+                .send_legacy_notification(&connection, CancelNotification::new(session_id.clone()))
+                .map_err(|e| NexusError::Adapter(format!("session/cancel failed: {e}")))?;
+            {
+                let facts = self.evidence.lock().unwrap();
+                if facts.connection == model_owner {
+                    // Request IDs are protocol values, not necessarily safe log strings.
+                    let request_id_hash = facts.current_request.as_ref().map(|id| {
+                        nexus_common::input_receipt::sha256_hex_parts(&[
+                            "acp-session-prompt",
+                            &id.to_string(),
+                        ])
+                    });
+                    info!(
+                        phase = "stop.acp_cancel_enqueued",
+                        at_ms = nexus_common::now(),
+                        observation_owner = %facts.owner,
+                        observation_revision = facts.revision,
+                        request_id_hash = request_id_hash.as_deref().unwrap_or("none"),
+                        "ACP cancel notification locally enqueued; awaiting bounded turn settlement"
+                    );
+                }
             }
+            metadata.cancel_prompt(&model_owner, &session_id.0);
+            self.updates.reset_block_ids();
+            self.cancel_generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.cancel_notify.notify_waiters();
         }
-        metadata.cancel_prompt(&model_owner, &session_id.0);
-        self.updates.reset_block_ids();
-        self.cancel_generation
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.cancel_notify.notify_waiters();
+        // Wait for any active turn supervisor to observe the child's cancelled prompt settlement
+        // (or hit `cancel_settle_grace`) and drop `turn_lock` before returning.
+        if self.turn_lock.try_lock().is_err() {
+            let wait_budget = self.cancel_settle_grace + Duration::from_millis(500);
+            let _ = tokio::time::timeout(wait_budget, self.turn_lock.lock()).await;
+        }
         Ok(())
     }
 
@@ -3178,10 +3312,16 @@ impl AcpEngine {
                 }
             }
         };
+        let mut prompt_outcome = std::pin::pin!(prompt_outcome);
         let outcome = tokio::select! {
             biased;
-            turn_end = prompt_outcome => Ok(turn_end),
-            () = self.wait_for_cancel_after(cancel_generation) => Ok(TurnEnd::Cancelled),
+            turn_end = &mut prompt_outcome => Ok(turn_end),
+            () = self.wait_for_cancel_after(cancel_generation) => {
+                match tokio::time::timeout(self.cancel_settle_grace, &mut prompt_outcome).await {
+                    Ok(turn_end) => Ok(turn_end),
+                    Err(_) => Ok(TurnEnd::Cancelled),
+                }
+            }
             () = wait_for_inactivity_timeout(&activity, timeout) => Err(()),
         };
 
@@ -3461,6 +3601,10 @@ impl AcpEngine {
             }
         }
 
+        // 0. Serialize prompt dispatch against any in-flight `cancel_active_turn` settlement or
+        //    mid-turn steer write before checking `turn_lock`. Strictly outside `turn_lock`.
+        let dispatch_guard = self.prompt_dispatch_lock.lock().await;
+
         // 1. Nonblocking turn_lock FIRST (contended -> BusyDeferred, 0 frames, no global lock held).
         let Ok(turn_guard) = self.turn_lock.clone().try_lock_owned() else {
             return PromptAcceptanceOutcome::BusyDeferred;
@@ -3612,6 +3756,7 @@ impl AcpEngine {
             let cancel_notify = Arc::clone(&self.cancel_notify);
             let harness = self.harness.clone();
             let timeout = self.turn_timeout_override.unwrap_or_else(turn_timeout);
+            let cancel_settle_grace = self.cancel_settle_grace;
             let quiescence = quiescence_window();
             let fence_for_supervisor = Arc::clone(&fence);
 
@@ -3746,11 +3891,15 @@ impl AcpEngine {
                         }
                     }
                 };
+                let mut prompt_outcome = std::pin::pin!(prompt_outcome);
                 let outcome = tokio::select! {
                     biased;
-                    turn_end = prompt_outcome => Ok(turn_end),
+                    turn_end = &mut prompt_outcome => Ok(turn_end),
                     () = wait_for_cancel_after_shared(&cancel_gen_ref, &cancel_notify, cancel_generation) => {
-                        Ok(TurnEnd::Cancelled)
+                        match tokio::time::timeout(cancel_settle_grace, &mut prompt_outcome).await {
+                            Ok(turn_end) => Ok(turn_end),
+                            Err(_) => Ok(TurnEnd::Cancelled),
+                        }
                     }
                     () = wait_for_inactivity_timeout(&updates, timeout) => Err(()),
                 };
@@ -3852,8 +4001,9 @@ impl AcpEngine {
             Ok(())
         });
 
-        // Release store.write_lock immediately after Agent.sessions has dropped.
+        // Release store.write_lock and prompt_dispatch_lock immediately after handoff.
         drop(fence_guard.take());
+        drop(dispatch_guard);
 
         match handoff_result {
             Ok(()) => {

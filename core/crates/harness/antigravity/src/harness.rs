@@ -17,6 +17,7 @@ use std::path::Path;
 use async_trait::async_trait;
 
 use nexus_agent::adapter::engine::{AcpEngine, HarnessCommand, LaunchCtx};
+use nexus_agent::adapter::{NativeSteerError, NativeSteerOutcome};
 use nexus_agent::{Adapter, AdapterInjectError, StreamEvent};
 use nexus_common::NexusError;
 use nexus_contracts::{HarnessId, SteerCapability};
@@ -199,6 +200,30 @@ impl AntigravityAdapter {
     pub fn preparation_error(&self) -> Option<&str> {
         self.preparation_error.as_deref()
     }
+
+    /// True when the connected `agy acp` binary supports non-destructive mid-turn steering via
+    /// concurrent `session/prompt` (`agy >= 1.5.0`).
+    fn supports_prompt_steering(&self) -> bool {
+        self.engine
+            .agent_info_version()
+            .as_deref()
+            .is_some_and(supports_prompt_steering_version)
+    }
+}
+
+/// Returns true for semantic versions `>= 1.5.0`, where `agy acp` accepts a concurrent
+/// `session/prompt` mid-turn as a non-destructive steer without cancelling the active turn.
+pub fn supports_prompt_steering_version(version: &str) -> bool {
+    let trimmed = version.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let Some(major) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
+        return false;
+    };
+    let Some(minor) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
+        return false;
+    };
+    major > 1 || (major == 1 && minor >= 5)
 }
 
 fn append_extra_workspace_dirs(command: &mut HarnessCommand, ctx: &LaunchCtx) {
@@ -342,7 +367,24 @@ impl Adapter for AntigravityAdapter {
     }
 
     fn steer_capability(&self) -> SteerCapability {
-        SteerCapability::InterruptAndSend
+        if self.engine.supports_native_steer() || self.supports_prompt_steering() {
+            SteerCapability::NativeSteer
+        } else {
+            SteerCapability::None
+        }
+    }
+
+    async fn steer_active_turn(
+        &self,
+        prompt: String,
+    ) -> Result<NativeSteerOutcome, NativeSteerError> {
+        if self.engine.supports_native_steer() {
+            self.engine.steer_active_turn(prompt).await
+        } else if self.supports_prompt_steering() {
+            self.engine.steer_via_prompt(prompt).await
+        } else {
+            Err(NativeSteerError::Unsupported)
+        }
     }
 
     async fn interrupt_active_turn(&self) -> Result<(), NexusError> {

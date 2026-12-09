@@ -640,6 +640,9 @@ impl AppState {
 
         struct AppPromptAcceptanceFence {
             store: Arc<Store>,
+            session: SessionId,
+            prompt_retry_not_before: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+            compact_retry_not_before: Arc<Mutex<HashMap<String, std::time::Instant>>>,
             command_worker_shutting_down: Arc<AtomicBool>,
             attempt: Option<crate::daemon::command_worker::PromptAttempt>,
         }
@@ -661,12 +664,17 @@ impl AppState {
             }
 
             fn notify_turn_released(&self) {
+                clear_prompt_retry_hold_in(&self.prompt_retry_not_before, &self.session);
+                clear_prompt_retry_hold_in(&self.compact_retry_not_before, &self.session);
                 self.store.notify_command_intent_inserted();
             }
         }
 
         let fence: Arc<dyn PromptAcceptanceFence> = Arc::new(AppPromptAcceptanceFence {
             store: self.store.clone(),
+            session: session.clone(),
+            prompt_retry_not_before: self.prompt_retry_not_before.clone(),
+            compact_retry_not_before: self.compact_retry_not_before.clone(),
             command_worker_shutting_down: self.command_worker_shutting_down.clone(),
             attempt: attempt.cloned(),
         });

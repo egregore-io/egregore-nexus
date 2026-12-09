@@ -2232,14 +2232,204 @@ impl AgentTurnExecutionPort for Agent {
                         Ok(ProjectionCommand::Start) => {
                             proj_slot.wait_for_predecessor().await;
                             caller_events.emit(accepted_event).await;
-                            while let Some(ev) = relay_rx.recv().await {
-                                service_events
-                                    .emit(WsEvent::AgentUpdate {
-                                        session_id: session_id.clone(),
-                                        kind: ev.kind,
-                                        data: ev.data,
-                                    })
-                                    .await;
+                            // Coalesce bursty contiguous text/thinking deltas within a short
+                            // streaming frame window while preserving exact ordering around
+                            // tool calls, blockId boundaries, metadata-bearing events, and TurnEnd.
+                            const STREAM_DELTA_COALESCE_WINDOW: std::time::Duration =
+                                std::time::Duration::from_millis(35);
+                            const STREAM_DELTA_COALESCE_MAX_BYTES: usize = 4096;
+
+                            fn extract_coalesceable_delta(
+                                ev: &StreamEvent,
+                            ) -> Option<(AgentUpdateKind, Option<String>, Option<String>, &str)> {
+                                if !matches!(
+                                    ev.kind,
+                                    AgentUpdateKind::Text | AgentUpdateKind::Thinking
+                                ) {
+                                    return None;
+                                }
+                                let obj = ev.data.as_object()?;
+                                let text = obj.get("text")?.as_str()?;
+                                let mut item_id: Option<String> = None;
+                                let mut block_id: Option<String> = None;
+                                for (key, value) in obj {
+                                    match key.as_str() {
+                                        "text" => {}
+                                        "itemId" => match value {
+                                            serde_json::Value::String(id) => {
+                                                item_id = Some(id.clone());
+                                            }
+                                            serde_json::Value::Null => {}
+                                            _ => return None,
+                                        },
+                                        "blockId" => match value {
+                                            serde_json::Value::String(id) => {
+                                                block_id = Some(id.clone());
+                                            }
+                                            serde_json::Value::Null => {}
+                                            _ => return None,
+                                        },
+                                        _ => return None,
+                                    }
+                                }
+                                Some((ev.kind.clone(), item_id, block_id, text))
+                            }
+
+                            async fn flush_coalesced(
+                                pending: &mut Option<(
+                                    AgentUpdateKind,
+                                    Option<String>,
+                                    Option<String>,
+                                    String,
+                                )>,
+                                flush_deadline: &mut Option<tokio::time::Instant>,
+                                service_events: &Arc<dyn EventSink>,
+                                session_id: &SessionId,
+                            ) {
+                                if let Some((kind, item_id, block_id, text)) = pending.take() {
+                                    *flush_deadline = None;
+                                    let mut obj = serde_json::Map::with_capacity(3);
+                                    obj.insert("text".into(), serde_json::Value::String(text));
+                                    if let Some(id) = item_id {
+                                        obj.insert("itemId".into(), serde_json::Value::String(id));
+                                    }
+                                    if let Some(id) = block_id {
+                                        obj.insert(
+                                            "blockId".into(),
+                                            serde_json::Value::String(id),
+                                        );
+                                    }
+                                    service_events
+                                        .emit(WsEvent::AgentUpdate {
+                                            session_id: session_id.clone(),
+                                            kind,
+                                            data: serde_json::Value::Object(obj),
+                                        })
+                                        .await;
+                                }
+                            }
+
+                            let mut pending: Option<(
+                                AgentUpdateKind,
+                                Option<String>,
+                                Option<String>,
+                                String,
+                            )> = None;
+                            let mut flush_deadline: Option<tokio::time::Instant> = None;
+                            loop {
+                                let next_ev = if let Some(deadline) = flush_deadline {
+                                    tokio::select! {
+                                        biased;
+                                        ev = relay_rx.recv() => Some(ev),
+                                        () = tokio::time::sleep_until(deadline) => None,
+                                    }
+                                } else {
+                                    Some(relay_rx.recv().await)
+                                };
+                                match next_ev {
+                                    None => {
+                                        flush_coalesced(
+                                            &mut pending,
+                                            &mut flush_deadline,
+                                            &service_events,
+                                            &session_id,
+                                        )
+                                        .await;
+                                    }
+                                    Some(None) => {
+                                        flush_coalesced(
+                                            &mut pending,
+                                            &mut flush_deadline,
+                                            &service_events,
+                                            &session_id,
+                                        )
+                                        .await;
+                                        break;
+                                    }
+                                    Some(Some(ev)) => {
+                                        if let Some((kind, item_id, block_id, text)) =
+                                            extract_coalesceable_delta(&ev)
+                                        {
+                                            let can_merge = pending.as_ref().is_some_and(
+                                                |(p_kind, p_item, p_block, _)| {
+                                                    *p_kind == kind
+                                                        && *p_item == item_id
+                                                        && *p_block == block_id
+                                                },
+                                            );
+                                            if can_merge {
+                                                let should_flush = {
+                                                    let (_, _, _, p_text) = pending
+                                                        .as_mut()
+                                                        .expect("pending checked");
+                                                    p_text.push_str(text);
+                                                    p_text.len() >= STREAM_DELTA_COALESCE_MAX_BYTES
+                                                        || flush_deadline.is_some_and(|d| {
+                                                            tokio::time::Instant::now() >= d
+                                                        })
+                                                };
+                                                if should_flush {
+                                                    flush_coalesced(
+                                                        &mut pending,
+                                                        &mut flush_deadline,
+                                                        &service_events,
+                                                        &session_id,
+                                                    )
+                                                    .await;
+                                                }
+                                            } else {
+                                                flush_coalesced(
+                                                    &mut pending,
+                                                    &mut flush_deadline,
+                                                    &service_events,
+                                                    &session_id,
+                                                )
+                                                .await;
+                                                if text.len() >= STREAM_DELTA_COALESCE_MAX_BYTES {
+                                                    pending = Some((
+                                                        kind,
+                                                        item_id,
+                                                        block_id,
+                                                        text.to_owned(),
+                                                    ));
+                                                    flush_coalesced(
+                                                        &mut pending,
+                                                        &mut flush_deadline,
+                                                        &service_events,
+                                                        &session_id,
+                                                    )
+                                                    .await;
+                                                } else {
+                                                    pending = Some((
+                                                        kind,
+                                                        item_id,
+                                                        block_id,
+                                                        text.to_owned(),
+                                                    ));
+                                                    flush_deadline = Some(
+                                                        tokio::time::Instant::now()
+                                                            + STREAM_DELTA_COALESCE_WINDOW,
+                                                    );
+                                                }
+                                            }
+                                        } else {
+                                            flush_coalesced(
+                                                &mut pending,
+                                                &mut flush_deadline,
+                                                &service_events,
+                                                &session_id,
+                                            )
+                                            .await;
+                                            service_events
+                                                .emit(WsEvent::AgentUpdate {
+                                                    session_id: session_id.clone(),
+                                                    kind: ev.kind,
+                                                    data: ev.data,
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                }
                             }
                             let turn_end_data = match native_done_rx.await {
                                 Ok(TurnTerminalOutcome::Ok) => serde_json::json!({}),
