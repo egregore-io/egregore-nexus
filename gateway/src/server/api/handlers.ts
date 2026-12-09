@@ -13,6 +13,7 @@
 // DTO the daemon expects, this file fails to compile instead of silently
 // drifting from the wire contract.
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { gatewayPushEvents } from "@server/agui/pushEventsBus.mjs";
 import type { Client } from "@libsql/client";
 import { boundAcpGrants } from "@server/acp/authority";
 import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
@@ -1654,8 +1655,74 @@ export const postAgentLifecycle: Handler = async (ctx) => {
     ctx.req.caller,
     idempotencyKey === undefined ? {} : { idempotencyKey },
   );
+  watchLifecycleSettlement(ctx.deps, receipt.commandId, agentId, body.sessionId, body.action);
   return ok({ ...receipt, sessionId: body.sessionId }, 202);
 };
+
+/** Push action names for the operator lifecycle actions (resume has no push action of its own). */
+const LIFECYCLE_PUSH_ACTION = { stop: "stop", restart: "restart", resume: "start" } as const;
+const LIFECYCLE_SETTLE_WATCH_MS = 10 * 60_000;
+const LIFECYCLE_SETTLE_MAX_INTERVAL_MS = 2_000;
+const watchedLifecycleCommands = new Set<string>();
+
+/**
+ * Lens reads a lifecycle command's status once after submit, then re-reads only when an
+ * `agent.lifecycle` frame is pushed (T-1161, no polling). A command can settle with no runtime
+ * presence change (Resume of an already-live runtime), so the route pushes one frame for its own
+ * command when it settles, read through the same `local.lifecycle.status` query as GET status.
+ */
+function watchLifecycleSettlement(
+  deps: ApiDeps,
+  commandId: string,
+  agentId: string,
+  sessionId: string,
+  action: LifecycleAction,
+): void {
+  if (!deps.daemonQuery || watchedLifecycleCommands.has(commandId)) return;
+  watchedLifecycleCommands.add(commandId);
+  const deadline = Date.now() + LIFECYCLE_SETTLE_WATCH_MS;
+  let delay = 100;
+  const schedule = () => {
+    const timer = setTimeout(() => { void tick(); }, delay);
+    (timer as { unref?: () => void }).unref?.();
+  };
+  const tick = async () => {
+    let command: LifecycleCommandRow | null | undefined;
+    try {
+      command = (await deps.daemonQuery!<{ command: LifecycleCommandRow | null }>(
+        "local.lifecycle.status",
+        { commandId },
+      ))?.command;
+    } catch {
+      command = undefined; // transient daemon/IPC failure: retry until the deadline
+    }
+    if (command === null || (command && command.sessionId !== sessionId)) {
+      watchedLifecycleCommands.delete(commandId);
+      return;
+    }
+    const status = command ? String(command.status ?? "") : "";
+    const settled = status === "done" || status === "error" || status.startsWith("cancel");
+    if (settled) {
+      watchedLifecycleCommands.delete(commandId);
+      gatewayPushEvents.emitAgentLifecycle({
+        commandId,
+        agentId,
+        sessionId,
+        action: LIFECYCLE_PUSH_ACTION[action],
+        phase: status === "error" ? "failed" : action === "stop" ? "stopped" : "completed",
+        detail: status,
+      });
+      return;
+    }
+    if (Date.now() >= deadline) {
+      watchedLifecycleCommands.delete(commandId);
+      return;
+    }
+    delay = Math.min(delay * 2, LIFECYCLE_SETTLE_MAX_INTERVAL_MS);
+    schedule();
+  };
+  schedule();
+}
 
 /** Row shape returned by the daemon `local.lifecycle.status` query (T-795). */
 type LifecycleCommandRow = {
