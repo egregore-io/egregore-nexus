@@ -674,6 +674,10 @@ impl AppState {
                 )
                 .to_contract_error());
             }
+            let _ = nexus_common::remove_launch_config_snapshot(
+                std::path::Path::new(&self.nexus_home),
+                &r.session_id,
+            );
             // The managed purge task projects its committed receipt before transport cleanup.
             // The standalone legacy route has no exact receipt: never project a name prelookup.
             return Ok(nexus_contracts::RemoveResponse {

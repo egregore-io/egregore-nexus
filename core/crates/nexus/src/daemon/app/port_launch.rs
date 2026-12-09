@@ -9,11 +9,26 @@ impl AppState {
         project: &str,
         owner: Option<&Caller>,
     ) -> Result<SpawnResponse, nexus_contracts::ContractError> {
+        if let Some(cfg) = req.launch_config.as_ref() {
+            cfg.validate(&[]).map_err(|msg| nexus_contracts::ContractError {
+                code: nexus_contracts::codes::INVALID_PARAMS,
+                message: msg,
+            })?;
+        }
         let resp = self.agent.launch(req.clone()).await?;
         let identity = self
             .resolve_launch_identity_for_session(&req, project, &resp.session_id)
             .await
             .map_err(|e| e.to_contract_error())?;
+        if let Some(cfg) = req.launch_config.as_ref() {
+            crate::daemon::launch_config::apply_launch_config_before_spawn(
+                std::path::Path::new(&self.nexus_home),
+                &resp.session_id,
+                &identity.agent_id,
+                cfg,
+            )
+            .await?;
+        }
         let mut admission_fence = self
             .capture_launch_admission_epoch(&identity.agent_id, &resp.session_id)
             .await;

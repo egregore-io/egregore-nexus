@@ -263,3 +263,65 @@ fn t1103_codex_agy_opencode_launch_config_injection_and_snapshot_persistence() {
     assert!(merged_oc.pointer("/mcp/nexus-bus").is_some());
     assert!(merged_oc.pointer("/mcp/custom-docs").is_some());
 }
+
+#[test]
+fn t1103_headless_acp_mcp_servers_and_revive_request_roundtrip() {
+    let mut cfg = sample_launch_config();
+    cfg.mcp_servers.insert(
+        "remote-rag".to_string(),
+        LaunchMcpServerSpec::Http {
+            url: "https://rag.internal/mcp".to_string(),
+            headers: BTreeMap::from([("X-Key".to_string(), "k1".to_string())]),
+        },
+    );
+
+    // ReviveRequest accepts optional launchConfig for explicit operator resume.
+    let raw_revive = json!({
+        "sessionId": "s_t1103_revive",
+        "launchConfig": cfg,
+    });
+    let revive: nexus_contracts::ReviveRequest =
+        serde_json::from_value(raw_revive).expect("ReviveRequest with launchConfig");
+    assert_eq!(revive.launch_config.as_ref(), Some(&cfg));
+
+    // Shared ACP mcpServers builder injects validated stdio + http custom MCPs alongside nexus-bus.
+    let ctx = nexus_agent::adapter::engine::LaunchCtx {
+        mcp_hub: Some(sample_hub(&["chrome-devtools-mcp"])),
+        launch_config: Some(cfg.clone()),
+        ..Default::default()
+    };
+    let http_cap_servers =
+        nexus_agent::adapter::engine::bus_mcp_servers_for_capabilities(&ctx, true);
+    assert_eq!(http_cap_servers.len(), 3, "nexus-bus + custom-docs + remote-rag");
+
+    let stdio_only_servers =
+        nexus_agent::adapter::engine::bus_mcp_servers_for_capabilities(&ctx, false);
+    assert_eq!(
+        stdio_only_servers.len(),
+        2,
+        "nexus-bus + custom-docs (http server omitted when harness lacks http mcp capability)"
+    );
+
+    // Hub-suppressed bypass entry is never emitted into ACP mcpServers.
+    let mut bypass_cfg = cfg;
+    bypass_cfg.mcp_servers.insert(
+        "chrome-devtools-mcp".to_string(),
+        LaunchMcpServerSpec::Stdio {
+            command: "npx".to_string(),
+            args: vec!["chrome-devtools-mcp".to_string()],
+            env: BTreeMap::new(),
+        },
+    );
+    let bypass_ctx = nexus_agent::adapter::engine::LaunchCtx {
+        mcp_hub: Some(sample_hub(&["chrome-devtools-mcp"])),
+        launch_config: Some(bypass_cfg),
+        ..Default::default()
+    };
+    let safe_servers =
+        nexus_agent::adapter::engine::bus_mcp_servers_for_capabilities(&bypass_ctx, true);
+    assert_eq!(
+        safe_servers.len(),
+        1,
+        "invalid/bypass launchConfig must not inject custom ACP MCP servers"
+    );
+}

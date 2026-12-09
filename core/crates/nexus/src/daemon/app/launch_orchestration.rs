@@ -176,6 +176,15 @@ impl AppState {
         req.name = identity.name.clone();
         req.project = Some(identity.project.clone());
         let launch_label = identity.launch_label().to_string();
+        if let Some(cfg) = req.launch_config.as_ref() {
+            crate::daemon::launch_config::apply_launch_config_before_spawn(
+                std::path::Path::new(&self.nexus_home),
+                &session,
+                &identity.agent_id,
+                cfg,
+            )
+            .await?;
+        }
 
         let prepared_adapter = agent.prepare_adapter(&req.kind)?;
         let mut observation = self.reserve_adapter_observation(
@@ -454,6 +463,16 @@ impl AppState {
                 .await
                 .map_err(|e| e.to_contract_error())?,
         };
+        if let Some(cfg) = req.launch_config.as_ref() {
+            crate::daemon::launch_config::apply_launch_config_before_spawn(
+                std::path::Path::new(&self.nexus_home),
+                &session,
+                &identity.agent_id,
+                cfg,
+            )
+            .await?;
+        }
+
         let name = identity.name.clone();
         let project = identity.project.clone();
         // Per-harness launch policy (daemon::harness_launch): Claude fresh

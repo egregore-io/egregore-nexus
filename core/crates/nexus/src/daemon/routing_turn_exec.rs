@@ -1155,6 +1155,7 @@ mod tests {
                 headless: false,
                 backend: None,
                 auto_reply: None,
+                launch_config: None,
             })
             .await
             .unwrap_err();

@@ -842,6 +842,20 @@ impl Agent {
             .map_err(|e| (None, e))?;
         let resolved_memory = self.resolve_agent_memory(&env, None);
         let env = Self::merge_resolved_memory_env(&resolved_memory, env);
+        let launch_config = if let Some(nexus_home) = env_value(&env, "NEXUS_HOME") {
+            nexus_common::load_launch_config_snapshot(std::path::Path::new(&nexus_home), &session)
+                .map_err(|e| {
+                    (
+                        None,
+                        ContractError {
+                            code: nexus_contracts::codes::INVALID_PARAMS,
+                            message: format!("load launch config snapshot for {session}: {e}"),
+                        },
+                    )
+                })?
+        } else {
+            None
+        };
         let ctx = LaunchCtx {
             cwd,
             resume_configured_model: resume_model,
@@ -857,6 +871,7 @@ impl Agent {
             mcp_hub,
             extra_workspace_dirs,
             initial_session_mode,
+            launch_config,
             ..Default::default()
         };
         let adapter = match &pending.0 {
@@ -2771,6 +2786,7 @@ impl AgentTurnExecutionPort for Agent {
                     env,
                     memory_limits: resolved_memory.scope_limits(),
                     env_remove: resolved_memory.unset_env,
+                    launch_config: req.launch_config.clone(),
                     ..Default::default()
                 },
             )

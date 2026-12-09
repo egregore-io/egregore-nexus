@@ -7,6 +7,7 @@ use typeshare::typeshare;
 use crate::enums::{AutoReplyMode, Tier};
 use crate::harness::HarnessId;
 use crate::ids::{AgentId, MessageId, SessionId};
+use crate::launch_config::LaunchConfig;
 
 /// `nexus admin route <notif> --to <name|thread>` — ad-hoc, one-shot forward (NOT a standing rule).
 #[typeshare]
@@ -80,6 +81,11 @@ pub struct SpawnRequest {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_reply: Option<AutoReplyMode>,
+    /// Optional resolved per-agent launch configuration (`T-1103`) handed over by the Lens Nexus
+    /// plugin or CLI (settings, non-Hub MCP servers, Hub grants, and launch-local skills).
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launch_config: Option<LaunchConfig>,
 }
 
 impl SpawnRequest {
@@ -109,6 +115,9 @@ pub struct SpawnResponse {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReviveRequest {
     pub session_id: SessionId,
+    /// Optional freshly resolved per-agent launch config (`T-1103`) handed over on explicit resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_config: Option<crate::LaunchConfig>,
 }
 
 /// Switch one registered canonical Nexus agent runtime between headed (`pty`) and headless (`acp`)

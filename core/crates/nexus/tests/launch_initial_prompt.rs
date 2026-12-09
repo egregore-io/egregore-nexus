@@ -151,7 +151,8 @@ fn launch_request(name: &str, initial_prompt: Option<&str>) -> SpawnRequest {
         headless: true,
         backend: None,
         auto_reply: None,
-    }
+    },
+    launch_config: None,
 }
 
 async fn wait_for_registered(state: &AppState, name: &str) -> SessionId {

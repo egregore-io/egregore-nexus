@@ -346,7 +346,8 @@ fn spawn_request() -> SpawnRequest {
         headless: true,
         backend: None,
         auto_reply: None,
-    }
+    },
+    launch_config: None,
 }
 
 fn id_launch_request(agent_id: &str) -> SpawnRequest {
@@ -363,7 +364,8 @@ fn id_launch_request(agent_id: &str) -> SpawnRequest {
         headless: true,
         backend: None,
         auto_reply: None,
-    }
+    },
+    launch_config: None,
 }
 
 fn new_agent(agent_id: &str, name: &str) -> NewAgent {
@@ -437,7 +439,8 @@ fn codex_resume_request(name: &str) -> SpawnRequest {
         headless: false,
         backend: None,
         auto_reply: None,
-    }
+    },
+    launch_config: None,
 }
 
 fn codex_resume_request_without_name() -> SpawnRequest {
@@ -454,7 +457,8 @@ fn codex_resume_request_without_name() -> SpawnRequest {
         headless: false,
         backend: None,
         auto_reply: None,
-    }
+    },
+    launch_config: None,
 }
 
 fn claude_resume_request(name: &str) -> SpawnRequest {
@@ -471,7 +475,8 @@ fn claude_resume_request(name: &str) -> SpawnRequest {
         headless: false,
         backend: None,
         auto_reply: None,
-    }
+    },
+    launch_config: None,
 }
 
 fn opencode_resume_request(name: &str) -> SpawnRequest {
@@ -488,7 +493,8 @@ fn opencode_resume_request(name: &str) -> SpawnRequest {
         headless: false,
         backend: None,
         auto_reply: None,
-    }
+    },
+    launch_config: None,
 }
 
 #[tokio::test]
@@ -622,6 +628,7 @@ async fn explicit_launch_rejects_cross_project_name_collision() {
                 headless: true,
                 backend: None,
                 auto_reply: None,
+                launch_config: None,
             },
             PROJECT,
             None,
@@ -1228,6 +1235,7 @@ async fn daemon_launch_without_cwd_uses_stable_agent_id_fallback_workspace() {
         headless: false,
         backend: Some("pty".into()),
         auto_reply: None,
+        launch_config: None,
     };
 
     let response = state
@@ -2063,6 +2071,7 @@ async fn flag_resume_launch_for_dead_headed_hermes_does_not_revive_in_place() {
         headless: false,
         backend: None,
         auto_reply: None,
+        launch_config: None,
     };
 
     let response = state.launch_agent(request, PROJECT, None).await.unwrap();

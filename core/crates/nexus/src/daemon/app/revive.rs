@@ -21,6 +21,7 @@ impl AppState {
     pub(crate) async fn resume_registered_session(
         &self,
         session: &SessionId,
+        launch_config: Option<&nexus_contracts::LaunchConfig>,
     ) -> Result<nexus_contracts::SpawnResponse, ContractError> {
         let invalid = |reason: &str| {
             NexusError::Invalid(format!("cannot resume {session}: {reason}")).to_contract_error()
@@ -46,6 +47,15 @@ impl AppState {
             .ok_or_else(|| invalid("agent identity is absent"))?;
         if identity.disabled_at.is_some() {
             return Err(invalid("agent identity is disabled"));
+        }
+        if let Some(cfg) = launch_config {
+            crate::daemon::launch_config::apply_launch_config_before_spawn(
+                std::path::Path::new(&self.nexus_home),
+                session,
+                agent_id,
+                cfg,
+            )
+            .await?;
         }
         let resumed = self.explicit_resume_row(row, None).await?;
         if &resumed != session {

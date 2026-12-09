@@ -72,6 +72,7 @@ async fn resume_target(
             command_kinds::harness::REVIVE,
             &ReviveRequest {
                 session_id: plan.session_id.clone(),
+                launch_config: None,
             },
         )
         .await?;

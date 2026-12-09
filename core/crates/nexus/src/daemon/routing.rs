@@ -755,6 +755,11 @@ async fn route_revive(
     {
         let device_caller = caller.as_ref().expect("checked above");
         let request: nexus_contracts::ReviveRequest = parse(&req.params)?;
+        if request.launch_config.is_some() {
+            return Err(unauthorized(
+                "launchConfig is restricted to owner operator resumes",
+            ));
+        }
         let session = Sessions::new(&state.store)
             .find_by_session_id(&request.session_id)
             .await
@@ -795,7 +800,7 @@ async fn route_revive(
         parse(&req.params)?
     };
     let response = state
-        .resume_registered_session(&request.session_id)
+        .resume_registered_session(&request.session_id, request.launch_config.as_ref())
         .await
         .map_err(|error| contract_to_rpc(&error))?;
     Ok(serde_json::to_value(response).unwrap())

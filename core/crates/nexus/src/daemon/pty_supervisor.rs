@@ -31,14 +31,14 @@ use nexus_harness_antigravity::headed::{
     extract_and_strip_settings_args, has_settings_arg,
 };
 use nexus_harness_antigravity::native::bridge::{
-    default_transcript_path_for_conversation, write_launch_bridge_with_mcp_hub_and_custom_settings,
+    default_transcript_path_for_conversation,
     AntigravityNativeBridgePaths,
 };
 use nexus_harness_antigravity::storage::{AntigravityRuntimeLaunch, AntigravityRuntimeStateRepo};
 use nexus_harness_antigravity::STRIPPED_AMBIENT_API_KEYS;
 use nexus_harness_claude::headed::headed_pty_args_with_mcp_hub;
 use nexus_harness_claude::native::bridge::{
-    write_launch_settings_with_mcp_hub_in_cwd, ClaudeNativeBridgePaths,
+    ClaudeNativeBridgePaths,
 };
 use nexus_harness_claude::storage::{ClaudeRuntimeLaunch, ClaudeRuntimeStateRepo};
 use nexus_harness_codex::{
@@ -6703,6 +6703,23 @@ impl PtySupervisor {
                 args.extend(harness_args.iter().cloned());
             }
             append_claude_settings_arg(&mut args, &paths);
+            if let Ok(Some(launch_cfg)) =
+                crate::daemon::launch_config::load_launch_config_snapshot(
+                    &default_nexus_state_dir(),
+                    t.session,
+                )
+            {
+                if let Some(plugin_dir) =
+                    nexus_harness_claude::native::bridge::materialize_launch_skills_plugin(
+                        &paths,
+                        &launch_cfg.skills,
+                    )
+                    .map_err(|e| PtyError::Io(format!("materialize claude launch skills: {e}")))?
+                {
+                    args.push("--plugin-dir".into());
+                    args.push(plugin_dir.to_string_lossy().into_owned());
+                }
+            }
             if let Some(store) = &self.runtime_store {
                 let model = nexus_harness_claude::headed::model_flag_from_tail(harness_args);
                 let effort = nexus_harness_claude::headed::effort_flag_from_tail(harness_args);
@@ -6751,9 +6768,28 @@ impl PtySupervisor {
             args = remaining_args;
         }
         if agent == "codex" {
+            let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(
+                &default_nexus_state_dir(),
+                t.session,
+            )
+            .map_err(|e| PtyError::Io(format!("load codex launch config snapshot: {e}")))?;
             if let Some(hub) = &mcp_hub {
-                args = nexus_harness_codex::headed_pty_args_with_mcp_hub(hub);
+                args = nexus_harness_codex::headed::headed_pty_args_with_launch_config(
+                    Some(hub),
+                    launch_cfg.as_ref(),
+                )
+                .map_err(PtyError::Io)?;
                 args.extend(harness_args.iter().cloned());
+            } else if let Some(cfg) = launch_cfg.as_ref() {
+                let extra = nexus_harness_codex::headed::codex_launch_config_overrides(None, Some(cfg))
+                    .map_err(PtyError::Io)?;
+                let mut merged = Vec::with_capacity(extra.len() * 2 + args.len());
+                for item in extra {
+                    merged.push("-c".into());
+                    merged.push(item);
+                }
+                merged.extend(args);
+                args = merged;
             }
         }
         let resolved_memory = self.resolved_agent_memory(agent, Some(t.agent_id));
@@ -7167,16 +7203,20 @@ impl PtySupervisor {
         let launch_label = name.unwrap_or(agent_id);
         nexus_harness_claude::skill::install_bus_skill(cwd);
         let paths = ClaudeNativeBridgePaths::new(state_dir, session);
-        write_launch_settings_with_mcp_hub_in_cwd(
+        let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(state_dir, session)
+            .map_err(|e| PtyError::Io(format!("load claude launch config snapshot: {e}")))?;
+        nexus_harness_claude::native::bridge::write_bridge_identity(&paths, launch_label, session)
+            .map_err(|e| PtyError::Io(format!("write claude bridge identity: {e}")))?;
+        nexus_harness_claude::native::bridge::write_launch_settings_with_launch_config(
             &paths,
+            mcp_hub,
             launch_label,
-            Some(session),
             project,
             nexus_exe,
             client_key,
             "claude",
             Some(Path::new(cwd)),
-            mcp_hub,
+            launch_cfg.as_ref(),
         )
         .map_err(|e| PtyError::Io(format!("write claude native bridge settings: {e}")))?;
         if let Some(store) = &self.runtime_store {
@@ -7345,7 +7385,9 @@ impl PtySupervisor {
     ) -> Result<AntigravityNativeBridgePaths, PtyError> {
         let launch_label = name.unwrap_or(agent_id);
         let paths = AntigravityNativeBridgePaths::new(state_dir, session);
-        write_launch_bridge_with_mcp_hub_and_custom_settings(
+        let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(state_dir, session)
+            .map_err(|e| PtyError::Io(format!("load antigravity launch config snapshot: {e}")))?;
+        nexus_harness_antigravity::native::bridge::write_launch_bridge_with_launch_config(
             &paths,
             Path::new(cwd),
             extra_trusted_dirs,
@@ -7357,6 +7399,7 @@ impl PtySupervisor {
             client_key,
             "agy",
             mcp_hub,
+            launch_cfg.as_ref(),
         )
         .map_err(|e| PtyError::Io(format!("write antigravity native bridge files: {e}")))?;
         if let Some(store) = &self.runtime_store {

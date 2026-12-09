@@ -11,6 +11,7 @@ pub mod credential;
 pub mod error;
 pub mod ids;
 pub mod input_receipt;
+pub mod launch_config;
 pub mod log;
 pub mod mcp_hub;
 pub mod node_identity;
@@ -44,6 +45,10 @@ pub use credential::hash_runtime_credential;
 pub use error::NexusError;
 pub use ids::{
     new_binding_id, new_message_id, new_project_id, new_session_id, new_source_token, new_thread_id,
+};
+pub use launch_config::{
+    launch_config_snapshot_path, load_launch_config_snapshot, remove_launch_config_snapshot,
+    save_launch_config_snapshot,
 };
 pub use log::init_tracing;
 pub use mcp_hub::{

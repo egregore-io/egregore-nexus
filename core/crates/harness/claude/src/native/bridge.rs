@@ -209,13 +209,194 @@ pub fn write_mcp_hub_config(
     paths: &ClaudeNativeBridgePaths,
     hub: &nexus_common::McpHubLaunchConfig,
 ) -> std::io::Result<PathBuf> {
+    write_mcp_hub_config_with_launch_config(paths, hub, None)
+}
+
+/// Atomically write the launch-local `0600` MCP Hub config file (`<bridge_dir>/mcp-config.json`),
+/// optionally merging validated agent-local (non-Hub) `launch_config.mcp_servers` alongside
+/// `"nexus-bus"` without ever allowing `"nexus-bus"` or active Hub-suppressed servers to be
+/// overridden (`T-1103`).
+pub fn write_mcp_hub_config_with_launch_config(
+    paths: &ClaudeNativeBridgePaths,
+    hub: &nexus_common::McpHubLaunchConfig,
+    launch_config: Option<&nexus_contracts::LaunchConfig>,
+) -> std::io::Result<PathBuf> {
     hub.validate()
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    if let Some(cfg) = launch_config {
+        cfg.validate(&hub.suppressed_servers)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    }
+    std::fs::create_dir_all(&paths.bridge_dir)?;
     let path = paths.mcp_config_path();
-    let payload = crate::headed::mcp_hub_config_json(hub);
+    let mut payload = crate::headed::mcp_hub_config_json(hub);
+    if let Some(cfg) = launch_config {
+        if let Some(servers) = payload.get_mut("mcpServers").and_then(Value::as_object_mut) {
+            for (name, spec) in &cfg.mcp_servers {
+                servers.insert(name.clone(), claude_mcp_server_spec_json(spec));
+            }
+        }
+    }
     let body = serde_json::to_string_pretty(&payload)?;
     nexus_common::write_private_file_atomic(&path, &body)?;
     Ok(path)
+}
+
+fn claude_mcp_server_spec_json(spec: &nexus_contracts::LaunchMcpServerSpec) -> Value {
+    match spec {
+        nexus_contracts::LaunchMcpServerSpec::Stdio { command, args, env } => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("command".into(), Value::String(command.clone()));
+            if !args.is_empty() {
+                obj.insert(
+                    "args".into(),
+                    Value::Array(args.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            if !env.is_empty() {
+                let env_obj = env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                obj.insert("env".into(), Value::Object(env_obj));
+            }
+            Value::Object(obj)
+        }
+        nexus_contracts::LaunchMcpServerSpec::Http { url, headers } => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), Value::String("http".into()));
+            obj.insert("url".into(), Value::String(url.clone()));
+            if !headers.is_empty() {
+                let hdr_obj = headers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                obj.insert("headers".into(), Value::Object(hdr_obj));
+            }
+            Value::Object(obj)
+        }
+    }
+}
+
+/// Prepare the bridge directory and write launch-local Claude settings merged with optional
+/// caller-supplied [`nexus_contracts::LaunchConfig`] (`T-1103`). Nexus-owned bridge keys
+/// (`hooks`, `statusLine`, `mcpServers`, Hub suppression keys) always take precedence over
+/// caller settings so agent config can never break hooks or bus connectivity.
+#[allow(clippy::too_many_arguments)]
+pub fn write_launch_settings_with_launch_config(
+    paths: &ClaudeNativeBridgePaths,
+    mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
+    name: &str,
+    project: &str,
+    nexus_exe: &str,
+    client_key: &str,
+    agent: &str,
+    cwd: Option<&Path>,
+    launch_config: Option<&nexus_contracts::LaunchConfig>,
+) -> std::io::Result<Value> {
+    let suppressed = mcp_hub
+        .map(|h| h.suppressed_servers.as_slice())
+        .unwrap_or(&[]);
+    if let Some(cfg) = launch_config {
+        cfg.validate(suppressed)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    }
+    std::fs::create_dir_all(&paths.bridge_dir)?;
+    if let Some(hub) = mcp_hub {
+        write_mcp_hub_config_with_launch_config(paths, hub, launch_config)?;
+    }
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let chain = discover_user_statusline_command(cwd, config_dir.as_deref(), home.as_deref());
+    let mut nexus_settings = launch_settings_with_mcp_hub_and_statusline(
+        paths,
+        mcp_hub,
+        name,
+        project,
+        nexus_exe,
+        client_key,
+        agent,
+        chain.as_deref(),
+    );
+    if mcp_hub.is_none() {
+        if let Some(cfg) = launch_config {
+            if let Some(servers) = nexus_settings
+                .get_mut("mcpServers")
+                .and_then(Value::as_object_mut)
+            {
+                for (sname, spec) in &cfg.mcp_servers {
+                    servers.insert(sname.clone(), claude_mcp_server_spec_json(spec));
+                }
+            }
+        }
+    }
+    let merged = if let Some(caller_settings) = launch_config.and_then(|c| c.settings.as_ref()) {
+        let mut base = caller_settings.clone();
+        if let Value::Object(nexus_obj) = nexus_settings {
+            nexus_contracts::deep_merge_json_overlay(&mut base, nexus_obj);
+        }
+        Value::Object(base)
+    } else {
+        nexus_settings
+    };
+    let body = serde_json::to_vec_pretty(&merged)?;
+    nexus_common::write_private_file_atomic(&paths.settings_path, &body_to_str(&body)?)?;
+    Ok(merged)
+}
+
+fn body_to_str(bytes: &[u8]) -> std::io::Result<&str> {
+    std::str::from_utf8(bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
+/// Materialize resolved launch-local skills into `<bridge_dir>/launch-skills-plugin/` so Claude
+/// loads them via `--plugin-dir` without mutating `~/.claude/` or shared git repositories (`T-1103`).
+pub fn materialize_launch_skills_plugin(
+    paths: &ClaudeNativeBridgePaths,
+    skills: &[nexus_contracts::LaunchSkillSpec],
+) -> std::io::Result<Option<PathBuf>> {
+    let plugin_dir = paths.bridge_dir.join("launch-skills-plugin");
+    if let Ok(meta) = std::fs::symlink_metadata(&plugin_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing symlink launch-skills-plugin directory",
+            ));
+        }
+        if meta.file_type().is_dir() {
+            std::fs::remove_dir_all(&plugin_dir)?;
+        }
+    }
+    if skills.is_empty() {
+        return Ok(None);
+    }
+    let meta_dir = plugin_dir.join(".claude-plugin");
+    let skills_root = plugin_dir.join("skills");
+    std::fs::create_dir_all(&meta_dir)?;
+    std::fs::create_dir_all(&skills_root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&plugin_dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&meta_dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&skills_root, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let manifest = serde_json::to_string_pretty(&json!({
+        "name": "nexus-launch-skills",
+        "version": "1.0.0",
+    }))?;
+    nexus_common::write_private_file_atomic(&meta_dir.join("plugin.json"), &manifest)?;
+    for skill in skills {
+        let sdir = skills_root.join(&skill.name);
+        std::fs::create_dir_all(&sdir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sdir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        nexus_common::write_private_file_atomic(&sdir.join("SKILL.md"), &skill.content)?;
+    }
+    Ok(Some(plugin_dir))
 }
 
 /// Prepare the bridge directory and write its launch-local Claude settings.

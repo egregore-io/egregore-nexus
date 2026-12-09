@@ -2922,6 +2922,147 @@ pub fn write_launch_bridge_with_custom_settings_and_mcp_hub(
     Ok(settings)
 }
 
+fn agy_mcp_server_spec_json(spec: &nexus_contracts::LaunchMcpServerSpec) -> Value {
+    match spec {
+        nexus_contracts::LaunchMcpServerSpec::Stdio { command, args, env } => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("command".into(), Value::String(command.clone()));
+            if !args.is_empty() {
+                obj.insert(
+                    "args".into(),
+                    Value::Array(args.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            if !env.is_empty() {
+                let env_obj = env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                obj.insert("env".into(), Value::Object(env_obj));
+            }
+            Value::Object(obj)
+        }
+        nexus_contracts::LaunchMcpServerSpec::Http { url, headers } => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("serverUrl".into(), Value::String(url.clone()));
+            if !headers.is_empty() {
+                let hdr_obj = headers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                obj.insert("headers".into(), Value::Object(hdr_obj));
+            }
+            Value::Object(obj)
+        }
+    }
+}
+
+/// Write headed Antigravity bridge files with optional per-agent [`nexus_contracts::LaunchConfig`]
+/// (`T-1103`): merges caller `settings` underneath Nexus-owned bridge settings, merges validated
+/// non-Hub `mcp_servers` into `<cwd>/.agents/plugins/nx-<8hex>/mcp_config.json`, and materializes
+/// launch-local skills into `<cwd>/.agents/plugins/nx-<8hex>/skills/<name>/SKILL.md`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_launch_bridge_with_launch_config(
+    paths: &AntigravityNativeBridgePaths,
+    cwd: &Path,
+    extra_trusted_dirs: &[String],
+    custom_settings_path: Option<&Path>,
+    name: &str,
+    session_id: Option<&SessionId>,
+    project: &str,
+    nexus_exe: &str,
+    client_key: &str,
+    agent: &str,
+    mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
+    launch_config: Option<&nexus_contracts::LaunchConfig>,
+) -> std::io::Result<Value> {
+    let suppressed = mcp_hub
+        .map(|h| h.suppressed_servers.as_slice())
+        .unwrap_or(&[]);
+    if let Some(cfg) = launch_config {
+        cfg.validate(suppressed)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    }
+    let user_settings_path = default_user_settings_path();
+    let nexus_settings = write_launch_bridge_with_custom_settings_and_mcp_hub(
+        paths,
+        cwd,
+        extra_trusted_dirs,
+        user_settings_path.as_deref(),
+        custom_settings_path,
+        name,
+        session_id,
+        project,
+        nexus_exe,
+        client_key,
+        agent,
+        mcp_hub,
+    )?;
+
+    let Some(cfg) = launch_config else {
+        return Ok(nexus_settings);
+    };
+
+    let final_settings = if let Some(caller_settings) = cfg.settings.as_ref() {
+        let mut base = caller_settings.clone();
+        if let Value::Object(nexus_obj) = nexus_settings {
+            nexus_contracts::deep_merge_json_overlay(&mut base, nexus_obj);
+        }
+        let merged = Value::Object(base);
+        write_file_atomic_no_symlink(
+            &paths.settings_path,
+            &serde_json::to_vec_pretty(&merged)?,
+            0o600,
+        )?;
+        merged
+    } else {
+        nexus_settings
+    };
+
+    let plugin_name = plugin_name_for_session(session_id);
+    let pdir = ensure_chain_no_symlink(cwd, &[".agents", "plugins", &plugin_name], 0o700)?;
+    if !cfg.mcp_servers.is_empty() {
+        let mcp_path = pdir.join("mcp_config.json");
+        reject_existing_symlink(&mcp_path)?;
+        let raw = std::fs::read_to_string(&mcp_path)?;
+        let mut mcp_val: Value = serde_json::from_str(&raw)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        if let Some(servers) = mcp_val.get_mut("mcpServers").and_then(Value::as_object_mut) {
+            for (sname, spec) in &cfg.mcp_servers {
+                servers.insert(sname.clone(), agy_mcp_server_spec_json(spec));
+            }
+        }
+        nexus_common::write_private_file_atomic(&mcp_path, &serde_json::to_string_pretty(&mcp_val)?)?;
+    }
+
+    if !cfg.skills.is_empty() {
+        let skills_root = ensure_chain_no_symlink(&pdir, &["skills"], 0o700)?;
+        for skill in &cfg.skills {
+            let sdir = ensure_chain_no_symlink(&skills_root, &[&skill.name], 0o700)?;
+            write_file_atomic_no_symlink(&sdir.join("SKILL.md"), skill.content.as_bytes(), 0o600)?;
+        }
+    }
+
+    Ok(final_settings)
+}
+
+/// Materialize launch-local skills for headless `agy acp` inside `<cwd>/.agents/skills/<name>/SKILL.md`
+/// without creating a headed `nx-<8hex>` plugin directory (`T-1103`).
+pub fn materialize_headless_launch_skills(
+    cwd: &Path,
+    skills: &[nexus_contracts::LaunchSkillSpec],
+) -> std::io::Result<()> {
+    if skills.is_empty() {
+        return Ok(());
+    }
+    let skills_root = ensure_chain_no_symlink(cwd, &[".agents", "skills"], 0o700)?;
+    for skill in skills {
+        let sdir = ensure_chain_no_symlink(&skills_root, &[&skill.name], 0o700)?;
+        write_file_atomic_no_symlink(&sdir.join("SKILL.md"), skill.content.as_bytes(), 0o600)?;
+    }
+    Ok(())
+}
+
 fn remove_stale_legacy_plugin_dir(
     cwd: &Path,
     session_id: Option<&SessionId>,
