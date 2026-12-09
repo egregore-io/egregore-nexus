@@ -101,6 +101,8 @@ export interface GatewayProjectionConsumerOptions {
   onSkippedFailure?: (failure: ProjectionSkippedFailure) => void;
   /** Skip writing Class A status churn into `projection_events` (default false unless enabled by GatewayProjectionService). */
   skipClassAProjectionEventLog?: boolean;
+  /** Skip writing Class B durable facts into legacy `projection_events` (e.g. when `rawEventQueue` is active). */
+  skipLegacyProjectionEventLog?: boolean | (() => boolean);
 }
 
 export interface ProjectionFrameOutcome {
@@ -383,8 +385,11 @@ export class GatewayProjectionConsumer {
       return { outcome: "gap" };
     }
 
+    const optSkipLegacy = typeof this.options.skipLegacyProjectionEventLog === "function"
+      ? this.options.skipLegacyProjectionEventLog()
+      : (this.options.skipLegacyProjectionEventLog ?? false);
     const skipLegacyProjectionEventLog =
-      frame.t === "durable.event" || frame.t === "raw.durable";
+      frame.t === "durable.event" || frame.t === "raw.durable" || optSkipLegacy;
     const event = frame.t === "projection" ? frame.event : extractDurableEvent(frame);
     if (!isProjectionEvent(event)) {
       await this.quarantine(event, "malformed projection envelope");

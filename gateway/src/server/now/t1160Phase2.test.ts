@@ -626,13 +626,14 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     expect(durableSeq).not.toBe(busRowId);
   });
 
-  it("consumes Phase 1 rawEventQueue hello/bootstrap/raw.live/durable.event over daemonPushRelay while staying compatible with pre-Phase-1 daemons", async () => {
+  it("consumes exact Phase 1 6b6b982b wire frames (hello/ready/bootstrap.snapshot/raw.live/projection+ack) while staying compatible with pre-Phase-1 daemons", async () => {
     const dir = await mkdtemp(join(tmpdir(), "nexus-t1160-relay-"));
     tempDirs.push(dir);
     const sockPath = join(dir, "push.sock");
     process.env.NEXUS_HOME = dir;
 
     let capturedHello: Record<string, unknown> | undefined;
+    const capturedAcks: Array<Record<string, unknown>> = [];
     let activeSocket!: Socket;
     const fixture = await startPushFixture(sockPath, (frame, socket) => {
       activeSocket = socket;
@@ -640,31 +641,131 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
         capturedHello = frame;
         writeFramedJson(socket, {
           t: "ready",
+          version: 1,
           daemonBootId: "daemon-phase1-boot",
+          resume: "store",
+          catchupBoundary: true,
+          turnObservation: true,
           rawEventQueue: true,
         });
         writeFramedJson(socket, {
           t: "bootstrap.snapshot",
           daemonBootId: "daemon-phase1-boot",
           capturedAt: 3000,
-          agents: [{ agentId: "a_relay", name: "relay-agent", state: "active", status: "online" }],
-          runtimes: [{ runtimeId: "rt_relay", agentId: "a_relay", sessionId: "ses_relay", status: "running", startedAt: 2900 }],
+          agents: [
+            {
+              agentId: "a_relay",
+              name: "relay-agent",
+              kind: "agent",
+              project: "proj-p1",
+              defaultHarness: "codex",
+              role: "worker",
+              tier: "member",
+              owner: "Earl",
+              ownerProject: "proj-p1",
+              ownerSessionId: "s_earl",
+              ownerAgentId: "u_earl",
+              accessGrants: [
+                {
+                  principalProject: "proj-p1",
+                  principalName: "Trisha",
+                  principalSessionId: "s_trisha",
+                  principalAgentId: "u_trisha",
+                  role: "viewer",
+                },
+              ],
+              disabledAt: null,
+              createdAt: 2800,
+              agentMetadata: {},
+              metadataRevision: 2,
+            },
+          ],
+          runtimes: [
+            {
+              runtimeId: "rt_relay",
+              sessionId: "rt_relay",
+              agentId: "a_relay",
+              name: "relay-agent",
+              kind: "agent",
+              harness: "codex",
+              mode: "headless",
+              backend: null,
+              cwd: "/tmp/proj",
+              transport: "acp",
+              presence: "online",
+              active: true,
+              paused: false,
+              currentWork: "wire-check",
+              startedAt: 2900,
+              stoppedAt: null,
+              lastHeartbeat: 2950,
+              nativeResumeKey: null,
+              modelReportRevision: 4,
+              modelReport: { reportRevision: 4, model: "gpt-5.4" },
+              supervisionReport: { revision: 3, state: "healthy" },
+              subagents: [{ id: "sub_1", status: "running" }],
+            },
+            {
+              runtimeId: "rt_relay_stopped",
+              sessionId: "rt_relay_stopped",
+              agentId: "a_relay",
+              name: "relay-agent",
+              kind: "agent",
+              harness: "codex",
+              mode: "headless",
+              backend: null,
+              cwd: "/tmp/proj",
+              transport: "acp",
+              presence: "offline",
+              active: false,
+              paused: false,
+              currentWork: null,
+              startedAt: 2500,
+              stoppedAt: 2700,
+              lastHeartbeat: 2650,
+              nativeResumeKey: null,
+              modelReportRevision: 0,
+            },
+          ],
         });
         writeFramedJson(socket, {
           t: "raw.live",
-          kind: "presence.changed",
+          eventId: "presence:p1",
+          daemonEpoch: "daemon-phase1-boot",
           occurredAt: 3100,
-          payload: { agentId: "a_relay", runtimeId: "rt_relay", presence: "busy" },
+          kind: "presence.changed",
+          version: 1,
+          payload: { runtimeId: "rt_relay", presence: "busy", paused: true },
         });
         writeFramedJson(socket, {
-          t: "durable.event",
-          eventId: "grant:relay-1",
+          t: "raw.live",
+          eventId: "subagents:rt_relay:1",
           daemonEpoch: "daemon-phase1-boot",
-          seq: 1,
-          occurredAt: 3200,
-          kind: "grant.audit",
-          payload: { agentId: "a_relay", granteeActorId: "u_bob", action: "granted" },
+          occurredAt: 3150,
+          kind: "runtime.subagents.changed",
+          version: 1,
+          payload: { runtimeId: "rt_relay", agentId: "a_relay" },
         });
+        writeFramedJson(socket, {
+          t: "projection",
+          event: {
+            eventId: "message:relay-1",
+            daemonEpoch: "daemon-phase1-boot",
+            seq: 1,
+            occurredAt: 3200,
+            kind: "message.accepted",
+            version: 1,
+            payload: {
+              messageId: "relay-1",
+              scope: "dm",
+              fromAgentId: "u_earl",
+              toAgentId: "a_relay",
+              body: "wire parity",
+            },
+          },
+        });
+      } else if (frame.t === "projection.ack") {
+        capturedAcks.push(frame);
       }
     });
     fixtures.push(fixture);
@@ -686,7 +787,31 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     expect(conn.rawEventQueueSupported).toBe(true);
     await waitFor(() => nowStore.getMembers().some((m) => m.agentId === "a_relay" && m.presence === "busy"));
     await waitFor(async () => (await getDurableEventsStats(db)).rowCount === 1);
+    await waitFor(() => capturedAcks.length >= 1);
+    expect(capturedAcks[0]).toEqual({
+      t: "projection.ack",
+      ack: { daemonEpoch: "daemon-phase1-boot", throughSeq: 1 },
+    });
     expect((await db.execute("SELECT count(*) AS n FROM projection_events")).rows[0]?.n).toBe(0);
+
+    // Verify Phase 1 bootstrap metadata + ACL grants + subagents + paused survived even with `agentMetadata: {}`.
+    expect(nowStore.getMembers({ project: "proj-p1" })).toHaveLength(1);
+    expect(nowStore.getRuntimes({ includeStopped: true })).toHaveLength(2);
+    const liveMember = nowStore.getMembers()[0]!;
+    expect(liveMember.currentWork).toBe("wire-check");
+    expect(liveMember.subagents).toEqual([{ id: "sub_1", status: "running" }]);
+    expect(
+      nowStore.canObserveSync(
+        { agentId: "u_trisha", sessionId: "s_trisha", name: "Trisha", project: "proj-p1", kind: Kind.Human, tier: Tier.Agent },
+        { agentId: "a_relay", sessionId: "rt_relay" },
+      ),
+    ).toBe(true);
+    expect(
+      nowStore.canObserveSync(
+        { agentId: "u_stranger", sessionId: "s_stranger", name: "Stranger", project: "proj-p1", kind: Kind.Human, tier: Tier.Agent },
+        { agentId: "a_relay", sessionId: "rt_relay" },
+      ),
+    ).toBe(false);
 
     // Also test legacy pre-Phase-1 daemon (no rawEventQueue field in `ready`) stays backward-compatible.
     await service.close();

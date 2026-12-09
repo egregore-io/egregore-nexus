@@ -325,6 +325,7 @@ export class GatewayProjectionService {
       ack: (ack) => Promise.resolve(connection.ackProjection(ack)),
     }, {
       skipClassAProjectionEventLog: options.skipClassAProjectionEventLog ?? true,
+      skipLegacyProjectionEventLog: () => this.connection.rawEventQueueSupported === true,
       afterCommit: async (event, result, context) => {
         if (result !== "applied") {
           if (context.epochChanged) {
@@ -1083,7 +1084,8 @@ export class GatewayProjectionService {
   private handleRawLiveSignal(rawFrame: Record<string, unknown>): void {
     if (this.closed) return;
     if (!this.nowStore) return;
-    const applied = this.nowStore.recordRawLiveSignal(rawFrame, this.now());
+    const occurredAt = typeof rawFrame.occurredAt === "number" ? rawFrame.occurredAt : this.now();
+    const applied = this.nowStore.recordRawLiveSignal(rawFrame, occurredAt);
     if (!applied) return;
     const kind = typeof rawFrame.kind === "string"
       ? rawFrame.kind
@@ -1105,19 +1107,28 @@ export class GatewayProjectionService {
       this.changeBus.publish("runtime-snapshots");
       this.changeBus.publish("fleet-roster");
       this.changeBus.publish("runtimes");
-      if (typeof payload.runtimeId === "string" && payload.runtimeId) {
-        this.changeBus.publish(`runtime:${payload.runtimeId}`);
+      const runtimeId = typeof payload.runtimeId === "string" && payload.runtimeId ? payload.runtimeId : undefined;
+      if (runtimeId) {
+        this.changeBus.publish(`runtime:${runtimeId}`);
       }
-      if (typeof payload.agentId === "string" && payload.agentId) {
-        this.changeBus.publish(`agent-runtimes:${payload.agentId}`);
+      const agentId =
+        (typeof payload.agentId === "string" && payload.agentId ? payload.agentId : undefined)
+        ?? (runtimeId
+          ? this.nowStore.getRuntimes({ includeStopped: true }).find((r) => r.runtimeId === runtimeId)?.agentId
+          : undefined);
+      if (agentId) {
+        this.changeBus.publish(`agent-runtimes:${agentId}`);
       }
+      const eventId = typeof rawFrame.eventId === "string" && rawFrame.eventId
+        ? rawFrame.eventId
+        : `raw:${occurredAt}`;
       void publishProjectionPushEvents(
         this.db,
         {
-          eventId: `raw:${this.now()}`,
+          eventId,
           daemonEpoch: this.nowStore.daemonBootId ?? "raw",
           seq: this.nowStore.liveSeq,
-          occurredAt: this.now(),
+          occurredAt,
           kind: kind as CanonicalProjectionEvent["kind"],
           version: 1,
           payload,

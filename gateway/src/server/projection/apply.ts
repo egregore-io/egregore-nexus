@@ -198,6 +198,10 @@ async function applyDurableOnlyEvent(
     });
     const cursorRow = cursor.rows[0];
     const previousEpoch = cursorRow?.daemon_epoch;
+    const previousSeq =
+      cursorRow?.through_seq !== undefined && cursorRow?.through_seq !== null
+        ? Number(cursorRow.through_seq)
+        : null;
     const epochChanged =
       previousEpoch !== undefined
       && previousEpoch !== null
@@ -207,6 +211,13 @@ async function applyDurableOnlyEvent(
       const retiredContext = { epochChanged: false, replayedFromPriorEpoch: true, retiredEpoch: true };
       options?.onContext?.(retiredContext);
       await tx.rollback();
+      return "duplicate";
+    }
+    if (!epochChanged && previousSeq !== null && event.seq <= previousSeq) {
+      const dupContext = { epochChanged: false, replayedFromPriorEpoch: false, retiredEpoch: false };
+      options?.onContext?.(dupContext);
+      options?.onBeforeCommit?.({ ...dupContext, outcome: "duplicate" });
+      await tx.commit();
       return "duplicate";
     }
 

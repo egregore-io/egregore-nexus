@@ -390,6 +390,7 @@ export function createGatewayNowStore(options = {}) {
       ? (subagentsByRuntimeId?.[runtimeId] ?? rt?.subagents)
       : undefined;
     const subagents = Array.isArray(rawSubagents) && rawSubagents.length > 0 ? rawSubagents : undefined;
+    const currentWork = str(rt?.currentWork) ?? str(metadata.currentWork);
     return {
       name: identity.name ?? identity.agentId,
       sessionId,
@@ -398,7 +399,7 @@ export function createGatewayNowStore(options = {}) {
       kind,
       ...(identity.tier ? { tier: identity.tier } : {}),
       presence: status,
-      ...(str(metadata.currentWork) ? { currentWork: str(metadata.currentWork) } : {}),
+      ...(currentWork ? { currentWork } : {}),
       ...(subagents ? { subagents } : {}),
     };
   }
@@ -439,8 +440,8 @@ export function createGatewayNowStore(options = {}) {
       sessionId: member.sessionId,
       activeRuntimeId: rt?.active ? rt.runtimeId : null,
       presence: member.presence,
-      paused: identity.metadata?.paused === true,
-      currentWork: member.currentWork ?? null,
+      paused: rt?.paused ?? (identity.metadata?.paused === true),
+      currentWork: rt?.currentWork ?? member.currentWork ?? null,
       harness: member.agent ?? runtime?.harness ?? null,
       kind: member.kind,
       tier: member.tier ?? null,
@@ -464,14 +465,33 @@ export function createGatewayNowStore(options = {}) {
       ...(prev?.metadata ?? {}),
       ...rawMeta,
     };
-    const nextGrants = payload.accessGrants !== undefined || payload.access_grants !== undefined
+    // Preserve top-level canonical identity fields emitted alongside `agentMetadata: {}`
+    // in Phase 1 `bootstrap.snapshot` and `identity.upserted`.
+    for (const [key, altKey] of [
+      ["project", "project"],
+      ["kind", "kind"],
+      ["defaultHarness", "default_harness"],
+      ["ownerProject", "owner_project"],
+      ["ownerSessionId", "owner_session_id"],
+      ["ownerAgentId", "owner_agent_id"],
+      ["createdAt", "created_at"],
+      ["metadataRevision", "metadata_revision"],
+    ]) {
+      const val = payload[key] !== undefined ? payload[key] : payload[altKey];
+      if (val !== undefined && val !== null) mergedMeta[key] = val;
+    }
+    if (payload.disabledAt !== undefined || payload.disabled_at !== undefined) {
+      mergedMeta.disabledAt = payload.disabledAt !== undefined ? payload.disabledAt : payload.disabled_at;
+    }
+    const grantsSpecified = payload.accessGrants !== undefined || payload.access_grants !== undefined;
+    const nextGrants = grantsSpecified
       ? parseGrants(payload.accessGrants ?? payload.access_grants, agentId)
       : prev?.accessGrants ?? parseGrants(mergedMeta.accessGrants, agentId);
-    if (nextGrants.length > 0) mergedMeta.accessGrants = nextGrants;
+    if (grantsSpecified || nextGrants.length > 0) mergedMeta.accessGrants = nextGrants;
     const next = {
       agentId,
       name: str(payload.name) ?? prev?.name ?? agentId,
-      owner: str(payload.owner) ?? prev?.owner,
+      owner: str(payload.owner) ?? str(payload.ownerName ?? payload.owner_name) ?? prev?.owner,
       role: str(payload.role) ?? prev?.role,
       tier: str(payload.tier) ?? prev?.tier,
       metadata: mergedMeta,
@@ -557,7 +577,9 @@ export function createGatewayNowStore(options = {}) {
         ? "headed"
         : "headless");
     const rawPresence = str(payload.presence ?? payload.status);
-    const active = payload.active === false || rawPresence?.toLowerCase() === "stopped"
+    const active = payload.active === false
+      || rawPresence?.toLowerCase() === "stopped"
+      || rawPresence?.toLowerCase() === "offline"
       ? false
       : true;
     const presence = active ? (rawPresence ?? "online") : "stopped";
@@ -583,6 +605,10 @@ export function createGatewayNowStore(options = {}) {
         ? previous.subagents
         : undefined;
 
+    const paused = typeof payload.paused === "boolean" ? payload.paused : (previous?.paused ?? false);
+    const currentWork = payload.currentWork === null
+      ? undefined
+      : (str(payload.currentWork ?? payload.current_work) ?? previous?.currentWork);
     const record = {
       runtimeId,
       agentId,
@@ -595,6 +621,8 @@ export function createGatewayNowStore(options = {}) {
       nativeResumeKey: str(payload.nativeResumeKey ?? payload.native_resume_key) ?? previous?.nativeResumeKey,
       presence,
       active,
+      paused,
+      ...(currentWork ? { currentWork } : {}),
       startedAt,
       stoppedAt: active ? undefined : (posNum(payload.stoppedAt ?? payload.stopped_at) ?? ts),
       lastHeartbeat: active ? (posNum(payload.lastHeartbeat ?? payload.last_heartbeat) ?? ts) : undefined,
@@ -648,6 +676,7 @@ export function createGatewayNowStore(options = {}) {
       ...previous,
       presence,
       active,
+      ...(typeof payload?.paused === "boolean" ? { paused: payload.paused } : {}),
       ...(active ? { lastHeartbeat: ts } : { stoppedAt: ts, subagents: undefined }),
       updatedAt: ts,
     };
@@ -684,9 +713,9 @@ export function createGatewayNowStore(options = {}) {
     if (!runtimeId || !agentId) return false;
     const previous = runtimes.get(runtimeId);
     if (!previous || previous.agentId !== agentId) return false;
-    const subagents = Array.isArray(payload.subagents) ? payload.subagents : [];
+    const subagents = Array.isArray(payload.subagents) ? payload.subagents : previous.subagents;
     const ts = num(occurredAt) ?? nowFn();
-    runtimes.set(runtimeId, { ...previous, subagents, updatedAt: ts });
+    runtimes.set(runtimeId, { ...previous, ...(subagents !== undefined ? { subagents } : {}), updatedAt: ts });
     if (emitDelta) {
       const statusPayload = buildAgentStatusPayload(agentId);
       if (statusPayload) appendDelta("now.agent.status", agentId, statusPayload, ts);
