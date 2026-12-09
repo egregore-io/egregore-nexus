@@ -424,7 +424,7 @@ describe("Gateway projection service", () => {
     await service.close();
   });
 
-  it("still quarantines genuinely malformed domain events and records genuine non-degraded gaps", async () => {
+  it("still quarantines genuinely malformed domain events and records sequence gaps as degraded", async () => {
     const db = await testDb();
     let onFrame: ((frame: ProjectionFrame) => void) | undefined;
     const acked: number[] = [];
@@ -443,15 +443,17 @@ describe("Gateway projection service", () => {
 
     // Malformed domain payload -> quarantined and settled cleanly.
     onFrame?.(messageFrame(1, { payload: { messageId: "missing_body" } }));
-    // Genuine non-degraded sequence gap (seq 3 when cursor is 1) -> recorded in projection_gaps.
+    // Sequence gap (seq 3 when cursor is 1) -> recorded in projection_gaps. Since the batch7 freeze
+    // (a silent gap deadlocked the daemon's ACK window) a gap is degraded until a replay closes it;
+    // this fixture's connection has no resync, so it stays degraded.
     onFrame?.(messageFrame(3));
     await waitFor(() => acked.length === 1);
+    await waitFor(() => service.status().status === "degraded");
     await service.close();
 
     expect(service.status()).toMatchObject({
-      status: "ok",
-      lastError: null,
-      since: null,
+      status: "degraded",
+      lastError: "projection_error",
       throughSeq: 1,
     });
     expect((await db.execute("SELECT event_id FROM projection_quarantine")).rows)

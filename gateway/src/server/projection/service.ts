@@ -227,6 +227,8 @@ export class GatewayProjectionService {
   private readonly yieldResolvers = new Set<() => void>();
   private closed = false;
   private needsResync = false;
+  /** Set while a consumer-detected sequence gap awaits the daemon's replay from the last ACK. */
+  private sequenceGapSince: number | null = null;
   private hasPendingDurableObligations = false;
   private startupDrainPending = false;
   private persistentAfterCommitError: SafeStatusErrorClass | null = null;
@@ -820,6 +822,11 @@ export class GatewayProjectionService {
       this.state.lastError = this.persistentAfterCommitError;
       this.state.since = this.persistentAfterCommitSince;
       this.state.consecutiveFailures = Math.max(1, this.state.consecutiveFailures);
+    } else if (this.sequenceGapSince !== null) {
+      this.state.status = "degraded";
+      this.state.lastError = "projection_error";
+      this.state.since = this.sequenceGapSince;
+      this.state.consecutiveFailures = Math.max(1, this.state.consecutiveFailures);
     } else if (this.unackedTailError !== null) {
       this.state.status = "degraded";
       this.state.lastError = this.unackedTailError;
@@ -927,6 +934,25 @@ export class GatewayProjectionService {
         await this.consumer.prepareDescriptorBurst(this.pendingFrames);
         const result = await this.consumer.handleFrame(frame);
         this.pendingFrames.shift();
+        if (result.sequenceGap) {
+          // The frame was not applied or acked, and the daemon releases its next projection
+          // window only on an ACK of the current one. Waiting would stall both sides silently:
+          // drop the queued tail (it sits behind the hole) and reconnect so the daemon replays
+          // its unacknowledged backlog from the last ACK. Stay degraded until progress resumes.
+          const requestReplay = this.sequenceGapSince === null;
+          this.sequenceGapSince ??= this.now();
+          this.pendingFrames.length = 0;
+          this.needsResync = false;
+          this.reconcileStatus();
+          if (requestReplay && !this.closed) this.connection.resyncProjections?.();
+          return;
+        }
+        if (
+          this.sequenceGapSince !== null
+          && (result.outcome === "applied" || result.outcome === "duplicate")
+        ) {
+          this.sequenceGapSince = null;
+        }
         if (result.daemonEpoch !== undefined && result.throughSeq !== undefined) {
           if (this.state.daemonEpoch === result.daemonEpoch) {
             this.state.throughSeq = Math.max(
