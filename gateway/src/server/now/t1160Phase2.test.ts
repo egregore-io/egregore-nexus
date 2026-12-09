@@ -29,7 +29,7 @@ import {
   pruneDurableEventsBatch,
   readDurableEventsSince,
 } from "../store/repos/durableEvents";
-import { createGatewayNowStore } from "./nowStore.mjs";
+import { createGatewayNowStore, notifyDurableEventCommitted } from "./nowStore.mjs";
 
 class FakeSocket extends EventEmitter {
   sent: Array<Record<string, unknown>> = [];
@@ -1081,5 +1081,772 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
 
     handleAlice.close();
     handleEve.close();
+  });
+
+  it("paginates durable catch-up past 500 events without truncation and preserves multi-topic currentSeq", async () => {
+    const db = await testDb();
+    const nowStore = createGatewayNowStore({ gatewayBootId: "gw-pag-1" });
+    const pushEvents = createGatewayPushEvents();
+    nowStore.setThreadMembers("t_bulk", ["u_alice", "alice"]);
+
+    const meta = await getDurableQueueMeta(db);
+    const tx = await db.transaction("write");
+    for (let i = 1; i <= 525; i++) {
+      await insertDurableEvent(tx, {
+        eventId: `bulk:msg:${i}`,
+        daemonEpoch: "d-bulk",
+        seq: i,
+        kind: "message.accepted",
+        occurredAt: 10_000 + i,
+        payload: {
+          messageId: `m_bulk_${i}`,
+          scope: "thread",
+          threadId: "t_bulk",
+          fromAgentId: "u_alice",
+          body: `msg-${i}`,
+        },
+      });
+    }
+    // Trailing events on a different durable topic advance global max(seq) beyond 525.
+    for (let i = 526; i <= 530; i++) {
+      await insertDurableEvent(tx, {
+        eventId: `bulk:del:${i}`,
+        daemonEpoch: "d-bulk",
+        seq: i,
+        kind: "delivery.settled",
+        occurredAt: 10_000 + i,
+        payload: { recipientAgentId: "u_alice", status: "delivered" },
+      });
+    }
+    await tx.commit();
+
+    const socket = new FakeSocket();
+    const handle = handleWs(
+      socket,
+      new Request("http://localhost/ws", { headers: { authorization: "Bearer alice" } }),
+      {
+        canonicalDb: () => db,
+        nowStore,
+        pushEvents,
+        caller: {
+          agentId: "u_alice",
+          name: "alice",
+          project: "default",
+          kind: Kind.Human,
+          tier: Tier.Agent,
+        },
+      },
+    );
+
+    socket.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({
+          t: "subscribe",
+          topic: "evt.message.accepted",
+          streamEpoch: meta.durableEpoch,
+          afterSeq: 0,
+        }),
+      ),
+    );
+
+    await waitFor(() =>
+      socket.sent.some((m) => m.t === "catchup.end" && m.topic === "evt.message.accepted"),
+    );
+
+    const acks = socket.sent.filter((m) => m.t === "subscribe.ack" && m.topic === "evt.message.accepted");
+    expect(acks).toHaveLength(1);
+
+    const catchupIdx = socket.sent.findIndex((m) => m.t === "catchup.end" && m.topic === "evt.message.accepted");
+    const preCatchupEvents = socket.sent
+      .slice(0, catchupIdx)
+      .filter((m) => m.t === "topic.event" && m.topic === "evt.message.accepted");
+
+    expect(preCatchupEvents).toHaveLength(525);
+    expect(preCatchupEvents.map((m) => Number(m.seq))).toEqual(
+      Array.from({ length: 525 }, (_, idx) => idx + 1),
+    );
+    expect(socket.sent[catchupIdx]).toMatchObject({
+      t: "catchup.end",
+      topic: "evt.message.accepted",
+      streamEpoch: meta.durableEpoch,
+      seq: 530,
+    });
+
+    handle.close();
+  });
+
+  it("eliminates durable subscribe listener registration race during catch-up DB read", async () => {
+    const db = await testDb();
+    const nowStore = createGatewayNowStore({ gatewayBootId: "gw-race-1" });
+    const pushEvents = createGatewayPushEvents();
+    nowStore.setThreadMembers("t_race", ["u_alice", "alice"]);
+
+    const meta = await getDurableQueueMeta(db);
+    const tx1 = await db.transaction("write");
+    await insertDurableEvent(tx1, {
+      eventId: "race:1",
+      daemonEpoch: "d-race",
+      seq: 1,
+      kind: "message.accepted",
+      occurredAt: 1000,
+      payload: {
+        messageId: "m_race_1",
+        scope: "thread",
+        threadId: "t_race",
+        fromAgentId: "u_alice",
+        body: "before-read",
+      },
+    });
+    await tx1.commit();
+
+    let injectedMidRead = false;
+    const wrappedDb = {
+      execute: async (stmt: Parameters<Client["execute"]>[0]) => {
+        const res = await db.execute(stmt);
+        const sql = typeof stmt === "string" ? stmt : stmt.sql;
+        if (!injectedMidRead && sql.includes("FROM durable_events") && sql.includes("ORDER BY seq ASC")) {
+          injectedMidRead = true;
+          // Commit & notify event seq 2 AFTER the SELECT snapshot was taken, BEFORE catch-up finishes!
+          const tx2 = await db.transaction("write");
+          const ins2 = await insertDurableEvent(tx2, {
+            eventId: "race:2",
+            daemonEpoch: "d-race",
+            seq: 2,
+            kind: "message.accepted",
+            occurredAt: 2000,
+            payload: {
+              messageId: "m_race_2",
+              scope: "thread",
+              threadId: "t_race",
+              fromAgentId: "u_alice",
+              body: "during-read-race",
+            },
+          });
+          await tx2.commit();
+          notifyDurableEventCommitted({
+            seq: ins2.seq,
+            durableEpoch: meta.durableEpoch,
+            eventId: "race:2",
+            daemonEpoch: "d-race",
+            daemonSeq: 2,
+            topic: "evt.message.accepted",
+            kind: "message.accepted",
+            occurredAt: 2000,
+            payload: {
+              messageId: "m_race_2",
+              scope: "thread",
+              threadId: "t_race",
+              fromAgentId: "u_alice",
+              body: "during-read-race",
+            },
+          });
+        }
+        return res;
+      },
+    } as unknown as Client;
+
+    const socket = new FakeSocket();
+    const handle = handleWs(
+      socket,
+      new Request("http://localhost/ws", { headers: { authorization: "Bearer alice" } }),
+      {
+        canonicalDb: () => wrappedDb,
+        nowStore,
+        pushEvents,
+        caller: {
+          agentId: "u_alice",
+          name: "alice",
+          project: "default",
+          kind: Kind.Human,
+          tier: Tier.Agent,
+        },
+      },
+    );
+
+    socket.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({
+          t: "subscribe",
+          topic: "evt.message.accepted",
+          streamEpoch: meta.durableEpoch,
+          afterSeq: 0,
+        }),
+      ),
+    );
+
+    await waitFor(() =>
+      socket.sent.some((m) => m.t === "topic.event" && Number(m.seq) === 2),
+    );
+
+    // Emit seq 3 after catch-up completes.
+    notifyDurableEventCommitted({
+      seq: 3,
+      durableEpoch: meta.durableEpoch,
+      eventId: "race:3",
+      daemonEpoch: "d-race",
+      daemonSeq: 3,
+      topic: "evt.message.accepted",
+      kind: "message.accepted",
+      occurredAt: 3000,
+      payload: {
+        messageId: "m_race_3",
+        scope: "thread",
+        threadId: "t_race",
+        fromAgentId: "u_alice",
+        body: "after-catchup",
+      },
+    });
+
+    await waitFor(() =>
+      socket.sent.some((m) => m.t === "topic.event" && Number(m.seq) === 3),
+    );
+
+    const eventSeqs = socket.sent
+      .filter((m) => m.t === "topic.event" && m.topic === "evt.message.accepted")
+      .map((m) => Number(m.seq));
+    expect(eventSeqs).toEqual([1, 2, 3]);
+
+    handle.close();
+  });
+
+  it("enforces observe ACL on now.agent.status snapshots and live deltas for non-admin agents while allowing self, grants, and human admin", async () => {
+    const db = await testDb();
+    const nowStore = createGatewayNowStore({ gatewayBootId: "gw-status-acl-1" });
+    const pushEvents = createGatewayPushEvents();
+
+    nowStore.applyBootstrapSnapshot({
+      daemonBootId: "d-acl",
+      capturedAt: 1000,
+      agents: [
+        {
+          agentId: "agent-a",
+          name: "agent-a",
+          owner: "alice",
+          metadata: { ownerAgentId: "u_alice", ownerName: "alice" },
+          state: "active",
+          status: "online",
+        },
+        {
+          agentId: "agent-b",
+          name: "agent-b",
+          owner: "bob",
+          metadata: { ownerAgentId: "u_bob", ownerName: "bob" },
+          state: "active",
+          status: "online",
+        },
+        {
+          agentId: "agent-granted",
+          name: "agent-granted",
+          owner: "bob",
+          metadata: { ownerAgentId: "u_bob", ownerName: "bob" },
+          accessGrants: [{ role: "viewer", principalName: "agent-a", principalAgentId: "agent-a" }],
+          state: "active",
+          status: "online",
+        },
+      ],
+      runtimes: [
+        { runtimeId: "rt-a", agentId: "agent-a", sessionId: "ses-a", status: "running", startedAt: 1000 },
+        { runtimeId: "rt-b", agentId: "agent-b", sessionId: "ses-b", status: "running", startedAt: 1000 },
+        { runtimeId: "rt-g", agentId: "agent-granted", sessionId: "ses-g", status: "running", startedAt: 1000 },
+      ],
+    });
+    nowStore.syncRemoteAgents([
+      {
+        node: "node-2",
+        agentId: "remote-x",
+        qualifiedName: "node-2/remote-x",
+        remoteName: "remote-x",
+        harness: "codex",
+        presence: "online",
+        active: true,
+        startedAt: 1000,
+        updatedAt: 1000,
+      },
+    ]);
+
+    const agentASocket = new FakeSocket();
+    const handleAgentA = handleWs(
+      agentASocket,
+      new Request("http://localhost/ws", { headers: { authorization: "Bearer agent-a" } }),
+      {
+        canonicalDb: () => db,
+        nowStore,
+        pushEvents,
+        caller: {
+          agentId: "agent-a",
+          name: "agent-a",
+          project: "default",
+          kind: Kind.Agent,
+          tier: Tier.Agent,
+        },
+      },
+    );
+    agentASocket.emit(
+      "message",
+      Buffer.from(JSON.stringify({ t: "subscribe", topic: "now.agent.status", afterSeq: 0 })),
+    );
+    await waitFor(() =>
+      agentASocket.sent.some((m) => m.t === "catchup.end" && m.topic === "now.agent.status"),
+    );
+
+    const agentASnap = agentASocket.sent.find(
+      (m) => m.t === "snapshot" && m.topic === "now.agent.status",
+    ) as { items?: Array<{ agentId?: string }> } | undefined;
+    expect(agentASnap?.items?.map((item) => item.agentId).sort()).toEqual(["agent-a", "agent-granted"]);
+
+    // Live presence updates: agent-b must NOT leak, agent-a MUST arrive.
+    nowStore.applyClassAProjectionEvent({
+      kind: "presence.changed",
+      occurredAt: 2000,
+      payload: { agentId: "agent-b", runtimeId: "rt-b", presence: "busy" },
+    });
+    nowStore.applyClassAProjectionEvent({
+      kind: "presence.changed",
+      occurredAt: 2001,
+      payload: { agentId: "agent-a", runtimeId: "rt-a", presence: "busy" },
+    });
+    await waitFor(() =>
+      agentASocket.sent.some(
+        (m) => m.t === "topic.event" && m.topic === "now.agent.status" && (m.data as { agentId?: string })?.agentId === "agent-a",
+      ),
+    );
+    expect(
+      agentASocket.sent.some(
+        (m) => m.t === "topic.event" && m.topic === "now.agent.status" && (m.data as { agentId?: string })?.agentId === "agent-b",
+      ),
+    ).toBe(false);
+
+    // Unrestricted human admin sees all local + remote agents.
+    const adminSocket = new FakeSocket();
+    const handleAdmin = handleWs(
+      adminSocket,
+      new Request("http://localhost/ws", { headers: { authorization: "Bearer admin" } }),
+      {
+        canonicalDb: () => db,
+        nowStore,
+        pushEvents,
+        caller: {
+          agentId: "u_admin",
+          name: "admin",
+          project: "default",
+          kind: Kind.Human,
+          tier: Tier.Admin,
+        },
+      },
+    );
+    adminSocket.emit(
+      "message",
+      Buffer.from(JSON.stringify({ t: "subscribe", topic: "now.agent.status", afterSeq: 0 })),
+    );
+    await waitFor(() =>
+      adminSocket.sent.some((m) => m.t === "catchup.end" && m.topic === "now.agent.status"),
+    );
+    const adminSnap = adminSocket.sent.find(
+      (m) => m.t === "snapshot" && m.topic === "now.agent.status",
+    ) as { items?: Array<{ agentId?: string }> } | undefined;
+    expect(adminSnap?.items?.map((item) => item.agentId).sort()).toEqual([
+      "agent-a",
+      "agent-b",
+      "agent-granted",
+      "remote-x",
+    ]);
+
+    handleAgentA.close();
+    handleAdmin.close();
+  });
+
+  it("enforces devicePrincipal read scope, resource grants, Array scopes, and live grant narrowing on now.* and evt.*", async () => {
+    const db = await testDb();
+    const nowStore = createGatewayNowStore({ gatewayBootId: "gw-dp-1" });
+    const pushEvents = createGatewayPushEvents();
+
+    nowStore.applyBootstrapSnapshot({
+      daemonBootId: "d-dp",
+      capturedAt: 1000,
+      agents: [
+        {
+          agentId: "agent-allowed",
+          name: "allowed",
+          owner: "alice",
+          metadata: { ownerAgentId: "u_alice", ownerName: "alice" },
+          state: "active",
+          status: "online",
+        },
+        {
+          agentId: "agent-denied",
+          name: "denied",
+          owner: "alice",
+          metadata: { ownerAgentId: "u_alice", ownerName: "alice" },
+          state: "active",
+          status: "online",
+        },
+        {
+          agentId: "agent-ungranted",
+          name: "ungranted",
+          owner: "alice",
+          metadata: { ownerAgentId: "u_alice", ownerName: "alice" },
+          state: "active",
+          status: "online",
+        },
+        {
+          agentId: "agent-narrowed",
+          name: "narrowed",
+          owner: "alice",
+          metadata: { ownerAgentId: "u_alice", ownerName: "alice" },
+          state: "active",
+          status: "online",
+        },
+      ],
+      runtimes: [
+        { runtimeId: "rt-allowed", agentId: "agent-allowed", sessionId: "ses-allowed", status: "running", startedAt: 1000 },
+        { runtimeId: "rt-denied", agentId: "agent-denied", sessionId: "ses-denied", status: "running", startedAt: 1000 },
+        { runtimeId: "rt-ungranted", agentId: "agent-ungranted", sessionId: "ses-ungranted", status: "running", startedAt: 1000 },
+        { runtimeId: "rt-narrowed", agentId: "agent-narrowed", sessionId: "ses-narrowed", status: "running", startedAt: 1000 },
+      ],
+    });
+    nowStore.recordTurnObservation({ agentId: "agent-allowed", sessionId: "ses-allowed", observation: { phase: "running" } });
+    nowStore.recordTurnObservation({ agentId: "agent-denied", sessionId: "ses-denied", observation: { phase: "running" } });
+    nowStore.recordTurnObservation({ agentId: "agent-ungranted", sessionId: "ses-ungranted", observation: { phase: "running" } });
+
+    nowStore.setThreadMembers("thread-allowed", ["agent-allowed"]);
+    nowStore.setThreadMembers("thread-denied", ["agent-denied"]);
+    nowStore.setThreadMembers("thread-ungranted", ["agent-ungranted"]);
+
+    nowStore.recordThreadHeadFromMessage(
+      { messageId: "th_allowed", scope: "thread", threadId: "thread-allowed", fromAgentId: "agent-allowed", body: "ok" },
+      1100,
+    );
+    nowStore.recordThreadHeadFromMessage(
+      { messageId: "th_denied", scope: "thread", threadId: "thread-denied", fromAgentId: "agent-denied", body: "no" },
+      1101,
+    );
+    nowStore.recordThreadHeadFromMessage(
+      { messageId: "th_ungranted", scope: "thread", threadId: "thread-ungranted", fromAgentId: "agent-ungranted", body: "no" },
+      1102,
+    );
+    nowStore.recordThreadHeadFromMessage(
+      { messageId: "dm_allowed", scope: "dm", fromAgentId: "u_alice", toAgentId: "agent-allowed", body: "ok dm" },
+      1103,
+    );
+    nowStore.recordThreadHeadFromMessage(
+      { messageId: "dm_denied", scope: "dm", fromAgentId: "u_alice", toAgentId: "agent-denied", body: "no dm" },
+      1104,
+    );
+    nowStore.recordThreadHeadFromMessage(
+      { messageId: "topic_nope", scope: "topic", topic: "general", fromAgentId: "agent-allowed", body: "no topic" },
+      1105,
+    );
+
+    const meta = await getDurableQueueMeta(db);
+    const tx = await db.transaction("write");
+    const durableSamples: Array<{ kind: string; payload: Record<string, unknown> }> = [
+      { kind: "message.accepted", payload: { messageId: "e_th_ok", scope: "thread", threadId: "thread-allowed", fromAgentId: "agent-allowed", body: "ok" } },
+      { kind: "message.accepted", payload: { messageId: "e_th_deny", scope: "thread", threadId: "thread-denied", fromAgentId: "agent-denied", body: "no" } },
+      { kind: "message.accepted", payload: { messageId: "e_th_un", scope: "thread", threadId: "thread-ungranted", fromAgentId: "agent-ungranted", body: "no" } },
+      { kind: "message.accepted", payload: { messageId: "e_dm_ok", scope: "dm", fromAgentId: "u_alice", toAgentId: "agent-allowed", body: "ok" } },
+      { kind: "message.accepted", payload: { messageId: "e_dm_deny", scope: "dm", fromAgentId: "u_alice", toAgentId: "agent-denied", body: "no" } },
+      { kind: "delivery.settled", payload: { recipientAgentId: "agent-allowed", recipientSessionId: "ses-allowed", status: "delivered" } },
+      { kind: "delivery.settled", payload: { recipientAgentId: "agent-denied", recipientSessionId: "ses-denied", status: "delivered" } },
+      { kind: "delivery.settled", payload: { recipientAgentId: "agent-ungranted", recipientSessionId: "ses-ungranted", status: "delivered" } },
+      { kind: "notification.emitted", payload: { toAgentId: "agent-allowed", toName: "allowed", title: "ok" } },
+      { kind: "notification.emitted", payload: { toAgentId: "agent-denied", toName: "local-operator", title: "no" } },
+      { kind: "notification.emitted", payload: { toAgentId: "agent-ungranted", toName: "ungranted", title: "no" } },
+      { kind: "identity.lifecycle", payload: { agentId: "agent-allowed", action: "upsert" } },
+      { kind: "identity.lifecycle", payload: { agentId: "agent-denied", action: "upsert" } },
+      { kind: "thread.membership.changed", payload: { threadId: "thread-allowed", name: "t-ok", members: ["agent-allowed"] } },
+      { kind: "thread.membership.changed", payload: { threadId: "thread-denied", name: "t-deny", members: ["agent-denied"] } },
+      { kind: "thread.membership.changed", payload: { threadId: "thread-ungranted", name: "t-un", members: ["agent-ungranted"] } },
+      { kind: "grant.audit", payload: { agentId: "agent-allowed", accessGrants: [] } },
+      { kind: "grant.audit", payload: { agentId: "agent-denied", accessGrants: [] } },
+    ];
+    for (let i = 0; i < durableSamples.length; i++) {
+      await insertDurableEvent(tx, {
+        eventId: `dp:${i + 1}`,
+        daemonEpoch: "d-dp",
+        seq: i + 1,
+        kind: durableSamples[i]!.kind,
+        occurredAt: 5000 + i,
+        payload: durableSamples[i]!.payload,
+      });
+    }
+    await tx.commit();
+
+    const makeDeviceCaller = (
+      scopes: Set<string> | string[],
+      agentIds: string[] = ["agent-allowed"],
+    ): GatewayCallerIdentity =>
+      ({
+        agentId: "local:default:local-operator",
+        name: "local-operator",
+        project: "default",
+        kind: Kind.Human,
+        tier: Tier.Admin, // MUST NOT bypass devicePrincipal grants!
+        devicePrincipal: {
+          deviceId: "dev_1",
+          sessionId: "dses_1",
+          scopes,
+          resources: {
+            agentIds,
+            denyAgentIds: ["agent-denied"],
+            threadIds: ["thread-allowed"],
+            denyThreadIds: ["thread-denied"],
+            projectIds: [],
+          },
+        },
+      }) as GatewayCallerIdentity;
+
+    // 1. Direct canObserveSync checks (including sessionId -> agentId resolution and fail-closed on missing/no-read).
+    const setCaller = makeDeviceCaller(new Set(["read"]));
+    expect(nowStore.canObserveSync(setCaller, { sessionId: "ses-allowed" })).toBe(true);
+    expect(nowStore.canObserveSync(setCaller, { sessionId: "ses-denied" })).toBe(false);
+    expect(nowStore.canObserveSync(setCaller, { sessionId: "ses-missing" })).toBe(false);
+    expect(nowStore.canObserveSync(makeDeviceCaller(new Set(["operate"])), {})).toBe(false);
+    expect(nowStore.canObserveSync(makeDeviceCaller(["operate"]), {})).toBe(false);
+
+    // 2. JSON Array scopes ["read"] (from /api/v1/whoami) works identically to Set(["read"]).
+    const arrayCaller = makeDeviceCaller(["read"]);
+    expect(nowStore.canObserveSync(arrayCaller, { agentId: "agent-allowed" })).toBe(true);
+    expect(nowStore.canObserveSync(arrayCaller, { agentId: "agent-denied" })).toBe(false);
+
+    // 3. WS subscription across now.* and all 6 evt.* topics with Set(["read"]).
+    const dpSocket = new FakeSocket();
+    const dpTopics = [
+      "now.agent.status",
+      "now.session.turn",
+      "now.thread.head",
+      "evt.message.accepted",
+      "evt.delivery.settled",
+      "evt.notification.emitted",
+      "evt.identity.lifecycle",
+      "evt.thread.membership",
+      "evt.grant.audit",
+    ];
+    const handleDp = handleWs(
+      dpSocket,
+      new Request("http://localhost/ws", { headers: { authorization: "Bearer dp" } }),
+      { canonicalDb: () => db, nowStore, pushEvents, caller: setCaller },
+    );
+    for (const topic of dpTopics) {
+      dpSocket.emit(
+        "message",
+        Buffer.from(
+          JSON.stringify({
+            t: "subscribe",
+            topic,
+            ...(topic.startsWith("evt.") ? { streamEpoch: meta.durableEpoch } : {}),
+            afterSeq: 0,
+          }),
+        ),
+      );
+    }
+    await waitFor(
+      () => dpSocket.sent.filter((m) => m.t === "catchup.end").length >= dpTopics.length,
+    );
+
+    const snapIds = (topic: string) =>
+      ((dpSocket.sent.find((m) => m.t === "snapshot" && m.topic === topic)?.items ?? []) as Array<Record<string, unknown>>);
+    expect(snapIds("now.agent.status").map((i) => i.agentId)).toEqual(["agent-allowed"]);
+    expect(snapIds("now.session.turn").map((i) => i.agentId)).toEqual(["agent-allowed"]);
+    expect(snapIds("now.thread.head").map((i) => i.lastMessageId).sort()).toEqual(["dm_allowed", "th_allowed"]);
+
+    const evtData = (topic: string) =>
+      dpSocket.sent
+        .filter((m) => m.t === "topic.event" && m.topic === topic)
+        .map((m) => m.data as Record<string, unknown>);
+    expect(evtData("evt.message.accepted").map((d) => d.messageId).sort()).toEqual(["e_dm_ok", "e_th_ok"]);
+    expect(evtData("evt.delivery.settled").map((d) => d.recipientAgentId)).toEqual(["agent-allowed"]);
+    expect(evtData("evt.notification.emitted").map((d) => d.toAgentId)).toEqual(["agent-allowed"]);
+    expect(evtData("evt.identity.lifecycle").map((d) => d.agentId)).toEqual(["agent-allowed"]);
+    expect(evtData("evt.thread.membership").map((d) => d.threadId)).toEqual(["thread-allowed"]);
+    expect(evtData("evt.grant.audit").map((d) => d.agentId)).toEqual(["agent-allowed"]);
+    handleDp.close();
+
+    // 4. DevicePrincipal WITHOUT "read" scope (both Set(["operate"]) and Array ["operate"]) receives ZERO items/events.
+    for (const noReadScopes of [new Set(["operate"]), ["operate"]] as const) {
+      const noReadSocket = new FakeSocket();
+      const handleNoRead = handleWs(
+        noReadSocket,
+        new Request("http://localhost/ws", { headers: { authorization: "Bearer dp-noread" } }),
+        {
+          canonicalDb: () => db,
+          nowStore,
+          pushEvents,
+          caller: makeDeviceCaller(noReadScopes as Set<string> | string[]),
+        },
+      );
+      for (const topic of ["now.agent.status", "now.thread.head", "evt.message.accepted", "evt.notification.emitted"]) {
+        noReadSocket.emit(
+          "message",
+          Buffer.from(
+            JSON.stringify({
+              t: "subscribe",
+              topic,
+              ...(topic.startsWith("evt.") ? { streamEpoch: meta.durableEpoch } : {}),
+              afterSeq: 0,
+            }),
+          ),
+        );
+      }
+      await waitFor(() => noReadSocket.sent.filter((m) => m.t === "catchup.end").length >= 4);
+      const nonEmptySnaps = noReadSocket.sent.filter(
+        (m) => m.t === "snapshot" && Array.isArray(m.items) && m.items.length > 0,
+      );
+      const anyEvents = noReadSocket.sent.filter((m) => m.t === "topic.event");
+      expect(nonEmptySnaps).toEqual([]);
+      expect(anyEvents).toEqual([]);
+      handleNoRead.close();
+    }
+
+    // 5. Live devicePrincipal grant narrowing immediately drops live now.* & evt.* events for removed agent.
+    let currentAllowedAgents = ["agent-allowed", "agent-narrowed"];
+    const resolveNarrowingCaller = vi.fn(async () =>
+      makeDeviceCaller(["read"], currentAllowedAgents),
+    );
+    const narrowSocket = new FakeSocket();
+    const handleNarrow = handleWs(
+      narrowSocket,
+      new Request("http://localhost/ws", { headers: { authorization: "Bearer dp-narrow" } }),
+      {
+        canonicalDb: () => db,
+        nowStore,
+        pushEvents,
+        resolveCaller: resolveNarrowingCaller,
+      },
+    );
+    narrowSocket.emit(
+      "message",
+      Buffer.from(JSON.stringify({ t: "subscribe", topic: "now.agent.status", afterSeq: 0 })),
+    );
+    const currentHeadSeq = (await getDurableEventsStats(db)).currentSeq;
+    narrowSocket.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({
+          t: "subscribe",
+          topic: "evt.delivery.settled",
+          streamEpoch: meta.durableEpoch,
+          afterSeq: currentHeadSeq,
+        }),
+      ),
+    );
+    await waitFor(() => narrowSocket.sent.filter((m) => m.t === "catchup.end").length >= 2);
+
+    // Before narrowing: agent-narrowed live events are delivered.
+    nowStore.applyClassAProjectionEvent({
+      kind: "presence.changed",
+      occurredAt: 6000,
+      payload: { agentId: "agent-narrowed", runtimeId: "rt-narrowed", presence: "busy" },
+    });
+    notifyDurableEventCommitted({
+      seq: currentHeadSeq + 1,
+      durableEpoch: meta.durableEpoch,
+      eventId: "narrow:101",
+      daemonEpoch: "d-dp",
+      daemonSeq: currentHeadSeq + 1,
+      topic: "evt.delivery.settled",
+      kind: "delivery.settled",
+      occurredAt: 6001,
+      payload: { recipientAgentId: "agent-narrowed", recipientSessionId: "ses-narrowed", status: "delivered" },
+    });
+    await waitFor(
+      () =>
+        narrowSocket.sent.some((m) => m.t === "topic.event" && m.topic === "now.agent.status" && (m.data as { agentId?: string })?.agentId === "agent-narrowed")
+        && narrowSocket.sent.some((m) => m.t === "topic.event" && m.topic === "evt.delivery.settled" && Number(m.seq) === currentHeadSeq + 1),
+    );
+
+    // Narrow devicePrincipal grant to remove `agent-narrowed` and bump authRevision.
+    const sentBeforeNarrow = narrowSocket.sent.length;
+    currentAllowedAgents = ["agent-allowed"];
+    nowStore.bumpAuthRevision("device_grant_narrowed");
+
+    nowStore.applyClassAProjectionEvent({
+      kind: "presence.changed",
+      occurredAt: 6100,
+      payload: { agentId: "agent-narrowed", runtimeId: "rt-narrowed", presence: "idle" },
+    });
+    nowStore.applyClassAProjectionEvent({
+      kind: "presence.changed",
+      occurredAt: 6101,
+      payload: { agentId: "agent-allowed", runtimeId: "rt-allowed", presence: "busy" },
+    });
+    notifyDurableEventCommitted({
+      seq: currentHeadSeq + 2,
+      durableEpoch: meta.durableEpoch,
+      eventId: "narrow:102",
+      daemonEpoch: "d-dp",
+      daemonSeq: currentHeadSeq + 2,
+      topic: "evt.delivery.settled",
+      kind: "delivery.settled",
+      occurredAt: 6102,
+      payload: { recipientAgentId: "agent-narrowed", recipientSessionId: "ses-narrowed", status: "delivered" },
+    });
+    notifyDurableEventCommitted({
+      seq: currentHeadSeq + 3,
+      durableEpoch: meta.durableEpoch,
+      eventId: "narrow:103",
+      daemonEpoch: "d-dp",
+      daemonSeq: currentHeadSeq + 3,
+      topic: "evt.delivery.settled",
+      kind: "delivery.settled",
+      occurredAt: 6103,
+      payload: { recipientAgentId: "agent-allowed", recipientSessionId: "ses-allowed", status: "delivered" },
+    });
+
+    await waitFor(
+      () =>
+        narrowSocket.sent.slice(sentBeforeNarrow).some((m) => m.t === "topic.event" && m.topic === "now.agent.status" && (m.data as { agentId?: string })?.agentId === "agent-allowed")
+        && narrowSocket.sent.slice(sentBeforeNarrow).some((m) => m.t === "topic.event" && m.topic === "evt.delivery.settled" && Number(m.seq) === currentHeadSeq + 3),
+    );
+    const afterNarrowEvents = narrowSocket.sent.slice(sentBeforeNarrow);
+    expect(
+      afterNarrowEvents.some(
+        (m) => m.t === "topic.event" && JSON.stringify(m.data).includes("agent-narrowed"),
+      ),
+    ).toBe(false);
+
+    handleNarrow.close();
+  });
+
+  it("strips legacy-name: prefix when hydrating thread_members into NowStore on restart", async () => {
+    const db = await testDb();
+    await db.execute({
+      sql: "INSERT INTO threads (thread_id, name, created_at, updated_at) VALUES ('t_legacy', 'legacy-room', 1000, 1000)",
+      args: [],
+    });
+    await db.execute({
+      sql: "INSERT INTO thread_members (thread_id, agent_id, joined_at, left_at) VALUES ('t_legacy', 'legacy-name:alice', 1000, NULL)",
+      args: [],
+    });
+
+    const nowStore = createGatewayNowStore({ gatewayBootId: "gw-legacy-tm-1" });
+    const service = new GatewayProjectionService(
+      db,
+      {
+        ready: Promise.resolve(),
+        close() {},
+        subscribeProjections: () => () => {},
+        ackProjection: async () => undefined,
+      },
+      undefined,
+      { nowStore },
+    );
+    services.push(service);
+    await service.start();
+    await waitFor(() => nowStore.hydrated);
+
+    expect(
+      nowStore.canObserveThreadHeadSync(
+        {
+          agentId: "u_alice",
+          name: "alice",
+          project: "default",
+          kind: Kind.Human,
+          tier: Tier.Agent,
+        },
+        { scope: "thread", threadId: "t_legacy", threadName: "legacy-room" },
+      ),
+    ).toBe(true);
   });
 });
