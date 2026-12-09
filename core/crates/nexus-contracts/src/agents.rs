@@ -278,6 +278,7 @@ pub enum RuntimeSubagentKind {
     CodexThread,
     CodexExec,
     AgySubagent,
+    #[serde(rename = "opencode_subagent")]
     OpenCodeSubagent,
 }
 

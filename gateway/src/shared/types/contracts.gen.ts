@@ -1042,6 +1042,7 @@ export interface QueueTurnObservation {
 	steerCapability: SteerCapability;
 }
 
+/** Origin of an entry sitting in a harness's TUI queue tray or Nexus's overflow queue. */
 export enum NativeQueueItemOrigin {
 	/** Operator prompt sent via Lens / WebUI / `nexus prompt`. */
 	Operator = "operator",
@@ -1091,6 +1092,7 @@ export interface NativeQueueOverflowItem {
 	clientMessageId?: string;
 }
 
+/** What triggered a harness send-now (`Alt+M`) action. */
 export enum NativeQueueSendNowTrigger {
 	/** Operator clicked Send now in Lens / invoked `send_now`. */
 	Manual = "manual",
@@ -1121,9 +1123,9 @@ export interface NativeQueueState {
 	revision: number;
 	/** True when the live TUI tray screen could be read. */
 	trayObservable: boolean;
-	/** Number of visible rows currently in the TUI tray (`tray.length`). */
+	/** Number of visible rows currently in the TUI tray (`tray.len()`). */
 	trayCount: number;
-	/** Total logical messages currently in the TUI tray (sum of `tray[i].messageCount`). */
+	/** Total logical messages currently in the TUI tray (sum of `tray[i].message_count`). */
 	trayMessageCount: number;
 	/** Harness tray capacity before Nexus holds overflow (`16` for headed agy). */
 	trayCapacity: number;
@@ -1135,7 +1137,7 @@ export interface NativeQueueState {
 	sending: boolean;
 	/** Ordered entries currently visible in the agent's TUI queue tray (oldest to newest). */
 	tray: NativeQueueTrayItem[];
-	/** Number of messages waiting in Nexus's overflow queue (`overflow.length`). */
+	/** Number of messages waiting in Nexus's overflow queue (`overflow.len()`). */
 	overflowCount: number;
 	/** Ordered messages waiting in Nexus's overflow queue (FIFO). */
 	overflow: NativeQueueOverflowItem[];
@@ -1248,6 +1250,16 @@ export enum Tier {
 	Admin = "admin",
 }
 
+/** Typed remote owner-device authority evidence carried on daemon IPC requests. */
+export interface DeviceCallerAuthority {
+	deviceId: string;
+	sessionId: string;
+	keyEpoch: number;
+	policyRevision: number;
+	grantRevision: number;
+	operationId?: string;
+}
+
 /**
  * Caller evidence forwarded by a trusted local producer surface.
  *
@@ -1271,6 +1283,7 @@ export interface DaemonIpcCaller {
 	access?: string;
 	principalId?: string;
 	tier: Tier;
+	deviceAuthority?: DeviceCallerAuthority;
 }
 
 /** One bounded request frame sent to the daemon-owned local endpoint. */
@@ -1449,6 +1462,11 @@ export interface GatewayHookCapabilities {
 	protocolVersion: number;
 	generation: string;
 	events: string[];
+	/**
+	 * Subset of `events` with at least one enabled hook handler in the active registry generation.
+	 * `None` preserves legacy behavior (evaluate every supported event over the bridge);
+	 * `Some(active)` lets the daemon bypass round-trips for supported events with zero hooks.
+	 */
 	activeEvents?: string[];
 }
 

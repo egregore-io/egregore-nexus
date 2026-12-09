@@ -781,7 +781,6 @@ pub enum ScreenWriteStep {
     },
 }
 
-/// One live subagent row parsed from a headed terminal screen.
 /// Per-harness headed terminal approval prompt detector and answer-back keystroke translator.
 ///
 /// Concrete harness crates implement this trait so the daemon broker (`hook_decisions`) stays
