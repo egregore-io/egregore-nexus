@@ -63,6 +63,7 @@ pub struct McpHubServiceSpec {
     pub bind: SocketAddr,
     pub path: String,
     pub no_playwright: bool,
+    pub chrome_devtools: bool,
 }
 
 impl McpHubServiceSpec {
@@ -99,6 +100,9 @@ impl McpHubServiceSpec {
         if self.no_playwright {
             args.push("--no-playwright".to_string());
         }
+        if self.chrome_devtools {
+            args.push("--chrome-devtools".to_string());
+        }
         args
     }
 }
@@ -109,6 +113,7 @@ pub struct McpHubServiceInstallOptions {
     pub nexus_home: Option<PathBuf>,
     pub binary: Option<PathBuf>,
     pub no_playwright: bool,
+    pub chrome_devtools: bool,
 }
 
 impl Default for McpHubServiceInstallOptions {
@@ -118,6 +123,7 @@ impl Default for McpHubServiceInstallOptions {
             nexus_home: None,
             binary: None,
             no_playwright: false,
+            chrome_devtools: false,
         }
     }
 }
@@ -207,10 +213,7 @@ pub fn status(nexus_home: Option<&Path>) -> McpHubServiceStatus {
         return report;
     };
     let pid_alive = doc.pid.is_some_and(lifecycle::process_alive);
-    let url_ok = doc
-        .mcp_url
-        .as_deref()
-        .is_some_and(is_loopback_http_url);
+    let url_ok = doc.mcp_url.as_deref().is_some_and(is_loopback_http_url);
     report.pid = doc.pid;
     report.bind_addr = doc.bind_addr;
     report.mcp_url = doc.mcp_url;
@@ -224,9 +227,7 @@ pub fn status(nexus_home: Option<&Path>) -> McpHubServiceStatus {
 pub async fn install(opts: McpHubServiceInstallOptions) -> Result<McpHubServiceStatus, String> {
     lifecycle::ensure_operator_supervision().map_err(|e| e.to_string())?;
     let bind = validate_service_bind(&opts.bind)?;
-    let home = opts
-        .nexus_home
-        .unwrap_or_else(lifecycle::nexus_home);
+    let home = opts.nexus_home.unwrap_or_else(lifecycle::nexus_home);
     let executable = match opts.binary {
         Some(path) => path,
         None => std::env::current_exe()
@@ -244,6 +245,7 @@ pub async fn install(opts: McpHubServiceInstallOptions) -> Result<McpHubServiceS
         bind,
         path: std::env::var("PATH").unwrap_or_default(),
         no_playwright: opts.no_playwright,
+        chrome_devtools: opts.chrome_devtools,
     };
     spec.validate()?;
 
@@ -284,10 +286,7 @@ pub fn uninstall() -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = run_cmd(
-            "schtasks.exe",
-            &["/Delete", "/TN", WINDOWS_TASK_NAME, "/F"],
-        );
+        let _ = run_cmd("schtasks.exe", &["/Delete", "/TN", WINDOWS_TASK_NAME, "/F"]);
         if def_path.exists() {
             fs::remove_file(&def_path).map_err(|e| e.to_string())?;
         }
@@ -498,9 +497,7 @@ fn read_definition(path: &Path) -> Result<Option<DefinitionSnapshot>, String> {
         Err(error) => return Err(error.to_string()),
     };
     if !metadata.is_file() || metadata.len() > MAX_DEFINITION_BYTES as u64 {
-        return Err(
-            "MCP hub service definition must be a bounded regular non-symlink file".into(),
-        );
+        return Err("MCP hub service definition must be a bounded regular non-symlink file".into());
     }
     let file = fs::OpenOptions::new()
         .read(true)

@@ -28,8 +28,8 @@ use uuid::Uuid;
 
 use nexus_contracts::{
     McpGrantAuditRequest, McpGrantAuditResponse, McpGrantEffect, McpGrantEffectiveRequest,
-    McpGrantEffectiveResponse, McpGrantListRequest, McpGrantListResponse,
-    McpGrantMutationResponse, McpGrantResetRequest, McpGrantResetResponse, McpGrantSetRequest,
+    McpGrantEffectiveResponse, McpGrantListRequest, McpGrantListResponse, McpGrantMutationResponse,
+    McpGrantResetRequest, McpGrantResetResponse, McpGrantSetRequest,
 };
 use nexus_mcp_hub::broker::{BrokerClient, BrokerMode, StubBrokerClient};
 use nexus_mcp_hub::browser_pool::PlaywrightPoolConfig;
@@ -143,6 +143,9 @@ pub struct McpHubInstallArgs {
     /// Disable automatic registration of the lazy shared Playwright browser pool.
     #[arg(long)]
     pub no_playwright: bool,
+    /// Opt into the pinned, caller-fenced shared Chrome DevTools provider.
+    #[arg(long)]
+    pub chrome_devtools: bool,
 }
 
 #[derive(Args, Debug, Default)]
@@ -178,6 +181,9 @@ pub struct McpHubRunArgs {
     /// Override arguments passed to `--playwright-command` (repeatable).
     #[arg(long)]
     pub playwright_arg: Vec<String>,
+    /// Opt into the pinned, caller-fenced shared Chrome DevTools provider.
+    #[arg(long)]
+    pub chrome_devtools: bool,
 }
 
 #[derive(Args, Debug)]
@@ -249,10 +255,7 @@ fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::E
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("hub");
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("hub");
     let tmp = path.with_file_name(format!(".{name}.{}.tmp", Uuid::new_v4().simple()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -366,6 +369,9 @@ impl BoundHubServer {
             state_dir: Some(state_dir.clone()),
             admin_token: Some(admin_token.clone()),
             playwright,
+            chrome_devtools: args
+                .chrome_devtools
+                .then(nexus_mcp_hub::chrome_pool::ChromePoolConfig::default_npx),
         };
 
         let broker: Arc<dyn BrokerClient> = if stub_broker_allowed(args.allow_stub_broker) {
@@ -454,6 +460,7 @@ pub async fn run(args: McpHubArgs, json_mode: bool) -> ExitCode {
         no_playwright: false,
         playwright_command: None,
         playwright_arg: Vec::new(),
+        chrome_devtools: false,
     })) {
         McpHubCmd::Run(run_args) => run_server(run_args).await,
         McpHubCmd::Doctor(doc_args) => run_doctor(doc_args, json_mode),
@@ -564,7 +571,9 @@ async fn run_grant_mutation(kind: &str, req: McpGrantSetRequest, json_mode: bool
 async fn run_grant_reset(req: McpGrantResetRequest, json_mode: bool) -> ExitCode {
     let client = match StoreClient::from_config().await {
         Ok(c) => c,
-        Err(e) => return finish_with::<McpGrantResetResponse>(Err(e), json_mode, |_| String::new()),
+        Err(e) => {
+            return finish_with::<McpGrantResetResponse>(Err(e), json_mode, |_| String::new())
+        }
     };
     let res: Result<McpGrantResetResponse, _> = client
         .command(nexus_store::command_kinds::mcp_hub::RESET, &req)
@@ -735,6 +744,7 @@ async fn run_install(args: McpHubInstallArgs, json_mode: bool) -> ExitCode {
         nexus_home: args.nexus_home,
         binary: args.binary,
         no_playwright: args.no_playwright,
+        chrome_devtools: args.chrome_devtools,
     };
     match crate::mcp_hub_service::install(opts).await {
         Ok(st) => render_service_status(&st, json_mode),
@@ -861,9 +871,7 @@ fn run_doctor(args: McpHubDoctorArgs, json_mode: bool) -> ExitCode {
     let nexus_home = args
         .nexus_home
         .unwrap_or_else(crate::daemon::lifecycle::nexus_home);
-    let state_dir = args
-        .state_dir
-        .unwrap_or_else(|| nexus_home.join("mcp-hub"));
+    let state_dir = args.state_dir.unwrap_or_else(|| nexus_home.join("mcp-hub"));
     let broker_mode = if stub_broker_allowed(args.allow_stub_broker) {
         BrokerMode::Stub
     } else {
@@ -908,7 +916,11 @@ fn run_doctor(args: McpHubDoctorArgs, json_mode: bool) -> ExitCode {
         );
         println!(
             "  focus_mode: {} (enabled={:?}, disabled={:?})",
-            if defaults.strict_focus { "strict" } else { "soft" },
+            if defaults.strict_focus {
+                "strict"
+            } else {
+                "soft"
+            },
             defaults.enabled_providers,
             defaults.disabled_providers,
         );

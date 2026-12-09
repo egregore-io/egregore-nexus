@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- Add an opt-in shared Chrome DevTools MCP provider with caller-owned pages,
+  generation-fenced cleanup and Nexus MCP grant checks. Keep native versions and
+  real-browser qualification separate from synthetic provider tests.
+
 ### Fixed
 
 - Restore headed Antigravity (`agy`) MCP Hub `nexus-bus` tool loading (`T-1135`):
