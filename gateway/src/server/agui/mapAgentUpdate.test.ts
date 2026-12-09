@@ -411,6 +411,33 @@ describe("acpToAguiEvents (agent.update → AG-UI BaseEvent[])", () => {
     });
   });
 
+  it("T-1178: disambiguates messageId when a closed text itemId reappears after interleaved user_input", () => {
+    const { events } = run([
+      upd("text", { text: "Right — `nexus-bus` MCP itself", itemId: "acp_msg_4842" }),
+      upd("user_input", { text: "can you check", clientMessageId: "lens:steer:1" }),
+      upd("text", { text: " should have worked", itemId: "acp_msg_4842" }),
+      upd("text", { text: " out of the box", itemId: "acp_msg_4842" }),
+    ]);
+
+    const assistantStarts = events.filter(
+      (ev) => ev.type === EventType.TEXT_MESSAGE_START && (ev as Record<string, unknown>).role === "assistant",
+    ) as Array<BaseEvent & { messageId: string }>;
+    expect(assistantStarts).toHaveLength(2);
+    expect(assistantStarts[0]!.messageId).toBe("acp_msg_4842");
+    expect(assistantStarts[1]!.messageId).not.toBe("acp_msg_4842");
+
+    const secondId = assistantStarts[1]!.messageId;
+    const secondContents = events
+      .filter(
+        (ev) =>
+          ev.type === EventType.TEXT_MESSAGE_CONTENT &&
+          (ev as Record<string, unknown>).messageId === secondId,
+      )
+      .map((ev) => (ev as Record<string, unknown>).delta)
+      .join("");
+    expect(secondContents).toBe(" should have worked out of the box");
+  });
+
   it("closeRun on an empty bracket emits nothing", () => {
     expect(closeRun(newBracket())).toEqual([]);
   });

@@ -2477,3 +2477,307 @@ async fn t1167_freshly_opened_acp_engine_is_idle_for_mode_switch_without_prior_p
 
     adapter.kill().await;
 }
+
+/// T-1178 Item 1 (Core): when a mid-turn steer (`steer_observed`) arrives while the assistant is
+/// mid-sentence on headless `agy acp`, the active turn's delta coalescer MUST flush pre-steer
+/// chunks BEFORE `UserInput` and `AcpBlockIdTracker` MUST rotate `itemId` so post-steer assistant
+/// text never reuses the pre-steer `itemId` across the interleaved `UserInput` boundary.
+#[tokio::test]
+async fn t1178_mid_turn_steer_flushes_coalescer_and_rotates_item_id() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("t1178-mid-turn-steer-itemid");
+    let script = tmp.path().join("fake-agy-mid-sentence.py");
+    let chunk1_sent = tmp.path().join("chunk1.sent");
+    let steer_seen = tmp.path().join("steer.seen");
+    let py = r#"#!/usr/bin/env python3
+import json, os, sys, threading, time
+
+chunk1_sent = os.environ["TEST_CHUNK1_SENT"]
+steer_seen = os.environ["TEST_STEER_SEEN"]
+write_lock = threading.Lock()
+prompts = []
+session_id = "sess-t1178-mid-sentence"
+
+def send(obj):
+    with write_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def finish_turn(req1, req2):
+    time.sleep(0.06)
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": " should have worked out of the box"},
+            },
+        },
+    })
+    send({"jsonrpc": "2.0", "id": req1, "result": {"stopReason": "end_turn"}})
+    send({"jsonrpc": "2.0", "id": req2, "result": {"stopReason": "end_turn"}})
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.27"},
+                "agentCapabilities": {"loadSession": True},
+            },
+        })
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": session_id}})
+    elif method == "session/prompt":
+        prompts.append(mid)
+        if len(prompts) == 1:
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Right — nexus-bus MCP itself"},
+                    },
+                },
+            })
+            open(chunk1_sent, "w").write("1")
+        elif len(prompts) == 2:
+            open(steer_seen, "w").write("1")
+            threading.Thread(target=finish_turn, args=(prompts[0], prompts[1]), daemon=True).start()
+"#;
+    std::fs::write(&script, py).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let cmd = HarnessCommand {
+        program: "python3".into(),
+        args: vec![script.display().to_string()],
+        cwd: Some(tmp.path().display().to_string()),
+        env: vec![
+            ("TEST_CHUNK1_SENT".into(), chunk1_sent.display().to_string()),
+            ("TEST_STEER_SEEN".into(), steer_seen.display().to_string()),
+        ],
+    };
+    use nexus_agent::adapter::{NativeSteerError, NativeSteerOutcome};
+    use nexus_agent::{AdapterInjectError, StreamEvent};
+    struct PromptSteerAdapter(Arc<DirectEngineAdapter>);
+    #[async_trait::async_trait]
+    impl Adapter for PromptSteerAdapter {
+        async fn open_session(&self) -> Result<(), nexus_common::NexusError> {
+            self.0.open_session().await
+        }
+        async fn resume(&self, key: &str) -> Result<(), nexus_common::NexusError> {
+            self.0.resume(key).await
+        }
+        async fn inject(&self, prompt: String) -> Result<(), AdapterInjectError> {
+            self.0.inject(prompt).await
+        }
+        async fn stream_updates(&self) -> Result<Vec<StreamEvent>, nexus_common::NexusError> {
+            self.0.stream_updates().await
+        }
+        async fn kill(&self) {
+            self.0.kill().await
+        }
+        fn install_live(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>> {
+            self.0.install_live()
+        }
+        fn clear_live(&self) {
+            self.0.clear_live()
+        }
+        fn steer_capability(&self) -> nexus_contracts::SteerCapability {
+            nexus_contracts::SteerCapability::NativeSteer
+        }
+        async fn steer_active_turn(
+            &self,
+            prompt: String,
+        ) -> Result<NativeSteerOutcome, NativeSteerError> {
+            self.0.engine.steer_via_prompt(prompt).await
+        }
+        async fn submit_prompt_for_acceptance(
+            &self,
+            prompt: String,
+            fence: Arc<dyn PromptAcceptanceFence>,
+            scope: Box<dyn nexus_agent::adapter::SessionAcceptanceScope>,
+        ) -> PromptAcceptanceOutcome {
+            self.0
+                .engine
+                .submit_prompt_for_acceptance(prompt, fence, scope)
+                .await
+        }
+        fn observe_turn(&self) -> nexus_contracts::TurnObservation {
+            self.0.engine.observe_turn()
+        }
+    }
+
+    let inner = DirectEngineAdapter::new(cmd, AcpEngine::new());
+    let adapter = Arc::new(PromptSteerAdapter(inner));
+    adapter.open_session().await.unwrap();
+
+    let sink = Arc::new(RecordingSink::default());
+    let agent = Agent::new(
+        AdapterRegistry::default(),
+        Arc::new(StubIdentity),
+        sink.clone(),
+    );
+    let sid = SessionId("s_t1178_mid_sentence".into());
+    agent.bind_session(sid.clone(), "a", "p", adapter.clone(), false);
+
+    let PromptAcceptanceOutcome::Submitted(receipt) = agent
+        .submit_prompt_for_acceptance(
+            &sid,
+            "no we should have fixed the nexus bus for mcp".into(),
+            sink.clone(),
+            user_input_event(&sid, "no we should have fixed the nexus bus for mcp", "cm_1"),
+            TestFence::new(),
+        )
+        .await
+    else {
+        panic!("expected Submitted");
+    };
+    assert_eq!(receipt.wait().await, PromptTransportReceipt::AcceptedWritten);
+
+    // Wait until chunk 1 has been emitted by the fake agy bridge.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !chunk1_sent.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("chunk1 never sent");
+    // Give chunk 1 a brief moment to enter the daemon's 35ms coalescer, then steer immediately!
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let steer_res = agent
+        .steer_observed(
+            &sid,
+            "can you check".into(),
+            sink.clone(),
+            user_input_event(&sid, "can you check", "cm_steer_2"),
+        )
+        .await
+        .expect("mid-turn steer_observed must succeed");
+    assert!(steer_res.accepted);
+
+    agent.wait_for_turn_completion(&sid).await.unwrap();
+    agent.flush_pending_projections(Duration::from_secs(2)).await;
+
+    let events = sink.snapshot();
+    let mut pre_idx = None;
+    let mut pre_item_id = None;
+    let mut steer_idx = None;
+    let mut post_idx = None;
+    let mut post_item_id = None;
+    for (idx, ev) in events.iter().enumerate() {
+        match ev {
+            WsEvent::AgentUpdate {
+                kind: AgentUpdateKind::Text,
+                data,
+                ..
+            } => {
+                let text = data.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                let item_id = data.get("itemId").and_then(|v| v.as_str()).map(String::from);
+                if text.contains("Right — nexus-bus MCP itself") {
+                    pre_idx = Some(idx);
+                    pre_item_id = item_id;
+                }
+                if text.contains("should have worked out of the box") {
+                    post_idx = Some(idx);
+                    post_item_id = item_id;
+                }
+            }
+            WsEvent::AgentUpdate {
+                kind: AgentUpdateKind::UserInput,
+                data,
+                ..
+            } if data.get("text").and_then(|v| v.as_str()) == Some("can you check") => {
+                steer_idx = Some(idx);
+            }
+            _ => {}
+        }
+    }
+    let pre_idx = pre_idx.expect("pre-steer text must be emitted");
+    let steer_idx = steer_idx.expect("steer UserInput must be emitted");
+    let post_idx = post_idx.expect("post-steer text must be emitted");
+    assert!(
+        pre_idx < steer_idx && steer_idx < post_idx,
+        "pre-steer text must flush before steer UserInput and post-steer text after: pre={pre_idx}, steer={steer_idx}, post={post_idx}; events={events:?}"
+    );
+    assert!(
+        pre_item_id.is_some() && post_item_id.is_some() && pre_item_id != post_item_id,
+        "post-steer text MUST rotate to a fresh itemId instead of reusing pre-steer itemId: pre={pre_item_id:?}, post={post_item_id:?}"
+    );
+
+    adapter.kill().await;
+}
+
+/// T-1178 Item 4 (Core): as soon as `submit_prompt_for_acceptance` confirms `AcceptedWritten`
+/// on headless ACP (BEFORE the agent streams its first thinking/text token), `observe_turn()`
+/// MUST immediately report `TurnState::NativeOpen` so Gateway/Lens displays the working indicator
+/// without 5-9s of silence, and transition back to `TurnState::VerifiedIdle` once `PromptResponse`
+/// settles.
+#[tokio::test]
+async fn t1178_submit_prompt_for_acceptance_marks_turn_native_open_immediately_before_first_token() {
+    let tmp = TempDir::new("t1178-native-open-immediate");
+    let log = tmp.path().join("frames.jsonl");
+    let gate_prefix = tmp.path().join("gate");
+    let adapter = DirectEngineAdapter::new(
+        py_acp_command(tmp.path(), "gate_each_turn", &log, Some(&gate_prefix)),
+        AcpEngine::new(),
+    );
+    adapter.open_session().await.unwrap();
+
+    let sink = Arc::new(RecordingSink::default());
+    let agent = Agent::new(
+        AdapterRegistry::default(),
+        Arc::new(StubIdentity),
+        sink.clone(),
+    );
+    let sid = SessionId("s_t1178_native_open".into());
+    agent.bind_session(sid.clone(), "a", "p", adapter.clone(), false);
+
+    let PromptAcceptanceOutcome::Submitted(receipt) = agent
+        .submit_prompt_for_acceptance(
+            &sid,
+            "working indicator test".into(),
+            sink.clone(),
+            user_input_event(&sid, "working indicator test", "cm_working_1"),
+            TestFence::new(),
+        )
+        .await
+    else {
+        panic!("expected Submitted");
+    };
+    assert_eq!(receipt.wait().await, PromptTransportReceipt::AcceptedWritten);
+
+    // BEFORE the fake ACP agent emits a single token (gate is still closed), observe_turn()
+    // MUST already be TurnState::NativeOpen!
+    assert_eq!(
+        agent.observe_turn(&sid).state,
+        nexus_contracts::TurnState::NativeOpen,
+        "accepted headless ACP prompt must immediately transition observe_turn() to NativeOpen before first token"
+    );
+
+    // Release gate -> turn finishes -> observe_turn() transitions cleanly to VerifiedIdle.
+    std::fs::write(format!("{}.turn1.release", gate_prefix.display()), "go").unwrap();
+    agent.wait_for_turn_completion(&sid).await.unwrap();
+    assert_eq!(
+        agent.observe_turn(&sid).state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
+
+    adapter.kill().await;
+}

@@ -2526,3 +2526,152 @@ async fn t1167_mode_switch_waits_for_busy_turn_to_reach_idle_in_both_directions(
 
     state.teardown_owned_transports_for_shutdown().await;
 }
+
+/// T-1178 Item 2: switching `agy` headed -> headless MUST remove the Nexus-managed headed
+/// plugin directory `<cwd>/.agents/plugins/nx-<8hex>/` (and legacy `nexus-bridge*`) so headless
+/// `agy acp` sees only its single ACP `nexus-bus` server (no stale broken `nx-<hash>_nexus-bus`),
+/// while preserving unrelated user plugins untouched. Switching back headless -> headed recreates
+/// the managed plugin cleanly.
+#[tokio::test]
+async fn t1178_headed_to_headless_switch_cleans_stale_managed_plugin_and_preserves_user_plugins() {
+    let root = tempfile::tempdir().unwrap();
+    let nexus_home = root.path().join("nexus-home");
+    let agent_cwd = root.path().join("agent-cwd");
+    std::fs::create_dir_all(&nexus_home).unwrap();
+    std::fs::create_dir_all(&agent_cwd).unwrap();
+
+    let args_log = root.path().join("fake-agy-args.log");
+    let fake_agy = write_fake_agy_script(root.path(), &args_log);
+    let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
+
+    let daemon_store =
+        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+            .await
+            .unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+
+    let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
+    let fail_resume = Arc::new(AtomicBool::new(false));
+    let busy_turn = Arc::new(AtomicBool::new(false));
+    let log_f = log.clone();
+    let fail_f = fail_resume.clone();
+    let busy_f = busy_turn.clone();
+    let mut registry = AdapterRegistry::new();
+    registry.register_observed(
+        &hid("agy"),
+        Arc::new(move |_ctx| {
+            Arc::new(RecordingAgyAcpAdapter::new(
+                log_f.clone(),
+                fail_f.clone(),
+                busy_f.clone(),
+            ))
+        }),
+        AntigravityAdapter::model_reporting_profile(),
+    );
+
+    let state = AppState::wire_pty_with_registry(store.clone(), &Config::default(), registry)
+        .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    state.skip_revive_readiness_for_test();
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    let key = "11781178-aaaa-bbbb-cccc-000000000001";
+    let sid = register_split_agy_runtime(
+        &state,
+        "s_t1178_plugin_cleanup",
+        "a_t1178_plugin_cleanup",
+        "cleaner",
+        agent_cwd.to_str().unwrap(),
+        "pty",
+        "headed",
+        "mux",
+        Some(key),
+    )
+    .await;
+    Sessions::new(&store)
+        .set_presence(&sid, Presence::Offline)
+        .await
+        .unwrap();
+
+    // Seed an unrelated user plugin in the same `.agents/plugins/` directory.
+    let user_plugin_dir = agent_cwd.join(".agents").join("plugins").join("user-custom");
+    std::fs::create_dir_all(&user_plugin_dir).unwrap();
+    std::fs::write(user_plugin_dir.join("plugin.json"), r#"{"name":"user-custom"}"#).unwrap();
+
+    // Start headed agy -> creates Nexus's managed `.agents/plugins/nx-<8hex>/`.
+    let start_headed = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": false }),
+    )
+    .await;
+    assert!(start_headed.error.is_none(), "{:?}", start_headed.error);
+    wait_for_headed_composer_ready(&state, &sid).await;
+
+    let managed_name =
+        nexus_harness_antigravity::native::bridge::plugin_name_for_session(Some(&sid));
+    let managed_dir = agent_cwd.join(".agents").join("plugins").join(&managed_name);
+    assert!(
+        managed_dir.join("mcp_config.json").exists(),
+        "headed agy launch must create managed plugin {}",
+        managed_dir.display()
+    );
+
+    // Emit SessionStart so headed reaches VerifiedIdle, then switch headed -> headless.
+    {
+        use std::io::Write;
+        let paths = nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths::new(
+            &nexus_home,
+            &sid,
+        );
+        std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&paths.hook_log_path)
+            .unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({
+                "event": "SessionStart",
+                "payload": { "hookEventName": "SessionStart", "conversationId": key }
+            })
+        )
+        .unwrap();
+        file.flush().unwrap();
+    }
+
+    let to_headless = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": true }),
+    )
+    .await;
+    assert!(to_headless.error.is_none(), "{:?}", to_headless.error);
+
+    assert!(
+        !managed_dir.exists(),
+        "headed->headless switch MUST remove stale managed headed plugin {} so headless agy acp has only one working nexus-bus MCP",
+        managed_dir.display()
+    );
+    assert!(
+        user_plugin_dir.join("plugin.json").exists(),
+        "unrelated user plugin must never be touched during mode switch"
+    );
+
+    // Switch back headless -> headed: managed plugin is cleanly recreated.
+    let back_to_headed = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": false }),
+    )
+    .await;
+    assert!(back_to_headed.error.is_none(), "{:?}", back_to_headed.error);
+    assert!(
+        managed_dir.join("mcp_config.json").exists(),
+        "headless->headed switch must recreate managed plugin {}",
+        managed_dir.display()
+    );
+
+    state.teardown_owned_transports_for_shutdown().await;
+}
