@@ -85,87 +85,63 @@ describe("LoginPage component", () => {
     vi.unstubAllGlobals();
   });
 
-  it("renders a name input and a submit button", () => {
+  it("renders passkey-only UI with no password sign-up form and does not auto-prompt", () => {
     render(<LoginPage onSuccess={() => void 0} />);
-    expect(screen.getByRole("textbox", { name: /name/i })).toBeInTheDocument();
-    expect(screen.getByLabelText(/password/i)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /enter/i })).toBeInTheDocument();
+    expect(screen.queryByLabelText(/password/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /local login/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Pair this browser" })).toBeInTheDocument();
   });
 
-  it("submits POST /api/login with the entered name and calls onSuccess", async () => {
-    const fetchMock = mockFetch(200, { ok: true });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const onSuccess = vi.fn();
-    render(<LoginPage onSuccess={onSuccess} />);
-
-    fireEvent.change(screen.getByRole("textbox", { name: /name/i }), {
-      target: { value: "alice" },
-    });
-    fireEvent.change(screen.getByLabelText(/password/i), {
-      target: { value: "pw" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: /enter/i }));
-
-    await waitFor(() => expect(onSuccess).toHaveBeenCalledOnce());
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/api/login",
-      expect.objectContaining({
-        method: "POST",
-        body: JSON.stringify({ name: "alice", password: "pw" }),
-      }),
+  it("shows Create owner passkey on direct loopback when no owner is enrolled, and hides it when firstPasskeyDefault='device'", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json(
+          { error: "not logged in", directLoopback: true, ownerEnrolled: false, ownerName: null },
+          { status: 401 },
+        ),
+      ),
     );
-  });
 
-  it("shows an error message when the server returns non-ok", async () => {
-    vi.stubGlobal("fetch", mockFetch(400, { error: "name is required" }));
+    const viewOwnerDefault = render(<LoginPage onSuccess={() => void 0} />);
+    expect(await screen.findByRole("button", { name: "Create owner passkey" })).toBeInTheDocument();
+    viewOwnerDefault.unmount();
 
-    render(<LoginPage onSuccess={() => void 0} />);
-
-    fireEvent.change(screen.getByRole("textbox", { name: /name/i }), {
-      target: { value: "bad-name" },
-    });
-    fireEvent.change(screen.getByLabelText(/password/i), {
-      target: { value: "pw" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: /enter/i }));
-
-    await waitFor(() =>
-      expect(screen.getByRole("alert")).toBeInTheDocument(),
+    const viewDeviceDefault = render(
+      <LoginPage onSuccess={() => void 0} firstPasskeyDefault="device" />,
     );
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Pair this browser" })).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("button", { name: "Create owner passkey" })).not.toBeInTheDocument();
+    viewDeviceDefault.unmount();
   });
 
-  it("does not submit when name field is empty", () => {
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
+  it("enforces requireSignupBeforePairing in LoginPage when no owner is enrolled", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json(
+          {
+            error: "not logged in",
+            directLoopback: false,
+            ownerEnrolled: false,
+            ownerName: null,
+            requireSignupBeforePairing: true,
+          },
+          { status: 401 },
+        ),
+      ),
+    );
 
     render(<LoginPage onSuccess={() => void 0} />);
-    fireEvent.click(screen.getByRole("button", { name: /enter/i }));
-
-    expect(fetchMock).not.toHaveBeenCalledWith(
-      "/api/login",
-      expect.objectContaining({ method: "POST" }),
-    );
+    expect(
+      await screen.findByText(/Owner passkey signup is required on the host before pairing/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Pair this browser" })).not.toBeInTheDocument();
   });
 
-  it("does not submit when password field is empty", () => {
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
-
-    render(<LoginPage onSuccess={() => void 0} />);
-    fireEvent.change(screen.getByRole("textbox", { name: /name/i }), {
-      target: { value: "alice" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: /enter/i }));
-
-    expect(fetchMock).not.toHaveBeenCalledWith(
-      "/api/login",
-      expect.objectContaining({ method: "POST" }),
-    );
-  });
-
-  it("switches to Owner Device tab automatically when GET /api/login reports directLoopback=false and shows reason banners", async () => {
+  it("switches to passkey pairing view when GET /api/login reports directLoopback=false and shows reason banners", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>
@@ -178,11 +154,9 @@ describe("LoginPage component", () => {
       "Remote access is disabled on this host.",
     );
     await waitFor(() => {
-      expect(screen.getByRole("tab", { name: "Owner Device" })).toHaveAttribute(
-        "aria-selected",
-        "true",
-      );
+      expect(screen.getByRole("button", { name: "Pair this browser" })).toBeInTheDocument();
     });
+    expect(screen.queryByLabelText(/password/i)).not.toBeInTheDocument();
   });
 
   it("supports 1-click passkey sign-in, forgets a saved device, and shows no WebAuthn toggle", async () => {
@@ -386,14 +360,12 @@ describe("LoginPage component", () => {
 
     unmount();
 
-    // Navigating to /login renders Owner Device tab directly when directLoopback=false.
+    // Navigating to /login renders passkey-only pairing view when directLoopback=false.
     render(<LoginPage onSuccess={() => void 0} />);
     await waitFor(() => {
-      expect(screen.getByRole("tab", { name: "Owner Device" })).toHaveAttribute(
-        "aria-selected",
-        "true",
-      );
+      expect(screen.getByRole("button", { name: "Pair this browser" })).toBeInTheDocument();
     });
+    expect(screen.queryByLabelText(/password/i)).not.toBeInTheDocument();
   });
 
   it("U2: single-flight approval polling executes exact 1 challenge/verify & 1 transition even when signInRegisteredDevice spans multiple 1.5s poll intervals", async () => {
@@ -941,7 +913,7 @@ describe("LoginPage component", () => {
     expect(await screen.findByText(/Claim ownership with a passkey/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Create owner passkey/i }));
     expect(await screen.findByTestId("device-confirmation-code")).toHaveTextContent("909-101");
-    expect(screen.getByText(/claim ownership/i)).toBeInTheDocument();
+    expect(screen.getByText(/Waiting for host approval to claim ownership/i)).toBeInTheDocument();
     viewIntent.unmount();
     window.history.replaceState({}, "", "/login");
   });

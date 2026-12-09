@@ -322,4 +322,91 @@ describe("DevicesRemoteAccessSection", () => {
       ).toBe(true),
     );
   });
+
+  it("wires requireSignupBeforePairing and firstPasskeyDefault + hides Approve as Owner for ed25519 enrollments", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/v1/whoami") {
+          return Response.json({
+            name: "earl",
+            sessionId: "local-operator",
+            kind: "human",
+            tier: "admin",
+            presence: "online",
+          });
+        }
+        if (url === "/api/v1/devices") {
+          return Response.json({
+            nodeId: "node-local-2",
+            keyEpoch: 1,
+            signingFingerprint: "abcd".repeat(16),
+            publicKeySpkiB64: "MCowBQYDK2VwAyEAtest",
+            ownerEnrolled: false,
+            ownerName: null,
+            firstPasskeyDefault: "owner",
+            requireSignupBeforePairing: true,
+            remoteAccess: {
+              enabled: true,
+              carrierMode: "direct",
+              publicUrl: null,
+              relayUrl: null,
+              policyRevision: 1,
+              updatedAt: 1_700_000_000_000,
+            },
+            devices: [],
+            enrollments: [
+              {
+                enrollmentId: "denr_ed",
+                confirmationCode: "111-222",
+                label: "Ed25519 CLI",
+                deviceKind: "desktop",
+                authKind: "ed25519",
+                publicKeyFingerprint: "11".repeat(32),
+                credentialId: null,
+                status: "claimed",
+                expiresAt: Date.now() + 120_000,
+                createdAt: 1_700_000_000_000,
+                claimedAt: 1_700_000_010_000,
+                resolvedAt: null,
+                approvedDeviceId: null,
+              },
+              {
+                enrollmentId: "denr_webauthn",
+                confirmationCode: "333-444",
+                label: "Passkey Browser",
+                deviceKind: "browser",
+                authKind: "webauthn_es256",
+                publicKeyFingerprint: "22".repeat(32),
+                credentialId: "cred_pk_1",
+                status: "claimed",
+                expiresAt: Date.now() + 120_000,
+                createdAt: 1_700_000_000_000,
+                claimedAt: 1_700_000_010_000,
+                resolvedAt: null,
+                approvedDeviceId: null,
+              },
+            ],
+          } satisfies DevicesOverviewDto);
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      }),
+    );
+
+    const Wrapper = makeWrapper();
+    render(
+      <Wrapper>
+        <DevicesRemoteAccessSection />
+      </Wrapper>,
+    );
+
+    expect(
+      await screen.findByText(/Create an owner passkey before pairing additional devices/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Pair a device" })).toBeDisabled();
+    // Only 1 "Approve as Owner" button (for WebAuthn Passkey Browser, NOT for ed25519 CLI).
+    expect(screen.getAllByRole("button", { name: "Approve as Owner" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Approve (Read-only)" })).toHaveLength(2);
+  });
 });

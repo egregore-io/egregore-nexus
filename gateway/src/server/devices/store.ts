@@ -23,6 +23,14 @@ import {
   type WebAuthnAssertionInput,
 } from "./crypto";
 
+import {
+  DEFAULT_REVOKE_SCOPE,
+  FIRST_PASSKEY_DEFAULT,
+  MULTI_PASSKEY_OWNER,
+  REQUIRE_SIGNUP_BEFORE_PAIRING,
+  type DeviceRole,
+} from "../../shared/devicePolicy";
+
 export const DEFAULT_ENROLLMENT_TTL_MS = 10 * 60_000;
 export const MIN_ENROLLMENT_TTL_MS = 30_000;
 export const MAX_ENROLLMENT_TTL_MS = 30 * 60_000;
@@ -31,13 +39,15 @@ export const DEFAULT_DEVICE_SESSION_TTL_MS = 8 * 60 * 60_000;
 export const DEFAULT_DEVICE_IDLE_TIMEOUT_MS = 15 * 60_000;
 export const MAX_OPERATE_GRANT_TTL_MS = 24 * 60 * 60_000;
 
-export const FIRST_PASSKEY_DEFAULT: DeviceRole = "owner";
-export const MULTI_PASSKEY_OWNER = true;
-export const REQUIRE_SIGNUP_BEFORE_PAIRING = false;
-export const DEFAULT_REVOKE_SCOPE: "everywhere" | "local" = "everywhere";
+export {
+  DEFAULT_REVOKE_SCOPE,
+  FIRST_PASSKEY_DEFAULT,
+  MULTI_PASSKEY_OWNER,
+  REQUIRE_SIGNUP_BEFORE_PAIRING,
+  type DeviceRole,
+};
 export const OWNER_DISCOVERABLE_CHALLENGE_SENTINEL = "__owner_discoverable__";
 export const OWNER_REGISTER_CHALLENGE_SENTINEL = "__owner_register__";
-export type DeviceRole = "device" | "owner";
 
 export class DeviceStoreError extends Error {
   readonly status: number;
@@ -1083,6 +1093,13 @@ export async function approveDeviceEnrollment(
     const authKind = String(row.auth_kind ?? "") as DeviceAuthKind;
     const publicKeySpkiB64 = String(row.public_key_spki_b64 ?? "");
     const credentialId = typeof row.credential_id === "string" ? row.credential_id : null;
+    if (role === "owner" && (authKind !== "webauthn_es256" || !credentialId?.trim())) {
+      throw new DeviceStoreError(
+        400,
+        "owner_webauthn_required",
+        "owner approval requires a WebAuthn passkey credential",
+      );
+    }
     const fingerprint = normalizeAndValidateDevicePublicKey(authKind, publicKeySpkiB64).fingerprint;
 
     deviceId = `dev_${randomUUID()}`;
@@ -1957,6 +1974,112 @@ export async function revokeDevice(
 
   await reconcilePendingCoreDeviceAuthoritySync(db, params.sync).catch(() => undefined);
   return { ...baseResult, synced: true };
+}
+
+export interface RevokeOwnerPasskeysResult {
+  revokedDeviceIds: string[];
+  revokedCount: number;
+  revokedSessions: number;
+  policyRevision: number;
+}
+
+export async function revokeAllOwnerPasskeys(
+  db: Client,
+  params: {
+    reason?: string;
+    actorId?: string;
+    now?: number;
+    onLocalCommit?: (result: RevokeOwnerPasskeysResult) => void;
+  } = {},
+): Promise<RevokeOwnerPasskeysResult> {
+  const now = params.now ?? Date.now();
+  const reason = params.reason?.trim() || "owner_revoked";
+  const syncCols = await hasDeviceSyncColumns(db);
+  const tx = await db.transaction("write");
+  let committed = false;
+  let revokedDeviceIds: string[] = [];
+  let revokedSessions = 0;
+  let policyRevision = 1;
+  try {
+    const activeOwners = await tx.execute({
+      sql: `SELECT device_id
+            FROM owner_devices
+            WHERE COALESCE(role, 'device') = 'owner'
+              AND status = 'active'
+            ORDER BY device_id ASC`,
+      args: [],
+    });
+    revokedDeviceIds = activeOwners.rows.map((r) => String(r.device_id));
+
+    if (revokedDeviceIds.length > 0) {
+      if (syncCols) {
+        await tx.execute({
+          sql: `UPDATE owner_devices
+                SET status = 'revoked',
+                    grant_revision = grant_revision + 1,
+                    revoked_at = COALESCE(revoked_at, ?),
+                    revoked_reason = COALESCE(?, revoked_reason),
+                    core_sync_pending = 0
+                WHERE COALESCE(role, 'device') = 'owner'
+                  AND status = 'active'`,
+          args: [now, reason],
+        });
+      } else {
+        await tx.execute({
+          sql: `UPDATE owner_devices
+                SET status = 'revoked',
+                    grant_revision = grant_revision + 1,
+                    revoked_at = COALESCE(revoked_at, ?),
+                    revoked_reason = COALESCE(?, revoked_reason)
+                WHERE COALESCE(role, 'device') = 'owner'
+                  AND status = 'active'`,
+          args: [now, reason],
+        });
+      }
+
+      const sessionRes = await tx.execute({
+        sql: `UPDATE device_sessions
+              SET revoked_at = COALESCE(revoked_at, ?)
+              WHERE revoked_at IS NULL
+                AND device_id IN (
+                  SELECT device_id FROM owner_devices WHERE COALESCE(role, 'device') = 'owner'
+                )`,
+        args: [now],
+      });
+      revokedSessions = sessionRes.rowsAffected;
+
+      policyRevision = await bumpPolicyRevisionInTx(tx, now, false);
+      for (const deviceId of revokedDeviceIds) {
+        await recordAccessAudit(tx, {
+          occurredAt: now,
+          eventType: "owner.passkeys_revoked",
+          actorKind: "local_admin",
+          actorId: params.actorId ?? "local-operator",
+          deviceId,
+          targetScope: "owner",
+          outcome: "ok",
+          reason,
+        });
+      }
+    } else {
+      const policy = await readRemoteAccessPolicy(tx);
+      policyRevision = policy.policyRevision;
+    }
+
+    await tx.commit();
+    committed = true;
+  } finally {
+    if (!committed) await tx.rollback().catch(() => undefined);
+  }
+
+  const result: RevokeOwnerPasskeysResult = {
+    revokedDeviceIds,
+    revokedCount: revokedDeviceIds.length,
+    revokedSessions,
+    policyRevision,
+  };
+  params.onLocalCommit?.(result);
+  return result;
 }
 
 async function bumpPolicyRevisionInTx(

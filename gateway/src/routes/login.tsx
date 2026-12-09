@@ -20,28 +20,37 @@ import {
   type SavedOwnerDevice,
 } from "@app/deviceAuth";
 import { gatewayFetch } from "@app/gatewayClient";
+import {
+  FIRST_PASSKEY_DEFAULT,
+  REQUIRE_SIGNUP_BEFORE_PAIRING,
+  type DeviceRole,
+} from "@shared/devicePolicy";
 import { qk } from "@shared/queryKeys";
 import { cn } from "@shared/ui";
 
-export type LoginTab = "device" | "local";
+export type LoginTab = "device";
 
 export interface LoginPageProps {
-  /** Called after a successful login or device sign-in. */
+  /** Called after a successful passkey sign-in or device pairing. */
   onSuccess: () => void;
   /** Optional overrides for unit testing. */
   initialTab?: LoginTab;
   initialReason?: string;
   initialPair?: string;
+  initialIntent?: string;
+  firstPasskeyDefault?: DeviceRole;
+  requireSignupBeforePairing?: boolean;
   pollIntervalMs?: number;
 }
 
-function readSearchParams(): { reason?: string; mode?: string; pair?: string } {
+function readSearchParams(): { reason?: string; mode?: string; pair?: string; intent?: string } {
   if (typeof window === "undefined") return {};
   const params = new URLSearchParams(window.location.search);
   return {
     reason: params.get("reason") ?? undefined,
     mode: params.get("mode") ?? undefined,
     pair: params.get("pair") ?? undefined,
+    intent: params.get("intent") ?? undefined,
   };
 }
 
@@ -57,31 +66,19 @@ function reasonBannerText(reason: string | undefined): string | null {
 
 export function LoginPage({
   onSuccess,
-  initialTab,
   initialReason,
   initialPair,
+  initialIntent,
+  firstPasskeyDefault,
+  requireSignupBeforePairing,
   pollIntervalMs = 1500,
 }: LoginPageProps) {
   const query = readSearchParams();
   const reason = initialReason ?? query.reason;
   const pairParam = initialPair ?? query.pair ?? "";
-  const forceDeviceTab =
-    initialTab === "device" ||
-    query.mode === "device" ||
-    Boolean(pairParam) ||
-    reason === "device_revoked" ||
-    reason === "remote_access_disabled";
+  const isOwnerIntent = (initialIntent ?? query.intent) === "owner";
 
-  const [tab, setTab] = useState<LoginTab>(initialTab ?? (forceDeviceTab ? "device" : "local"));
-  const userPickedTabRef = useRef(Boolean(initialTab || forceDeviceTab));
-
-  // Local Login state
-  const [name, setName] = useState("");
-  const [password, setPassword] = useState("");
-  const [localError, setLocalError] = useState<string | null>(null);
-  const [localPending, setLocalPending] = useState(false);
-
-  // Owner Device state
+  // Owner Passkey & Device state (passkey-only — no password sign-up form; nothing asks by default).
   const [savedDevice, setSavedDevice] = useState<SavedOwnerDevice | null>(() => loadSavedOwnerDevice());
   const [showPairForm, setShowPairForm] = useState<boolean>(() => !loadSavedOwnerDevice() || Boolean(pairParam));
   const [pairInput, setPairInput] = useState(pairParam);
@@ -90,11 +87,24 @@ export function LoginPage({
   const [deviceError, setDeviceError] = useState<string | null>(null);
   const [claimed, setClaimed] = useState<ClaimEnrollmentResult | null>(null);
   const [enrollmentOutcome, setEnrollmentOutcome] = useState<"waiting" | "refused" | "expired">("waiting");
+  const [directLoopback, setDirectLoopback] = useState<boolean>(false);
   const [ownerEnrolled, setOwnerEnrolled] = useState<boolean | null>(null);
   const [ownerNameMeta, setOwnerNameMeta] = useState<string | null>(null);
   const [webAuthnRpId, setWebAuthnRpId] = useState<string | null>(null);
+  const [policyFirstPasskeyDefault, setPolicyFirstPasskeyDefault] = useState<DeviceRole>(
+    firstPasskeyDefault ?? FIRST_PASSKEY_DEFAULT,
+  );
+  const [policyRequireSignupBeforePairing, setPolicyRequireSignupBeforePairing] = useState<boolean>(
+    requireSignupBeforePairing ?? REQUIRE_SIGNUP_BEFORE_PAIRING,
+  );
   const [ownerSignupName, setOwnerSignupName] = useState("");
   const [showOwnerSignup, setShowOwnerSignup] = useState(false);
+
+  const effectiveFirstPasskeyDefault = firstPasskeyDefault ?? policyFirstPasskeyDefault;
+  const effectiveRequireSignupBeforePairing =
+    requireSignupBeforePairing ?? policyRequireSignupBeforePairing;
+  const pairingBlockedBySignupPolicy =
+    effectiveRequireSignupBeforePairing && ownerEnrolled === false && !isOwnerIntent;
 
   const webAuthnAvailable = isBrowserWebAuthnSupported();
   const webAuthnUnavailableMessage =
@@ -108,7 +118,7 @@ export function LoginPage({
   const onSuccessRef = useRef(onSuccess);
   onSuccessRef.current = onSuccess;
 
-  // Detect directLoopback and owner enrollment from GET /api/login on mount.
+  // Detect directLoopback, owner enrollment, and policy flags from GET /api/login on mount.
   useEffect(() => {
     let active = true;
     void Promise.resolve(gatewayFetch("/api/login", { method: "GET", credentials: "include" }))
@@ -119,8 +129,13 @@ export function LoginPage({
           ownerEnrolled?: boolean;
           ownerName?: string | null;
           webAuthnRpId?: string | null;
+          firstPasskeyDefault?: DeviceRole;
+          requireSignupBeforePairing?: boolean;
         } | null;
         if (!active) return;
+        if (typeof body?.directLoopback === "boolean") {
+          setDirectLoopback(body.directLoopback);
+        }
         if (typeof body?.ownerEnrolled === "boolean") {
           setOwnerEnrolled(body.ownerEnrolled);
         }
@@ -130,15 +145,15 @@ export function LoginPage({
         if (body?.webAuthnRpId !== undefined) {
           setWebAuthnRpId(body.webAuthnRpId ?? null);
         }
-        if (userPickedTabRef.current) return;
-        if (body?.directLoopback === false) {
-          setTab("device");
-        } else if (body?.directLoopback === true) {
-          setTab("local");
+        if (body?.firstPasskeyDefault === "owner" || body?.firstPasskeyDefault === "device") {
+          setPolicyFirstPasskeyDefault(body.firstPasskeyDefault);
+        }
+        if (typeof body?.requireSignupBeforePairing === "boolean") {
+          setPolicyRequireSignupBeforePairing(body.requireSignupBeforePairing);
         }
       })
       .catch(() => {
-        // Ignore probe errors; keep initial tab.
+        // Ignore probe errors; keep safe defaults (directLoopback=false).
       });
     return () => {
       active = false;
@@ -260,41 +275,6 @@ export function LoginPage({
     };
   }, [claimed, enrollmentOutcome, pollIntervalMs]);
 
-  function selectTab(next: LoginTab) {
-    userPickedTabRef.current = true;
-    setTab(next);
-  }
-
-  async function handleLocalSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    const trimmed = name.trim();
-    if (!trimmed) return;
-    if (!password) return;
-
-    setLocalPending(true);
-    setLocalError(null);
-
-    try {
-      const res = await gatewayFetch("/api/login", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: trimmed, password }),
-      });
-
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { error?: string };
-        setLocalError(body.error ?? "Login failed — try again.");
-        return;
-      }
-
-      onSuccess();
-    } catch {
-      setLocalError("Network error — try again.");
-    } finally {
-      setLocalPending(false);
-    }
-  }
-
   async function handleDiscoverableOwnerSignIn() {
     setDevicePending(true);
     setDeviceError(null);
@@ -386,7 +366,7 @@ export function LoginPage({
     <div className="fixed inset-0 flex items-center justify-center bg-bg-primary px-4">
       <div className="w-[440px] max-w-[calc(100vw-2rem)] rounded-btn border border-border-subtle bg-bg-secondary p-7 shadow-[var(--lens-shadow-elevated)]">
         <h1 className="mb-4 text-[15px] font-semibold text-text-normal">
-          Enter the console
+          {isOwnerIntent ? "Claim ownership with a passkey" : "Sign in with passkey"}
         </h1>
 
         {banner && (
@@ -398,94 +378,7 @@ export function LoginPage({
           </div>
         )}
 
-        <div
-          role="tablist"
-          aria-label="Sign-in mode"
-          className="mb-5 grid grid-cols-2 gap-1 rounded-btn border border-border-subtle bg-bg-tertiary p-1"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "device"}
-            onClick={() => selectTab("device")}
-            className={cn(
-              "rounded-row px-3 py-1.5 text-[12px] font-semibold outline-none transition-colors",
-              "focus-visible:ring-2 focus-visible:ring-[color:var(--lens-focus-halo)]",
-              tab === "device"
-                ? "bg-[color:var(--lens-fill-active)] text-text-normal"
-                : "text-text-muted hover:text-text-normal",
-            )}
-          >
-            Owner Device
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "local"}
-            onClick={() => selectTab("local")}
-            className={cn(
-              "rounded-row px-3 py-1.5 text-[12px] font-semibold outline-none transition-colors",
-              "focus-visible:ring-2 focus-visible:ring-[color:var(--lens-focus-halo)]",
-              tab === "local"
-                ? "bg-[color:var(--lens-fill-active)] text-text-normal"
-                : "text-text-muted hover:text-text-normal",
-            )}
-          >
-            Local Login
-          </button>
-        </div>
-
-        {tab === "local" ? (
-          <form onSubmit={handleLocalSubmit} noValidate>
-            <div className="flex flex-col gap-1.5">
-              <label
-                htmlFor="nexus-login-name"
-                className="text-[12px] font-medium text-text-muted"
-              >
-                Name
-              </label>
-              <input
-                id="nexus-login-name"
-                type="text"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="your name"
-                autoFocus
-                className="w-full rounded-2 border border-border-subtle bg-bg-tertiary px-3 py-[7px] text-[13px] text-text-normal outline-none focus:ring-2 focus:ring-[color:var(--lens-focus-halo)]"
-              />
-            </div>
-            <div className="mt-3 flex flex-col gap-1.5">
-              <label
-                htmlFor="nexus-login-password"
-                className="text-[12px] font-medium text-text-muted"
-              >
-                Password
-              </label>
-              <input
-                id="nexus-login-password"
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="password"
-                className="w-full rounded-2 border border-border-subtle bg-bg-tertiary px-3 py-[7px] text-[13px] text-text-normal outline-none focus:ring-2 focus:ring-[color:var(--lens-focus-halo)]"
-              />
-            </div>
-
-            {localError && (
-              <p role="alert" className="mt-2 text-[12px] text-[color:var(--lens-alert)]">
-                {localError}
-              </p>
-            )}
-
-            <button
-              type="submit"
-              disabled={localPending}
-              className="mt-4 w-full rounded-btn bg-[color:var(--lens-fill-active)] px-4 py-[9px] text-[13px] font-semibold text-text-normal outline-none transition-colors hover:bg-bg-hover disabled:opacity-50"
-            >
-              {localPending ? "Entering…" : "Enter"}
-            </button>
-          </form>
-        ) : claimed ? (
+        {claimed ? (
           <div className="flex flex-col gap-4">
             <div className="rounded-btn border border-border-subtle bg-bg-tertiary p-4 text-center">
               <p className="text-[12px] text-text-muted">Confirmation code</p>
@@ -505,7 +398,9 @@ export function LoginPage({
                 )}
               >
                 {enrollmentOutcome === "waiting"
-                  ? "Waiting for host approval on your Nexus node…"
+                  ? isOwnerIntent
+                    ? "Waiting for host approval to claim ownership on your Nexus node…"
+                    : "Waiting for host approval on your Nexus node…"
                   : enrollmentOutcome === "refused"
                     ? "Pairing request was refused on the host."
                     : "Pairing code expired before approval."}
@@ -543,6 +438,12 @@ export function LoginPage({
               Stays on your machines. Nothing is sent to Egregore&apos;s servers.
             </div>
 
+            {isOwnerIntent && (
+              <p className="text-[12px] text-text-muted">
+                Confirm this pairing request to create an owner passkey for this Gateway.
+              </p>
+            )}
+
             {ownerEnrolled && (
               <div className="flex flex-col gap-2 rounded-btn border border-border-subtle bg-bg-tertiary p-3.5">
                 <p className="text-[12px] text-text-muted">
@@ -563,49 +464,52 @@ export function LoginPage({
               </div>
             )}
 
-            {ownerEnrolled === false && !pairParam && (
-              <div className="flex flex-col gap-2 rounded-btn border border-border-subtle bg-bg-tertiary p-3.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[12px] font-semibold text-text-normal">
-                    Claim this workspace
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDeviceError(null);
-                      setShowOwnerSignup((prev) => !prev);
-                    }}
-                    className="text-[11px] text-text-muted underline-offset-2 hover:text-text-normal hover:underline"
-                  >
-                    {showOwnerSignup ? "Hide owner setup" : "Create owner passkey"}
-                  </button>
-                </div>
-                {showOwnerSignup && (
-                  <form onSubmit={(e) => void handleOwnerSignup(e)} className="flex flex-col gap-2.5 pt-1">
-                    <div className="flex flex-col gap-1">
-                      <label htmlFor="nexus-owner-name" className="text-[11px] font-medium text-text-muted">
-                        Your name
-                      </label>
-                      <input
-                        id="nexus-owner-name"
-                        type="text"
-                        value={ownerSignupName}
-                        onChange={(e) => setOwnerSignupName(e.target.value)}
-                        placeholder="Earl"
-                        className="w-full rounded-2 border border-border-subtle bg-bg-secondary px-3 py-1.5 text-[13px] text-text-normal outline-none focus:ring-2 focus:ring-[color:var(--lens-focus-halo)]"
-                      />
-                    </div>
+            {directLoopback &&
+              ownerEnrolled === false &&
+              !pairParam &&
+              effectiveFirstPasskeyDefault === "owner" && (
+                <div className="flex flex-col gap-2 rounded-btn border border-border-subtle bg-bg-tertiary p-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12px] font-semibold text-text-normal">
+                      Claim this workspace
+                    </span>
                     <button
-                      type="submit"
-                      disabled={devicePending || !webAuthnAvailable}
-                      className="w-full rounded-btn bg-[color:var(--lens-fill-active)] px-4 py-2 text-[12px] font-semibold text-text-normal outline-none transition-colors hover:bg-bg-hover disabled:opacity-50"
+                      type="button"
+                      onClick={() => {
+                        setDeviceError(null);
+                        setShowOwnerSignup((prev) => !prev);
+                      }}
+                      className="text-[11px] text-text-muted underline-offset-2 hover:text-text-normal hover:underline"
                     >
-                      {devicePending ? "Creating passkey…" : "Create passkey"}
+                      {showOwnerSignup ? "Hide owner setup" : "Create owner passkey"}
                     </button>
-                  </form>
-                )}
-              </div>
-            )}
+                  </div>
+                  {showOwnerSignup && (
+                    <form onSubmit={(e) => void handleOwnerSignup(e)} className="flex flex-col gap-2.5 pt-1">
+                      <div className="flex flex-col gap-1">
+                        <label htmlFor="nexus-owner-name" className="text-[11px] font-medium text-text-muted">
+                          Your name
+                        </label>
+                        <input
+                          id="nexus-owner-name"
+                          type="text"
+                          value={ownerSignupName}
+                          onChange={(e) => setOwnerSignupName(e.target.value)}
+                          placeholder="Earl"
+                          className="w-full rounded-2 border border-border-subtle bg-bg-secondary px-3 py-1.5 text-[13px] text-text-normal outline-none focus:ring-2 focus:ring-[color:var(--lens-focus-halo)]"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={devicePending || !webAuthnAvailable}
+                        className="w-full rounded-btn bg-[color:var(--lens-fill-active)] px-4 py-2 text-[12px] font-semibold text-text-normal outline-none transition-colors hover:bg-bg-hover disabled:opacity-50"
+                      >
+                        {devicePending ? "Creating passkey…" : "Create passkey"}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              )}
 
             {savedDevice && !showPairForm && (
               <div className="flex flex-col gap-3 rounded-btn border border-border-subtle bg-bg-tertiary p-4">
@@ -665,7 +569,16 @@ export function LoginPage({
               </div>
             )}
 
-            {showPairForm && (
+            {pairingBlockedBySignupPolicy && (
+              <p
+                role="status"
+                className="rounded-2 border border-border-subtle bg-bg-tertiary px-3 py-2 text-[12px] text-text-muted"
+              >
+                Owner passkey signup is required on the host before pairing additional devices.
+              </p>
+            )}
+
+            {showPairForm && !pairingBlockedBySignupPolicy && (
               <form onSubmit={handlePairSubmit} noValidate className="flex flex-col gap-3">
                 <div className="flex flex-col gap-1.5">
                   <label
@@ -718,7 +631,13 @@ export function LoginPage({
                   disabled={devicePending || !webAuthnAvailable}
                   className="mt-1 w-full rounded-btn bg-[color:var(--lens-fill-active)] px-4 py-[9px] text-[13px] font-semibold text-text-normal outline-none transition-colors hover:bg-bg-hover disabled:opacity-50"
                 >
-                  {devicePending ? "Pairing…" : "Pair this browser"}
+                  {devicePending
+                    ? isOwnerIntent
+                      ? "Creating passkey…"
+                      : "Pairing…"
+                    : isOwnerIntent
+                      ? "Create owner passkey"
+                      : "Pair this browser"}
                 </button>
 
                 {savedDevice && (

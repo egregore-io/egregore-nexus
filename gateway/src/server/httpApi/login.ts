@@ -113,9 +113,10 @@ function isDirectLoopback(
 
 function isSignupAllowed(
   request: Request,
-  _mode: WebAuthMode,
+  mode: WebAuthMode,
   deps: LoginHandlerDeps,
 ): boolean {
+  if (isLocalOperatorWebAuthMode(mode)) return false;
   const env = deps.env ?? process.env;
   if (env.NEXUS_ALLOW_REMOTE_SIGNUP?.trim() === "1") return true;
   return isDirectLoopback(request, deps);

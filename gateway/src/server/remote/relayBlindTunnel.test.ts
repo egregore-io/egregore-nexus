@@ -853,7 +853,11 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
     });
     await nodeDb.execute({
       sql: `UPDATE remote_access_policy
-            SET enabled = 1, carrier_mode = 'relay', relay_url = 'https://node.egregorelabs.io'
+            SET enabled = 1,
+                carrier_mode = 'relay',
+                relay_url = 'https://node.egregorelabs.io',
+                relay_consent_at = 1,
+                relay_consent_host = 'node.egregorelabs.io'
             WHERE id = 1`,
       args: [],
     });
@@ -1239,7 +1243,11 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
     });
     await nodeDb.execute({
       sql: `UPDATE remote_access_policy
-            SET enabled = 1, carrier_mode = 'relay', relay_url = 'https://node.egregorelabs.io'
+            SET enabled = 1,
+                carrier_mode = 'relay',
+                relay_url = 'https://node.egregorelabs.io',
+                relay_consent_at = 1,
+                relay_consent_host = 'node.egregorelabs.io'
             WHERE id = 1`,
       args: [],
     });

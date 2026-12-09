@@ -400,7 +400,7 @@ function installStrictZeroOutboundSpies() {
   const origHttpsCreateConn = https.Agent.prototype.createConnection;
   vi.spyOn(https.Agent.prototype, "createConnection").mockImplementation(function (
     this: https.Agent,
-    options: https.ClientRequestArgs,
+    options: http.ClientRequestArgs,
     cb?: (err: Error | null, socket: Socket) => void,
   ) {
     const host = options.host ?? options.hostname ?? undefined;

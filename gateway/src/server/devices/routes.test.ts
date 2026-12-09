@@ -120,6 +120,8 @@ describe("Device Web-UI auth & enrollment status routes", () => {
       webAuthnRpId: null,
       ownerEnrolled: false,
       ownerName: null,
+      firstPasskeyDefault: "owner",
+      requireSignupBeforePairing: false,
       directLoopback: false,
       principalType: null,
     });
@@ -141,6 +143,8 @@ describe("Device Web-UI auth & enrollment status routes", () => {
       webAuthnRpId: null,
       ownerEnrolled: false,
       ownerName: null,
+      firstPasskeyDefault: "owner",
+      requireSignupBeforePairing: false,
       directLoopback: false,
       principalType: null,
     });

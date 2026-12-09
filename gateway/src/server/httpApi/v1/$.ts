@@ -679,7 +679,7 @@ export function makeDispatch(deps: DispatchDeps) {
         syncDeviceAuthority: deps.syncDeviceAuthority,
         tunnelClient: deps.tunnelClient,
         peerLinks: deps.peerLinks,
-        isLocalAdmin: (req, caller) => isLocalLinkAdminRequest(req, caller, deps),
+        isLocalAdmin: (req, caller) => isLocalLinkAdminRequest(req, caller, deps, mode),
       });
       if (deviceRoute) return deviceRoute;
 
@@ -721,7 +721,7 @@ export function makeDispatch(deps: DispatchDeps) {
           403,
         );
       }
-      if (policy.localLinkAdmin && !isLocalLinkAdminRequest(request, apiReq.caller, deps)) {
+      if (policy.localLinkAdmin && !isLocalLinkAdminRequest(request, apiReq.caller, deps, mode)) {
         return json(
           {
             error: {
@@ -2211,6 +2211,7 @@ function isLocalLinkAdminRequest(
   request: Request,
   caller: GatewayCallerIdentity | undefined,
   deps: Pick<DispatchDeps, "remoteAddress" | "requireLocalSocket">,
+  mode?: WebAuthMode,
 ): boolean {
   if (!caller) return false;
   if (isOwnerPasskeyCaller(caller)) return true;
@@ -2236,7 +2237,7 @@ function isLocalLinkAdminRequest(
   }
 
   if (caller.credentialFacet === "human") {
-    return caller.sessionLocality === "local";
+    return !isLocalOperatorWebAuthMode(mode) && caller.sessionLocality === "local";
   }
   if (isLocalOperatorCaller(caller)) {
     return true;

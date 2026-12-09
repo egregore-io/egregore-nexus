@@ -160,6 +160,8 @@ export interface DevicesOverviewDto {
   publicKeySpkiB64: string;
   ownerEnrolled?: boolean;
   ownerName?: string | null;
+  firstPasskeyDefault?: "device" | "owner";
+  requireSignupBeforePairing?: boolean;
   remoteAccess: RemoteAccessPolicyDto;
   devices: OwnerDeviceRecordDto[];
   enrollments: DeviceEnrollmentRecordDto[];

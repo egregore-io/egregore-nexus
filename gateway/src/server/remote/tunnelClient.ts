@@ -102,6 +102,31 @@ interface ActiveTcpStream {
 
 type ActiveClientStream = ActiveHttpStream | ActiveWsStream | ActiveTcpStream;
 
+function normalizeRelayHost(relayUrl: string | null | undefined): string | null {
+  if (typeof relayUrl !== "string" || !relayUrl.trim()) return null;
+  try {
+    return new URL(relayUrl.trim()).host.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function hasConsentedRelayPolicy(
+  policy: RemoteAccessPolicyState,
+): policy is RemoteAccessPolicyState & { relayUrl: string } {
+  const relayHost = normalizeRelayHost(policy.relayUrl);
+  return (
+    policy.enabled === true &&
+    policy.carrierMode === "relay" &&
+    relayHost !== null &&
+    typeof policy.relayConsentAt === "number" &&
+    Number.isFinite(policy.relayConsentAt) &&
+    policy.relayConsentAt > 0 &&
+    typeof policy.relayConsentHost === "string" &&
+    policy.relayConsentHost.trim().toLowerCase() === relayHost
+  );
+}
+
 export class TunnelClient {
   private readonly getDb: () => Promise<Client> | Client;
   private readonly getSigningIdentity: () => NodeSigningIdentity;
@@ -239,11 +264,7 @@ export class TunnelClient {
     this.policy = { ...policy };
     if (this.stopped) return;
 
-    const shouldConnect =
-      policy.enabled === true &&
-      policy.carrierMode === "relay" &&
-      typeof policy.relayUrl === "string" &&
-      policy.relayUrl.trim().length > 0;
+    const shouldConnect = hasConsentedRelayPolicy(policy);
 
     if (!shouldConnect) {
       this.teardownActiveConnection("disabled", null);
@@ -390,11 +411,7 @@ export class TunnelClient {
       this.lastError = reason || `tunnel closed (${code})`;
       this.state = "error";
 
-      if (
-        this.policy.enabled &&
-        this.policy.carrierMode === "relay" &&
-        this.policy.relayUrl
-      ) {
+      if (hasConsentedRelayPolicy(this.policy)) {
         this.scheduleReconnect(gen, this.policy.relayUrl);
       }
     });

@@ -2064,6 +2064,13 @@ async function ensureDeviceAccessTables(db: Client): Promise<void> {
       "ALTER TABLE remote_access_policy ADD COLUMN relay_consent_host TEXT",
     );
   }
+  await db.execute(
+    `UPDATE remote_access_policy
+     SET carrier_mode = 'direct',
+         relay_url = NULL
+     WHERE carrier_mode = 'relay'
+       AND (relay_consent_at IS NULL OR relay_consent_host IS NULL OR trim(relay_consent_host) = '')`,
+  );
   if (!(await columnExists(db, "device_sessions", "last_activity_at"))) {
     await db.execute(
       "ALTER TABLE device_sessions ADD COLUMN last_activity_at INTEGER",

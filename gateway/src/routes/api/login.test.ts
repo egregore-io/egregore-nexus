@@ -63,6 +63,7 @@ describe("POST /api/login", () => {
       commands,
       genId: () => `id_${++idSeq}`,
       now: () => 1_000_000,
+      authMode: "remote-human",
       remoteAddress: "127.0.0.1",
     });
 
@@ -135,6 +136,7 @@ describe("POST /api/login", () => {
       commands,
       genId: () => `id_${++idSeq}`,
       now: () => 1_000_000,
+      authMode: "remote-human",
       remoteAddress: "127.0.0.1",
     });
 
@@ -160,6 +162,7 @@ describe("POST /api/login", () => {
       commands,
       genId: () => `id_${++idSeq}`,
       now: () => 1_000_000,
+      authMode: "remote-human",
       remoteAddress: "127.0.0.1",
     });
     const login = (name: string) => handler(new Request("http://localhost/api/login", {

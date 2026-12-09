@@ -14,6 +14,7 @@ import WebSocket, { WebSocketServer } from "ws";
 import { makeDispatch } from "../../routes/api/v1/$";
 import { makeGetLoginHandler, makeLoginHandler } from "../httpApi/login";
 import { issueOperatorBearerToken } from "../identity/bearer";
+import { registerHuman } from "../identity/human";
 import {
   createHeadlessGatewayServer,
   handleHeadlessGatewayRequest,
@@ -1421,15 +1422,17 @@ describe("T-957 R2 Security Regression Tests (H1-H4)", () => {
     });
 
     // Create a valid nexus_human cookie + valid non-device nx_at_ bearer token locally.
-    const humanLoginRes = await harness.postLoginHandler(
-      new Request("http://127.0.0.1/api/login", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "earl-local", password: "pw" }),
-      }),
+    const humanReg = await registerHuman(
+      { name: "earl-local", password: "pw" },
+      {
+        db: harness.nodeDb,
+        commands: { submit: async () => ({ sessionId: "s_login" }) } as never,
+        genId: () => `id_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        now: Date.now,
+        sessionLocality: "local",
+      },
     );
-    expect(humanLoginRes.status).toBe(200);
-    const humanCookie = (humanLoginRes.headers.get("set-cookie") ?? "").split(";", 1)[0]!;
+    const humanCookie = `nexus_human=${humanReg.cookieToken}`;
     const operatorBearer = await issueOperatorBearerToken(
       {
         name: "earl-op",

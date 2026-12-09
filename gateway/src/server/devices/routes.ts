@@ -31,6 +31,7 @@ import {
   claimDeviceEnrollment,
   DEFAULT_REVOKE_SCOPE,
   DeviceStoreError,
+  FIRST_PASSKEY_DEFAULT,
   getDeviceEnrollmentStatus,
   getOwnerEnrollmentSummary,
   issueDeviceAuthChallenge,
@@ -43,13 +44,19 @@ import {
   refuseDeviceEnrollment,
   registerOwnerPasskey,
   REMOTE_ACCESS_CARRIER_MODES,
+  REQUIRE_SIGNUP_BEFORE_PAIRING,
   resolveDefaultRemoteRelayUrl,
+  revokeAllOwnerPasskeys,
   revokeDevice,
   updateDeviceGrants,
   updateRemoteAccessPolicy,
   verifyDeviceAuthChallenge,
   type RemoteAccessPolicyState,
 } from "./store";
+
+function isOperatorOrOwnerCaller(caller: GatewayCallerIdentity | undefined): boolean {
+  return isLocalOperatorCaller(caller) || isOwnerPasskeyCaller(caller);
+}
 
 export const DEVICE_SESSION_COOKIE = "nexus_device_session";
 
@@ -93,6 +100,13 @@ const updateGrantsSchema = z
   .strict();
 
 const revokeDeviceSchema = z
+  .object({
+    reason: z.string().max(240).optional(),
+    scope: z.enum(["everywhere", "local"]).optional(),
+  })
+  .strict();
+
+const revokeOwnerSchema = z
   .object({
     reason: z.string().max(240).optional(),
     scope: z.enum(["everywhere", "local"]).optional(),
@@ -326,6 +340,17 @@ async function dispatchRemoteAccessSettings(
   }
 
   if (method === "PUT") {
+    if (!isOperatorOrOwnerCaller(caller)) {
+      return json(
+        {
+          error: {
+            code: "forbidden",
+            message: "remote access policy mutations require local operator or owner passkey authority",
+          },
+        },
+        403,
+      );
+    }
     const body = parseZod(rawBody ?? {}, updateRemoteAccessSchema);
     const updated = await updateRemoteAccessPolicy(db, {
       enabled: body.enabled,
@@ -397,6 +422,8 @@ async function dispatchLocalDeviceAdmin(
       publicKeySpkiB64: signing.publicKeySpkiB64,
       ownerEnrolled: ownerSummary.ownerEnrolled,
       ownerName: ownerSummary.ownerName,
+      firstPasskeyDefault: FIRST_PASSKEY_DEFAULT,
+      requireSignupBeforePairing: REQUIRE_SIGNUP_BEFORE_PAIRING,
       remoteAccess: {
         ...remoteAccess,
         defaultRelayUrl,
@@ -410,6 +437,17 @@ async function dispatchLocalDeviceAdmin(
   }
 
   if (path === "/api/v1/devices/owner/challenge" && method === "POST") {
+    if (!isOperatorOrOwnerCaller(caller)) {
+      return json(
+        {
+          error: {
+            code: "forbidden",
+            message: "owner passkey setup requires local operator or owner passkey authority",
+          },
+        },
+        403,
+      );
+    }
     parseZod(rawBody ?? {}, ownerChallengeSchema);
     const policy = await readRemoteAccessPolicy(db);
     const tunnelStatus = resolveTunnelStatusSnapshot(policy, tunnelClient);
@@ -426,6 +464,17 @@ async function dispatchLocalDeviceAdmin(
   }
 
   if (path === "/api/v1/devices/owner/register" && method === "POST") {
+    if (!isOperatorOrOwnerCaller(caller)) {
+      return json(
+        {
+          error: {
+            code: "forbidden",
+            message: "owner passkey registration requires local operator or owner passkey authority",
+          },
+        },
+        403,
+      );
+    }
     const body = parseZod(rawBody ?? {}, ownerRegisterSchema);
     const policy = await readRemoteAccessPolicy(db);
     const tunnelStatus = resolveTunnelStatusSnapshot(policy, tunnelClient);
@@ -481,7 +530,56 @@ async function dispatchLocalDeviceAdmin(
     );
   }
 
+  if (path === "/api/v1/devices/owner/revoke" && method === "POST") {
+    if (!isOperatorOrOwnerCaller(caller)) {
+      return json(
+        {
+          error: {
+            code: "forbidden",
+            message: "owner passkey revocation requires local operator or owner passkey authority",
+          },
+        },
+        403,
+      );
+    }
+    const body = parseZod(rawBody ?? {}, revokeOwnerSchema);
+    const scope = body.scope ?? DEFAULT_REVOKE_SCOPE;
+    const result = await revokeAllOwnerPasskeys(db, {
+      reason: body.reason,
+      actorId,
+      now,
+      onLocalCommit: (committed) => {
+        for (const deviceId of committed.revokedDeviceIds) {
+          hub.closeDevice(deviceId, "device_revoked");
+        }
+      },
+    });
+    if (scope === "everywhere") {
+      const peerManager = (deps.peerLinks ?? gatewayPeerLinkManager)();
+      if (peerManager) {
+        void broadcastOwnerCredentialsToOwnerPeers(peerManager, db, { deviceSessionHub: hub }).catch(
+          () => undefined,
+        );
+      }
+    }
+    return json({ ok: true, scope, ...result });
+  }
+
   if (path === "/api/v1/devices/enrollments" && method === "POST") {
+    if (REQUIRE_SIGNUP_BEFORE_PAIRING) {
+      const ownerSummary = await getOwnerEnrollmentSummary(db);
+      if (!ownerSummary.ownerEnrolled) {
+        return json(
+          {
+            error: {
+              code: "owner_signup_required",
+              message: "owner passkey signup is required before pairing devices",
+            },
+          },
+          409,
+        );
+      }
+    }
     const body = parseZod(rawBody ?? {}, createEnrollmentSchema);
     const issued = await issueDeviceEnrollment(db, {
       actorId,
@@ -521,6 +619,17 @@ async function dispatchLocalDeviceAdmin(
   if (approveMatch && method === "POST") {
     const enrollmentId = decodeSegment(approveMatch[1]!);
     const body = parseZod(rawBody ?? {}, approveEnrollmentSchema);
+    if (body.role === "owner" && !isOperatorOrOwnerCaller(caller)) {
+      return json(
+        {
+          error: {
+            code: "forbidden",
+            message: "approving an owner passkey requires local operator or owner passkey authority",
+          },
+        },
+        403,
+      );
+    }
     const result = await approveDeviceEnrollment(db, {
       enrollmentId,
       confirmationCode: body.confirmationCode,
@@ -652,6 +761,8 @@ async function dispatchRemoteDeviceAuth(
       webAuthnRpId,
       ownerEnrolled: ownerSummary.ownerEnrolled,
       ownerName: ownerSummary.ownerName,
+      firstPasskeyDefault: FIRST_PASSKEY_DEFAULT,
+      requireSignupBeforePairing: REQUIRE_SIGNUP_BEFORE_PAIRING,
       directLoopback,
       principalType,
     });

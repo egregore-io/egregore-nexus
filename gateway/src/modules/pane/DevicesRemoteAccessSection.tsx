@@ -13,6 +13,10 @@ import type {
   OwnerDeviceRecordDto,
   RemoteDeviceResourcesDto,
 } from "@shared/readView";
+import {
+  FIRST_PASSKEY_DEFAULT,
+  REQUIRE_SIGNUP_BEFORE_PAIRING,
+} from "@shared/devicePolicy";
 import { cn } from "@shared/ui";
 
 import {
@@ -285,6 +289,11 @@ export function DevicesRemoteAccessSection() {
   }
 
   const switchingOff = Boolean(overview?.remoteAccess.enabled && !raEnabled);
+  const firstPasskeyDefault = overview?.firstPasskeyDefault ?? FIRST_PASSKEY_DEFAULT;
+  const requireSignupBeforePairing =
+    overview?.requireSignupBeforePairing ?? REQUIRE_SIGNUP_BEFORE_PAIRING;
+  const pairingBlockedUntilOwnerSignup =
+    requireSignupBeforePairing && overview?.ownerEnrolled === false;
   const pendingApprovals: DeviceEnrollmentRecordDto[] = (overview?.enrollments ?? []).filter(
     (e) => e.status === "claimed",
   );
@@ -319,6 +328,10 @@ export function DevicesRemoteAccessSection() {
   }
 
   async function handleOpenPairModal() {
+    if (pairingBlockedUntilOwnerSignup) {
+      setActionError("Create an owner passkey before pairing additional devices.");
+      return;
+    }
     setPairError(null);
     setIssuedEnrollment(null);
     setPairModalOpen(true);
@@ -571,14 +584,21 @@ export function DevicesRemoteAccessSection() {
           </div>
           <button
             type="button"
+            disabled={pairingBlockedUntilOwnerSignup}
             onClick={() => {
               void handleOpenPairModal();
             }}
-            className="rounded-pill border border-border-subtle bg-[color:var(--lens-fill-active)] px-4 py-[7px] text-[13px] font-semibold text-text-normal outline-none transition-colors hover:border-[color:var(--lens-focus-halo)] hover:bg-bg-hover"
+            className="rounded-pill border border-border-subtle bg-[color:var(--lens-fill-active)] px-4 py-[7px] text-[13px] font-semibold text-text-normal outline-none transition-colors hover:border-[color:var(--lens-focus-halo)] hover:bg-bg-hover disabled:opacity-50"
           >
             Pair a device
           </button>
         </div>
+
+        {pairingBlockedUntilOwnerSignup && (
+          <p role="status" className="mb-3 text-[12px] text-text-muted">
+            Create an owner passkey before pairing additional devices.
+          </p>
+        )}
 
         {actionError && (
           <p role="alert" className="mb-3 text-[12px] text-[color:var(--lens-alert)]">
@@ -616,20 +636,33 @@ export function DevicesRemoteAccessSection() {
                       onClick={() => {
                         void handleApprove(e);
                       }}
-                      className="rounded-pill border border-border-subtle bg-[color:var(--lens-fill-active)] px-3 py-1 text-[12px] font-semibold text-text-normal hover:bg-bg-hover disabled:opacity-50"
+                      className={cn(
+                        "rounded-pill border border-border-subtle px-3 py-1 text-[12px] font-semibold text-text-normal hover:bg-bg-hover disabled:opacity-50",
+                        (!overview?.ownerEnrolled && firstPasskeyDefault === "device") ||
+                          overview?.ownerEnrolled
+                          ? "bg-[color:var(--lens-fill-active)]"
+                          : undefined,
+                      )}
                     >
                       Approve (Read-only)
                     </button>
-                    <button
-                      type="button"
-                      disabled={approveEnrollment.isPending || refuseEnrollment.isPending}
-                      onClick={() => {
-                        void handleApprove(e, "owner");
-                      }}
-                      className="rounded-pill border border-border-subtle px-3 py-1 text-[12px] font-semibold text-text-normal hover:bg-bg-hover disabled:opacity-50"
-                    >
-                      Approve as Owner
-                    </button>
+                    {e.authKind === "webauthn_es256" && (
+                      <button
+                        type="button"
+                        disabled={approveEnrollment.isPending || refuseEnrollment.isPending}
+                        onClick={() => {
+                          void handleApprove(e, "owner");
+                        }}
+                        className={cn(
+                          "rounded-pill border border-border-subtle px-3 py-1 text-[12px] font-semibold text-text-normal hover:bg-bg-hover disabled:opacity-50",
+                          !overview?.ownerEnrolled && firstPasskeyDefault === "owner"
+                            ? "bg-[color:var(--lens-fill-active)]"
+                            : undefined,
+                        )}
+                      >
+                        Approve as Owner
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={approveEnrollment.isPending || refuseEnrollment.isPending}

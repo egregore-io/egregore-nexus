@@ -27,19 +27,7 @@ export const Route = createRootRoute({
       { name: "viewport", content: "width=device-width, initial-scale=1" },
       { title: "Nexus — web console" },
     ],
-    // Fonts: Inter (UI) + JetBrains Mono (code/kbd/toolcalls).
-    links: [
-      { rel: "preconnect", href: "https://fonts.googleapis.com" },
-      {
-        rel: "preconnect",
-        href: "https://fonts.gstatic.com",
-        crossOrigin: "anonymous",
-      },
-      {
-        rel: "stylesheet",
-        href: "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap",
-      },
-    ],
+    // System font stack only (no external CDN/font requests — stays on your machines).
     scripts: [
       { children: PRE_PAINT_SRC },
       // The canonical Nexus mark renderer (vendored verbatim from the design
