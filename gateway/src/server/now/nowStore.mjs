@@ -140,14 +140,44 @@ function isProtectedAgentObserveTarget(owner) {
   );
 }
 
+export function hasDeviceReadScope(dp) {
+  if (!dp || !dp.scopes) return false;
+  if (typeof dp.scopes.has === "function") return dp.scopes.has("read");
+  if (Array.isArray(dp.scopes)) return dp.scopes.includes("read");
+  return false;
+}
+
+export function isDeviceResourceAllowedSync(dp, kind, id) {
+  const clean = str(id);
+  if (!clean) return false;
+  const resources = dp?.resources;
+  if (!resources || typeof resources !== "object") return false;
+  if (kind === "agent") {
+    if (Array.isArray(resources.denyAgentIds) && resources.denyAgentIds.includes(clean)) return false;
+    return Array.isArray(resources.agentIds) && resources.agentIds.includes(clean);
+  }
+  if (kind === "thread") {
+    if (Array.isArray(resources.denyThreadIds) && resources.denyThreadIds.includes(clean)) return false;
+    return Array.isArray(resources.threadIds) && resources.threadIds.includes(clean);
+  }
+  if (kind === "project") {
+    const projectIds = Array.isArray(resources.projectIds) ? resources.projectIds : [];
+    if (projectIds.length === 0) return true;
+    return projectIds.includes(clean);
+  }
+  return false;
+}
+
 function hasObserveAdminOverride(owner, caller) {
   if (caller?.tier !== "admin") return false;
+  if (caller.devicePrincipal) return false;
   if (caller.kind === "human") return true;
   return !isProtectedAgentObserveTarget(owner);
 }
 
 export function canObserveOwnerSync(owner, caller, permittedGrants = []) {
   if (!caller) return false;
+  if (caller.devicePrincipal && !hasDeviceReadScope(caller.devicePrincipal)) return false;
   if (!owner || (!owner.ownerAgentId && !owner.ownerName)) return true;
   if (owner.ownerAgentId) {
     if (owner.ownerAgentId === caller.agentId) return true;
@@ -220,6 +250,7 @@ export function createGatewayNowStore(options = {}) {
   const sessionModels = new Map(); // sessionId -> model frame (with shared immutable catalog refs)
   const threadHeads = new Map(); // key -> head record
   const threadMembers = new Map(); // threadIdOrName -> Set<string>
+  const threadIdByName = new Map(); // threadName -> threadId
   const transcriptHeads = new Map(); // sessionId -> { agentId, sessionId, latestSeq, ts }
 
   const deltaListeners = new Set();
@@ -1013,8 +1044,19 @@ export function createGatewayNowStore(options = {}) {
       ...(toName ? { toName } : {}),
       ...(toAgentId ? { toAgentId } : {}),
     };
+    if (threadId && threadName) {
+      threadIdByName.set(threadName, threadId);
+    }
     threadHeads.set(entityKey, head);
     return appendDelta("now.thread.head", entityKey, head, lastAt);
+  }
+
+  function setThreadAlias(threadName, threadId) {
+    const cleanName = str(threadName);
+    const cleanId = str(threadId);
+    if (cleanName && cleanId) {
+      threadIdByName.set(cleanName, cleanId);
+    }
   }
 
   function setThreadMembers(threadKey, memberKeys) {
@@ -1340,17 +1382,65 @@ export function createGatewayNowStore(options = {}) {
     return { report: rt.modelReport };
   }
 
+  function findUniqueAgentIdByName(name) {
+    const clean = str(name);
+    if (!clean) return undefined;
+    if (identities.has(clean)) return clean;
+    let match;
+    for (const identity of identities.values()) {
+      if (identity.name === clean) {
+        if (match) return undefined;
+        match = identity.agentId;
+      }
+    }
+    return match;
+  }
+
   function canObserveSync(caller, target = {}) {
     if (!caller) return false;
     const agentId = str(target.agentId);
     const sessionId = str(target.sessionId);
+    if (caller.devicePrincipal) {
+      if (!hasDeviceReadScope(caller.devicePrincipal)) return false;
+      if (!agentId && !sessionId) return true;
+      const resolved = getAgentSessionTarget({
+        ...(sessionId ? { sessionId } : {}),
+        ...(agentId ? { agentId } : {}),
+        ...(sessionId && agentId ? { exact: true } : {}),
+      });
+      if (!resolved) {
+        if (sessionId || !agentId) return false;
+        return isDeviceResourceAllowedSync(caller.devicePrincipal, "agent", agentId);
+      }
+      if (!isDeviceResourceAllowedSync(caller.devicePrincipal, "agent", resolved.owner.agentId)) {
+        return false;
+      }
+      if (!resolved.owner || (!resolved.owner.ownerAgentId && !resolved.owner.ownerName)) return true;
+      if (
+        resolved.owner.ownerName === caller.name
+        || resolved.owner.ownerSessionId === "local-operator"
+        || resolved.owner.ownerAgentId === "local:default:local-operator"
+        || (caller.agentId && resolved.owner.ownerAgentId === caller.agentId)
+      ) {
+        return true;
+      }
+      if (caller.tier === "admin" && caller.kind !== "agent") {
+        return true;
+      }
+      const grants = getAccessGrantsByAgentId(resolved.owner.agentId);
+      const permitted = filterBoundObserveGrants(grants, caller);
+      return canObserveOwnerSync(resolved.owner, caller, permitted);
+    }
     if (!agentId && !sessionId) return true;
     const resolved = getAgentSessionTarget({
       ...(sessionId ? { sessionId } : {}),
       ...(agentId ? { agentId } : {}),
       ...(sessionId && agentId ? { exact: true } : {}),
     });
-    if (!resolved) return false;
+    if (!resolved) {
+      return Boolean(!sessionId && agentId && caller.agentId && caller.agentId === agentId);
+    }
+    if (caller.agentId && resolved.owner.agentId === caller.agentId) return true;
     const grants = getAccessGrantsByAgentId(resolved.owner.agentId);
     const permitted = filterBoundObserveGrants(grants, caller);
     return canObserveOwnerSync(resolved.owner, caller, permitted);
@@ -1358,6 +1448,27 @@ export function createGatewayNowStore(options = {}) {
 
   function canObserveThreadHeadSync(caller, head) {
     if (!caller || !head || typeof head !== "object") return false;
+    const dp = caller.devicePrincipal;
+    if (dp) {
+      if (!hasDeviceReadScope(dp)) return false;
+      if (head.scope === "thread") {
+        const threadId = str(head.threadId)
+          ?? (str(head.threadName) ? threadIdByName.get(str(head.threadName)) : undefined)
+          ?? (str(head.target) ? threadIdByName.get(str(head.target)) : undefined);
+        if (!threadId) return false;
+        return isDeviceResourceAllowedSync(dp, "thread", threadId);
+      }
+      if (head.scope === "dm") {
+        const fromAgentId = str(head.fromAgentId) ?? findUniqueAgentIdByName(head.from);
+        const toAgentId = str(head.toAgentId) ?? findUniqueAgentIdByName(head.toName);
+        const participants = [fromAgentId, toAgentId].filter(Boolean);
+        if (participants.length === 0) return false;
+        const denyAgentIds = Array.isArray(dp.resources?.denyAgentIds) ? dp.resources.denyAgentIds : [];
+        if (participants.some((id) => denyAgentIds.includes(id))) return false;
+        return participants.some((id) => isDeviceResourceAllowedSync(dp, "agent", id));
+      }
+      return false;
+    }
     const isHumanAdmin = caller.tier === "admin" && caller.kind !== "agent";
     if (head.scope === "dm") {
       if (isHumanAdmin) return true;
@@ -1382,7 +1493,21 @@ export function createGatewayNowStore(options = {}) {
 
   function canObserveTopicPayloadSync(caller, topic, payload) {
     if (!caller) return false;
-    if (topic === "now.agent.status") return true;
+    if (caller.devicePrincipal && !hasDeviceReadScope(caller.devicePrincipal)) return false;
+    if (topic === "now.agent.status") {
+      const agentId = str(payload?.agentId);
+      if (!agentId) return false;
+      if (caller.devicePrincipal) {
+        return payload?.remote === true
+          ? isDeviceResourceAllowedSync(caller.devicePrincipal, "agent", agentId)
+          : canObserveSync(caller, { agentId });
+      }
+      if (caller.tier === "admin" && caller.kind !== "agent") return true;
+      if (payload?.remote === true) {
+        return Boolean(caller.agentId && caller.agentId === agentId);
+      }
+      return canObserveSync(caller, { agentId });
+    }
     if (topic === "now.thread.head") return canObserveThreadHeadSync(caller, payload);
     if (topic === "now.agent.lifecycle" || topic === "now.session.turn" || topic === "now.session.model" || topic === "now.session.transcript_head") {
       const agentId = str(payload?.agentId);
@@ -1398,10 +1523,10 @@ export function createGatewayNowStore(options = {}) {
       const items = [];
       for (const agentId of identities.keys()) {
         const item = buildAgentStatusPayload(agentId);
-        if (item) items.push(item);
+        if (item && canObserveTopicPayloadSync(caller, topic, item)) items.push(item);
       }
       for (const remote of remoteAgents.values()) {
-        items.push({
+        const item = {
           agentId: remote.agentId,
           name: remote.qualifiedName,
           remote: true,
@@ -1410,7 +1535,8 @@ export function createGatewayNowStore(options = {}) {
           presence: remote.presence,
           active: remote.active,
           member: remoteToMemberRow(remote),
-        });
+        };
+        if (canObserveTopicPayloadSync(caller, topic, item)) items.push(item);
       }
       return items;
     }
@@ -1623,6 +1749,7 @@ export function createGatewayNowStore(options = {}) {
     sessionModels.clear();
     threadHeads.clear();
     threadMembers.clear();
+    threadIdByName.clear();
     transcriptHeads.clear();
   }
 
@@ -1655,6 +1782,7 @@ export function createGatewayNowStore(options = {}) {
     recordThreadHeadFromMessage,
     recordRawLiveSignal,
     setThreadMembers,
+    setThreadAlias,
     syncRemoteAgents,
     getMembers,
     getMemberByTarget,

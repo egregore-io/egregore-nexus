@@ -115,10 +115,11 @@ export interface AguiWsDeps {
   pushEvents?: import("./pushEventsBus.mjs").GatewayPushEvents;
   sessionModels?: import("./sessionModels").SessionModelSource;
   authorizeObserve?: (request: Request, target: { agentId?: string; sessionId?: string }) => Promise<boolean> | boolean;
-  resolveCaller?: (request: Request) => Promise<import("../api/http").GatewayCallerIdentity | undefined>;
-  caller?: import("../api/http").GatewayCallerIdentity;
+  resolveCaller?: (request: Request) => Promise<import("../now/nowStore.mjs").NowStoreCaller | undefined>;
+  caller?: import("../now/nowStore.mjs").NowStoreCaller;
   canonicalDb?: () => import("@libsql/client").Client | undefined | Promise<import("@libsql/client").Client | undefined>;
   nowStore?: import("../now/nowStore.mjs").GatewayNowStore;
+  durableCatchupPageSize?: number;
   resolveFleetMember?: (target: { agentId?: string; sessionId?: string }) => Promise<Record<string, unknown> | null | undefined>;
 }
 

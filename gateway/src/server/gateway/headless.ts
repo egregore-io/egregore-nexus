@@ -28,7 +28,7 @@ import {
   type SessionModelSource,
 } from "../agui/sessionModels";
 import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
-import { gatewayNowStore, type GatewayNowStore } from "../now/index";
+import { gatewayNowStore, hasDeviceReadScope, type GatewayNowStore, type NowStoreCaller } from "../now/index";
 import {
   canonicalAgentAccessGrantsByAgentId,
   canonicalAgentSessionTarget,
@@ -548,7 +548,10 @@ export async function attachHeadlessGatewayWs(
   ): Promise<boolean> => {
     const caller = await resolveCaller(request);
     if (!caller) return false;
-    if (!target.agentId && !target.sessionId) return true;
+    if (!target.agentId && !target.sessionId) {
+      const dp = (caller as NowStoreCaller).devicePrincipal;
+      return dp ? hasDeviceReadScope(dp) : true;
+    }
     if (nowStore.bootstrapping && !nowStore.hydrated) {
       await nowStore.waitUntilHydrated(2_000);
     }

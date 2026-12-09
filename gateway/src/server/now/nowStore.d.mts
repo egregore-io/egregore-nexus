@@ -5,6 +5,23 @@ import type { ProjectedRemoteAgentRow } from "../peer/store";
 import type { CanonicalAgentSessionLookup, CanonicalAgentSessionTarget } from "../read/canonical";
 import type { AgentAccessGrantRow, AgentOwnerRow, AgentRuntimeRow, AgentShowRow, MemberRow } from "../read/queries";
 
+export interface DevicePrincipalLike {
+  deviceId?: string;
+  sessionId?: string;
+  scopes?: ReadonlySet<string> | readonly string[];
+  resources?: {
+    agentIds?: readonly string[];
+    denyAgentIds?: readonly string[];
+    threadIds?: readonly string[];
+    denyThreadIds?: readonly string[];
+    projectIds?: readonly string[];
+  };
+}
+
+export type NowStoreCaller = GatewayCallerIdentity & {
+  devicePrincipal?: DevicePrincipalLike;
+};
+
 export type NowTopic =
   | "now.agent.status"
   | "now.session.turn"
@@ -77,6 +94,7 @@ export interface GatewayNowStore {
   recordThreadHeadFromMessage(payload: unknown, occurredAt?: number): NowRingDelta | undefined;
   recordRawLiveSignal(frame: unknown, occurredAt?: number): boolean;
   setThreadMembers(threadKey: string, memberKeys: Iterable<string>): void;
+  setThreadAlias?(threadName: string, threadId: string): void;
   syncRemoteAgents(rows: ProjectedRemoteAgentRow[]): void;
   getMembers(opts?: { includeOffline?: boolean; project?: string; subagentsByRuntimeId?: Record<string, unknown[]> }): MemberRow[];
   getMemberByTarget(opts?: { agentId?: string; sessionId?: string; includeOffline?: boolean; subagentsByRuntimeId?: Record<string, unknown[]> }): MemberRow | undefined;
@@ -86,10 +104,10 @@ export interface GatewayNowStore {
   getAgentSessionTarget(lookup: string | CanonicalAgentSessionLookup): CanonicalAgentSessionTarget | undefined;
   getAccessGrantsByAgentId(agentId: string): AgentAccessGrantRow[];
   getSessionModelReport(binding: { agentId: string; runtimeId: string; sessionId: string }): { report?: RuntimeModelReport; reason?: string } | undefined;
-  canObserveSync(caller: GatewayCallerIdentity | undefined, target?: { agentId?: string; sessionId?: string }): boolean;
-  canObserveThreadHeadSync(caller: GatewayCallerIdentity | undefined, head: Record<string, unknown>): boolean;
-  canObserveTopicPayloadSync(caller: GatewayCallerIdentity | undefined, topic: string, payload: Record<string, unknown>): boolean;
-  resolveSubscription(topic: string, streamEpoch: string | null | undefined, afterSeq: number, caller: GatewayCallerIdentity | undefined): NowSubscriptionResolution;
+  canObserveSync(caller: NowStoreCaller | undefined, target?: { agentId?: string; sessionId?: string }): boolean;
+  canObserveThreadHeadSync(caller: NowStoreCaller | undefined, head: Record<string, unknown>): boolean;
+  canObserveTopicPayloadSync(caller: NowStoreCaller | undefined, topic: string, payload: Record<string, unknown>): boolean;
+  resolveSubscription(topic: string, streamEpoch: string | null | undefined, afterSeq: number, caller: NowStoreCaller | undefined): NowSubscriptionResolution;
   subscribeDeltas(listener: (delta: NowRingDelta) => void): () => void;
   subscribeAuthInvalidations(listener: (info: { authRevision: number; reason: string }) => void): () => void;
   attachPushEvents(pushEvents: GatewayPushEvents): () => void;
@@ -120,9 +138,15 @@ export declare const CLASS_B_PROJECTION_KINDS: ReadonlySet<string>;
 export declare function isNowTopic(topic: unknown): topic is NowTopic;
 export declare function isClassAProjectionKind(kind: unknown): boolean;
 export declare function isClassBProjectionKind(kind: unknown): boolean;
+export declare function hasDeviceReadScope(dp: DevicePrincipalLike | undefined): boolean;
+export declare function isDeviceResourceAllowedSync(
+  dp: DevicePrincipalLike | undefined,
+  kind: "agent" | "thread" | "project",
+  id: string,
+): boolean;
 export declare function canObserveOwnerSync(
   owner: AgentOwnerRow | undefined,
-  caller: GatewayCallerIdentity | undefined,
+  caller: NowStoreCaller | undefined,
   permittedGrants?: AgentAccessGrantRow[],
 ): boolean;
 export declare function createGatewayNowStore(options?: {

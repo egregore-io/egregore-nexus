@@ -1,7 +1,13 @@
 import { createHash } from "node:crypto";
 import { createDaemonPushDeveloperEventSource, sharedDaemonPushConnector } from "./daemonPushRelay.mjs";
 import { gatewayPushEvents, sessionModelContentFingerprint } from "./pushEventsBus.mjs";
-import { gatewayNowStore, isNowTopic, subscribeDurableEventsCommitted } from "../now/nowStore.mjs";
+import {
+  gatewayNowStore,
+  hasDeviceReadScope,
+  isDeviceResourceAllowedSync,
+  isNowTopic,
+  subscribeDurableEventsCommitted,
+} from "../now/nowStore.mjs";
 import { isDurableEventTopic, readDurableEventsSince } from "../store/repos/durableEvents";
 import { gatewayChangeBus } from "../store/changeBus";
 import {
@@ -23,6 +29,7 @@ const PEER_RELAY_WS_PATH = "/api/v1/peer/relay";
 const SESSION_EVENTS_PATH = /^\/api\/v1\/agent-sessions\/[^/]+\/events$/;
 const ACP_WS_PATH = /^\/api\/v1\/agents\/[^/]+\/acp$/;
 const MAX_BUFFERED_AMOUNT = 1024 * 1024;
+const MAX_PENDING_LIVE_DURABLE = 4096;
 const MAX_SESSION_CONTROL_FRAME_BYTES = 8 * 1024 * 1024;
 const SESSION_BACKPRESSURE_REASON = "session.bp:";
 const DEVELOPER_BACKPRESSURE_REASON = "developer.backpressure:";
@@ -2795,6 +2802,12 @@ class DeveloperEventSubscriptions {
     };
   }
 
+  #invalidateCachedCaller() {
+    this.#cachedCaller = undefined;
+    this.#cachedCallerAuthRev = -1;
+    this.#callerResolvePromise = undefined;
+  }
+
   async #resolveSocketCaller() {
     if (this.#deps.caller) return this.#deps.caller;
     const currentRev = this.#nowStore ? this.#nowStore.authRevision : 0;
@@ -2804,8 +2817,9 @@ class DeveloperEventSubscriptions {
     if (this.#callerResolvePromise) {
       return this.#callerResolvePromise;
     }
-    this.#callerResolvePromise = (async () => {
+    const promise = (async () => {
       try {
+        const resolvingRev = this.#nowStore ? this.#nowStore.authRevision : 0;
         let resolved;
         if (typeof this.#deps.resolveCaller === "function") {
           resolved = await this.#deps.resolveCaller(this.#request).catch(() => undefined);
@@ -2820,14 +2834,20 @@ class DeveloperEventSubscriptions {
             resolved = await res.json().catch(() => undefined);
           }
         }
-        this.#cachedCaller = resolved ?? null;
-        this.#cachedCallerAuthRev = this.#nowStore ? this.#nowStore.authRevision : 0;
-        return this.#cachedCaller;
+        const nextCaller = resolved ?? null;
+        if (this.#callerResolvePromise === promise) {
+          this.#cachedCaller = nextCaller;
+          this.#cachedCallerAuthRev = resolvingRev;
+        }
+        return nextCaller;
       } finally {
-        this.#callerResolvePromise = undefined;
+        if (this.#callerResolvePromise === promise) {
+          this.#callerResolvePromise = undefined;
+        }
       }
     })();
-    return this.#callerResolvePromise;
+    this.#callerResolvePromise = promise;
+    return promise;
   }
 
   async #authorizeObserveGate(target) {
@@ -3140,8 +3160,8 @@ class DeveloperEventSubscriptions {
     const deliverLiveDelta = async (delta) => {
       if (!state.active || this.#closed || delta.topic !== topic) return;
       if (delta.liveSeq <= state.cursor) return;
-      let activeCaller = caller;
-      if (this.#cachedCallerAuthRev !== nowStore.authRevision) {
+      let activeCaller = this.#deps.caller ?? this.#cachedCaller ?? caller;
+      if (!this.#deps.caller && (!this.#cachedCaller || this.#cachedCallerAuthRev !== nowStore.authRevision)) {
         activeCaller = await this.#resolveSocketCaller();
         if (!state.active || this.#closed || !activeCaller) return;
       }
@@ -3159,11 +3179,16 @@ class DeveloperEventSubscriptions {
     };
 
     let liveChain = Promise.resolve();
+    let livePending = 0;
     state.daemonUnsubscribe = nowStore.subscribeDeltas((delta) => {
       if (!state.active || this.#closed || delta.topic !== topic) return;
       if (delta.liveSeq <= state.cursor) return;
-      if (this.#cachedCallerAuthRev === nowStore.authRevision && !this.#callerResolvePromise) {
-        if (!nowStore.canObserveTopicPayloadSync(this.#cachedCaller ?? caller, topic, delta.data)) return;
+      if (
+        (this.#deps.caller
+          || (this.#cachedCaller && this.#cachedCallerAuthRev === nowStore.authRevision && !this.#callerResolvePromise))
+        && livePending === 0
+      ) {
+        if (!nowStore.canObserveTopicPayloadSync(this.#deps.caller ?? this.#cachedCaller ?? caller, topic, delta.data)) return;
         state.cursor = delta.liveSeq;
         this.#sendTopicFrame({
           t: "topic.event",
@@ -3176,13 +3201,19 @@ class DeveloperEventSubscriptions {
         });
         return;
       }
-      liveChain = liveChain.then(() => deliverLiveDelta(delta)).catch(() => {});
+      livePending += 1;
+      liveChain = liveChain
+        .then(() => deliverLiveDelta(delta))
+        .catch(() => {})
+        .finally(() => { livePending -= 1; });
     });
   }
 
   #canObserveDurableEvent(caller, topic, payload) {
     if (!caller) return false;
-    const isHumanAdmin = caller.tier === "admin" && caller.kind !== "agent";
+    const dp = caller.devicePrincipal;
+    if (dp && !hasDeviceReadScope(dp)) return false;
+    const isHumanAdmin = caller.tier === "admin" && caller.kind !== "agent" && !dp;
     const data = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
     if (topic === "evt.message.accepted") {
       return this.#nowStore.canObserveThreadHeadSync(caller, {
@@ -3206,6 +3237,20 @@ class DeveloperEventSubscriptions {
     }
     if (topic === "evt.notification.emitted") {
       if (isHumanAdmin) return true;
+      if (dp) {
+        let toAgentId = stringField(data.toAgentId);
+        if (!toAgentId) {
+          const toName = stringField(data.toName);
+          if (toName) {
+            try {
+              toAgentId = this.#nowStore.getAgentSessionTarget({ name: toName })?.owner?.agentId;
+            } catch {
+              toAgentId = undefined;
+            }
+          }
+        }
+        return Boolean(toAgentId && isDeviceResourceAllowedSync(dp, "agent", toAgentId));
+      }
       return (
         (caller.agentId && data.toAgentId === caller.agentId)
         || (caller.name && data.toName === caller.name)
@@ -3219,9 +3264,9 @@ class DeveloperEventSubscriptions {
     if (topic === "evt.thread.membership") {
       if (isHumanAdmin) return true;
       return this.#nowStore.canObserveThreadHeadSync(caller, {
-        scope: "thread",
+        scope: data.topic ? "topic" : "thread",
         threadId: stringField(data.threadId),
-        threadName: stringField(data.name),
+        threadName: stringField(data.name ?? data.threadName),
       });
     }
     if (topic === "evt.grant.audit") {
@@ -3243,87 +3288,48 @@ class DeveloperEventSubscriptions {
       sendJson(this.#socket, { t: "subscribe.err", topic, error: "durable event store is unavailable" });
       return;
     }
-    let db;
-    let read;
-    try {
-      db = await this.#deps.canonicalDb();
-      read = await readDurableEventsSince(db, { topic, streamEpoch, afterSeq });
-    } catch (error) {
-      if (this.#closed) return;
-      sendJson(this.#socket, { t: "subscribe.err", topic, error: messageForError(error) });
-      return;
-    }
-    if (this.#closed) return;
 
     this.#stopTopic(topic, false);
     const state = {
       topic,
-      cursor: read.currentSeq,
+      cursor: afterSeq,
       active: true,
       ephemeral: false,
       daemonUnsubscribe: undefined,
     };
     this.#topics.set(topic, state);
 
-    sendJson(this.#socket, {
-      t: "subscribe.ack",
-      topic,
-      streamEpoch: read.durableEpoch,
-      afterSeq,
-      resumed: !read.gap && (streamEpoch !== null || afterSeq > 0),
-    });
-
-    if (read.gap) {
-      if (!this.#sendTopicFrame({
-        t: "subscribe.gap",
-        topic,
-        streamEpoch: read.durableEpoch,
-        afterSeq,
-        currentSeq: read.currentSeq,
-        reason: read.gap,
-        ...(read.firstRetainedSeq !== undefined ? { firstRetainedSeq: read.firstRetainedSeq } : {}),
-      })) return;
-      if (!this.#sendTopicFrame({
-        t: "catchup.end",
-        topic,
-        streamEpoch: read.durableEpoch,
-        seq: read.currentSeq,
-      })) return;
-    } else {
-      for (const row of read.events) {
-        if (!state.active || this.#closed) return;
-        if (!this.#canObserveDurableEvent(caller, topic, row.payload)) continue;
-        if (!this.#sendTopicFrame({
-          t: "topic.event",
-          topic,
-          streamEpoch: read.durableEpoch,
-          seq: row.seq,
-          eventId: row.eventId,
-          kind: row.kind,
-          occurredAt: row.occurredAt,
-          data: row.payload,
-        })) return;
+    const cleanupIfCurrent = () => {
+      state.active = false;
+      state.daemonUnsubscribe?.();
+      state.daemonUnsubscribe = undefined;
+      if (this.#topics.get(topic) === state) {
+        this.#topics.delete(topic);
       }
-      if (!this.#sendTopicFrame({
-        t: "catchup.end",
-        topic,
-        streamEpoch: read.durableEpoch,
-        seq: read.currentSeq,
-      })) return;
-    }
+    };
 
+    const resolveActiveCaller = async () => {
+      if (this.#deps.caller) return this.#deps.caller;
+      if (!this.#cachedCaller || (this.#nowStore && this.#cachedCallerAuthRev !== this.#nowStore.authRevision)) {
+        return this.#resolveSocketCaller();
+      }
+      return this.#cachedCaller ?? caller;
+    };
+
+    let catchingUp = true;
+    let liveOverflow = false;
+    const pendingLive = [];
     let durableLiveChain = Promise.resolve();
+    let durableLivePending = 0;
+
     const deliverLiveDurable = async (committed) => {
       if (!state.active || this.#closed || committed.topic !== topic) return;
       if (committed.seq <= state.cursor) return;
-      let activeCaller = this.#cachedCaller ?? caller;
-      if (this.#nowStore && this.#cachedCallerAuthRev !== this.#nowStore.authRevision) {
-        activeCaller = await this.#resolveSocketCaller();
-        if (!state.active || this.#closed || !activeCaller) return;
-      }
+      const activeCaller = await resolveActiveCaller();
+      if (!state.active || this.#closed || !activeCaller) return;
       if (!this.#canObserveDurableEvent(activeCaller, topic, committed.payload)) return;
       state.cursor = committed.seq;
-      this.#sendTopicFrame({
+      if (!this.#sendTopicFrame({
         t: "topic.event",
         topic,
         streamEpoch: committed.durableEpoch,
@@ -3332,20 +3338,33 @@ class DeveloperEventSubscriptions {
         kind: committed.kind,
         occurredAt: committed.occurredAt,
         data: committed.payload,
-      });
+      })) {
+        cleanupIfCurrent();
+      }
     };
 
     state.daemonUnsubscribe = subscribeDurableEventsCommitted((committed) => {
       if (!state.active || this.#closed || committed.topic !== topic) return;
+      if (catchingUp) {
+        if (pendingLive.length >= MAX_PENDING_LIVE_DURABLE) {
+          liveOverflow = true;
+          return;
+        }
+        pendingLive.push(committed);
+        return;
+      }
       if (committed.seq <= state.cursor) return;
       if (
-        (!this.#nowStore || this.#cachedCallerAuthRev === this.#nowStore.authRevision)
-        && !this.#callerResolvePromise
+        (this.#deps.caller
+          || (this.#cachedCaller
+            && (!this.#nowStore || this.#cachedCallerAuthRev === this.#nowStore.authRevision)
+            && !this.#callerResolvePromise))
+        && durableLivePending === 0
       ) {
-        const activeCaller = this.#cachedCaller ?? caller;
+        const activeCaller = this.#deps.caller ?? this.#cachedCaller ?? caller;
         if (!this.#canObserveDurableEvent(activeCaller, topic, committed.payload)) return;
         state.cursor = committed.seq;
-        this.#sendTopicFrame({
+        if (!this.#sendTopicFrame({
           t: "topic.event",
           topic,
           streamEpoch: committed.durableEpoch,
@@ -3354,11 +3373,183 @@ class DeveloperEventSubscriptions {
           kind: committed.kind,
           occurredAt: committed.occurredAt,
           data: committed.payload,
-        });
+        })) {
+          cleanupIfCurrent();
+        }
         return;
       }
-      durableLiveChain = durableLiveChain.then(() => deliverLiveDurable(committed)).catch(() => {});
+      durableLivePending += 1;
+      durableLiveChain = durableLiveChain
+        .then(() => deliverLiveDurable(committed))
+        .catch(() => {})
+        .finally(() => { durableLivePending -= 1; });
     });
+
+    try {
+      const db = await this.#deps.canonicalDb();
+      if (!state.active || this.#closed) {
+        cleanupIfCurrent();
+        return;
+      }
+
+      let pageAfterSeq = afterSeq;
+      let pageEpoch = streamEpoch;
+      let replayedMaxSeq = afterSeq;
+      let ackSent = false;
+      let catchupCursor = afterSeq;
+      let catchupEpoch = streamEpoch;
+      const pageSize = this.#deps.durableCatchupPageSize;
+
+      while (true) {
+        const read = await readDurableEventsSince(db, {
+          topic,
+          streamEpoch: pageEpoch,
+          afterSeq: pageAfterSeq,
+          ...(pageSize !== undefined ? { limit: pageSize } : {}),
+        });
+        if (!state.active || this.#closed) {
+          cleanupIfCurrent();
+          return;
+        }
+        catchupEpoch = read.durableEpoch;
+
+        if (!ackSent) {
+          ackSent = true;
+          sendJson(this.#socket, {
+            t: "subscribe.ack",
+            topic,
+            streamEpoch: read.durableEpoch,
+            afterSeq,
+            resumed: !read.gap && (streamEpoch !== null || afterSeq > 0),
+          });
+        }
+
+        if (read.gap) {
+          catchupCursor = read.currentSeq;
+          if (!this.#sendTopicFrame({
+            t: "subscribe.gap",
+            topic,
+            streamEpoch: read.durableEpoch,
+            afterSeq: pageAfterSeq,
+            currentSeq: read.currentSeq,
+            reason: read.gap,
+            ...(read.firstRetainedSeq !== undefined ? { firstRetainedSeq: read.firstRetainedSeq } : {}),
+          })) {
+            cleanupIfCurrent();
+            return;
+          }
+          break;
+        }
+
+        for (const row of read.events) {
+          if (!state.active || this.#closed) {
+            cleanupIfCurrent();
+            return;
+          }
+          if (row.seq > replayedMaxSeq) replayedMaxSeq = row.seq;
+          const activeCaller = await resolveActiveCaller();
+          if (!state.active || this.#closed || !activeCaller) {
+            cleanupIfCurrent();
+            return;
+          }
+          if (!this.#canObserveDurableEvent(activeCaller, topic, row.payload)) continue;
+          if (!this.#sendTopicFrame({
+            t: "topic.event",
+            topic,
+            streamEpoch: read.durableEpoch,
+            seq: row.seq,
+            eventId: row.eventId,
+            kind: row.kind,
+            occurredAt: row.occurredAt,
+            data: row.payload,
+          })) {
+            cleanupIfCurrent();
+            return;
+          }
+        }
+
+        if (!read.hasMore) {
+          catchupCursor = Math.max(read.currentSeq, replayedMaxSeq);
+          break;
+        }
+        pageAfterSeq = read.lastReturnedSeq;
+        pageEpoch = read.durableEpoch;
+      }
+
+      if (liveOverflow) {
+        if (this.#sendTopicFrame({
+          t: "subscribe.gap",
+          topic,
+          streamEpoch: catchupEpoch ?? "",
+          afterSeq: catchupCursor,
+          currentSeq: catchupCursor,
+          reason: "live_buffer_overflow",
+        })) {
+          this.#sendTopicFrame({
+            t: "catchup.end",
+            topic,
+            streamEpoch: catchupEpoch ?? "",
+            seq: catchupCursor,
+          });
+        }
+        cleanupIfCurrent();
+        return;
+      }
+
+      if (!this.#sendTopicFrame({
+        t: "catchup.end",
+        topic,
+        streamEpoch: catchupEpoch ?? "",
+        seq: catchupCursor,
+      })) {
+        cleanupIfCurrent();
+        return;
+      }
+
+      state.cursor = catchupCursor;
+      while (pendingLive.length > 0) {
+        if (!state.active || this.#closed) {
+          cleanupIfCurrent();
+          return;
+        }
+        if (liveOverflow) {
+          this.#sendTopicFrame({
+            t: "subscribe.gap",
+            topic,
+            streamEpoch: catchupEpoch ?? "",
+            afterSeq: state.cursor,
+            currentSeq: state.cursor,
+            reason: "live_buffer_overflow",
+          });
+          cleanupIfCurrent();
+          return;
+        }
+        const committed = pendingLive.shift();
+        if (!committed || committed.seq <= state.cursor) continue;
+        if (catchupEpoch && committed.durableEpoch !== catchupEpoch) {
+          if (!this.#sendTopicFrame({
+            t: "subscribe.gap",
+            topic,
+            streamEpoch: committed.durableEpoch,
+            afterSeq: state.cursor,
+            currentSeq: committed.seq,
+            reason: "epoch_changed",
+          })) {
+            cleanupIfCurrent();
+            return;
+          }
+          catchupEpoch = committed.durableEpoch;
+          state.cursor = committed.seq;
+          continue;
+        }
+        await deliverLiveDurable(committed);
+      }
+      catchingUp = false;
+    } catch (error) {
+      cleanupIfCurrent();
+      if (this.#closed) return;
+      sendJson(this.#socket, { t: "subscribe.err", topic, error: messageForError(error) });
+    }
   }
 
   #sendEvent(state, event) {

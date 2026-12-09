@@ -88,6 +88,8 @@ export interface DurableReadResult {
   currentSeq: number;
   gap?: "epoch_changed" | "ahead_of_head" | "pruned";
   firstRetainedSeq?: number;
+  hasMore: boolean;
+  lastReturnedSeq: number;
   events: DurableEventRow[];
 }
 
@@ -226,6 +228,8 @@ export async function readDurableEventsSince(
       currentSeq,
       gap: "epoch_changed",
       firstRetainedSeq: meta.durableFloorSeq + 1,
+      hasMore: false,
+      lastReturnedSeq: currentSeq,
       events: [],
     };
   }
@@ -236,6 +240,8 @@ export async function readDurableEventsSince(
       currentSeq,
       gap: "ahead_of_head",
       firstRetainedSeq: meta.durableFloorSeq + 1,
+      hasMore: false,
+      lastReturnedSeq: currentSeq,
       events: [],
     };
   }
@@ -250,6 +256,8 @@ export async function readDurableEventsSince(
       currentSeq,
       gap: "pruned",
       firstRetainedSeq: meta.durableFloorSeq + 1,
+      hasMore: false,
+      lastReturnedSeq: currentSeq,
       events: [],
     };
   }
@@ -262,10 +270,12 @@ export async function readDurableEventsSince(
           ORDER BY seq ASC
           LIMIT ?`,
     args: options.topic
-      ? [effectiveAfterSeq, options.topic, limit]
-      : [effectiveAfterSeq, limit],
+      ? [effectiveAfterSeq, options.topic, limit + 1]
+      : [effectiveAfterSeq, limit + 1],
   });
-  const events: DurableEventRow[] = res.rows.map((row) => ({
+  const hasMore = res.rows.length > limit;
+  const pageRows = hasMore ? res.rows.slice(0, limit) : res.rows;
+  const events: DurableEventRow[] = pageRows.map((row) => ({
     seq: Number(row.seq),
     eventId: String(row.event_id),
     daemonEpoch: String(row.daemon_epoch),
@@ -276,10 +286,13 @@ export async function readDurableEventsSince(
     payload: safeJsonParse(row.payload_json),
     payloadBytes: Number(row.payload_bytes),
   }));
+  const lastReturnedSeq = events.length > 0 ? events[events.length - 1]!.seq : currentSeq;
   return {
     durableEpoch: meta.durableEpoch,
     durableFloorSeq: meta.durableFloorSeq,
     currentSeq,
+    hasMore,
+    lastReturnedSeq,
     events,
   };
 }

@@ -361,8 +361,16 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     expect(stats.ringSize).toBe(2048);
     expect(stats.ringFloorSeq).toBeGreaterThan(quietSeq);
 
+    const adminCaller: GatewayCallerIdentity = {
+      agentId: "u_admin",
+      name: "admin",
+      project: "default",
+      kind: Kind.Human,
+      tier: Tier.Admin,
+    };
+
     // Quiet topic `now.session.model` has topicHeadSeq === quietSeq, so resuming at quietSeq returns ZERO false gap!
-    const quietResume = store.resolveSubscription("now.session.model", "gw-ring-1", quietSeq, undefined);
+    const quietResume = store.resolveSubscription("now.session.model", "gw-ring-1", quietSeq, adminCaller);
     expect(quietResume).toEqual({
       kind: "deltas",
       resumed: true,
@@ -373,7 +381,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     });
 
     // Active topic `now.agent.status` with afterSeq below ringFloorSeq AND < topicHeadSeq returns `ring_evicted` gap + snapshot.
-    const activeEvicted = store.resolveSubscription("now.agent.status", "gw-ring-1", quietSeq, undefined);
+    const activeEvicted = store.resolveSubscription("now.agent.status", "gw-ring-1", quietSeq, adminCaller);
     expect(activeEvicted.kind).toBe("gap");
     if (activeEvicted.kind === "gap") {
       expect(activeEvicted.reason).toBe("ring_evicted");
@@ -381,11 +389,11 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     }
 
     // Mismatched streamEpoch and ahead_of_head return explicit gaps.
-    const wrongEpoch = store.resolveSubscription("now.agent.status", "gw-other", store.liveSeq, undefined);
+    const wrongEpoch = store.resolveSubscription("now.agent.status", "gw-other", store.liveSeq, adminCaller);
     expect(wrongEpoch.kind).toBe("gap");
     if (wrongEpoch.kind === "gap") expect(wrongEpoch.reason).toBe("epoch_changed");
 
-    const ahead = store.resolveSubscription("now.agent.status", "gw-ring-1", store.liveSeq + 50, undefined);
+    const ahead = store.resolveSubscription("now.agent.status", "gw-ring-1", store.liveSeq + 50, adminCaller);
     expect(ahead.kind).toBe("gap");
     if (ahead.kind === "gap") expect(ahead.reason).toBe("ahead_of_head");
 
@@ -1174,6 +1182,47 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     });
 
     handle.close();
+
+    // Also verify small custom page sizes (e.g., 150) paginate identically with 1 ack.
+    const pagedSocket = new FakeSocket();
+    const pagedHandle = handleWs(
+      pagedSocket,
+      new Request("http://localhost/ws", { headers: { authorization: "Bearer alice" } }),
+      {
+        canonicalDb: () => db,
+        nowStore,
+        pushEvents,
+        durableCatchupPageSize: 150,
+        caller: {
+          agentId: "u_alice",
+          name: "alice",
+          project: "default",
+          kind: Kind.Human,
+          tier: Tier.Agent,
+        },
+      },
+    );
+    pagedSocket.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({
+          t: "subscribe",
+          topic: "evt.message.accepted",
+          streamEpoch: meta.durableEpoch,
+          afterSeq: 0,
+        }),
+      ),
+    );
+    await waitFor(() =>
+      pagedSocket.sent.some((m) => m.t === "catchup.end" && m.topic === "evt.message.accepted"),
+    );
+    expect(pagedSocket.sent.filter((m) => m.t === "subscribe.ack")).toHaveLength(1);
+    const pagedEvents = pagedSocket.sent.filter((m) => m.t === "topic.event");
+    expect(pagedEvents).toHaveLength(525);
+    expect(pagedEvents.map((m) => Number(m.seq))).toEqual(
+      Array.from({ length: 525 }, (_, idx) => idx + 1),
+    );
+    pagedHandle.close();
   });
 
   it("eliminates durable subscribe listener registration race during catch-up DB read", async () => {
@@ -1204,7 +1253,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
     const wrappedDb = {
       execute: async (stmt: Parameters<Client["execute"]>[0]) => {
         const res = await db.execute(stmt);
-        const sql = typeof stmt === "string" ? stmt : stmt.sql;
+        const sql = typeof stmt === "string" ? stmt : (stmt as { sql?: string })?.sql ?? "";
         if (!injectedMidRead && sql.includes("FROM durable_events") && sql.includes("ORDER BY seq ASC")) {
           injectedMidRead = true;
           // Commit & notify event seq 2 AFTER the SELECT snapshot was taken, BEFORE catch-up finishes!
@@ -1359,7 +1408,11 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
         qualifiedName: "node-2/remote-x",
         remoteName: "remote-x",
         harness: "codex",
+        mode: "headless",
+        homePresence: "online",
         presence: "online",
+        linkStatus: "connected",
+        rosterSynced: true,
         active: true,
         startedAt: 1000,
         updatedAt: 1000,

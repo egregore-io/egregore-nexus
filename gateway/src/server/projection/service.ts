@@ -997,8 +997,10 @@ export class GatewayProjectionService {
     for (const row of memberRows.rows) {
       const tid = String(row.thread_id);
       const tname = row.name ? String(row.name) : undefined;
-      const aid = String(row.agent_id);
+      const rawAid = String(row.agent_id);
+      const aid = rawAid.startsWith("legacy-name:") ? rawAid.slice("legacy-name:".length) : rawAid;
       const aname = row.agent_name ? String(row.agent_name) : undefined;
+      if (tname) this.nowStore.setThreadAlias?.(tname, tid);
       for (const key of [tid, ...(tname ? [tname] : [])]) {
         let set = byThread.get(key);
         if (!set) {
@@ -1191,6 +1193,7 @@ export class GatewayProjectionService {
           }
           return [];
         });
+        if (threadId && threadName) this.nowStore.setThreadAlias?.(threadName, threadId);
         if (threadId) this.nowStore.setThreadMembers(threadId, keys);
         if (threadName) this.nowStore.setThreadMembers(threadName, keys);
       } else if (event.kind === "grant.audit") {
