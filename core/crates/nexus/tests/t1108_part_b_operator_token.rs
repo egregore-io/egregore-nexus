@@ -937,3 +937,54 @@ async fn gateway_read_client_attaches_operator_token_when_eligible_and_omits_in_
     server.abort();
     ipc.shutdown().await;
 }
+
+#[tokio::test]
+async fn reparented_nexus_acp_descendant_is_denied_on_local_operator_token() {
+    use nexus::operator_provenance::classify_managed_scope_from_cgroup;
+
+    const LIVE_ACP_SCOPE: &str = "nexus-acp-a_s_e2c5fe2bd3a34d1f8e6122085c3940bd-2285789-2.scope";
+    let live_cgroup = format!(
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/{LIVE_ACP_SCOPE}\n"
+    );
+    assert_eq!(
+        classify_managed_scope_from_cgroup(&live_cgroup).as_deref(),
+        Some(LIVE_ACP_SCOPE)
+    );
+
+    let my_pid = std::process::id();
+    let my_uid = unsafe { libc::geteuid() };
+    let state = test_state().await;
+    let temp = tempfile::tempdir().unwrap();
+    let reparented_probe = Arc::new(SyntheticPeerProbe {
+        peer_pid: my_pid,
+        euid: my_uid,
+        cgroup_text: live_cgroup,
+        // Reparented directly to PID 1 / systemd --user with zero AI harness ancestors.
+        ancestors: vec![
+            (my_pid, "sh".into(), vec!["sh".into(), "-c".into(), "nexus status".into()]),
+            (1, "systemd".into(), vec!["/sbin/init".into()]),
+        ],
+    });
+    let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
+        state,
+        "boot-t1108-b-reparented-acp".into(),
+        temp.path(),
+        reparented_probe,
+    )
+    .unwrap();
+    let err = ipc_query(
+        temp.path(),
+        Some(local_operator_caller()),
+        "local.operator.token",
+        json!({}),
+    )
+    .await
+    .expect_err("reparented nexus-acp descendant must be denied on local.operator.token");
+    assert!(
+        err.0 == codes::UNAUTHORIZED || err.0 == codes::FORBIDDEN,
+        "unexpected error code: {err:?}"
+    );
+    assert!(err.1.contains("operator authority refused"), "{}", err.1);
+    assert!(err.1.contains(LIVE_ACP_SCOPE), "{}", err.1);
+    ipc.shutdown().await;
+}

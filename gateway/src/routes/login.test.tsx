@@ -868,4 +868,81 @@ describe("LoginPage component", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(/revoked or is no longer active/i);
     view5.unmount();
   });
+
+  it("r2 Decision (a) + P2: renders passkey-only UI (no password form), hides Create owner passkey for remote visitors, and supports ?mode=device&pair=<token>&intent=owner", async () => {
+    installWebAuthnBrowserMock();
+
+    // 1. Remote visitor (directLoopback=false, ownerEnrolled=false) sees NO password form and NO "Create owner passkey" action.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/login") {
+          return Response.json(
+            {
+              error: "not logged in",
+              directLoopback: false,
+              ownerEnrolled: false,
+              ownerName: null,
+              remoteAccessEnabled: true,
+            },
+            { status: 401 },
+          );
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      }),
+    );
+
+    const viewRemote = render(<LoginPage onSuccess={() => void 0} />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Pair this browser" })).toBeInTheDocument();
+    });
+    expect(screen.queryByLabelText(/password/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /create owner passkey/i })).not.toBeInTheDocument();
+    viewRemote.unmount();
+
+    // 2. ?mode=device&pair=<token>&intent=owner shows owner sign-up copy and reuses WebAuthn enrollment flow.
+    window.history.replaceState({}, "", "/login?mode=device&pair=nx_pair_owner_intent&intent=owner");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/login") {
+          return Response.json(
+            {
+              error: "not logged in",
+              directLoopback: false,
+              ownerEnrolled: false,
+              ownerName: null,
+              remoteAccessEnabled: true,
+            },
+            { status: 401 },
+          );
+        }
+        if (url === "/api/v1/device-auth/info") {
+          return Response.json({ nodeId: "node-owner-intent", keyEpoch: 1, remoteAccessEnabled: true });
+        }
+        if (url === "/api/v1/device-auth/enroll/claim") {
+          return Response.json(
+            {
+              status: "pending_approval",
+              enrollmentId: "denr_owner_intent",
+              confirmationCode: "909-101",
+              expiresAt: Date.now() + 60_000,
+            },
+            { status: 202 },
+          );
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      }),
+    );
+
+    const viewIntent = render(<LoginPage onSuccess={() => void 0} />);
+    expect(await screen.findByText(/Claim ownership with a passkey/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Create owner passkey/i }));
+    expect(await screen.findByTestId("device-confirmation-code")).toHaveTextContent("909-101");
+    expect(screen.getByText(/claim ownership/i)).toBeInTheDocument();
+    viewIntent.unmount();
+    window.history.replaceState({}, "", "/login");
+  });
 });

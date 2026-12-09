@@ -1,5 +1,7 @@
 // @vitest-environment node
 import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign } from "node:crypto";
+import dgram from "node:dgram";
+import dns from "node:dns";
 import http, { createServer as createHttpServer, request as httpRequest, type IncomingMessage } from "node:http";
 import https from "node:https";
 import net, { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
@@ -13,8 +15,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 
 import { attachAguiWsUpgrade } from "@server/agui/ws.mjs";
-import { createHeadlessGatewayServer, type HeadlessGatewayDispatchers } from "@server/gateway/headless";
-import { makeGetLoginHandler } from "@server/httpApi/login";
+import type { CommandIntentSender } from "@server/api/http";
+import { initSchema } from "@server/conversation/store";
+import { createHeadlessGatewayServer } from "@server/gateway/headless";
+import { registerHuman } from "@server/identity/human";
+import { makeGetLoginHandler, makeLoginHandler } from "@server/httpApi/login";
 import { loadOrCreateNodeSigningIdentity } from "@server/peer/nodeIdentity";
 import { PeerLinkManager } from "@server/peer/manager";
 import { PEER_WS_PATH } from "@server/peer/protocol";
@@ -38,6 +43,8 @@ import {
 } from "./crypto";
 import { DeviceSessionHub } from "./sessionHub";
 import {
+  claimDeviceEnrollment,
+  issueDeviceEnrollment,
   listOwnerDevices,
   readRemoteAccessPolicy,
   updateRemoteAccessPolicy,
@@ -264,6 +271,169 @@ async function startFakeTerminalEndpoint(manifestDir: string, sessionId: string)
   });
 }
 
+function isLoopbackHost(host: string | undefined): boolean {
+  if (!host) return true;
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return (
+    normalized === "localhost" ||
+    normalized === "127.0.0.1" ||
+    normalized.startsWith("127.") ||
+    normalized === "::1" ||
+    normalized === "::ffff:127.0.0.1"
+  );
+}
+
+function extractNetConnectTarget(
+  args: unknown[],
+): { kind: "unix"; path: string } | { kind: "tcp"; host?: string; port?: number } {
+  let first = args[0];
+  let second = args[1];
+  // Node's net.connect / tls.connect forwards normalized `[options, cb]` to Socket.prototype.connect
+  if (Array.isArray(first)) {
+    second = first[1];
+    first = first[0];
+  }
+  if (typeof first === "string") {
+    return { kind: "unix", path: first };
+  }
+  if (first && typeof first === "object") {
+    const opts = first as { path?: unknown; host?: unknown; port?: unknown };
+    if (typeof opts.path === "string") {
+      return { kind: "unix", path: opts.path };
+    }
+    return {
+      kind: "tcp",
+      host: typeof opts.host === "string" ? opts.host : undefined,
+      port: typeof opts.port === "number" ? opts.port : undefined,
+    };
+  }
+  if (typeof first === "number") {
+    return {
+      kind: "tcp",
+      host: typeof second === "string" ? second : undefined,
+      port: first,
+    };
+  }
+  return { kind: "tcp" };
+}
+
+function installStrictZeroOutboundSpies() {
+  const outboundCalls: string[] = [];
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const target = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    let host: string | undefined;
+    try {
+      host = new URL(target, "http://127.0.0.1").hostname;
+    } catch {
+      host = target;
+    }
+    if (!isLoopbackHost(host)) {
+      outboundCalls.push(`fetch:${target}`);
+      throw new Error(`unexpected outbound fetch: ${target}`);
+    }
+    outboundCalls.push(`fetch:${target}`);
+    throw new Error(`unexpected fetch during offline test: ${target}`);
+  });
+
+  const origSocketConnect = net.Socket.prototype.connect;
+  vi.spyOn(net.Socket.prototype, "connect").mockImplementation(function (
+    this: Socket,
+    ...args: unknown[]
+  ) {
+    const target = extractNetConnectTarget(args);
+    if (target.kind === "tcp" && target.host && !isLoopbackHost(target.host)) {
+      outboundCalls.push(`net.connect:${target.host}`);
+      throw new Error(`unexpected outbound net.connect: ${target.host}`);
+    }
+    return (origSocketConnect as (...a: unknown[]) => Socket).apply(this, args);
+  });
+
+  const origDnsLookup = dns.lookup;
+  vi.spyOn(dns, "lookup").mockImplementation(((
+    hostname: string,
+    ...rest: unknown[]
+  ) => {
+    if (!isLoopbackHost(hostname)) {
+      outboundCalls.push(`dns.lookup:${hostname}`);
+      const cb = rest.find((a) => typeof a === "function") as
+        | ((err: NodeJS.ErrnoException) => void)
+        | undefined;
+      const err = new Error(`unexpected outbound dns.lookup: ${hostname}`) as NodeJS.ErrnoException;
+      err.code = "ENOTFOUND";
+      if (cb) {
+        queueMicrotask(() => cb(err));
+        return undefined as never;
+      }
+      throw err;
+    }
+    return (origDnsLookup as (...a: unknown[]) => unknown)(hostname, ...rest);
+  }) as typeof dns.lookup);
+
+  vi.spyOn(dns.promises, "lookup").mockImplementation((async (hostname: string) => {
+    if (!isLoopbackHost(hostname)) {
+      outboundCalls.push(`dns.promises.lookup:${hostname}`);
+      throw new Error(`unexpected outbound dns.promises.lookup: ${hostname}`);
+    }
+    return { address: "127.0.0.1", family: 4 };
+  }) as typeof dns.promises.lookup);
+
+  vi.spyOn(dgram, "createSocket").mockImplementation((() => {
+    outboundCalls.push("dgram.createSocket");
+    throw new Error("unexpected outbound dgram.createSocket");
+  }) as typeof dgram.createSocket);
+
+  const origHttpCreateConn = http.Agent.prototype.createConnection;
+  vi.spyOn(http.Agent.prototype, "createConnection").mockImplementation(function (
+    this: http.Agent,
+    options: http.ClientRequestArgs,
+    cb?: (err: Error | null, socket: Socket) => void,
+  ) {
+    const host = options.host ?? options.hostname ?? undefined;
+    if (host && !isLoopbackHost(host)) {
+      outboundCalls.push(`http.Agent.createConnection:${host}`);
+      throw new Error(`unexpected outbound http connection: ${host}`);
+    }
+    return (origHttpCreateConn as (...a: unknown[]) => Socket).call(this, options, cb);
+  });
+
+  const origHttpsCreateConn = https.Agent.prototype.createConnection;
+  vi.spyOn(https.Agent.prototype, "createConnection").mockImplementation(function (
+    this: https.Agent,
+    options: https.ClientRequestArgs,
+    cb?: (err: Error | null, socket: Socket) => void,
+  ) {
+    const host = options.host ?? options.hostname ?? undefined;
+    if (host && !isLoopbackHost(host)) {
+      outboundCalls.push(`https.Agent.createConnection:${host}`);
+      throw new Error(`unexpected outbound https connection: ${host}`);
+    }
+    return (origHttpsCreateConn as (...a: unknown[]) => Socket).call(this, options, cb);
+  });
+
+  vi.spyOn(http, "request").mockImplementation(((urlOrOpts: unknown) => {
+    const rawHost =
+      typeof urlOrOpts === "string" || urlOrOpts instanceof URL
+        ? new URL(String(urlOrOpts)).hostname
+        : ((urlOrOpts as { host?: string; hostname?: string } | undefined)?.hostname ??
+          (urlOrOpts as { host?: string } | undefined)?.host);
+    outboundCalls.push(`http.request:${rawHost ?? "unknown"}`);
+    throw new Error(`unexpected outbound http.request: ${rawHost ?? "unknown"}`);
+  }) as typeof http.request);
+
+  vi.spyOn(https, "request").mockImplementation(((urlOrOpts: unknown) => {
+    const rawHost =
+      typeof urlOrOpts === "string" || urlOrOpts instanceof URL
+        ? new URL(String(urlOrOpts)).hostname
+        : ((urlOrOpts as { host?: string; hostname?: string } | undefined)?.hostname ??
+          (urlOrOpts as { host?: string } | undefined)?.host);
+    outboundCalls.push(`https.request:${rawHost ?? "unknown"}`);
+    throw new Error(`unexpected outbound https.request: ${rawHost ?? "unknown"}`);
+  }) as typeof https.request);
+
+  return outboundCalls;
+}
+
 describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero default relay", () => {
   it("(a) fails closed on unauthenticated loopback, removes POST /api/v1/auth/operator-token, and verifies x-nexus-operator-token via daemon IPC", async () => {
     const { dir, db } = await createTempDb("nexus-t1108-a-");
@@ -356,6 +526,9 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
   });
 
   it("(b) supports local-only owner sign-up & discoverable sign-in with zero outbound network calls + multi-passkey + QR owner approval", async () => {
+    // Install ALL outbound network spies BEFORE constructing DB/app/TunnelClient/PeerLinkManager.
+    const outboundCalls = installStrictZeroOutboundSpies();
+
     const { dir, db } = await createTempDb("nexus-t1108-b-");
     const signing = loadOrCreateNodeSigningIdentity({
       nexusHome: dir,
@@ -363,12 +536,28 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
     });
     const opToken = "nx_op_test_owner";
     const hub = new DeviceSessionHub();
-    const dispatch = makeDispatch({
+    const bus = new GatewayChangeBus();
+    const peerLinks = new PeerLinkManager({
+      db: () => db,
+      localNodeName: "local-b",
+      nexusHome: dir,
+      machineIdReader: () => `t1108-b-${dir}`,
+      changeBus: bus,
+    });
+    let dispatch!: ReturnType<typeof makeDispatch>;
+    const tunnelClient = new TunnelClient({
+      db: () => db,
+      nodeSigningIdentity: () => signing,
+      fetchHandler: (req) => dispatch(req),
+    });
+    dispatch = makeDispatch({
       db: async () => db,
       canonicalDb: () => db,
       authMode: "local-operator",
       nodeSigningIdentity: () => signing,
       deviceSessionHub: hub,
+      tunnelClient: () => tunnelClient,
+      peerLinks: () => peerLinks,
       remoteAddress: "127.0.0.1",
       requireLocalSocket: true,
       verifyLocalOperatorToken: async (tok: string) => tok === opToken,
@@ -379,6 +568,12 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
       remoteAddress: "127.0.0.1",
       verifyLocalOperatorToken: async (tok: string) => tok === opToken,
     } as Parameters<typeof makeGetLoginHandler>[0]);
+    cleanups.push(async () => {
+      await tunnelClient.stop();
+      await peerLinks.stop();
+    });
+    await tunnelClient.start();
+    await peerLinks.start();
 
     // Pre-enrollment info exposes ownerEnrolled=false, ownerName=null, webAuthnRpId, remoteAccessEnabled, directLoopback, principalType.
     const infoBefore = await dispatch(new Request("http://127.0.0.1/api/v1/device-auth/info"));
@@ -405,40 +600,6 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
       ownerEnrolled: false,
       ownerName: null,
       directLoopback: true,
-    });
-
-    // Spy on ALL outbound network paths during owner sign-up + discoverable sign-in.
-    const outboundCalls: string[] = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const target = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      outboundCalls.push(`fetch:${target}`);
-      throw new Error(`unexpected outbound fetch: ${target}`);
-    });
-    const origSocketConnect = net.Socket.prototype.connect;
-    vi.spyOn(net.Socket.prototype, "connect").mockImplementation(function (
-      this: Socket,
-      ...args: unknown[]
-    ) {
-      const first = args[0] as { host?: string; path?: string } | number | string | undefined;
-      const host =
-        typeof first === "object" && first && !first.path
-          ? first.host
-          : typeof args[1] === "string"
-            ? args[1]
-            : undefined;
-      if (host && host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
-        outboundCalls.push(`net.connect:${host}`);
-        throw new Error(`unexpected outbound net.connect: ${host}`);
-      }
-      return (origSocketConnect as (...a: unknown[]) => Socket).apply(this, args);
-    });
-    vi.spyOn(http.Agent.prototype, "createConnection").mockImplementation(() => {
-      outboundCalls.push("http.Agent.createConnection");
-      throw new Error("unexpected outbound http connection");
-    });
-    vi.spyOn(https.Agent.prototype, "createConnection").mockImplementation(() => {
-      outboundCalls.push("https.Agent.createConnection");
-      throw new Error("unexpected outbound https connection");
     });
 
     // Enable remote access locally first (so WebAuthn rpId is valid for localhost/remote testing) — default direct mode.
@@ -1494,5 +1655,331 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
     expect(typeof relayStats.bytesOut).toBe("number");
     expect(typeof relayStats.refusedCount).toBe("number");
     expect(typeof relayStats.failedCount).toBe("number");
+  });
+
+  it("(f) blocks local-operator loopback password signup and password-human cookies on owner/relay-consent/owner-approval routes + enforces owner/revoke & WebAuthn-only owner approval", async () => {
+    const { dir, db } = await createTempDb("nexus-t1108-f-");
+    await initSchema(db);
+    const signing = loadOrCreateNodeSigningIdentity({
+      nexusHome: dir,
+      readMachineId: () => `t1108-f-${dir}`,
+    });
+    const opToken = "nx_op_p1_2_test";
+    const hub = new DeviceSessionHub();
+    const commands = {
+      submit: vi.fn(async () => ({ sessionId: "s_human_mock", name: "sneaky", token: "t" })),
+    } as unknown as CommandIntentSender;
+
+    // 1. Unauthenticated loopback POST /api/login signup MUST be rejected in local-operator mode.
+    const localLoginHandler = makeLoginHandler({
+      db: async () => db,
+      commands,
+      genId: () => `id_${Math.random().toString(36).slice(2, 10)}`,
+      now: () => Date.now(),
+      authMode: "local-operator",
+      remoteAddress: "127.0.0.1",
+    });
+    const localSignupRes = await localLoginHandler(
+      new Request("http://127.0.0.1/api/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "sneaky-agent", password: "pw" }),
+      }),
+    );
+    expect(localSignupRes.status).toBe(403);
+    expect((await localSignupRes.json()) as { code?: string }).toMatchObject({
+      code: "signup_disabled",
+    });
+
+    // 2. Even if a local password-human session exists in DB, it MUST get 403 on:
+    //    - /api/v1/devices/owner/{challenge,register,revoke}
+    //    - /api/v1/devices/enrollments/:id/approve with role='owner'
+    //    - PUT /api/v1/admin/settings/remote-access (relay consent / remote access mutation)
+    const { cookieToken: humanCookie } = await registerHuman(
+      { name: "cookie-human", password: "pw" },
+      {
+        db,
+        commands,
+        genId: () => `id_h_${Math.random().toString(36).slice(2, 10)}`,
+        now: () => Date.now(),
+        sessionLocality: "local",
+      },
+    );
+
+    const dispatchLocalOp = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => db,
+      authMode: "local-operator",
+      nodeSigningIdentity: () => signing,
+      deviceSessionHub: hub,
+      remoteAddress: "127.0.0.1",
+      requireLocalSocket: true,
+      verifyLocalOperatorToken: async (tok) => tok === opToken,
+    });
+    const dispatchRemoteHuman = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => db,
+      authMode: "remote-human",
+      nodeSigningIdentity: () => signing,
+      deviceSessionHub: hub,
+      remoteAddress: "127.0.0.1",
+      requireLocalSocket: true,
+      verifyLocalOperatorToken: async (tok) => tok === opToken,
+    });
+
+    // Seed remote access enabled + a WebAuthn enrollment claimed so we can test approve(role='owner').
+    await updateRemoteAccessPolicy(db, { enabled: true, carrierMode: "direct", actorId: "op", now: Date.now() });
+    const issued = await issueDeviceEnrollment(db, { now: Date.now() });
+    const webAuthnKey = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const spkiB64 = (webAuthnKey.publicKey.export({ format: "der", type: "spki" }) as Buffer).toString("base64");
+    const fp = sha256Buffer(Buffer.from(spkiB64, "base64")).toString("hex");
+    const proofPayload = canonicalEnrollmentProofPayload({
+      nodeId: signing.nodeId,
+      enrollmentCode: issued.pairingCode,
+      publicKeyFingerprint: fp,
+    });
+    const authData = Buffer.alloc(37);
+    sha256Buffer("127.0.0.1").copy(authData, 0);
+    authData[32] = 0x05;
+    authData.writeUInt32BE(1, 33);
+    const clientDataJSON = Buffer.from(
+      JSON.stringify({
+        type: "webauthn.create",
+        challenge: sha256Buffer(proofPayload).toString("base64url"),
+        origin: "https://127.0.0.1",
+        crossOrigin: false,
+      }),
+      "utf8",
+    );
+    const sig = cryptoSign("sha256", Buffer.concat([authData, sha256Buffer(clientDataJSON)]), webAuthnKey.privateKey);
+    await claimDeviceEnrollment(db, {
+      pairingCode: issued.pairingCode,
+      label: "Claimed Passkey",
+      deviceKind: "browser",
+      authKind: "webauthn_es256",
+      publicKeySpkiB64: spkiB64,
+      credentialId: "cred_claim_p1_2",
+      nodeId: signing.nodeId,
+      proofAssertion: {
+        authenticatorDataB64: authData.toString("base64url"),
+        clientDataJSONB64: clientDataJSON.toString("base64url"),
+        signatureB64: sig.toString("base64url"),
+        type: "webauthn.create",
+      },
+      allowedOrigins: ["https://127.0.0.1"],
+      now: Date.now(),
+    });
+
+    for (const d of [dispatchLocalOp, dispatchRemoteHuman]) {
+      const headers = {
+        "content-type": "application/json",
+        cookie: `nexus_human=${humanCookie}`,
+      };
+      for (const [method, path, body] of [
+        ["POST", "/api/v1/devices/owner/challenge", { ownerName: "Attacker" }],
+        [
+          "POST",
+          "/api/v1/devices/owner/register",
+          {
+            challengeId: "x",
+            ownerName: "Attacker",
+            publicKeySpkiB64: spkiB64,
+            credentialId: "cred_x",
+            proofAssertion: {
+              authenticatorDataB64: "x",
+              clientDataJSONB64: "x",
+              signatureB64: "x",
+            },
+          },
+        ],
+        ["POST", "/api/v1/devices/owner/revoke", { scope: "everywhere" }],
+        [
+          "POST",
+          `/api/v1/devices/enrollments/${issued.enrollmentId}/approve`,
+          { confirmationCode: issued.confirmationCode, role: "owner" },
+        ],
+        [
+          "PUT",
+          "/api/v1/admin/settings/remote-access",
+          { enabled: true, carrierMode: "relay", relayUrl: "https://relay.example.test", relayConsentAccepted: true },
+        ],
+      ] as const) {
+        const res = await d(
+          new Request(`http://127.0.0.1${path}`, {
+            method,
+            headers,
+            body: JSON.stringify(body),
+          }),
+        );
+        expect(res.status, `${method} ${path} must reject password-human cookie`).toBe(403);
+      }
+    }
+
+    // 3. Reject ed25519-only enrollment approval with role='owner'.
+    const edIssued = await issueDeviceEnrollment(db, { now: Date.now() });
+    const edPair = generateKeyPairSync("ed25519");
+    const edSpkiB64 = (edPair.publicKey.export({ format: "der", type: "spki" }) as Buffer).toString("base64");
+    const edFp = sha256Buffer(Buffer.from(edSpkiB64, "base64")).toString("hex");
+    const edProof = canonicalEnrollmentProofPayload({
+      nodeId: signing.nodeId,
+      enrollmentCode: edIssued.pairingCode,
+      publicKeyFingerprint: edFp,
+    });
+    await claimDeviceEnrollment(db, {
+      pairingCode: edIssued.pairingCode,
+      label: "CLI Ed25519",
+      deviceKind: "desktop",
+      authKind: "ed25519",
+      publicKeySpkiB64: edSpkiB64,
+      nodeId: signing.nodeId,
+      proofSignatureB64: cryptoSign(null, edProof, edPair.privateKey).toString("base64url"),
+      allowedOrigins: ["https://127.0.0.1"],
+      now: Date.now(),
+    });
+    const badOwnerApprove = await dispatchLocalOp(
+      new Request(`http://127.0.0.1/api/v1/devices/enrollments/${edIssued.enrollmentId}/approve`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": opToken,
+        },
+        body: JSON.stringify({ confirmationCode: edIssued.confirmationCode, role: "owner" }),
+      }),
+    );
+    expect(badOwnerApprove.status).toBe(400);
+
+    // 4. Approve WebAuthn enrollment as role='owner', then revoke all owner passkeys via POST /api/v1/devices/owner/revoke.
+    const okOwnerApprove = await dispatchLocalOp(
+      new Request(`http://127.0.0.1/api/v1/devices/enrollments/${issued.enrollmentId}/approve`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": opToken,
+        },
+        body: JSON.stringify({ confirmationCode: issued.confirmationCode, role: "owner", ownerName: "Earl" }),
+      }),
+    );
+    expect(okOwnerApprove.status).toBe(200);
+
+    const revokeOwnerRes = await dispatchLocalOp(
+      new Request("http://127.0.0.1/api/v1/devices/owner/revoke", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": opToken,
+        },
+        body: JSON.stringify({ scope: "everywhere" }),
+      }),
+    );
+    expect(revokeOwnerRes.status).toBe(200);
+    const revokeBody = (await revokeOwnerRes.json()) as {
+      ok: boolean;
+      revokedCount: number;
+      revokedDeviceIds: string[];
+    };
+    expect(revokeBody.ok).toBe(true);
+    expect(revokeBody.revokedCount).toBe(1);
+    const devicesAfter = await listOwnerDevices(db);
+    expect(devicesAfter.every((d) => d.role !== "owner" || d.status === "revoked")).toBe(true);
+  });
+
+  it("(g) resets legacy pre-Part-B relay policy on migration and refuses unconsented relay dialing on TunnelClient.start()", async () => {
+    // Install ALL outbound spies BEFORE DB creation, migration, TunnelClient, or PeerLinkManager.
+    const outboundCalls = installStrictZeroOutboundSpies();
+
+    const dir = await mkdtemp(join(tmpdir(), "nexus-t1108-g-"));
+    tempDirs.push(dir);
+    const db = createClient({ url: pathToFileURL(join(dir, "legacy-gateway.db")).href });
+    cleanups.push(() => db.close());
+
+    // Seed a pre-Part-B Gateway DB (with baseline migrations applied, and pre-Part-B remote_access_policy
+    // lacking relay_consent_at / relay_consent_host columns) with enabled=1, carrier_mode='relay',
+    // relay_url='https://node.egregorelabs.io'.
+    await migrateGatewayStore(db);
+    await db.execute("DROP TABLE remote_access_policy");
+    await db.execute(`
+      CREATE TABLE remote_access_policy (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        enabled INTEGER NOT NULL DEFAULT 0,
+        carrier_mode TEXT NOT NULL DEFAULT 'none',
+        public_url TEXT,
+        relay_url TEXT,
+        policy_revision INTEGER NOT NULL DEFAULT 1,
+        core_sync_pending INTEGER NOT NULL DEFAULT 0,
+        last_synced_policy_revision INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0
+      )
+    `);
+    await db.execute(`
+      INSERT INTO remote_access_policy (id, enabled, carrier_mode, public_url, relay_url, policy_revision, updated_at)
+      VALUES (1, 1, 'relay', NULL, 'https://node.egregorelabs.io', 3, 1700000000000)
+    `);
+
+    await migrateGatewayStore(db);
+
+    const migratedPolicy = await readRemoteAccessPolicy(db);
+    expect(migratedPolicy.carrierMode).toBe("direct");
+    expect(migratedPolicy.relayUrl).toBeNull();
+    expect(migratedPolicy.relayConsentAt).toBeNull();
+
+    const signing = loadOrCreateNodeSigningIdentity({
+      nexusHome: dir,
+      readMachineId: () => `t1108-g-${dir}`,
+    });
+    const bus = new GatewayChangeBus();
+    const peerLinks = new PeerLinkManager({
+      db: () => db,
+      localNodeName: "legacy-node",
+      nexusHome: dir,
+      machineIdReader: () => `t1108-g-${dir}`,
+      changeBus: bus,
+    });
+    const tunnelClient = new TunnelClient({
+      db: () => db,
+      nodeSigningIdentity: () => signing,
+      fetchHandler: async () => new Response("not found", { status: 404 }),
+    });
+    cleanups.push(async () => {
+      await tunnelClient.stop();
+      await peerLinks.stop();
+    });
+
+    await tunnelClient.start();
+    await peerLinks.start();
+    expect(tunnelClient.getStatus().state).toBe("disabled");
+    expect(tunnelClient.getStatus().relayUrl).toBeNull();
+
+    // Even if syncPolicy is called directly with an unconsented or host-mismatched relay policy, TunnelClient NEVER dials.
+    tunnelClient.syncPolicy({
+      enabled: true,
+      carrierMode: "relay",
+      publicUrl: null,
+      relayUrl: "https://node.egregorelabs.io",
+      relayConsentAt: null,
+      relayConsentHost: null,
+      policyRevision: 4,
+      updatedAt: Date.now(),
+    });
+    expect(tunnelClient.getStatus().state).toBe("disabled");
+
+    tunnelClient.syncPolicy({
+      enabled: true,
+      carrierMode: "relay",
+      publicUrl: null,
+      relayUrl: "https://evil-relay.example.test",
+      relayConsentAt: Date.now(),
+      relayConsentHost: "relay.example.test",
+      policyRevision: 5,
+      updatedAt: Date.now(),
+    });
+    expect(tunnelClient.getStatus().state).toBe("disabled");
+    expect(outboundCalls).toEqual([]);
+
+    // Verify net.Socket.prototype.connect spy catches normalized `[options, cb]` args too!
+    expect(() => {
+      const sock = new net.Socket();
+      sock.connect([{ host: "node.egregorelabs.io", port: 443 }, () => undefined] as unknown as net.SocketConnectOpts);
+    }).toThrow(/unexpected outbound net\.connect/);
+    expect(outboundCalls).toEqual(["net.connect:node.egregorelabs.io"]);
   });
 });

@@ -833,3 +833,101 @@ async fn pre_exec_keyring_isolation_gives_child_distinct_keyring() {
     assert_ne!(output.child_ses_id, parent_ses_id);
     assert!(output.search_rc < 0 && output.search_errno == libc::ENOKEY);
 }
+
+/// T-1108 P1-1 (Iris review of Part B, 12-09): headless ACP agents run in
+/// `nexus-acp-<agent>-<pid>-<n>.scope` (nexus-agent engine scope kind "acp"), which the managed
+/// scope list missed. A child that detaches (`setsid`/`nohup &`) is reparented to the systemd user
+/// manager, so the harness ancestor walk finds nothing, while the cgroup still names the agent
+/// scope. Every Nexus-created `nexus-*.scope` must be refused, including kinds added later.
+#[tokio::test]
+async fn detached_child_of_any_managed_nexus_scope_is_refused_operator_authority() {
+    let scopes = [
+        // The live shape: neon's headless agy on batch7.
+        "nexus-acp-a_s_e2c5fe2bd3a34d1f8e6122085c3940bd-2285789-2.scope",
+        // Headed PTY sessions (nexus-pty systemd_scope kind "pty").
+        "nexus-pty-s_headed-4242-1.scope",
+        // A scope kind that does not exist yet: the rule must not be a fixed prefix list.
+        "nexus-futurekind-a_s_next-77-3.scope",
+    ];
+    for scope in scopes {
+        let state = test_state().await;
+        let temp = tempfile::tempdir().unwrap();
+        let my_pid = std::process::id();
+        let my_uid = unsafe { libc::geteuid() };
+        let probe = Arc::new(SyntheticPeerProbe {
+            peer_pid: my_pid,
+            euid: my_uid,
+            cgroup_text: format!(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/{scope}\n"
+            ),
+            // A detached shell: its parent is the systemd user manager, not the harness.
+            ancestors: vec![
+                (my_pid, "sh".into(), vec!["sh".into(), "-c".into(), "nexus whoami".into()]),
+                (1414, "systemd".into(), vec!["/lib/systemd/systemd".into(), "--user".into()]),
+            ],
+        });
+        let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
+            state,
+            format!("boot-t1108-detached-{}", scope.len()),
+            temp.path(),
+            probe,
+        )
+        .unwrap();
+        for call in [
+            DaemonIpcCall::Query {
+                method: "whoami".into(),
+                params: serde_json::json!({}),
+            },
+            DaemonIpcCall::Command {
+                command_id: format!("cmd-t1108-detached-{}", scope.len()),
+                kind: nexus_store::command_kinds::message_post::SEND.into(),
+                params: serde_json::json!({ "target": "general", "text": "forged from a detached agent child" }),
+                idempotency_key: None,
+            },
+        ] {
+            let resp = daemon_ipc::call_daemon_ipc(
+                temp.path(),
+                DaemonIpcRequest {
+                    version: DAEMON_IPC_PROTOCOL_VERSION,
+                    token: String::new(),
+                    request_id: "t1108-detached".into(),
+                    caller: Some(local_operator_caller()),
+                    call,
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            let err = resp
+                .error
+                .unwrap_or_else(|| panic!("{scope}: detached agent child must be refused"));
+            assert_eq!(err.code, codes::UNAUTHORIZED, "{scope}");
+            assert!(err.message.contains(scope), "{scope}: {}", err.message);
+        }
+        ipc.shutdown().await;
+    }
+}
+
+/// The general rule refuses only Nexus-created scopes: services and other apps' scopes stay
+/// eligible (the operator's terminal, the Gateway service, the daemon service).
+#[test]
+fn managed_scope_rule_is_general_but_leaves_services_and_terminals_eligible() {
+    use nexus::operator_provenance::classify_managed_scope_from_cgroup;
+    for managed in [
+        "nexus-acp-a_s_x-1-1.scope",
+        "nexus-pty-s_y-2-1.scope",
+        "nexus-mux-s_z-3-1.scope",
+        "nexus-anything-else-4-1.scope",
+    ] {
+        let line = format!("0::/user.slice/user-1000.slice/user@1000.service/app.slice/{managed}\n");
+        assert_eq!(classify_managed_scope_from_cgroup(&line).as_deref(), Some(managed));
+    }
+    for allowed in [
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-gateway.service\n",
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-daemon.service\n",
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-10729.scope\n",
+        "0::/user.slice/user-1000.slice/session-2.scope\n",
+    ] {
+        assert_eq!(classify_managed_scope_from_cgroup(allowed), None, "{allowed}");
+    }
+}
