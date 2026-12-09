@@ -42,7 +42,10 @@ use nexus_harness_claude::native::{
     receipt::{matches_local_command, matches_submitted_prompt},
     statusline::decode as decode_statusline,
     statusline_capture::StatuslineSnapshot,
-    transcript::{ClaudeHookRecord, TranscriptUserInput, TranscriptUserInputRow},
+    transcript::{
+        ClaudeHookRecord, ClaudeTranscriptQueueState, TranscriptQueueOperation,
+        TranscriptUserInput, TranscriptUserInputRow,
+    },
     transcript_watch::TranscriptFileWatcher,
     turn_observation::{ClaudeNativeTurnRecord, ClaudeNativeTurnRecordKind},
 };
@@ -134,6 +137,8 @@ pub struct ClaudeTurnCompletion {
     pub(super) hook_log: Mutex<Option<PathBuf>>,
     /// Live transcript `.jsonl` `(path, file_id, file_len)` updated on every forwarder pass.
     pub(super) transcript_source: Mutex<Option<(PathBuf, Option<String>, u64)>>,
+    /// Authoritative native queue state from Claude's JSONL `queue-operation` stream (T-1165 2A).
+    transcript_queue: Mutex<ClaudeTranscriptQueueState>,
     transcript_row_fence: Mutex<RowIdentityFence>,
     pub(super) activity: Arc<Mutex<ClaudeActivity>>,
     generation: AtomicU64,
@@ -554,6 +559,7 @@ impl ClaudeTurnCompletion {
             resume_root: None,
             hook_log: Mutex::new(hook_log),
             transcript_source: Mutex::new(None),
+            transcript_queue: Mutex::new(ClaudeTranscriptQueueState::default()),
             transcript_row_fence: Mutex::new(RowIdentityFence::default()),
             activity: Arc::new(Mutex::new(ClaudeActivity {
                 model_switch: Default::default(),
@@ -762,7 +768,14 @@ impl ClaudeTurnCompletion {
         *self.queue_probe.lock().unwrap() = Some(probe);
     }
 
+    pub(crate) fn transcript_native_queue_entries(&self) -> Option<Vec<String>> {
+        self.transcript_queue.lock().unwrap().entries()
+    }
+
     fn native_queue_rows(&self) -> Option<Vec<String>> {
+        if let Some(entries) = self.transcript_native_queue_entries() {
+            return Some(entries);
+        }
         let probe = self.queue_probe.lock().unwrap().clone();
         probe.and_then(|probe| probe())
     }
@@ -1927,6 +1940,10 @@ impl ClaudeTurnCompletion {
             .as_ref()
             .and_then(|(_, fid, _)| fid.clone());
         for row in rows {
+            self.transcript_queue
+                .lock()
+                .unwrap()
+                .reconcile_user_input(&row.input.text);
             let ids = record_ids(&row.input.text);
             let row_identity = claude_row_identity(row, current_file_id.as_deref());
             let claims = {
@@ -2672,6 +2689,25 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
     fn observe_transcript_source(&self, path: &Path, file_id: Option<&str>, file_len: u64) {
         *self.transcript_source.lock().unwrap() =
             Some((path.to_path_buf(), file_id.map(str::to_owned), file_len));
+        self.transcript_queue
+            .lock()
+            .unwrap()
+            .bind_source(path, file_id);
+    }
+    fn observe_queue_operations(&self, ops: &[TranscriptQueueOperation]) {
+        let mut enqueued = false;
+        {
+            let mut queue = self.transcript_queue.lock().unwrap();
+            for op in ops {
+                if queue.apply_operation(op) {
+                    enqueued = true;
+                }
+            }
+        }
+        if enqueued {
+            self.submission_notify.notify_waiters();
+            self.notify.notify_waiters();
+        }
     }
     async fn observe_transcript_inputs(&self, inputs: &[TranscriptUserInput]) {
         self.accept_transcript_inputs(inputs).await;

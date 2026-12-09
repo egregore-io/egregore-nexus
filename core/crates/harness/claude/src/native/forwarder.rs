@@ -38,8 +38,9 @@ use crate::native::model_reporting::{
     TranscriptReadMetrics,
 };
 use crate::native::transcript::{
-    parse_hook_record, parse_transcript_value, transcript_user_input_row, AssistantText,
-    ClaudeHookRecord, ClaudeToolUpdate, CompactionPhase, TranscriptRecord, TranscriptUserInputRow,
+    parse_hook_record, parse_transcript_value, transcript_queue_operation,
+    transcript_user_input_row, AssistantText, ClaudeHookRecord, ClaudeToolUpdate, CompactionPhase,
+    TranscriptQueueOperation, TranscriptRecord, TranscriptUserInputRow,
 };
 use crate::storage::{
     ClaudeChildCursor, ClaudeChildStreamsRepo, ClaudeRuntimeInitialCursors, ClaudeRuntimeLaunch,
@@ -561,6 +562,9 @@ pub trait ClaudeHookObservationSink: Send + Sync {
         let legacy: Vec<_> = rows.iter().map(|row| row.input.clone()).collect();
         self.observe_transcript_inputs(&legacy).await;
     }
+    /// Root transcript `queue-operation` records (`enqueue`/`dequeue`/`remove`/`popAll`) in file
+    /// order — Claude's authoritative native queue signal (T-1165 Option 2A).
+    fn observe_queue_operations(&self, _ops: &[TranscriptQueueOperation]) {}
     /// Launch-local Claude `statusLine` context-window and rate-limit snapshot captured on disk.
     fn observe_statusline(
         &self,
@@ -2262,6 +2266,21 @@ async fn emit_transcript_record_slice(
     stats: &mut ClaudeForwarderStats,
     compaction: &mut CompactionSignals,
 ) -> Result<(), NexusError> {
+    if let Some(hooks) = hooks {
+        let queue_ops: Vec<TranscriptQueueOperation> = values
+            .iter()
+            .zip(end_offsets.iter().copied())
+            .filter_map(|(value, end_offset)| {
+                transcript_queue_operation(value).map(|mut op| {
+                    op.end_offset = end_offset;
+                    op
+                })
+            })
+            .collect();
+        if !queue_ops.is_empty() {
+            hooks.observe_queue_operations(&queue_ops);
+        }
+    }
     let records = values
         .iter()
         .zip(end_offsets.iter().copied())

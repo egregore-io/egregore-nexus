@@ -7,6 +7,10 @@
 //! Claude hook stdin can be pretty-printed, so bridge hook records are parsed as a whitespace
 //! separated JSON object stream rather than by physical line.
 
+use std::collections::VecDeque;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
 use serde_json::Value;
 
 /// Exact hook provenance, separate from transcript-derived display boundaries.
@@ -823,6 +827,294 @@ pub fn transcript_user_input(value: &Value) -> Option<TranscriptUserInput> {
         at_ms: transcript_timestamp_ms(value),
         end_offset: 0,
     })
+}
+
+/// Operation kind on a Claude Code native JSONL `{"type":"queue-operation", ...}` record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptQueueOperationKind {
+    Enqueue,
+    Dequeue,
+    Remove,
+    PopAll,
+}
+
+/// One root (non-sidechain) Claude transcript `queue-operation` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptQueueOperation {
+    pub kind: TranscriptQueueOperationKind,
+    pub content: Option<String>,
+    pub session_id: Option<String>,
+    pub at_ms: Option<u64>,
+    /// Byte end offset of this JSON record in the transcript `.jsonl` file (`0` when synthetic).
+    pub end_offset: u64,
+}
+
+/// Parse a root (non-sidechain) Claude transcript `queue-operation` record.
+pub fn transcript_queue_operation(value: &Value) -> Option<TranscriptQueueOperation> {
+    if sidechain_mark(value).is_some() {
+        return None;
+    }
+    if value.get("type").and_then(Value::as_str) != Some("queue-operation") {
+        return None;
+    }
+    let kind = match value.get("operation").and_then(Value::as_str)? {
+        "enqueue" => TranscriptQueueOperationKind::Enqueue,
+        "dequeue" => TranscriptQueueOperationKind::Dequeue,
+        "remove" => TranscriptQueueOperationKind::Remove,
+        "popAll" => TranscriptQueueOperationKind::PopAll,
+        _ => return None,
+    };
+    let content = value.get("content").and_then(|c| {
+        if let Some(s) = c.as_str() {
+            Some(s.to_owned())
+        } else {
+            let joined = c
+                .as_array()?
+                .iter()
+                .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("");
+            (!joined.is_empty()).then_some(joined)
+        }
+    });
+    Some(TranscriptQueueOperation {
+        kind,
+        content,
+        session_id: string_field(value, &["sessionId", "session_id"]),
+        at_ms: transcript_timestamp_ms(value),
+        end_offset: 0,
+    })
+}
+
+/// Unwrap Claude Code 2.1.334+ `<pasted_content id="...">\n...\n</pasted_content id="...">`
+/// wrappers so queue-operation `content` matches the submitted prompt text verbatim.
+pub fn unwrap_claude_pasted_content(text: &str) -> String {
+    if !text.contains("<pasted_content") && !text.contains("</pasted_content") {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let open_pos = rest.find("<pasted_content");
+        let close_pos = rest.find("</pasted_content");
+        let next_is_open = match (open_pos, close_pos) {
+            (Some(o), Some(c)) => o < c,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if next_is_open {
+            let o = open_pos.unwrap();
+            out.push_str(&rest[..o]);
+            let after_open = &rest[o..];
+            if let Some(gt) = after_open.find('>') {
+                let mut next = &after_open[gt + 1..];
+                if let Some(stripped) = next.strip_prefix("\r\n") {
+                    next = stripped;
+                } else if let Some(stripped) = next.strip_prefix('\n') {
+                    next = stripped;
+                }
+                rest = next;
+            } else {
+                out.push_str(after_open);
+                break;
+            }
+        } else if let Some(c) = close_pos {
+            let mut before = &rest[..c];
+            if let Some(stripped) = before.strip_suffix("\r\n") {
+                before = stripped;
+            } else if let Some(stripped) = before.strip_suffix('\n') {
+                before = stripped;
+            }
+            out.push_str(before);
+            let after_close = &rest[c..];
+            if let Some(gt) = after_close.find('>') {
+                rest = &after_close[gt + 1..];
+            } else {
+                out.push_str(after_close);
+                break;
+            }
+        } else {
+            out.push_str(rest);
+            break;
+        }
+    }
+    out
+}
+
+fn is_internal_task_notification(raw: &str) -> bool {
+    raw.trim_start().starts_with("<task-notification>")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrackedQueueEntry {
+    raw: String,
+    normalized: String,
+}
+
+/// Tail window (bytes) seeded on first bind of an existing transcript so already-queued entries
+/// survive daemon restart / adoption without reading multi-megabyte transcripts.
+const TRANSCRIPT_QUEUE_SEED_TAIL_BYTES: u64 = 64 * 1024;
+
+/// Authoritative native-queue tracker driven by Claude's own JSONL `queue-operation` stream.
+///
+/// Returns `None` from [`entries`](Self::entries) until a live transcript source has been bound
+/// (allowing callers to fall back to screen-reading during cold boot before transcript bind).
+#[derive(Debug, Default)]
+pub struct ClaudeTranscriptQueueState {
+    bound_source: Option<(PathBuf, Option<String>)>,
+    last_end_offset: u64,
+    entries: VecDeque<TrackedQueueEntry>,
+}
+
+impl ClaudeTranscriptQueueState {
+    pub fn is_bound(&self) -> bool {
+        self.bound_source.is_some()
+    }
+
+    /// Bind (or switch on rotation) to a live transcript file. On first bind or rotation, resets
+    /// tracked entries and seeds from the last 64 KiB of the file, recording `last_end_offset` so
+    /// subsequent forwarder passes never double-apply records already seeded.
+    pub fn bind_source(&mut self, path: &Path, file_id: Option<&str>) {
+        let key = (path.to_path_buf(), file_id.map(str::to_owned));
+        if self.bound_source.as_ref() == Some(&key) {
+            return;
+        }
+        self.bound_source = Some(key);
+        self.entries.clear();
+        self.last_end_offset = 0;
+        self.seed_from_tail(path);
+    }
+
+    fn seed_from_tail(&mut self, path: &Path) {
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return;
+        };
+        let Ok(len) = file.metadata().map(|m| m.len()) else {
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        let start = len.saturating_sub(TRANSCRIPT_QUEUE_SEED_TAIL_BYTES);
+        if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            return;
+        }
+        let mut cursor = 0usize;
+        if start > 0 {
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(nl) => cursor = nl + 1,
+                None => return,
+            }
+        }
+        while cursor < buf.len() {
+            let line_end = match buf[cursor..].iter().position(|&b| b == b'\n') {
+                Some(rel) => cursor + rel + 1,
+                None => break, // skip trailing incomplete line
+            };
+            let abs_end = start + line_end as u64;
+            if let Ok(line) = std::str::from_utf8(&buf[cursor..line_end]) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                        if let Some(mut op) = transcript_queue_operation(&value) {
+                            op.end_offset = abs_end;
+                            let _ = self.apply_operation(&op);
+                        } else if let Some(user_input) = transcript_user_input(&value) {
+                            self.reconcile_user_input(&user_input.text);
+                            self.last_end_offset = self.last_end_offset.max(abs_end);
+                        } else {
+                            self.last_end_offset = self.last_end_offset.max(abs_end);
+                        }
+                    }
+                }
+            }
+            cursor = line_end;
+        }
+    }
+
+    /// Apply one `queue-operation` record in transcript file order. Returns `true` when a
+    /// user-visible entry was enqueued so callers can immediately wake delivery waiters.
+    pub fn apply_operation(&mut self, op: &TranscriptQueueOperation) -> bool {
+        if op.end_offset > 0 {
+            if op.end_offset <= self.last_end_offset {
+                return false;
+            }
+            self.last_end_offset = op.end_offset;
+        }
+        match op.kind {
+            TranscriptQueueOperationKind::Enqueue => {
+                let Some(raw) = op.content.as_deref() else {
+                    return false;
+                };
+                if raw.trim().is_empty() || is_internal_task_notification(raw) {
+                    return false;
+                }
+                let normalized = unwrap_claude_pasted_content(raw);
+                if normalized.trim().is_empty() {
+                    return false;
+                }
+                self.entries.push_back(TrackedQueueEntry {
+                    raw: raw.to_owned(),
+                    normalized,
+                });
+                true
+            }
+            TranscriptQueueOperationKind::Remove => {
+                if let Some(content) = op.content.as_deref() {
+                    if is_internal_task_notification(content) {
+                        return false;
+                    }
+                    let norm = unwrap_claude_pasted_content(content);
+                    if let Some(pos) = self
+                        .entries
+                        .iter()
+                        .position(|e| e.raw == content || e.normalized == norm)
+                    {
+                        self.entries.remove(pos);
+                    }
+                } else {
+                    self.entries.pop_front();
+                }
+                false
+            }
+            TranscriptQueueOperationKind::Dequeue => {
+                self.entries.pop_front();
+                false
+            }
+            TranscriptQueueOperationKind::PopAll => {
+                self.entries.clear();
+                false
+            }
+        }
+    }
+
+    /// Reconcile against a root transcript `user` or `queued_command` row: if Claude consumed a
+    /// queued prompt directly into a turn without emitting a matching `remove`/`dequeue`, drop
+    /// that entry so no stale queued item lingers.
+    pub fn reconcile_user_input(&mut self, text: &str) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let norm = unwrap_claude_pasted_content(text);
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.raw == text || e.normalized == norm)
+        {
+            self.entries.remove(pos);
+        }
+    }
+
+    /// Authoritative native queue entries when a transcript is bound, or `None` before bind.
+    pub fn entries(&self) -> Option<Vec<String>> {
+        self.bound_source.as_ref()?;
+        Some(self.entries.iter().map(|e| e.normalized.clone()).collect())
+    }
 }
 
 pub(crate) fn transcript_timestamp_ms(value: &Value) -> Option<u64> {

@@ -807,6 +807,11 @@ pub(super) trait HeadedTurnState: Send + Sync {
     fn supports_native_queue_evidence(&self) -> bool {
         false
     }
+    /// Authoritative native queue entries from Claude's transcript `queue-operation` stream when
+    /// bound, or `None` before transcript bind (callers fall back to screen-reading).
+    fn transcript_native_queue_entries(&self) -> Option<Vec<String>> {
+        None
+    }
     /// Whether exactly one unaccepted registration can account for an ID-less queue preview.
     fn has_unique_queue_prefix(&self, _written: &str, _prefix: &str) -> bool {
         false
@@ -909,6 +914,9 @@ pub(super) trait HeadedTurnState: Send + Sync {
 impl HeadedTurnState for ClaudeTurnCompletion {
     fn supports_native_queue_evidence(&self) -> bool {
         true
+    }
+    fn transcript_native_queue_entries(&self) -> Option<Vec<String>> {
+        ClaudeTurnCompletion::transcript_native_queue_entries(self)
     }
     fn match_interrupted_readable(
         &self,
@@ -3487,7 +3495,11 @@ fn claude_send_queued_now_ready(
     if TuiSubmitStrategy::Claude.blocking_dialog(&screen).is_some() {
         return Err(nexus_pty::WAITING_ON_A_QUESTION.into());
     }
-    if nexus_harness_claude::native::input_recovery::native_queue_entries(&screen).is_empty() {
+    let queued_empty = owner.transcript_native_queue_entries().map_or_else(
+        || nexus_harness_claude::native::input_recovery::native_queue_entries(&screen).is_empty(),
+        |entries| entries.is_empty(),
+    );
+    if queued_empty {
         return Ok(false);
     }
     // Send-now acts on the composer too: never with the operator's draft in it.
