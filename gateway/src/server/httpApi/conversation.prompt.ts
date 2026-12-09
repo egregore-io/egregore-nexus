@@ -77,6 +77,8 @@ interface ConversationPromptDeps {
   peerLinks?: () => PeerLinkManager | undefined;
   /** Verified home-side delegated peer caller context; NEVER local-operator. */
   peerAuth?: PeerHomeAuthorizedContext;
+  /** Optional verifier for daemon-minted `nx_op_...` operator tokens. */
+  verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
 }
 
 /** Submit a typed switch with the same credentials, scope, ACL and exact binding as the picker. */
@@ -93,13 +95,14 @@ async function submitModelSwitch(
   const authMode = webAuthModeFromEnv(deps.env ?? process.env);
   const csrf = browserMutationCsrfFailure(request, { enforce: !isLocalOperatorWebAuthMode(authMode) });
   if (csrf) return csrf;
-  const identity = await resolveGatewayCaller(
+    const identity = await resolveGatewayCaller(
     request,
     {
       authMode,
       now: deps.now,
       db: deps.getWriteDb ?? getWriteDbLazy,
       canonicalDb: deps.canonicalDb,
+      verifyLocalOperatorToken: deps.verifyLocalOperatorToken,
     },
     { requireIdentity: true, rejectInvalidExplicit: true },
   );
@@ -259,6 +262,7 @@ export async function handleConversationPromptPost(
         now: deps.now,
         db: getWriteDb,
         canonicalDb: deps.canonicalDb,
+        verifyLocalOperatorToken: deps.verifyLocalOperatorToken,
       },
       { rejectInvalidExplicit: false, requireIdentity: false },
     );

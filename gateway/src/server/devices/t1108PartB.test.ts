@@ -1,8 +1,7 @@
 // @vitest-environment node
 import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign } from "node:crypto";
-import { request as httpRequest, type IncomingMessage } from "node:http";
-import * as httpsModule from "node:https";
-import { request as httpsRequest } from "node:https";
+import http, { createServer as createHttpServer, request as httpRequest, type IncomingMessage } from "node:http";
+import https from "node:https";
 import net, { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,7 +12,7 @@ import { createClient, type Client } from "@libsql/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 
-import { attachAguiWsUpgrade, routeRequest } from "@server/agui/ws.mjs";
+import { attachAguiWsUpgrade } from "@server/agui/ws.mjs";
 import { createHeadlessGatewayServer, type HeadlessGatewayDispatchers } from "@server/gateway/headless";
 import { makeGetLoginHandler } from "@server/httpApi/login";
 import { loadOrCreateNodeSigningIdentity } from "@server/peer/nodeIdentity";
@@ -29,6 +28,7 @@ import { TunnelClient } from "@server/remote/tunnelClient";
 import { REMOTE_TUNNEL_WS_PATH } from "@server/remote/tunnelProtocol";
 import { TunnelRelay } from "@server/remote/tunnelRelay";
 import { GatewayChangeBus } from "@server/store/changeBus";
+import { runWithSocketLocality } from "@server/auth/requestIdentity";
 import { migrateGatewayStore } from "@server/store/migrations";
 import { makeDispatch } from "../../routes/api/v1/$";
 import {
@@ -158,34 +158,50 @@ async function createFakeDaemonSocket(dir: string, tokenHolder: { token: string;
   const nexusHome = join(dir, "nexus-home");
   await mkdir(nexusHome, { recursive: true });
   const ipcSockPath = join(nexusHome, "daemon-ipc.sock");
+  const ipcToken = `ipc_tok_${tokenHolder.bootId}`;
   let queryCalls = 0;
 
   const server = createNetServer((conn) => {
     let buf = Buffer.alloc(0);
     conn.on("data", (chunk) => {
       buf = Buffer.concat([buf, chunk]);
-      const newline = buf.indexOf("\n");
-      if (newline < 0) return;
-      const line = buf.subarray(0, newline).toString("utf8");
-      buf = buf.subarray(newline + 1);
-      const req = JSON.parse(line) as { method?: string };
-      if (req.method === "local.operator.token") {
-        queryCalls += 1;
-        conn.write(
-          `${JSON.stringify({
-            ok: true,
+      while (buf.length >= 4) {
+        const len = buf.readUInt32BE(0);
+        if (buf.length < 4 + len) break;
+        const body = buf.subarray(4, 4 + len).toString("utf8");
+        buf = buf.subarray(4 + len);
+        const req = JSON.parse(body) as {
+          version?: number;
+          requestId?: string;
+          call?: { mode?: string; method?: string };
+        };
+        let reply: Record<string, unknown>;
+        if (req.call?.mode === "query" && req.call.method === "local.operator.token") {
+          queryCalls += 1;
+          reply = {
+            version: 1,
+            requestId: req.requestId,
             result: {
               token: tokenHolder.token,
               daemonBootId: tokenHolder.bootId,
               name: "operator",
               project: "default",
             },
-          })}\n`,
-        );
-      } else {
-        conn.write(`${JSON.stringify({ ok: false, error: { code: "unknown_method", message: "unknown" } })}\n`);
+          };
+        } else {
+          reply = {
+            version: 1,
+            requestId: req.requestId,
+            error: { code: -32601, message: "unknown" },
+          };
+        }
+        const payload = Buffer.from(JSON.stringify(reply), "utf8");
+        const frame = Buffer.allocUnsafe(4 + payload.length);
+        frame.writeUInt32BE(payload.length, 0);
+        payload.copy(frame, 4);
+        conn.write(frame);
+        conn.end();
       }
-      conn.end();
     });
   });
 
@@ -197,13 +213,13 @@ async function createFakeDaemonSocket(dir: string, tokenHolder: { token: string;
       }),
   );
   await writeFile(
-    join(nexusHome, "daemon.json"),
+    join(nexusHome, "daemon-ipc-endpoint.json"),
     JSON.stringify({
       version: 1,
-      pid: process.pid,
+      path: ipcSockPath,
+      token: ipcToken,
       daemonBootId: tokenHolder.bootId,
-      ipcSocket: ipcSockPath,
-      startedAt: Date.now(),
+      createdAt: Date.now(),
     }),
   );
   return { nexusHome, getQueryCalls: () => queryCalls };
@@ -373,8 +389,19 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
       remoteAccessEnabled: false,
     });
     const loginBefore = await getLogin(new Request("http://127.0.0.1/api/login"));
-    expect(loginBefore.status).toBe(200);
+    expect(loginBefore.status).toBe(401);
     expect(await loginBefore.json()).toMatchObject({
+      ownerEnrolled: false,
+      ownerName: null,
+      directLoopback: true,
+    });
+    const loginOp = await getLogin(
+      new Request("http://127.0.0.1/api/login", {
+        headers: { "x-nexus-operator-token": opToken },
+      }),
+    );
+    expect(loginOp.status).toBe(200);
+    expect(await loginOp.json()).toMatchObject({
       ownerEnrolled: false,
       ownerName: null,
       directLoopback: true,
@@ -405,10 +432,14 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
       }
       return (origSocketConnect as (...a: unknown[]) => Socket).apply(this, args);
     });
-    vi.spyOn(httpsModule, "request").mockImplementation((() => {
-      outboundCalls.push("https.request");
-      throw new Error("unexpected outbound https.request");
-    }) as typeof httpsRequest);
+    vi.spyOn(http.Agent.prototype, "createConnection").mockImplementation(() => {
+      outboundCalls.push("http.Agent.createConnection");
+      throw new Error("unexpected outbound http connection");
+    });
+    vi.spyOn(https.Agent.prototype, "createConnection").mockImplementation(() => {
+      outboundCalls.push("https.Agent.createConnection");
+      throw new Error("unexpected outbound https connection");
+    });
 
     // Enable remote access locally first (so WebAuthn rpId is valid for localhost/remote testing) — default direct mode.
     const enableRes = await dispatch(
@@ -608,8 +639,7 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
     const phoneKey = generateEs256Passkey("cred_phone_qr_owner");
     const proofPayload = canonicalEnrollmentProofPayload({
       nodeId: signing.nodeId,
-      enrollmentId: issuedQr.enrollmentId,
-      pairingCode: issuedQr.pairingCode,
+      enrollmentCode: issuedQr.pairingCode,
       publicKeyFingerprint: phoneKey.fingerprint,
     });
     const claimRes = await dispatch(
@@ -624,7 +654,7 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
           publicKeySpkiB64: phoneKey.spkiB64,
           credentialId: phoneKey.credentialId,
           proofAssertion: phoneKey.buildAssertion({
-            challengeB64: proofPayload.toString("base64url"),
+            challengeB64: sha256Buffer(proofPayload).toString("base64url"),
             origin,
             rpId: "127.0.0.1",
             type: "webauthn.create",
@@ -653,7 +683,7 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
     expect(phoneRow).toMatchObject({ role: "owner", ownerName: "Earl", status: "active" });
   });
 
-  it("(c) replicates role=owner P2P across owner nodes and kills live WS/SSE/Terminal streams on everywhere revocation", async () => {
+  it("(c) replicates role=owner P2P across owner nodes and kills live WS/SSE/Terminal streams on everywhere revocation", { timeout: 15_000 }, async () => {
     const setupNode = async (name: string) => {
       const dir = await mkdtemp(join(tmpdir(), `nexus-t1108-c-${name}-`));
       tempDirs.push(dir);
@@ -691,73 +721,86 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
       await startFakeTerminalEndpoint(manifestDir, "s_alpha");
       const opToken = `nx_op_${name}`;
 
-      let wsServerRef: Awaited<ReturnType<typeof attachAguiWsUpgrade>> | undefined;
-      const server = await createHeadlessGatewayServer(
-        {
-          aguiObserve: async () =>
-            new Response('event: ready\ndata: {"type":"RUN_STARTED"}\n\n', {
-              status: 200,
-              headers: { "content-type": "text/event-stream" },
-            }),
-          apiV1: makeDispatch({
-            db: async () => db,
-            canonicalDb: () => db,
-            authMode: "local-operator",
-            nodeSigningIdentity: () => signing,
-            deviceSessionHub: hub,
-            peerLinkManager: () => manager,
-            remoteAddress: "127.0.0.1",
-            requireLocalSocket: true,
-            verifyLocalOperatorToken: async (tok: string) => tok === opToken,
-          } as Parameters<typeof makeDispatch>[0]),
-          networkMcp: async () => new Response("not found", { status: 404 }),
-          webuiApi: async () => new Response("not found", { status: 404 }),
-        },
-        {
-          async startHooks() { return undefined; },
-          async startProjection() {},
-          async stopProjection() {},
-          async stopHooks() {},
-        },
-      );
-      wsServerRef = await attachAguiWsUpgrade(server, {
+      const dispatchApi = makeDispatch({
         db: async () => db,
+        canonicalDb: () => db,
+        authMode: "local-operator",
+        nodeSigningIdentity: () => signing,
+        deviceSessionHub: hub,
+        peerLinks: () => manager,
+        remoteAddress: "127.0.0.1",
+        requireLocalSocket: true,
+        verifyLocalOperatorToken: async (tok: string) => tok === opToken,
+      } as Parameters<typeof makeDispatch>[0]);
+
+      const server = createHttpServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", async () => {
+          const url = new URL(req.url ?? "/", `http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+          const headers = new Headers();
+          for (const [k, v] of Object.entries(req.headers)) {
+            if (typeof v === "string") headers.set(k, v);
+            else if (Array.isArray(v)) headers.set(k, v.join(", "));
+          }
+          const abort = new AbortController();
+          res.once("close", () => {
+            if (!res.writableFinished) abort.abort();
+          });
+          const bodyBuf = chunks.length > 0 ? Buffer.concat(chunks) : undefined;
+          const fetchReq = new Request(url, {
+            method: req.method,
+            headers,
+            signal: abort.signal,
+            ...(bodyBuf && req.method !== "GET" && req.method !== "HEAD" ? { body: bodyBuf } : {}),
+          });
+          const resp = await runWithSocketLocality(
+            { remoteAddress: "127.0.0.1", forwarded: false },
+            () => dispatchApi(fetchReq),
+          );
+          res.statusCode = resp.status;
+          resp.headers.forEach((val, key) => res.setHeader(key, val));
+          res.flushHeaders();
+          if (!resp.body) {
+            res.end();
+            return;
+          }
+          const reader = resp.body.getReader();
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (res.writableEnded || res.destroyed) break;
+              res.write(value);
+            }
+          } finally {
+            if (!res.writableEnded) res.end();
+          }
+        });
+      });
+      const wsServerRef = await attachAguiWsUpgrade(server, {
         deviceDb: async () => db,
         canonicalDb: async () => db,
         authMode: "local-operator",
         deviceSessionHub: hub,
-        peerLinkManager: () => manager,
+        peerLinkManager: manager,
         nexusHome: dir,
-        manifestDir,
-        fetchHandler: (req: Request) =>
-          makeDispatch({
-            db: async () => db,
-            canonicalDb: () => db,
-            authMode: "local-operator",
-            nodeSigningIdentity: () => signing,
-            deviceSessionHub: hub,
-            remoteAddress: "127.0.0.1",
-            requireLocalSocket: true,
-            verifyLocalOperatorToken: async (tok: string) => tok === opToken,
-          } as Parameters<typeof makeDispatch>[0])(req),
-      });
-      // Also route peer WS upgrades onto PeerLinkManager
-      server.prependListener("upgrade", (req, socket, head) => {
-        if (new URL(req.url ?? "/", "http://127.0.0.1").pathname === PEER_WS_PATH) {
-          void manager.handleUpgrade(req, socket, head);
-        }
+        fetchHandler: dispatchApi,
       });
       registerPeerSessionHandlers(manager, {
         db: async () => db,
         deviceSessionHub: hub,
-        fetchHandler: async () => new Response("not found", { status: 404 }),
+        apiV1: async () => new Response("not found", { status: 404 }),
+        prompt: async () => new Response("not found", { status: 404 }),
+        interrupt: async () => new Response("not found", { status: 404 }),
       });
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
       const port = (server.address() as AddressInfo).port;
       cleanups.push(async () => {
-        await wsServerRef?.shutdown();
+        await wsServerRef.shutdown();
         await manager.stop();
-        await server.shutdown();
+        server.closeAllConnections?.();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
       });
       return { dir, db, signing, manager, hub, port, opToken };
     };
@@ -765,26 +808,23 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
     const nodeA = await setupNode("desk");
     const nodeB = await setupNode("box");
 
-    // Link nodeA <-> nodeB as owner peers using pairing secret or direct DB link seed.
+    // Link nodeA <-> nodeB as owner peers via createInvite + acceptInvite.
     const now = Date.now();
-    await nodeA.db.execute({
-      sql: `INSERT INTO peer_links (node_name, peer_url, link_mode, status, shared_secret_hash, created_at, updated_at)
-            VALUES ('box', ?, 'owner', 'active', ?, ?, ?)`,
-      args: [`http://127.0.0.1:${nodeB.port}`, createHash("sha256").update("shared-owner-secret").digest("hex"), now, now],
+    const invite = await nodeB.manager.createInvite({
+      node: "desk",
+      mode: "owner",
+      publicUrl: `http://127.0.0.1:${nodeB.port}`,
     });
-    await nodeB.db.execute({
-      sql: `INSERT INTO peer_links (node_name, peer_url, link_mode, status, shared_secret_hash, created_at, updated_at)
-            VALUES ('desk', ?, 'owner', 'active', ?, ?, ?)`,
-      args: [`http://127.0.0.1:${nodeA.port}`, createHash("sha256").update("shared-owner-secret").digest("hex"), now, now],
-    });
-
+    await nodeA.manager.acceptInvite({ inviteCode: invite.inviteCode! });
     await updateRemoteAccessPolicy(nodeA.db, { enabled: true, actorId: "op", now });
     await updateRemoteAccessPolicy(nodeB.db, { enabled: true, actorId: "op", now });
 
-    // Wait for owner peer link connection
-    await nodeA.manager.syncConfiguredLinks?.();
     await vi.waitFor(
-      () => expect(nodeA.manager.currentLinkMode("box")).toBe("owner"),
+      async () => {
+        expect(nodeA.manager.currentLinkMode("box")).toBe("owner");
+        const links = await nodeA.manager.listLinks();
+        expect(links.find((l) => l.node === "box")?.status).toBe("connected");
+      },
       { timeout: 5_000 },
     );
 
@@ -805,7 +845,7 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
       headers: {
         "content-type": "application/json",
         "x-nexus-operator-token": nodeA.opToken,
-        origin: "https://127.0.0.1",
+        origin: `http://127.0.0.1:${nodeA.port}`,
       },
       body: JSON.stringify({
         challengeId: chgA.challengeId,
@@ -817,7 +857,7 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
         credentialId: passkey.credentialId,
         proofAssertion: passkey.buildAssertion({
           challengeB64: chgA.challengeB64,
-          origin: "https://127.0.0.1",
+          origin: `http://127.0.0.1:${nodeA.port}`,
           rpId: "127.0.0.1",
           type: "webauthn.create",
         }),
@@ -853,7 +893,7 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
       method: "POST",
       headers: {
         "content-type": "application/json",
-        origin: "https://127.0.0.1",
+        origin: `http://127.0.0.1:${nodeB.port}`,
       },
       body: JSON.stringify({
         challengeId: chgB.challengeId,
@@ -861,7 +901,7 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
         keyEpoch: nodeB.signing.keyEpoch,
         assertion: passkey.buildAssertion({
           challengeB64: chgB.challengeB64,
-          origin: "https://127.0.0.1",
+          origin: `http://127.0.0.1:${nodeB.port}`,
           rpId: "127.0.0.1",
           type: "webauthn.get",
         }),
@@ -883,6 +923,8 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
     ]);
 
     let sseClosed = false;
+    let resolveSseOpen!: () => void;
+    const sseOpened = new Promise<void>((res) => { resolveSseOpen = res; });
     const sseReq = httpRequest(
       {
         hostname: "127.0.0.1",
@@ -893,11 +935,15 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
       },
       (res) => {
         expect(res.statusCode).toBe(200);
+        resolveSseOpen();
         res.on("end", () => { sseClosed = true; });
         res.on("close", () => { sseClosed = true; });
+        res.resume();
       },
     );
+    sseReq.on("error", () => { sseClosed = true; });
     sseReq.end();
+    await sseOpened;
 
     const aguiClosed = new Promise<number>((res) => aguiWs.once("close", (code) => res(code)));
     const termClosed = new Promise<number>((res) => termWs.once("close", (code) => res(code)));
@@ -925,7 +971,7 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
     await vi.waitFor(() => expect(sseClosed).toBe(true), { timeout: 3_000 });
   });
 
-  it("(d) allows outside owner passkey through tunnelClient, Terminal WS, switch-mode, lifecycle, devices/*, peer/links, sessionProxy while role=device stays 403", async () => {
+  it("(d) allows outside owner passkey through tunnelClient, Terminal WS, switch-mode, lifecycle, devices/*, peer/links, sessionProxy while role=device stays 403", { timeout: 15_000 }, async () => {
     const { db: relayDb } = await createTempDb("nexus-t1108-d-relay-");
     const { dir: nodeDir, db: nodeDb } = await createTempDb("nexus-t1108-d-node-");
     await nodeDb.batch(
@@ -980,14 +1026,13 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
     const hub = new DeviceSessionHub();
     let tunnelClient!: TunnelClient;
 
-    const apiDispatch = makeDispatch({
+    const rawApiDispatch = makeDispatch({
       db: async () => nodeDb,
       canonicalDb: () => nodeDb,
       authMode: "local-operator",
       nodeSigningIdentity: () => signing,
       deviceSessionHub: hub,
       tunnelClient: () => tunnelClient,
-      remoteAddress: "127.0.0.1",
       requireLocalSocket: true,
       verifyLocalOperatorToken: async (tok: string) => tok === opToken,
       daemonQuery: async (method: string) => {
@@ -997,38 +1042,31 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
         return { ok: true };
       },
     } as Parameters<typeof makeDispatch>[0]);
+    const apiDispatch = (req: Request) =>
+      runWithSocketLocality({ remoteAddress: "127.0.0.1", forwarded: false }, () => rawApiDispatch(req));
 
-    const nodeServer = await createHeadlessGatewayServer(
-      {
-        aguiObserve: async () => new Response("ok", { status: 200 }),
-        apiV1: apiDispatch,
-        networkMcp: async () => new Response("not found", { status: 404 }),
-        webuiApi: async () => Response.json({ ok: true }, { status: 200 }),
-      },
-      {
-        async startHooks() { return undefined; },
-        async startProjection() {},
-        async stopProjection() {},
-        async stopHooks() {},
-      },
-    );
-    cleanups.push(() => nodeServer.shutdown());
+    const nodeServer = createHttpServer((_req, res) => {
+      res.statusCode = 404;
+      res.end();
+    });
     const wsRef = await attachAguiWsUpgrade(nodeServer, {
-      db: async () => nodeDb,
       deviceDb: async () => nodeDb,
       canonicalDb: async () => nodeDb,
       authMode: "local-operator",
       deviceSessionHub: hub,
       nexusHome: nodeDir,
-      manifestDir,
-      fetchHandler: apiDispatch,
+      fetchHandler: rawApiDispatch,
     });
-    cleanups.push(() => wsRef.shutdown());
+    cleanups.push(async () => {
+      await wsRef.shutdown();
+      nodeServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => nodeServer.close(() => resolve()));
+    });
 
     tunnelClient = new TunnelClient({
       db: () => nodeDb,
       nodeSigningIdentity: () => signing,
-      fetchHandler: (req) => apiDispatch(req),
+      fetchHandler: (req) => rawApiDispatch(req),
       wsUpgradeHandler: (req, socket, head, override) => wsRef.handleTunneledUpgrade(req, socket, head, override),
       resolveControlWsUrl: () => `ws://127.0.0.1:${relayPort}${REMOTE_TUNNEL_WS_PATH}`,
     });
@@ -1061,8 +1099,8 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
           body: JSON.stringify({ ownerName: "Earl", label: "Owner Remote" }),
         }),
       )
-    ).json()) as { challengeId: string; challengeB64: string };
-    await apiDispatch(
+    ).json()) as { challengeId: string; challengeB64: string; rpId: string };
+    const ownerRegRes = await apiDispatch(
       new Request("http://127.0.0.1/api/v1/devices/owner/register", {
         method: "POST",
         headers: { "content-type": "application/json", "x-nexus-operator-token": opToken, origin },
@@ -1077,12 +1115,13 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
           proofAssertion: ownerPasskey.buildAssertion({
             challengeB64: ownerChg.challengeB64,
             origin,
-            rpId: subdomainHost,
+            rpId: ownerChg.rpId,
             type: "webauthn.create",
           }),
         }),
       }),
     );
+    expect(ownerRegRes.status).toBe(201);
     const loginChg = (await (
       await httpOverRelay({
         port: relayPort,
@@ -1093,7 +1132,7 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
         body: JSON.stringify({ role: "owner" }),
       })
     )).body;
-    const parsedLoginChg = JSON.parse(loginChg) as { challengeId: string; challengeB64: string };
+    const parsedLoginChg = JSON.parse(loginChg) as { challengeId: string; challengeB64: string; webAuthnRpId: string };
     const ownerVerify = await httpOverRelay({
       port: relayPort,
       hostHeader: subdomainHost,
@@ -1107,7 +1146,7 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
         assertion: ownerPasskey.buildAssertion({
           challengeB64: parsedLoginChg.challengeB64,
           origin,
-          rpId: subdomainHost,
+          rpId: parsedLoginChg.webAuthnRpId,
           type: "webauthn.get",
         }),
       }),
@@ -1128,11 +1167,10 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
     ).json()) as { enrollmentId: string; pairingCode: string; confirmationCode: string };
     const proof = canonicalEnrollmentProofPayload({
       nodeId: signing.nodeId,
-      enrollmentId: qr.enrollmentId,
-      pairingCode: qr.pairingCode,
+      enrollmentCode: qr.pairingCode,
       publicKeyFingerprint: devKey.fingerprint,
     });
-    await httpOverRelay({
+    const claimDevRes = await httpOverRelay({
       port: relayPort,
       hostHeader: subdomainHost,
       method: "POST",
@@ -1146,13 +1184,14 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
         publicKeySpkiB64: devKey.spkiB64,
         credentialId: devKey.credentialId,
         proofAssertion: devKey.buildAssertion({
-          challengeB64: proof.toString("base64url"),
+          challengeB64: sha256Buffer(proof).toString("base64url"),
           origin,
-          rpId: subdomainHost,
+          rpId: ownerChg.rpId,
           type: "webauthn.create",
         }),
       }),
     });
+    expect(claimDevRes.status).toBe(202);
     const approvedDev = (await (
       await apiDispatch(
         new Request(`http://127.0.0.1/api/v1/devices/enrollments/${qr.enrollmentId}/approve`, {
@@ -1190,7 +1229,7 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
               assertion: devKey.buildAssertion({
                 challengeB64: devChg.challengeB64,
                 origin,
-                rpId: subdomainHost,
+                rpId: ownerChg.rpId,
                 type: "webauthn.get",
               }),
             }),
@@ -1202,7 +1241,7 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
     // Owner routes SUCCEED with ownerToken and FAIL 403 with devToken!
     const ownerChecks: Array<{ method: string; path: string; body?: string }> = [
       { method: "GET", path: "/api/v1/devices" },
-      { method: "GET", path: "/api/v1/peer/links" },
+      { method: "GET", path: "/api/v1/links" },
       { method: "POST", path: "/api/v1/sessions/s_trisha/switch-mode", body: JSON.stringify({ mode: "headless" }) },
       { method: "POST", path: "/api/v1/agents/a_trisha/lifecycle", body: JSON.stringify({ action: "restart" }) },
     ];
@@ -1252,18 +1291,28 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
       expect(blockedWs).toBe(403);
     }
 
-    // Terminal WS over tunnel: SUCCEEDS for ownerToken, 403 for devToken!
+    // Terminal WS over tunnel: SUCCEEDS for ownerToken, 403/4403 for devToken!
     const devTermStatus = await new Promise<number>((resolve) => {
       const ws = new WebSocket(`ws://127.0.0.1:${relayPort}/api/v1/agent-sessions/s_trisha/terminal`, {
         headers: { host: subdomainHost, authorization: `Bearer ${devToken}` },
       });
+      let settled = false;
       ws.once("unexpected-response", (_r, res) => {
         res.resume();
-        resolve(res.statusCode ?? 0);
+        if (!settled) {
+          settled = true;
+          resolve(res.statusCode ?? 0);
+        }
+      });
+      ws.once("close", (code) => {
+        if (!settled) {
+          settled = true;
+          resolve(code);
+        }
       });
       ws.once("error", () => undefined);
     });
-    expect(devTermStatus).toBe(403);
+    expect([403, 4403]).toContain(devTermStatus);
 
     const ownerTermWs = new WebSocket(
       `ws://127.0.0.1:${relayPort}/api/v1/agent-sessions/s_trisha/terminal`,

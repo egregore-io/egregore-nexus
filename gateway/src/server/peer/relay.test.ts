@@ -1000,6 +1000,7 @@ describe("Gateway peer byte-splice relay", () => {
         peerRelay: () => relay,
         authMode: "local-operator",
         requireLocalSocket: true,
+        verifyLocalOperatorToken: async (tok) => tok === "nx_op_relay_members",
         now: () => 2_000,
       });
       const localProxiedRes = await runWithSocketLocality(
@@ -1008,7 +1009,9 @@ describe("Gateway peer byte-splice relay", () => {
           localDispatch(
             new Request("http://127.0.0.1/api/v1/relay/members", {
               method: "GET",
-              headers: { "x-forwarded-for": "198.51.100.7" },
+              headers: {
+                "x-forwarded-for": "198.51.100.7",
+              },
             }),
           ),
       );
@@ -1040,10 +1043,16 @@ describe("Gateway peer byte-splice relay", () => {
       expect(JSON.stringify(created)).not.toContain("tokenHash");
       expect(JSON.stringify(created)).not.toContain("token_hash");
 
-      // 11. Local operator over direct loopback also succeeds for list/status/delete.
+      // 11. Local operator over direct loopback also succeeds for list/status/delete when verified via daemon token.
       const listRes = await runWithSocketLocality(
         { remoteAddress: "127.0.0.1", forwarded: false },
-        () => localDispatch(new Request("http://127.0.0.1/api/v1/relay/members", { method: "GET" })),
+        () =>
+          localDispatch(
+            new Request("http://127.0.0.1/api/v1/relay/members", {
+              method: "GET",
+              headers: { "x-nexus-operator-token": "nx_op_relay_members" },
+            }),
+          ),
       );
       expect(listRes.status).toBe(200);
       const listed = (await listRes.json()) as {
@@ -1057,7 +1066,13 @@ describe("Gateway peer byte-splice relay", () => {
 
       const statusRes = await runWithSocketLocality(
         { remoteAddress: "127.0.0.1", forwarded: false },
-        () => localDispatch(new Request("http://127.0.0.1/api/v1/relay/status", { method: "GET" })),
+        () =>
+          localDispatch(
+            new Request("http://127.0.0.1/api/v1/relay/status", {
+              method: "GET",
+              headers: { "x-nexus-operator-token": "nx_op_relay_members" },
+            }),
+          ),
       );
       expect(statusRes.status).toBe(200);
       expect(await statusRes.json()).toMatchObject({
@@ -1072,6 +1087,7 @@ describe("Gateway peer byte-splice relay", () => {
           localDispatch(
             new Request(`http://127.0.0.1/api/v1/relay/members/${created.member.memberId}`, {
               method: "DELETE",
+              headers: { "x-nexus-operator-token": "nx_op_relay_members" },
             }),
           ),
       );
@@ -2145,14 +2161,10 @@ describe("Gateway peer byte-splice relay", () => {
         authorization: `Bearer ${token}`,
       });
       await waitUntil(
-        () =>
-          warnSpy.mock.calls.some(
-            (args) =>
-              String(args[0]).includes("[gateway:peer-relay] abnormal close") &&
-              String(args[1]).includes(String(RELAY_CLOSE_SLOT_REPLACED)),
-          ),
-        "abnormal close warning for 4409",
+        () => harness.relay.getStats().abnormalCloses >= 1,
+        "abnormal close counter for 4409",
       );
+      expect(warnSpy).not.toHaveBeenCalled();
       const serialized = JSON.stringify(warnSpy.mock.calls);
       expect(serialized).not.toContain(token);
       expect(serialized).not.toContain(SLOT_A);

@@ -12,6 +12,7 @@ import type { SourceRow, SourceSecretRow } from "@server/read/queries";
 import type { PeerBusBridge } from "@server/peer/busBridge";
 import type { PeerLinkManager } from "@server/peer/manager";
 import type { PeerRelay } from "@server/peer/relay";
+import type { TunnelRelay } from "@server/remote/tunnelRelay";
 import type { HookDecisionsClient } from "@server/hookDecisionsClient.mjs";
 import type { ResolvedDaemonReplyTarget } from "@server/daemon/ipc";
 import type { McpHubClient } from "@server/mcp/hubClient";
@@ -49,6 +50,17 @@ export interface DevicePrincipal {
   idleTimeoutMs?: number;
 }
 
+/** Verified owner passkey session attached to GatewayCallerIdentity (role='owner'). */
+export interface OwnerSessionPrincipal {
+  deviceId: string;
+  sessionId: string;
+  keyEpoch: number;
+  policyRevision: number;
+  expiresAt: number;
+  idleTimeoutMs: number;
+  ownerName?: string | null;
+}
+
 /** Gateway caller Principal with durable fields needed for command-ingress writes. */
 export interface GatewayCallerIdentity {
   id?: string;
@@ -66,6 +78,7 @@ export interface GatewayCallerIdentity {
   /** Whether a human session cookie was created on a direct loopback socket without proxy headers. */
   sessionLocality?: "local" | "remote";
   devicePrincipal?: DevicePrincipal;
+  ownerSession?: OwnerSessionPrincipal;
   sessionId?: string;
   agentId?: string;
   runtimeId?: string;
@@ -270,6 +283,8 @@ export interface ApiDeps {
   peerBus?: () => PeerBusBridge | undefined;
   /** Live process-local byte-splice peer relay (opt-in via NEXUS_PEER_RELAY=1). */
   peerRelay?: () => PeerRelay | undefined;
+  /** Live process-local remote reverse-tunnel relay. */
+  tunnelRelay?: () => TunnelRelay | undefined;
   /** Authoritative daemon reply-context resolver for implicit `{ verb: "reply" }` sends. */
   resolveReplyTarget?: (
     caller: GatewayCallerIdentity,

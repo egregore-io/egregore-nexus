@@ -585,7 +585,7 @@ describe("Gateway v0.1.0 store baseline", () => {
         expect(await tableExists(db, table)).toBe(true);
       }
       const policy = (await db.execute("SELECT enabled, carrier_mode, policy_revision FROM remote_access_policy WHERE id = 1")).rows[0];
-      expect(policy).toMatchObject({ enabled: 0, carrier_mode: "none", policy_revision: 1 });
+      expect(policy).toMatchObject({ enabled: 0, carrier_mode: "direct", policy_revision: 1 });
 
       await db.execute("DROP TABLE remote_access_policy");
       await migrateGatewayStore(db);

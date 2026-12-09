@@ -84,6 +84,8 @@ export interface DevicePrincipalSummary {
 export interface OwnerDeviceRecordDto {
   deviceId: string;
   label: string;
+  role?: "device" | "owner";
+  ownerName?: string | null;
   deviceKind: "phone" | "browser" | "desktop";
   authKind: "ed25519" | "webauthn_es256";
   publicKeySpkiB64: string;
@@ -138,7 +140,9 @@ export interface RemoteAccessPolicyDto {
   carrierMode: "none" | "direct" | "proxy" | "relay";
   publicUrl: string | null;
   relayUrl: string | null;
-  defaultRelayUrl?: string;
+  defaultRelayUrl?: string | null;
+  relayConsentAt?: number | null;
+  relayConsentHost?: string | null;
   effectivePublicUrl?: string | null;
   tunnelStatus?: TunnelStatusDto;
   pairing?: RemoteAccessPairingDto;
@@ -154,6 +158,8 @@ export interface DevicesOverviewDto {
   keyEpoch: number;
   signingFingerprint: string;
   publicKeySpkiB64: string;
+  ownerEnrolled?: boolean;
+  ownerName?: string | null;
   remoteAccess: RemoteAccessPolicyDto;
   devices: OwnerDeviceRecordDto[];
   enrollments: DeviceEnrollmentRecordDto[];
@@ -188,6 +194,8 @@ export interface WhoamiRow {
   kind: string;
   locality?: string;
   entityKind?: string;
+  role?: "owner" | "device";
+  ownerName?: string | null;
   devicePrincipal?: DevicePrincipalSummary;
   tier: string;
   presence: string;

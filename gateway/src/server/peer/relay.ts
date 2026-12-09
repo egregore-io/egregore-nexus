@@ -138,6 +138,7 @@ export interface PeerRelayStats {
   totalIdleTimeouts: number;
   totalAuthFailures: number;
   totalSocketErrors: number;
+  abnormalCloses: number;
 }
 
 interface TokenBucket {
@@ -233,6 +234,7 @@ export function emptyPeerRelayStats(enabled = false): PeerRelayStats {
     totalIdleTimeouts: 0,
     totalAuthFailures: 0,
     totalSocketErrors: 0,
+    abnormalCloses: 0,
   };
 }
 
@@ -1242,9 +1244,9 @@ export class PeerRelay {
   }
 
   private logAbnormalClose(
-    role: "listen" | "connect" | "accept" | "session",
+    _role: "listen" | "connect" | "accept" | "session",
     code: number,
-    reason: string,
+    _reason: string,
   ): void {
     if (this.stopped) return;
     if (
@@ -1255,14 +1257,7 @@ export class PeerRelay {
     ) {
       return;
     }
-    try {
-      console.warn(
-        "[gateway:peer-relay] abnormal close",
-        JSON.stringify({ role, code, reason: truncateCloseReason(reason) }),
-      );
-    } catch {
-      // Logging must never interfere with relay transport.
-    }
+    this.stats.abnormalCloses += 1;
   }
 
   private closeWebSocketQuietly(

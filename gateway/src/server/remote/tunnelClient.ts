@@ -5,6 +5,7 @@ import type { Client } from "@libsql/client";
 import WebSocket, { type RawData } from "ws";
 
 import { runWithSocketLocality, type SocketLocalityContext } from "../auth/requestIdentity";
+import { isOwnerPasskeyCaller, resolveDeviceCallerFromToken } from "../devices/auth";
 import { readRemoteAccessPolicy, type RemoteAccessPolicyState } from "../devices/store";
 import type { NodeSigningIdentity } from "../peer/nodeIdentity";
 import { NodeTlsCertManager } from "./acmeTlsAlpn01";
@@ -13,9 +14,10 @@ import {
   buildTunnelPublicUrl,
   canonicalTunnelRegisterStatement,
   classifyTunnelHttpRoute,
+  classifyTunnelWsPath,
+  extractTunnelDeviceToken,
   hasRawPathTraversal,
   inspectTunnelAuthHeaders,
-  isAllowedTunnelWsPath,
   isHopByHopHeader,
   isValidTunnelPathAndQuery,
   MAX_CONCURRENT_STREAMS,
@@ -118,6 +120,8 @@ export class TunnelClient {
     carrierMode: "none",
     publicUrl: null,
     relayUrl: null,
+    relayConsentAt: null,
+    relayConsentHost: null,
     policyRevision: 1,
     updatedAt: 0,
   };
@@ -731,7 +735,7 @@ export class TunnelClient {
       return;
     }
 
-    if (routeClass === "device_auth") {
+    if (routeClass === "device_auth" || routeClass === "owner_auth") {
       const authCheck = inspectTunnelAuthHeaders(frame.headers);
       if (authCheck.hasDisallowedAuth) {
         sendFrame(ws, {
@@ -796,6 +800,15 @@ export class TunnelClient {
       ...(body ? { body, duplex: "half" } : {}),
     } as RequestInit & { duplex?: "half" });
 
+    if (!this.registeredPublicUrl) {
+      sendFrame(ws, {
+        t: "ws.close",
+        streamId: frame.streamId,
+        code: 1008,
+        reason: "tunnel is not registered",
+      });
+      return;
+    }
     const locality: SocketLocalityContext = {
       remoteAddress: `tunnel:${frame.remoteIp}`,
       forwarded: true,
@@ -804,6 +817,21 @@ export class TunnelClient {
 
     void (async () => {
       try {
+        if (routeClass === "owner_auth") {
+          const ownerAuth = await this.authorizeOwnerTunnelHeaders(frame.headers);
+          if (!ownerAuth.ok) {
+            if (!stream.ended && !abortController.signal.aborted && gen === this.generation) {
+              sendFrame(ws, {
+                t: "http.res.error",
+                streamId: frame.streamId,
+                status: ownerAuth.status,
+                code: ownerAuth.code,
+                message: ownerAuth.message,
+              });
+            }
+            return;
+          }
+        }
         const response = await runWithSocketLocality(locality, () => this.fetchHandler(request));
         if (stream.ended || abortController.signal.aborted || gen !== this.generation) {
           await response.body?.cancel?.().catch(() => undefined);
@@ -968,7 +996,8 @@ export class TunnelClient {
       return;
     }
 
-    if (!isAllowedTunnelWsPath(targetUrl.pathname)) {
+    const wsClass = classifyTunnelWsPath(targetUrl.pathname);
+    if (wsClass === "denied") {
       sendFrame(ws, {
         t: "ws.close",
         streamId: frame.streamId,
@@ -998,6 +1027,43 @@ export class TunnelClient {
       return;
     }
 
+    if (wsClass === "owner_auth") {
+      void this.authorizeOwnerTunnelHeaders(frame.headers)
+        .then((ownerAuth) => {
+          if (gen !== this.generation || this.stopped) return;
+          if (!ownerAuth.ok) {
+            sendFrame(ws, {
+              t: "ws.close",
+              streamId: frame.streamId,
+              code: ownerAuth.status === 401 ? 4401 : 4403,
+              reason: ownerAuth.code,
+            });
+            return;
+          }
+          this.openAuthenticatedTunnelWs(ws, gen, frame, targetUrl);
+        })
+        .catch(() => {
+          if (gen !== this.generation || this.stopped) return;
+          sendFrame(ws, {
+            t: "ws.close",
+            streamId: frame.streamId,
+            code: 4403,
+            reason: "forbidden",
+          });
+        });
+      return;
+    }
+
+    this.openAuthenticatedTunnelWs(ws, gen, frame, targetUrl);
+  }
+
+  private openAuthenticatedTunnelWs(
+    ws: WebSocket,
+    gen: number,
+    frame: Extract<TunnelFrame, { t: "ws.open" }>,
+    targetUrl: URL,
+  ): void {
+
     if (!this.wsUpgradeHandler) {
       sendFrame(ws, {
         t: "ws.close",
@@ -1018,6 +1084,15 @@ export class TunnelClient {
       return;
     }
 
+    if (!this.registeredPublicUrl) {
+      sendFrame(ws, {
+        t: "ws.close",
+        streamId: frame.streamId,
+        code: 1008,
+        reason: "tunnel is not registered",
+      });
+      return;
+    }
     const locality: SocketLocalityContext = {
       remoteAddress: `tunnel:${frame.remoteIp}`,
       forwarded: true,
@@ -1436,7 +1511,7 @@ export class TunnelClient {
       return;
     }
 
-    if (routeClass === "device_auth") {
+    if (routeClass === "device_auth" || routeClass === "owner_auth") {
       const authCheck = inspectTunnelAuthHeaders(
         req.headers as Record<string, string | string[] | undefined>,
       );
@@ -1455,6 +1530,15 @@ export class TunnelClient {
           "owner device authentication required over remote tunnel",
         );
         return;
+      }
+      if (routeClass === "owner_auth") {
+        const ownerAuth = await this.authorizeOwnerTunnelHeaders(
+          req.headers as Record<string, string | string[] | undefined>,
+        );
+        if (!ownerAuth.ok) {
+          sendJsonError(ownerAuth.status, ownerAuth.code, ownerAuth.message);
+          return;
+        }
       }
     }
 
@@ -1565,11 +1649,11 @@ export class TunnelClient {
     }
   }
 
-  private handleLocalTlsUpgrade(
+  private async handleLocalTlsUpgrade(
     req: IncomingMessage,
     socket: Duplex,
     head: Buffer,
-  ): void {
+  ): Promise<void> {
     const ctx = this.tlsSocketContexts.get(socket);
     if (!ctx || !this.wsUpgradeHandler) {
       socket.destroy();
@@ -1607,7 +1691,8 @@ export class TunnelClient {
       return;
     }
 
-    if (!isAllowedTunnelWsPath(targetUrl.pathname)) {
+    const wsClass = classifyTunnelWsPath(targetUrl.pathname);
+    if (wsClass === "denied") {
       rejectUpgrade(403);
       return;
     }
@@ -1622,6 +1707,15 @@ export class TunnelClient {
     if (!authCheck.hasDeviceCred) {
       rejectUpgrade(401);
       return;
+    }
+    if (wsClass === "owner_auth") {
+      const ownerAuth = await this.authorizeOwnerTunnelHeaders(
+        req.headers as Record<string, string | string[] | undefined>,
+      );
+      if (!ownerAuth.ok) {
+        rejectUpgrade(ownerAuth.status);
+        return;
+      }
     }
 
     const sanitizedPairs = sanitizeTunneledRequestHeaders(
@@ -1704,6 +1798,70 @@ export class TunnelClient {
       }
     } catch {
       // Ignore.
+    }
+  }
+
+  private async authorizeOwnerTunnelHeaders(
+    headers:
+      | ReadonlyArray<TunnelHeaderPair>
+      | Headers
+      | Record<string, string | string[] | undefined>,
+  ): Promise<
+    { ok: true } | { ok: false; status: 401 | 403; code: string; message: string }
+  > {
+    const authCheck = inspectTunnelAuthHeaders(headers);
+    if (authCheck.hasDisallowedAuth) {
+      return {
+        ok: false,
+        status: 403,
+        code: "forbidden",
+        message: "only owner device credentials are permitted over remote tunnel",
+      };
+    }
+    const token = extractTunnelDeviceToken(headers);
+    if (!token) {
+      return {
+        ok: false,
+        status: 401,
+        code: "unauthorized",
+        message: "owner passkey authentication required over remote tunnel",
+      };
+    }
+    try {
+      const db = await Promise.resolve(this.getDb());
+      const resolved = await resolveDeviceCallerFromToken(db, token, { now: this.now() });
+      if (resolved.kind === "disabled") {
+        return {
+          ok: false,
+          status: 403,
+          code: "remote_access_disabled",
+          message: "remote access is disabled on this node",
+        };
+      }
+      if (resolved.kind !== "caller") {
+        return {
+          ok: false,
+          status: 401,
+          code: "unauthorized",
+          message: "invalid or revoked owner passkey session",
+        };
+      }
+      if (!isOwnerPasskeyCaller(resolved.caller)) {
+        return {
+          ok: false,
+          status: 403,
+          code: "forbidden",
+          message: "owner passkey role required for this route over remote tunnel",
+        };
+      }
+      return { ok: true };
+    } catch {
+      return {
+        ok: false,
+        status: 401,
+        code: "unauthorized",
+        message: "owner passkey session verification failed",
+      };
     }
   }
 

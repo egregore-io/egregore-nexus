@@ -229,9 +229,10 @@ export function DevicesRemoteAccessSection() {
   const updateRemoteAccess = useUpdateRemoteAccess();
 
   const [raEnabled, setRaEnabled] = useState(false);
-  const [carrierMode, setCarrierMode] = useState<CarrierMode>("none");
+  const [carrierMode, setCarrierMode] = useState<CarrierMode>("direct");
   const [publicUrl, setPublicUrl] = useState("");
   const [relayUrl, setRelayUrl] = useState("");
+  const [relayConsentAccepted, setRelayConsentAccepted] = useState(false);
   const [raSavedNotice, setRaSavedNotice] = useState<string | null>(null);
   const [raError, setRaError] = useState<string | null>(null);
 
@@ -255,6 +256,7 @@ export function DevicesRemoteAccessSection() {
         ? (overview.remoteAccess.defaultRelayUrl ?? "")
         : "";
     setRelayUrl(overview.remoteAccess.relayUrl ?? fallbackRelay);
+    setRelayConsentAccepted(Boolean(overview.remoteAccess.relayConsentAt));
     const drafts: Record<string, { agentIdsText: string; threadIdsText: string; operateActions: DeviceOperateAction[] }> = {};
     for (const dev of overview.devices) {
       const res = dev.resources ?? emptyResources();
@@ -292,12 +294,23 @@ export function DevicesRemoteAccessSection() {
     e.preventDefault();
     setRaSavedNotice(null);
     setRaError(null);
+    if (raEnabled && carrierMode === "relay") {
+      if (!relayUrl.trim()) {
+        setRaError("Enter a relay URL to use relay mode.");
+        return;
+      }
+      if (!relayConsentAccepted) {
+        setRaError("Accept the relay traffic notice before turning on relay mode.");
+        return;
+      }
+    }
     try {
       await updateRemoteAccess.mutateAsync({
         enabled: raEnabled,
         carrierMode,
         publicUrl: publicUrl.trim() || null,
         relayUrl: relayUrl.trim() || null,
+        ...(carrierMode === "relay" && relayConsentAccepted ? { relayConsentAccepted: true } : {}),
       });
       setRaSavedNotice("Remote Access settings saved.");
     } catch (err) {
@@ -317,12 +330,16 @@ export function DevicesRemoteAccessSection() {
     }
   }
 
-  async function handleApprove(enrollment: DeviceEnrollmentRecordDto) {
+  async function handleApprove(
+    enrollment: DeviceEnrollmentRecordDto,
+    role?: "device" | "owner",
+  ) {
     setActionError(null);
     try {
       await approveEnrollment.mutateAsync({
         enrollmentId: enrollment.enrollmentId,
         confirmationCode: enrollment.confirmationCode,
+        ...(role ? { role, ownerName: overview?.ownerName ?? "Owner" } : {}),
       });
     } catch (err) {
       setActionError(errorMessageOf(err, "Failed to approve device."));
@@ -428,10 +445,7 @@ export function DevicesRemoteAccessSection() {
                 setRaSavedNotice(null);
                 setRaEnabled(checked);
                 if (checked && carrierMode === "none") {
-                  setCarrierMode("relay");
-                  if (!relayUrl.trim()) {
-                    setRelayUrl(overview?.remoteAccess.defaultRelayUrl ?? "https://node.egregorelabs.io");
-                  }
+                  setCarrierMode("direct");
                 }
               }}
             />
@@ -458,8 +472,8 @@ export function DevicesRemoteAccessSection() {
                 onChange={(e) => {
                   const nextMode = e.target.value as CarrierMode;
                   setCarrierMode(nextMode);
-                  if (nextMode === "relay" && !relayUrl.trim()) {
-                    setRelayUrl(overview?.remoteAccess.defaultRelayUrl ?? "https://node.egregorelabs.io");
+                  if (nextMode !== "relay") {
+                    setRelayConsentAccepted(false);
                   }
                 }}
                 className="rounded-2 border border-border-subtle bg-bg-tertiary px-3 py-[7px] text-[13px] text-text-normal outline-none focus:ring-2 focus:ring-[color:var(--lens-focus-halo)]"
@@ -495,11 +509,33 @@ export function DevicesRemoteAccessSection() {
                 type="url"
                 value={relayUrl}
                 onChange={(e) => setRelayUrl(e.target.value)}
-                placeholder={overview?.remoteAccess.defaultRelayUrl ?? "https://node.egregorelabs.io"}
+                placeholder={overview?.remoteAccess.defaultRelayUrl ?? "https://relay.example.com"}
                 className="rounded-2 border border-border-subtle bg-bg-tertiary px-3 py-[7px] text-[13px] text-text-normal placeholder:text-text-faint outline-none focus:ring-2 focus:ring-[color:var(--lens-focus-halo)]"
               />
             </div>
           </div>
+
+          {carrierMode !== "relay" ? (
+            <p className="text-[12px] text-text-muted">
+              Your network only. Nothing leaves it.
+            </p>
+          ) : (
+            <div
+              title="Totals only, like request counts. No IPs, no content."
+              className="rounded-2 border border-border-subtle bg-bg-tertiary p-3 text-[12px] text-text-muted"
+            >
+              <label className="flex items-start gap-2.5 text-text-normal">
+                <input
+                  type="checkbox"
+                  checked={relayConsentAccepted}
+                  onChange={(e) => setRelayConsentAccepted(e.target.checked)}
+                />
+                <span>
+                  Traffic passes through our relay encrypted. We don&apos;t store your data, we only count traffic.
+                </span>
+              </label>
+            </div>
+          )}
 
           {raError && (
             <p role="alert" className="text-[12px] text-[color:var(--lens-alert)]">
@@ -588,6 +624,16 @@ export function DevicesRemoteAccessSection() {
                       type="button"
                       disabled={approveEnrollment.isPending || refuseEnrollment.isPending}
                       onClick={() => {
+                        void handleApprove(e, "owner");
+                      }}
+                      className="rounded-pill border border-border-subtle px-3 py-1 text-[12px] font-semibold text-text-normal hover:bg-bg-hover disabled:opacity-50"
+                    >
+                      Approve as Owner
+                    </button>
+                    <button
+                      type="button"
+                      disabled={approveEnrollment.isPending || refuseEnrollment.isPending}
+                      onClick={() => {
                         void handleRefuse(e);
                       }}
                       className="rounded-pill border border-[color:var(--lens-alert)]/40 px-3 py-1 text-[12px] font-semibold text-[color:var(--lens-alert)] hover:bg-[color:var(--lens-alert)]/10 disabled:opacity-50"
@@ -658,128 +704,134 @@ export function DevicesRemoteAccessSection() {
                       </td>
                       <td className={cell}>{formatLastSeen(d.lastSeenAt)}</td>
                       <td className={cell}>
-                        <div className="flex flex-col gap-2">
-                          <div className="flex flex-wrap items-center gap-3">
-                            {DEVICE_SCOPES.map(({ scope, label }) => {
-                              const checked = d.scopes.includes(scope);
-                              return (
-                                <label
-                                  key={scope}
-                                  className={cn(
-                                    "flex items-center gap-1.5 text-[12px]",
-                                    active ? "text-text-normal" : "text-text-faint",
-                                  )}
-                                >
-                                  <input
-                                    type="checkbox"
-                                    aria-label={`${d.label} ${label} scope`}
-                                    checked={checked}
-                                    disabled={!active || updateGrants.isPending}
-                                    onChange={(e) => {
-                                      void handleToggleScope(d, scope, e.target.checked);
-                                    }}
-                                  />
-                                  {label}
-                                </label>
-                              );
-                            })}
+                        {d.role === "owner" ? (
+                          <div className="inline-flex items-center gap-2 rounded-pill border border-online/40 px-2.5 py-0.5 text-[11px] font-semibold text-online">
+                            Owner (full rights)
                           </div>
-                          {active && (
-                            <div className="flex flex-col gap-1.5 rounded-2 border border-border-subtle bg-bg-tertiary p-2">
-                              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                                <input
-                                  type="text"
-                                  aria-label={`${d.label} allowed agent IDs`}
-                                  placeholder="Allowed Agent IDs (comma-separated)"
-                                  value={resourceDrafts[d.deviceId]?.agentIdsText ?? ""}
-                                  disabled={updateGrants.isPending}
-                                  onChange={(e) => {
-                                    const val = e.target.value;
-                                    setResourceDrafts((prev) => ({
-                                      ...prev,
-                                      [d.deviceId]: {
-                                        agentIdsText: val,
-                                        threadIdsText: prev[d.deviceId]?.threadIdsText ?? "",
-                                        operateActions: prev[d.deviceId]?.operateActions ?? [],
-                                      },
-                                    }));
-                                  }}
-                                  className="rounded-2 border border-border-subtle bg-bg-secondary px-2 py-1 font-mono text-[11px] text-text-normal placeholder:text-text-faint outline-none focus:ring-1 focus:ring-[color:var(--lens-focus-halo)]"
-                                />
-                                <input
-                                  type="text"
-                                  aria-label={`${d.label} allowed thread IDs`}
-                                  placeholder="Allowed Thread IDs (comma-separated)"
-                                  value={resourceDrafts[d.deviceId]?.threadIdsText ?? ""}
-                                  disabled={updateGrants.isPending}
-                                  onChange={(e) => {
-                                    const val = e.target.value;
-                                    setResourceDrafts((prev) => ({
-                                      ...prev,
-                                      [d.deviceId]: {
-                                        agentIdsText: prev[d.deviceId]?.agentIdsText ?? "",
-                                        threadIdsText: val,
-                                        operateActions: prev[d.deviceId]?.operateActions ?? [],
-                                      },
-                                    }));
-                                  }}
-                                  className="rounded-2 border border-border-subtle bg-bg-secondary px-2 py-1 font-mono text-[11px] text-text-normal placeholder:text-text-faint outline-none focus:ring-1 focus:ring-[color:var(--lens-focus-halo)]"
-                                />
-                              </div>
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex flex-wrap items-center gap-2.5">
-                                  <span className="text-[11px] text-text-muted">Operate actions:</span>
-                                  {OPERATE_ACTIONS.map(({ action, label }) => {
-                                    const checked =
-                                      resourceDrafts[d.deviceId]?.operateActions.includes(action) ?? false;
-                                    return (
-                                      <label key={action} className="flex items-center gap-1 text-[11px] text-text-normal">
-                                        <input
-                                          type="checkbox"
-                                          aria-label={`${d.label} ${label} operate action`}
-                                          checked={checked}
-                                          disabled={updateGrants.isPending}
-                                          onChange={(e) => {
-                                            const isChecked = e.target.checked;
-                                            setResourceDrafts((prev) => {
-                                              const cur = prev[d.deviceId] ?? {
-                                                agentIdsText: "",
-                                                threadIdsText: "",
-                                                operateActions: [],
-                                              };
-                                              const nextActions = isChecked
-                                                ? [...new Set([...cur.operateActions, action])]
-                                                : cur.operateActions.filter((a) => a !== action);
-                                              return {
-                                                ...prev,
-                                                [d.deviceId]: {
-                                                  ...cur,
-                                                  operateActions: nextActions,
-                                                },
-                                              };
-                                            });
-                                          }}
-                                        />
-                                        {label}
-                                      </label>
-                                    );
-                                  })}
-                                </div>
-                                <button
-                                  type="button"
-                                  aria-label={`Save resources for ${d.label}`}
-                                  disabled={updateGrants.isPending}
-                                  onClick={() => {
-                                    void handleSaveResources(d);
-                                  }}
-                                  className="rounded-2 border border-border-subtle bg-[color:var(--lens-fill-active)] px-2.5 py-0.5 text-[11px] font-semibold text-text-normal hover:bg-bg-hover disabled:opacity-50"
-                                >
-                                  Save grants
-                                </button>
-                              </div>
+                        ) : (
+                          <div className="flex flex-col gap-2">
+                            <div className="flex flex-wrap items-center gap-3">
+                              {DEVICE_SCOPES.map(({ scope, label }) => {
+                                const checked = d.scopes.includes(scope);
+                                return (
+                                  <label
+                                    key={scope}
+                                    className={cn(
+                                      "flex items-center gap-1.5 text-[12px]",
+                                      active ? "text-text-normal" : "text-text-faint",
+                                    )}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      aria-label={`${d.label} ${label} scope`}
+                                      checked={checked}
+                                      disabled={!active || updateGrants.isPending}
+                                      onChange={(e) => {
+                                        void handleToggleScope(d, scope, e.target.checked);
+                                      }}
+                                    />
+                                    {label}
+                                  </label>
+                                );
+                              })}
                             </div>
-                          )}
-                        </div>
+                            {active && (
+                              <div className="flex flex-col gap-1.5 rounded-2 border border-border-subtle bg-bg-tertiary p-2">
+                                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                                  <input
+                                    type="text"
+                                    aria-label={`${d.label} allowed agent IDs`}
+                                    placeholder="Allowed Agent IDs (comma-separated)"
+                                    value={resourceDrafts[d.deviceId]?.agentIdsText ?? ""}
+                                    disabled={updateGrants.isPending}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setResourceDrafts((prev) => ({
+                                        ...prev,
+                                        [d.deviceId]: {
+                                          agentIdsText: val,
+                                          threadIdsText: prev[d.deviceId]?.threadIdsText ?? "",
+                                          operateActions: prev[d.deviceId]?.operateActions ?? [],
+                                        },
+                                      }));
+                                    }}
+                                    className="rounded-2 border border-border-subtle bg-bg-secondary px-2 py-1 font-mono text-[11px] text-text-normal placeholder:text-text-faint outline-none focus:ring-1 focus:ring-[color:var(--lens-focus-halo)]"
+                                  />
+                                  <input
+                                    type="text"
+                                    aria-label={`${d.label} allowed thread IDs`}
+                                    placeholder="Allowed Thread IDs (comma-separated)"
+                                    value={resourceDrafts[d.deviceId]?.threadIdsText ?? ""}
+                                    disabled={updateGrants.isPending}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setResourceDrafts((prev) => ({
+                                        ...prev,
+                                        [d.deviceId]: {
+                                          agentIdsText: prev[d.deviceId]?.agentIdsText ?? "",
+                                          threadIdsText: val,
+                                          operateActions: prev[d.deviceId]?.operateActions ?? [],
+                                        },
+                                      }));
+                                    }}
+                                    className="rounded-2 border border-border-subtle bg-bg-secondary px-2 py-1 font-mono text-[11px] text-text-normal placeholder:text-text-faint outline-none focus:ring-1 focus:ring-[color:var(--lens-focus-halo)]"
+                                  />
+                                </div>
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-2.5">
+                                    <span className="text-[11px] text-text-muted">Operate actions:</span>
+                                    {OPERATE_ACTIONS.map(({ action, label }) => {
+                                      const checked =
+                                        resourceDrafts[d.deviceId]?.operateActions.includes(action) ?? false;
+                                      return (
+                                        <label key={action} className="flex items-center gap-1 text-[11px] text-text-normal">
+                                          <input
+                                            type="checkbox"
+                                            aria-label={`${d.label} ${label} operate action`}
+                                            checked={checked}
+                                            disabled={updateGrants.isPending}
+                                            onChange={(e) => {
+                                              const isChecked = e.target.checked;
+                                              setResourceDrafts((prev) => {
+                                                const cur = prev[d.deviceId] ?? {
+                                                  agentIdsText: "",
+                                                  threadIdsText: "",
+                                                  operateActions: [],
+                                                };
+                                                const nextActions = isChecked
+                                                  ? [...new Set([...cur.operateActions, action])]
+                                                  : cur.operateActions.filter((a) => a !== action);
+                                                return {
+                                                  ...prev,
+                                                  [d.deviceId]: {
+                                                    ...cur,
+                                                    operateActions: nextActions,
+                                                  },
+                                                };
+                                              });
+                                            }}
+                                          />
+                                          {label}
+                                        </label>
+                                      );
+                                    })}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    aria-label={`Save resources for ${d.label}`}
+                                    disabled={updateGrants.isPending}
+                                    onClick={() => {
+                                      void handleSaveResources(d);
+                                    }}
+                                    className="rounded-2 border border-border-subtle bg-[color:var(--lens-fill-active)] px-2.5 py-0.5 text-[11px] font-semibold text-text-normal hover:bg-bg-hover disabled:opacity-50"
+                                  >
+                                    Save grants
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td className={cell}>
                         {active && (

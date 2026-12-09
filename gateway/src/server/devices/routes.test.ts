@@ -61,7 +61,7 @@ async function createRoutesTestEnv() {
     now: () => clock,
   });
   const hub = new DeviceSessionHub();
-  const dispatch = makeDispatch({
+  const rawDispatch = makeDispatch({
     db: async () => db,
     canonicalDb: () => db,
     authMode: "local-operator",
@@ -71,7 +71,28 @@ async function createRoutesTestEnv() {
     deviceSessionHub: hub,
     remoteAddress: "127.0.0.1",
     requireLocalSocket: true,
+    verifyLocalOperatorToken: async (tok) => tok === "nx_op_routes_test",
   });
+  const dispatch = (req: Request) => {
+    const url = new URL(req.url);
+    const isAdminPath =
+      url.pathname.startsWith("/api/v1/devices") ||
+      url.pathname === "/api/v1/admin/settings/remote-access";
+    if (
+      url.hostname === "127.0.0.1" &&
+      isAdminPath &&
+      !req.headers.has("authorization") &&
+      !req.headers.has("cookie") &&
+      !req.headers.has("x-forwarded-for") &&
+      !req.headers.has("x-forwarded-proto") &&
+      !req.headers.has("forwarded")
+    ) {
+      const headers = new Headers(req.headers);
+      headers.set("x-nexus-operator-token", "nx_op_routes_test");
+      return rawDispatch(new Request(req, { headers }));
+    }
+    return rawDispatch(req);
+  };
 
   return {
     db,
@@ -97,6 +118,10 @@ describe("Device Web-UI auth & enrollment status routes", () => {
       keyEpoch: env.signing.keyEpoch,
       remoteAccessEnabled: false,
       webAuthnRpId: null,
+      ownerEnrolled: false,
+      ownerName: null,
+      directLoopback: false,
+      principalType: null,
     });
 
     await updateRemoteAccessPolicy(env.db, {
@@ -114,6 +139,10 @@ describe("Device Web-UI auth & enrollment status routes", () => {
       keyEpoch: env.signing.keyEpoch,
       remoteAccessEnabled: true,
       webAuthnRpId: null,
+      ownerEnrolled: false,
+      ownerName: null,
+      directLoopback: false,
+      principalType: null,
     });
   });
 
@@ -535,7 +564,7 @@ describe("Device Web-UI auth & enrollment status routes", () => {
       },
     };
 
-    const dispatch = makeDispatch({
+    const rawDispatch = makeDispatch({
       db: async () => db,
       canonicalDb: () => db,
       authMode: "local-operator",
@@ -546,7 +575,20 @@ describe("Device Web-UI auth & enrollment status routes", () => {
       syncDeviceAuthority,
       remoteAddress: "127.0.0.1",
       requireLocalSocket: true,
+      verifyLocalOperatorToken: async (tok) => tok === "nx_op_sync_test",
     });
+    const dispatch = (req: Request) => {
+      const url = new URL(req.url);
+      const isAdminPath =
+        url.pathname.startsWith("/api/v1/devices") ||
+        url.pathname === "/api/v1/admin/settings/remote-access";
+      if (url.hostname === "127.0.0.1" && isAdminPath && !req.headers.has("authorization") && !req.headers.has("cookie")) {
+        const headers = new Headers(req.headers);
+        headers.set("x-nexus-operator-token", "nx_op_sync_test");
+        return rawDispatch(new Request(req, { headers }));
+      }
+      return rawDispatch(req);
+    };
 
     const raOn = await dispatch(
       new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
@@ -753,7 +795,7 @@ describe("Device Web-UI auth & enrollment status routes", () => {
         ...(mockRelayBlind ? { relayBlind: true } : {}),
       }),
     };
-    const dispatch = makeDispatch({
+    const rawDispatch = makeDispatch({
       db: async () => db,
       canonicalDb: () => db,
       authMode: "local-operator",
@@ -763,7 +805,20 @@ describe("Device Web-UI auth & enrollment status routes", () => {
       deviceSessionHub: new DeviceSessionHub(),
       remoteAddress: "127.0.0.1",
       requireLocalSocket: true,
+      verifyLocalOperatorToken: async (tok) => tok === "nx_op_batch6_test",
     });
+    const dispatch = (req: Request) => {
+      const url = new URL(req.url);
+      const isAdminPath =
+        url.pathname.startsWith("/api/v1/devices") ||
+        url.pathname === "/api/v1/admin/settings/remote-access";
+      if (url.hostname === "127.0.0.1" && isAdminPath) {
+        const headers = new Headers(req.headers);
+        headers.set("x-nexus-operator-token", "nx_op_batch6_test");
+        return rawDispatch(new Request(req, { headers }));
+      }
+      return rawDispatch(req);
+    };
 
     // 1. Default OFF: pairing = { sharedPasskeyDomain: null, relayBlind: false, ready: false }, webAuthnRpId: null.
     const initialDevices = await dispatch(new Request("http://127.0.0.1/api/v1/devices"));
@@ -784,19 +839,33 @@ describe("Device Web-UI auth & enrollment status routes", () => {
       webAuthnRpId: null,
     });
 
-    // 2. Default relay mode: sharedPasskeyDomain = "node.egregorelabs.io", relayBlind = false, ready = false.
-    const relayPut = await dispatch(
+    // 2. No default relay: carrierMode: "relay" without explicit relayUrl/consent fails closed (400); explicit relay+consent sets sharedPasskeyDomain.
+    const missingRelayPut = await dispatch(
       new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ enabled: true, carrierMode: "relay" }),
       }),
     );
+    expect(missingRelayPut.status).toBe(400);
+
+    const relayPut = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          carrierMode: "relay",
+          relayUrl: "https://relay.example.org",
+          relayConsentAccepted: true,
+        }),
+      }),
+    );
     expect(relayPut.status).toBe(200);
     expect(await relayPut.json()).toMatchObject({
       carrierMode: "relay",
       pairing: {
-        sharedPasskeyDomain: "node.egregorelabs.io",
+        sharedPasskeyDomain: "relay.example.org",
         relayBlind: false,
         ready: false,
       },
@@ -805,18 +874,18 @@ describe("Device Web-UI auth & enrollment status routes", () => {
     expect(await relayDevices.json()).toMatchObject({
       remoteAccess: {
         pairing: {
-          sharedPasskeyDomain: "node.egregorelabs.io",
+          sharedPasskeyDomain: "relay.example.org",
           relayBlind: false,
           ready: false,
         },
       },
     });
     const relayInfo = await dispatch(
-      new Request(`https://${signing.nodeId}.node.egregorelabs.io/api/v1/device-auth/info`),
+      new Request(`https://${signing.nodeId}.relay.example.org/api/v1/device-auth/info`),
     );
     expect(await relayInfo.json()).toMatchObject({
       remoteAccessEnabled: true,
-      webAuthnRpId: "node.egregorelabs.io",
+      webAuthnRpId: "relay.example.org",
     });
 
     // 3. Custom self-hosted relay: sharedPasskeyDomain = "relay.acme.org", relayBlind = false, ready = false.
@@ -828,6 +897,7 @@ describe("Device Web-UI auth & enrollment status routes", () => {
           enabled: true,
           carrierMode: "relay",
           relayUrl: "https://relay.acme.org",
+          relayConsentAccepted: true,
         }),
       }),
     );
@@ -857,6 +927,7 @@ describe("Device Web-UI auth & enrollment status routes", () => {
           enabled: true,
           carrierMode: "relay",
           relayUrl: "http://127.0.0.1:8787",
+          relayConsentAccepted: true,
         }),
       }),
     );
@@ -878,7 +949,8 @@ describe("Device Web-UI auth & enrollment status routes", () => {
         body: JSON.stringify({
           enabled: true,
           carrierMode: "relay",
-          relayUrl: "https://node.egregorelabs.io",
+          relayUrl: "https://relay.example.org",
+          relayConsentAccepted: true,
         }),
       }),
     );
@@ -887,7 +959,7 @@ describe("Device Web-UI auth & enrollment status routes", () => {
     );
     expect(await blindSettings.json()).toMatchObject({
       pairing: {
-        sharedPasskeyDomain: "node.egregorelabs.io",
+        sharedPasskeyDomain: "relay.example.org",
         relayBlind: true,
         ready: true,
       },

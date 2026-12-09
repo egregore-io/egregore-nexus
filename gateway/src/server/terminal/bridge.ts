@@ -7,6 +7,9 @@ import type { WebSocket } from "ws";
 import { resolveNexusHome } from "@server/daemon/ipc";
 import type { GatewayCallerIdentity } from "@server/api/http";
 import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
+import { isOwnerPasskeyCaller } from "@server/devices/auth";
+import { sharedDeviceSessionHub, type DeviceSessionHub } from "@server/devices/sessionHub";
+import { isDeviceSessionStillActive } from "@server/devices/store";
 import { Kind, Locality, Tier } from "@shared/types";
 import type { PeerLinkManager } from "@server/peer/manager";
 import {
@@ -248,6 +251,8 @@ export interface TerminalWsHandlerOptions {
   peerLinkManager?: PeerLinkManager;
   nexusHome?: string;
   manifestDir?: string;
+  deviceSessionHub?: DeviceSessionHub;
+  now?: () => number;
 }
 
 function sendJson(ws: WebSocket, payload: Record<string, unknown>): void {
@@ -274,12 +279,15 @@ export function isTerminalWsPath(pathname: string): boolean {
 export function isAuthorizedLocalTerminalCaller(caller: GatewayCallerIdentity | undefined): boolean {
   if (!caller || !caller.name?.trim()) return false;
   if (caller.devicePrincipal) return false;
+  if (isOwnerPasskeyCaller(caller)) return true;
   if (caller.locality === Locality.External || caller.access === "guest") return false;
   return (
     isLocalOperatorCaller(caller) ||
     (caller.tier === Tier.Admin && caller.kind === Kind.Human)
   );
 }
+
+export const isAuthorizedTerminalCaller = isAuthorizedLocalTerminalCaller;
 
 /**
  * Owner-only interactive headed terminal WebSocket bridge (`/api/v1/agent-sessions/:sessionId/terminal`).
@@ -303,7 +311,10 @@ export async function handleTerminalWs(
     return;
   }
 
-  if (options.isTunneled || options.caller?.devicePrincipal) {
+  if (
+    options.caller?.devicePrincipal ||
+    (options.isTunneled && !isOwnerPasskeyCaller(options.caller))
+  ) {
     sendJson(ws, {
       t: "error",
       code: "forbidden",
@@ -327,10 +338,13 @@ export async function handleTerminalWs(
   const agentId = url.searchParams.get("agentId")?.trim() || undefined;
   let seq = 0;
   let closed = false;
+  let unregisterDeviceHub: (() => void) | undefined;
 
   const closeWs = (code = 1000, reason = "closed") => {
     if (closed) return;
     closed = true;
+    unregisterDeviceHub?.();
+    unregisterDeviceHub = undefined;
     try {
       if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
         ws.close(code, reason);
@@ -339,6 +353,41 @@ export async function handleTerminalWs(
       // ignore
     }
   };
+
+  const ownerSession = options.caller?.ownerSession;
+  if (ownerSession) {
+    const hub = options.deviceSessionHub ?? sharedDeviceSessionHub;
+    unregisterDeviceHub = hub.register(
+      ownerSession.deviceId,
+      (code, reason) => closeWs(code || 4403, reason || "device_revoked"),
+      {
+        sessionId: ownerSession.sessionId,
+        expiresAt: ownerSession.expiresAt,
+        idleTimeoutMs: ownerSession.idleTimeoutMs,
+        now: options.now,
+      },
+    );
+    if (options.canonicalDb) {
+      const db = await Promise.resolve().then(() => options.canonicalDb!());
+      const stillActive = await isDeviceSessionStillActive(
+        db,
+        ownerSession.sessionId,
+        ownerSession.deviceId,
+        ownerSession.policyRevision,
+        undefined,
+        { now: options.now?.(), idleTimeoutMs: ownerSession.idleTimeoutMs },
+      ).catch(() => ({ active: false, reason: "device_revoked" }));
+      if (!stillActive.active) {
+        sendJson(ws, {
+          t: "error",
+          code: stillActive.reason ?? "device_revoked",
+          message: "owner passkey session is no longer active",
+        });
+        closeWs(4403, stillActive.reason ?? "device_revoked");
+        return;
+      }
+    }
+  }
 
   const handleClientControl = (
     raw: string,

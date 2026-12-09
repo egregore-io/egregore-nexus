@@ -19,7 +19,10 @@ describe.each([
     const request = (extra: Record<string, unknown>) =>
     new Request(`http://localhost/api/conversation/${kind}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-nexus-operator-token": "nx_op_conv_prompt",
+      },
       body: JSON.stringify({
         name: "target",
         agentId: "a_target",
@@ -85,6 +88,7 @@ describe.each([
         request({ expectedSessionId: "s_target" }),
         {
           env: { NEXUS_WEB_AUTH_MODE: "local" },
+          verifyLocalOperatorToken: async (tok: string) => tok === "nx_op_conv_prompt",
       commandIngress: {
             nexusHome: `/tmp/exact-http-${kind}-${actualSession}`,
             daemonBootId: async () => "boot_exact",
@@ -196,9 +200,9 @@ describe("POST /api/conversation/prompt", () => {
       ], "write");
       const dispatchAcp = vi.fn(async () => Response.json({}, { status: 400 }));
       const response = await handleConversationPromptPost(new Request("http://localhost/api/conversation/prompt", {
-        method: "POST", headers: { "content-type": "application/json" },
+        method: "POST", headers: { "content-type": "application/json", "x-nexus-operator-token": "nx_op_conv_prompt" },
         body: JSON.stringify({ name: "target", text: "/model old" }),
-      }), { env: { NEXUS_WEB_AUTH_MODE: "local" }, getWriteDb: async () => db,
+      }), { env: { NEXUS_WEB_AUTH_MODE: "local" }, verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt", getWriteDb: async () => db,
         canonicalDb: () => canonical, dispatchAcp, commandIngress: { db } });
       expect(response.status).toBe(201);
       expect(dispatchAcp).not.toHaveBeenCalled();
@@ -295,11 +299,12 @@ describe("POST /api/conversation/prompt", () => {
     const res = await handleConversationPromptPost(
       new Request("http://localhost/api/conversation/prompt", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-nexus-operator-token": "nx_op_conv_prompt" },
         body: JSON.stringify({ name: "ellie", text: "hello" }),
       }),
       {
         env: { NEXUS_WEB_AUTH_MODE: "local" },
+        verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
         commandIngress: {
           db,
           genCommandId: () => "cmd_prompt_claimed",
@@ -338,11 +343,12 @@ describe("POST /api/conversation/prompt", () => {
     const res = await handleConversationPromptPost(
       new Request("http://localhost/api/conversation/prompt", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-nexus-operator-token": "nx_op_conv_prompt" },
         body: JSON.stringify({ name: "ellie", text: "hello" }),
       }),
       {
         env: { NEXUS_WEB_AUTH_MODE: "local" },
+        verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
         commandIngress: {
           db,
           genCommandId: () => "cmd_prompt_pending",
@@ -373,7 +379,7 @@ describe("POST /api/conversation/prompt", () => {
     const request = () =>
       new Request("http://localhost/api/conversation/prompt", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-nexus-operator-token": "nx_op_conv_prompt" },
         body: JSON.stringify({
           name: "ellie",
           text: "queued once",
@@ -382,6 +388,7 @@ describe("POST /api/conversation/prompt", () => {
       });
     const deps = {
       env: { NEXUS_WEB_AUTH_MODE: "local" },
+      verifyLocalOperatorToken: async (tok: string) => tok === "nx_op_conv_prompt",
       commandIngress: {
         db,
         genCommandId: () => ids.shift() ?? "cmd_prompt_extra",
@@ -416,11 +423,12 @@ describe("POST /api/conversation/prompt", () => {
     const res = await handleConversationPromptPost(
       new Request("http://localhost/api/conversation/prompt", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-nexus-operator-token": "nx_op_conv_prompt" },
         body: JSON.stringify({ agentId: "a_ellie", text: "hello" }),
       }),
       {
         env: { NEXUS_WEB_AUTH_MODE: "local" },
+        verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
         commandIngress: {
           db,
           genCommandId: () => "cmd_prompt_id",
@@ -454,11 +462,12 @@ describe("POST /api/conversation/prompt", () => {
     const res = await handleConversationPromptPost(
       new Request("http://localhost/api/conversation/prompt", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-nexus-operator-token": "nx_op_conv_prompt" },
         body: JSON.stringify({ name: "a_team", text: "hello by name" }),
       }),
       {
         env: { NEXUS_WEB_AUTH_MODE: "local" },
+        verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
         commandIngress: {
           db,
           genCommandId: () => "cmd_prompt_prefixed_name",

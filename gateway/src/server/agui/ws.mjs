@@ -35,6 +35,7 @@ import {
   DEVICE_SESSION_COOKIE_NAME,
   extractDeviceTokenFromRequest,
   isDeviceResourceAllowed,
+  isOwnerPasskeyCaller,
   resolveDeviceCallerFromToken,
 } from "../devices/auth";
 import { emptyDeviceResources } from "../devices/crypto";
@@ -118,6 +119,7 @@ export function handleWs(socket, request, deps = {}) {
     resolveClosed = resolve;
   });
   let devicePrincipal;
+  let ownerSession;
   let unregisterDeviceHub;
   const initialAgentId = (() => {
     try {
@@ -164,6 +166,44 @@ export function handleWs(socket, request, deps = {}) {
             sessionLane.fail(result.reason);
             close(result.closeCode, result.reason);
             return null;
+          }
+          if (result.ownerSession) {
+            ownerSession = result.ownerSession;
+            const hub = deps.deviceSessionHub ?? sharedDeviceSessionHub;
+            unregisterDeviceHub = hub.register(
+              ownerSession.deviceId,
+              (code, reason) => close(code, reason),
+              {
+                sessionId: ownerSession.sessionId,
+                expiresAt: ownerSession.expiresAt,
+                idleTimeoutMs: ownerSession.idleTimeoutMs,
+                now: typeof deps.now === "function" ? deps.now : undefined,
+              },
+            );
+            if (typeof deps.deviceDb === "function") {
+              const db = await deps.deviceDb();
+              const stillActive = await isDeviceSessionStillActive(
+                db,
+                ownerSession.sessionId,
+                ownerSession.deviceId,
+                ownerSession.policyRevision,
+                undefined,
+                {
+                  now: typeof deps.now === "function" ? deps.now() : undefined,
+                  idleTimeoutMs: ownerSession.idleTimeoutMs,
+                },
+              );
+              if (finished) return null;
+              if (!stillActive.active) {
+                unregisterDeviceHub?.();
+                unregisterDeviceHub = undefined;
+                const reason = stillActive.reason ?? "device_revoked";
+                sessionLane.fail(reason);
+                close(4403, reason);
+                return null;
+              }
+            }
+            return ownerSession;
           }
           devicePrincipal = result.principal;
           const hub = deps.deviceSessionHub ?? sharedDeviceSessionHub;
@@ -243,9 +283,10 @@ export function handleWs(socket, request, deps = {}) {
         const dp = await deviceAuthPromise;
         if (finished || !dp) return;
       }
-      if (devicePrincipal) {
+      if (devicePrincipal || ownerSession) {
         const nowMs = typeof deps.now === "function" ? deps.now() : Date.now();
-        if (devicePrincipal.expiresAt !== undefined && nowMs >= devicePrincipal.expiresAt) {
+        const exp = devicePrincipal?.expiresAt ?? ownerSession?.expiresAt;
+        if (exp !== undefined && nowMs >= exp) {
           close(4403, "device_session_expired");
           return;
         }
@@ -646,6 +687,10 @@ export async function attachAguiWsUpgrade(server, options = {}) {
     const isTunneled =
       override.fromTunnel === true ||
       Boolean(currentSocketLocality()?.remoteAddress?.startsWith("tunnel:"));
+    if (!isTunneled && options.tunnelRelay?.matchesSubdomainRequest?.(req)) {
+      void options.tunnelRelay.handleSubdomainWsUpgrade(req, socket, head).catch(() => socket.destroy());
+      return;
+    }
     if (!isTunneled && upgradePath === REMOTE_TUNNEL_WS_PATH) {
       if (options.tunnelRelay) {
         void options.tunnelRelay.handleUpgrade(req, socket, head).catch(() => socket.destroy());
@@ -657,10 +702,6 @@ export async function attachAguiWsUpgrade(server, options = {}) {
         }
         socket.destroy();
       }
-      return;
-    }
-    if (!isTunneled && options.tunnelRelay?.matchesSubdomainRequest?.(req)) {
-      void options.tunnelRelay.handleSubdomainWsUpgrade(req, socket, head).catch(() => socket.destroy());
       return;
     }
     if (upgradePath === PEER_WS_PATH) {
@@ -696,6 +737,78 @@ export async function attachAguiWsUpgrade(server, options = {}) {
     try { request = bindWebSocketCsrf(nodeUpgradeRequestToFetch(req, override.publicOrigin ?? publicOrigin)); }
     catch { socket.destroy(); return; }
     const url = new URL(request.url);
+    if (isTerminalWsPath(url.pathname)) {
+      if (isTunneled) {
+        const authCheck = inspectTunnelAuthHeaders(request.headers);
+        const deviceCred = extractDeviceTokenFromRequest(request);
+        if (authCheck.hasDisallowedAuth) {
+          writeUpgradeRejection(socket, 403, "Forbidden");
+          return;
+        }
+        if (!authCheck.hasDeviceCred || !deviceCred.hasExplicitDeviceCredential || !deviceCred.token) {
+          writeUpgradeRejection(socket, 401, "Unauthorized");
+          return;
+        }
+        const expectedOriginSource =
+          override.publicOrigin ?? currentSocketLocality()?.tunnelPublicOrigin ?? request.url;
+        if (hasTunneledWsCswshViolation(request, expectedOriginSource)) {
+          writeUpgradeRejection(socket, 403, "Forbidden");
+          return;
+        }
+      }
+      const onErr = () => {};
+      socket.on("error", onErr);
+      const authMode = options.authMode ?? webAuthModeFromEnv(process.env);
+      void resolveGatewayCaller(
+        request,
+        {
+          authMode,
+          db: options.db ?? options.canonicalDb,
+          canonicalDb: options.canonicalDb,
+          verifyLocalOperatorToken: options.verifyLocalOperatorToken,
+        },
+        { rejectInvalidExplicit: true, requireIdentity: false },
+      )
+        .then((resolved) => {
+          socket.removeListener("error", onErr);
+          if (stopped || socket.destroyed) return;
+          if ("rejection" in resolved) {
+            const st = resolved.rejection.status === 403 ? 403 : 401;
+            writeUpgradeRejection(socket, st, st === 403 ? "Forbidden" : "Unauthorized");
+            return;
+          }
+          const caller = resolved.caller;
+          if (!caller) {
+            writeUpgradeRejection(socket, 401, "Unauthorized");
+            return;
+          }
+          if (!isAuthorizedLocalTerminalCaller(caller)) {
+            writeUpgradeRejection(socket, 403, "Forbidden");
+            return;
+          }
+          const remoteNode = stringField(url.searchParams.get("node"));
+          if (remoteNode && options.peerLinkManager && options.peerLinkManager.currentLinkMode(remoteNode) !== "owner") {
+            writeUpgradeRejection(socket, 403, "Forbidden");
+            return;
+          }
+          wss.handleUpgrade(req, socket, head, (ws) => {
+            void handleTerminalWs(ws, request, {
+              caller,
+              isTunneled,
+              canonicalDb: options.canonicalDb,
+              peerLinkManager: options.peerLinkManager,
+              nexusHome: options.nexusHome,
+              manifestDir: options.manifestDir,
+              deviceSessionHub: options.deviceSessionHub,
+            });
+          });
+        })
+        .catch(() => {
+          socket.removeListener("error", onErr);
+          if (!socket.destroyed) writeUpgradeRejection(socket, 401, "Unauthorized");
+        });
+      return;
+    }
     if (isTunneled) {
       if (!isAllowedTunnelWsPath(url.pathname)) {
         writeUpgradeRejection(socket, 403, "Forbidden");
@@ -729,7 +842,11 @@ export async function attachAguiWsUpgrade(server, options = {}) {
             return;
           }
           const initialAgentId = stringField(url.searchParams.get("agentId"));
-          if (initialAgentId && !isDeviceResourceAllowed(authResult.principal, "agent", initialAgentId)) {
+          if (
+            initialAgentId &&
+            authResult.principal &&
+            !isDeviceResourceAllowed(authResult.principal, "agent", initialAgentId)
+          ) {
             writeUpgradeRejection(socket, 403, "Forbidden");
             return;
           }
@@ -750,61 +867,6 @@ export async function attachAguiWsUpgrade(server, options = {}) {
     if (ACP_WS_PATH.test(url.pathname)) {
       if (options.acpTransport) void options.acpTransport.upgrade(req, socket, head, request).catch(() => socket.destroy());
       else socket.destroy();
-      return;
-    }
-    if (isTerminalWsPath(url.pathname)) {
-      if (isTunneled) {
-        writeUpgradeRejection(socket, 403, "Forbidden");
-        return;
-      }
-      const onErr = () => {};
-      socket.on("error", onErr);
-      const authMode = options.authMode ?? webAuthModeFromEnv(process.env);
-      void resolveGatewayCaller(
-        request,
-        {
-          authMode,
-          db: options.db ?? options.canonicalDb,
-          canonicalDb: options.canonicalDb,
-        },
-        { rejectInvalidExplicit: true, requireIdentity: false },
-      )
-        .then((resolved) => {
-          socket.removeListener("error", onErr);
-          if (stopped || socket.destroyed) return;
-          if ("rejection" in resolved) {
-            const st = resolved.rejection.status === 403 ? 403 : 401;
-            writeUpgradeRejection(socket, st, st === 403 ? "Forbidden" : "Unauthorized");
-            return;
-          }
-          const caller = resolved.caller;
-          if (!caller) {
-            writeUpgradeRejection(socket, 401, "Unauthorized");
-            return;
-          }
-          if (!isAuthorizedLocalTerminalCaller(caller)) {
-            writeUpgradeRejection(socket, 403, "Forbidden");
-            return;
-          }
-          const remoteNode = stringField(url.searchParams.get("node"));
-          if (remoteNode && options.peerLinkManager && options.peerLinkManager.currentLinkMode(remoteNode) !== "owner") {
-            writeUpgradeRejection(socket, 403, "Forbidden");
-            return;
-          }
-          wss.handleUpgrade(req, socket, head, (ws) => {
-            void handleTerminalWs(ws, request, {
-              caller,
-              isTunneled: false,
-              canonicalDb: options.canonicalDb,
-              peerLinkManager: options.peerLinkManager,
-              nexusHome: options.nexusHome,
-            });
-          });
-        })
-        .catch(() => {
-          socket.removeListener("error", onErr);
-          if (!socket.destroyed) writeUpgradeRejection(socket, 401, "Unauthorized");
-        });
       return;
     }
     if (url.pathname !== AGUI_WS_PATH && !SESSION_EVENTS_PATH.test(url.pathname)) {
@@ -4877,8 +4939,13 @@ async function authenticateDeviceWs(request, deviceCred, deps, signal) {
     if (res?.kind === "disabled") {
       return { ok: false, closeCode: 4403, reason: "remote_access_disabled" };
     }
-    if (res?.kind === "caller" && res.caller?.devicePrincipal) {
-      return { ok: true, principal: res.caller.devicePrincipal };
+    if (res?.kind === "caller") {
+      if (isOwnerPasskeyCaller(res.caller)) {
+        return { ok: true, ownerSession: res.caller.ownerSession };
+      }
+      if (res.caller?.devicePrincipal) {
+        return { ok: true, principal: res.caller.devicePrincipal };
+      }
     }
     return { ok: false, closeCode: 4401, reason: "unauthorized" };
   }
@@ -4890,8 +4957,13 @@ async function authenticateDeviceWs(request, deviceCred, deps, signal) {
     if (res.kind === "disabled") {
       return { ok: false, closeCode: 4403, reason: "remote_access_disabled" };
     }
-    if (res.kind === "caller" && res.caller.devicePrincipal) {
-      return { ok: true, principal: res.caller.devicePrincipal };
+    if (res.kind === "caller") {
+      if (isOwnerPasskeyCaller(res.caller)) {
+        return { ok: true, ownerSession: res.caller.ownerSession };
+      }
+      if (res.caller.devicePrincipal) {
+        return { ok: true, principal: res.caller.devicePrincipal };
+      }
     }
     return { ok: false, closeCode: 4401, reason: "unauthorized" };
   }
@@ -4911,6 +4983,25 @@ async function authenticateDeviceWs(request, deviceCred, deps, signal) {
       return { ok: false, closeCode: closeCodeForStatus(res.status), reason: "unauthorized" };
     }
     const whoami = await res.json().catch(() => null);
+    if (whoami?.role === "owner" || whoami?.access === "owner") {
+      const principalId = typeof whoami.principalId === "string" ? whoami.principalId : "";
+      const devId = principalId.startsWith("owner:") ? principalId.slice("owner:".length) : "";
+      const sid = typeof whoami.sessionId === "string" ? whoami.sessionId : "";
+      if (!devId || !sid) {
+        return { ok: false, closeCode: 4401, reason: "invalid owner session" };
+      }
+      return {
+        ok: true,
+        ownerSession: {
+          deviceId: devId,
+          sessionId: sid,
+          keyEpoch: 1,
+          policyRevision: 1,
+          expiresAt: Date.now() + 8 * 60 * 60_000,
+          idleTimeoutMs: 15 * 60_000,
+        },
+      };
+    }
     const dp = whoami?.devicePrincipal;
     if (!dp || typeof dp.deviceId !== "string" || !dp.deviceId) {
       return { ok: false, closeCode: 4401, reason: "invalid device principal" };

@@ -29,7 +29,6 @@ import {
 } from "../devices/crypto";
 import { DeviceSessionHub } from "../devices/sessionHub";
 import {
-  DEFAULT_REMOTE_RELAY_URL,
   readRemoteAccessPolicy,
   updateRemoteAccessPolicy,
 } from "../devices/store";
@@ -215,7 +214,7 @@ async function startTwoServerTunnelHarness(options: {
 
   let tunnelClient!: TunnelClient;
   const hub = new DeviceSessionHub();
-  const nodeDispatch = makeDispatch({
+  const rawNodeDispatch = makeDispatch({
     db: async () => nodeDb,
     canonicalDb: () => nodeDb,
     authMode: "local-operator",
@@ -224,8 +223,29 @@ async function startTwoServerTunnelHarness(options: {
     tunnelClient: () => tunnelClient,
     remoteAddress: "127.0.0.1",
     requireLocalSocket: true,
+    verifyLocalOperatorToken: async (tok) => tok === "nx_op_tunnel_harness",
     ...(options.messagePostSend ? { messagePost: { send: options.messagePostSend } } : {}),
   });
+  const nodeDispatch = (req: Request) => {
+    const url = new URL(req.url);
+    const isAdminPath =
+      url.pathname.startsWith("/api/v1/devices") ||
+      url.pathname === "/api/v1/admin/settings/remote-access";
+    if (
+      url.hostname === "127.0.0.1" &&
+      isAdminPath &&
+      !req.headers.has("authorization") &&
+      !req.headers.has("cookie") &&
+      !req.headers.has("x-forwarded-for") &&
+      !req.headers.has("x-forwarded-proto") &&
+      !req.headers.has("forwarded")
+    ) {
+      const headers = new Headers(req.headers);
+      headers.set("x-nexus-operator-token", "nx_op_tunnel_harness");
+      return rawNodeDispatch(new Request(req, { headers }));
+    }
+    return rawNodeDispatch(req);
+  };
 
   const getLoginHandler = makeGetLoginHandler({
     db: async () => nodeDb,
@@ -246,7 +266,7 @@ async function startTwoServerTunnelHarness(options: {
       status: 200,
       headers: { "content-type": "text/event-stream" },
     })),
-    apiV1: (req) => nodeDispatch(req),
+    apiV1: (req) => rawNodeDispatch(req),
     networkMcp: async () => Response.json({ ok: true }),
     webuiApi: async (req) => {
       const path = new URL(req.url).pathname;
@@ -347,7 +367,7 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
     expect(isAllowedTunnelHttpRoute("GET", "/api/v1/members")).toBe(true);
   });
 
-  it("pre-fills DEFAULT_REMOTE_RELAY_URL (https://node.egregorelabs.io) when enabled without explicit carrier/relay and allows self-hosted override", async () => {
+  it("defaults remote access to carrierMode 'direct' with null relayUrl/defaultRelayUrl, requires consent for relay, and allows explicit self-hosted relay", async () => {
     const { dir, db } = await createTempDb("nexus-t957-default-relay-");
     const signing = loadOrCreateNodeSigningIdentity({
       nexusHome: dir,
@@ -357,53 +377,66 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
       db: async () => db,
       canonicalDb: () => db,
       authMode: "local-operator",
+      verifyLocalOperatorToken: async (token) => token === "nx_op_test_default_relay",
       nodeSigningIdentity: () => signing,
       remoteAddress: "127.0.0.1",
       requireLocalSocket: true,
     });
 
-    // Enable without carrierMode/relayUrl -> defaults to carrierMode: "relay" and DEFAULT_REMOTE_RELAY_URL,
-    // and computes deterministic effectivePublicUrl immediately even before tunnel handshake completes.
-    const expectedDefaultPublicUrl = buildTunnelPublicUrl(DEFAULT_REMOTE_RELAY_URL, signing.nodeId);
+    // Enable without carrierMode/relayUrl -> defaults to carrierMode: "direct" and relayUrl: null / defaultRelayUrl: null.
     const enableRes = await dispatch(
       new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
         method: "PUT",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": "nx_op_test_default_relay",
+        },
         body: JSON.stringify({ enabled: true }),
       }),
     );
     expect(enableRes.status).toBe(200);
     expect(await enableRes.json()).toMatchObject({
       enabled: true,
-      carrierMode: "relay",
-      relayUrl: DEFAULT_REMOTE_RELAY_URL,
-      defaultRelayUrl: DEFAULT_REMOTE_RELAY_URL,
-      effectivePublicUrl: expectedDefaultPublicUrl,
+      carrierMode: "direct",
+      relayUrl: null,
+      defaultRelayUrl: null,
+      effectivePublicUrl: null,
       tunnelStatus: { state: "disabled" },
     });
 
-    // POST /api/v1/devices/enrollments immediately populates qrPayload.publicUrl without racing handshake.
-    const qrEnrollRes = await dispatch(
-      new Request("http://127.0.0.1/api/v1/devices/enrollments", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({}),
-      }),
-    );
-    expect(qrEnrollRes.status).toBe(201);
-    expect(await qrEnrollRes.json()).toMatchObject({
-      qrPayload: { publicUrl: expectedDefaultPublicUrl },
-    });
-
-    // Self-hosted relay override works seamlessly.
-    const customRes = await dispatch(
+    // Self-hosted relay requires explicit relayConsentAccepted: true and explicit relayUrl.
+    const missingConsentRes = await dispatch(
       new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
         method: "PUT",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": "nx_op_test_default_relay",
+        },
         body: JSON.stringify({
           enabled: true,
           carrierMode: "relay",
           relayUrl: "https://relay.selfhosted.example",
+        }),
+      }),
+    );
+    expect(missingConsentRes.status).toBe(400);
+
+    const expectedCustomPublicUrl = buildTunnelPublicUrl(
+      "https://relay.selfhosted.example",
+      signing.nodeId,
+    );
+    const customRes = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": "nx_op_test_default_relay",
+        },
+        body: JSON.stringify({
+          enabled: true,
+          carrierMode: "relay",
+          relayUrl: "https://relay.selfhosted.example",
+          relayConsentAccepted: true,
         }),
       }),
     );
@@ -412,22 +445,43 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
       enabled: true,
       carrierMode: "relay",
       relayUrl: "https://relay.selfhosted.example",
-      defaultRelayUrl: DEFAULT_REMOTE_RELAY_URL,
+      defaultRelayUrl: null,
+      effectivePublicUrl: expectedCustomPublicUrl,
     });
 
-    // Clearing relayUrl while keeping carrierMode: "relay" restores DEFAULT_REMOTE_RELAY_URL.
+    // POST /api/v1/devices/enrollments immediately populates qrPayload.publicUrl when relay is configured.
+    const qrEnrollRes = await dispatch(
+      new Request("http://127.0.0.1/api/v1/devices/enrollments", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": "nx_op_test_default_relay",
+        },
+        body: JSON.stringify({}),
+      }),
+    );
+    expect(qrEnrollRes.status).toBe(201);
+    expect(await qrEnrollRes.json()).toMatchObject({
+      qrPayload: { publicUrl: expectedCustomPublicUrl },
+    });
+
+    // Clearing relayUrl with carrierMode: "relay" fails closed (no hidden default relay URL).
     const resetRes = await dispatch(
       new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
         method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ enabled: true, carrierMode: "relay", relayUrl: null }),
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": "nx_op_test_default_relay",
+        },
+        body: JSON.stringify({
+          enabled: true,
+          carrierMode: "relay",
+          relayUrl: null,
+          relayConsentAccepted: true,
+        }),
       }),
     );
-    expect(resetRes.status).toBe(200);
-    expect(await resetRes.json()).toMatchObject({
-      carrierMode: "relay",
-      relayUrl: DEFAULT_REMOTE_RELAY_URL,
-    });
+    expect(resetRes.status).toBe(400);
   });
 
   it("returns 404 on /api/v1/remote/tunnel when relay is disabled and enforces optional bearer token when required", async () => {
@@ -513,6 +567,7 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
           enabled: true,
           carrierMode: "relay",
           relayUrl: harness.relayPublicUrl,
+          relayConsentAccepted: true,
         }),
       }),
     );
@@ -580,6 +635,7 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
           enabled: true,
           carrierMode: "relay",
           relayUrl: harness.relayPublicUrl,
+          relayConsentAccepted: true,
         }),
       }),
     );
@@ -596,7 +652,7 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
     expect(await settingsRes.json()).toMatchObject({
       enabled: true,
       carrierMode: "relay",
-      defaultRelayUrl: DEFAULT_REMOTE_RELAY_URL,
+      defaultRelayUrl: null,
       effectivePublicUrl: harness.expectedPublicUrl,
       tunnelStatus: {
         state: "connected",
@@ -825,6 +881,7 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
           enabled: true,
           carrierMode: "relay",
           relayUrl: harness.relayPublicUrl,
+          relayConsentAccepted: true,
         }),
       }),
     );
@@ -1171,6 +1228,7 @@ describe("T-957 R2 Security Regression Tests (H1-H4)", () => {
           enabled: true,
           carrierMode: "relay",
           relayUrl: harness.relayPublicUrl,
+          relayConsentAccepted: true,
         }),
       }),
     );
@@ -1348,6 +1406,7 @@ describe("T-957 R2 Security Regression Tests (H1-H4)", () => {
           enabled: true,
           carrierMode: "relay",
           relayUrl: harness.relayPublicUrl,
+          relayConsentAccepted: true,
         }),
       }),
     );
@@ -1634,6 +1693,7 @@ describe("T-957 R2 Security Regression Tests (H1-H4)", () => {
       enabled: true,
       carrierMode: "relay",
       relayUrl: rogueRelayUrl,
+      relayConsentAccepted: true,
       actorId: "test",
       now: Date.now(),
     });
@@ -1718,6 +1778,7 @@ describe("T-957 R2 Security Regression Tests (H1-H4)", () => {
           enabled: true,
           carrierMode: "relay",
           relayUrl: harness.relayPublicUrl,
+          relayConsentAccepted: true,
         }),
       }),
     );
@@ -1832,6 +1893,7 @@ describe("T-957 R2 Security Regression Tests (H1-H4)", () => {
           enabled: true,
           carrierMode: "relay",
           relayUrl: harness.relayPublicUrl,
+          relayConsentAccepted: true,
         }),
       }),
     );

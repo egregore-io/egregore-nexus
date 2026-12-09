@@ -910,16 +910,24 @@ export function useApproveEnrollment() {
     mutationFn: async ({
       enrollmentId,
       confirmationCode,
+      role,
+      ownerName,
     }: {
       enrollmentId: string;
       confirmationCode: string;
+      role?: "device" | "owner";
+      ownerName?: string;
     }) => {
       const res = await gatewayFetch(
         `/api/v1/devices/enrollments/${encodeURIComponent(enrollmentId)}/approve`,
         {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ confirmationCode }),
+          body: JSON.stringify({
+            confirmationCode,
+            ...(role ? { role } : {}),
+            ...(ownerName ? { ownerName } : {}),
+          }),
         },
       );
       if (!res.ok) throw await gatewayError(res, `approve-enrollment → HTTP ${res.status}`);
@@ -987,11 +995,22 @@ export function useUpdateDeviceGrants() {
 export function useRevokeDevice() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async ({ deviceId, reason }: { deviceId: string; reason?: string }) => {
+    mutationFn: async ({
+      deviceId,
+      reason,
+      scope,
+    }: {
+      deviceId: string;
+      reason?: string;
+      scope?: "everywhere" | "local";
+    }) => {
       const res = await gatewayFetch(`/api/v1/devices/${encodeURIComponent(deviceId)}/revoke`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(reason ? { reason } : {}),
+        body: JSON.stringify({
+          ...(reason ? { reason } : {}),
+          ...(scope ? { scope } : {}),
+        }),
       });
       if (!res.ok) throw await gatewayError(res, `revoke-device → HTTP ${res.status}`);
       return res.json();
@@ -1010,6 +1029,7 @@ export function useUpdateRemoteAccess() {
       carrierMode?: "none" | "direct" | "proxy" | "relay";
       publicUrl?: string | null;
       relayUrl?: string | null;
+      relayConsentAccepted?: boolean;
     }): Promise<RemoteAccessPolicyDto> => {
       const res = await gatewayFetch("/api/v1/admin/settings/remote-access", {
         method: "PUT",

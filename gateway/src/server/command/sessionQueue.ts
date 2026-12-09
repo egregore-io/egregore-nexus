@@ -16,11 +16,13 @@ import { principalIdForHumanUserId } from "@server/store/repos/principals";
 import type { DevicePrincipalScope, GatewayCallerIdentity } from "@server/api/http";
 import { parseEntityKind } from "@server/identity/entityKind";
 import { parseCookies } from "@server/http/cookies";
-import { isDirectLoopbackRequest, resolveGatewayCaller } from "@server/auth/requestIdentity";
+import {
+  resolveGatewayCaller,
+  type GatewayIdentityDeps,
+} from "@server/auth/requestIdentity";
 import {
   checkDeviceOperateGrant,
   deviceScopeFailureResponse,
-  extractDeviceTokenFromRequest,
   isDeviceResourceAllowed,
 } from "@server/devices/auth";
 import {
@@ -32,11 +34,7 @@ import {
   DeviceStoreError,
   reconcilePendingCoreDeviceAuthoritySync,
 } from "@server/devices/store";
-import {
-  localOperatorCaller,
-  isLocalOperatorWebAuthMode,
-  webAuthModeFromEnv,
-} from "@server/auth/webAuthMode";
+import { webAuthModeFromEnv } from "@server/auth/webAuthMode";
 import { parseQualifiedRemoteAddress } from "@server/peer/protocol";
 import {
   CommandQueueAction,
@@ -196,6 +194,8 @@ export interface ConversationQueueDeps {
   observeTurn?: (sessionId: string) => NonNullable<CommandQueueSnapshot["observation"]>;
   nexusHome?: string;
   now?: () => number;
+  /** Optional verifier for daemon-minted `nx_op_...` operator tokens. */
+  verifyLocalOperatorToken?: GatewayIdentityDeps["verifyLocalOperatorToken"];
   /** Optional Core device-authority sync client for pending reduction reconciliation. */
   syncDeviceAuthority?: DeviceAuthoritySync;
 }
@@ -213,58 +213,47 @@ export async function authorizedProject(
   requiredDeviceScope: DevicePrincipalScope = "operate",
 ): Promise<{ project: string; requester: DaemonIpcCaller; caller: GatewayCallerIdentity } | Response> {
   const mode = webAuthModeFromEnv(deps.env ?? process.env);
-  const deviceCred = extractDeviceTokenFromRequest(request);
-  if (deviceCred.hasExplicitDeviceCredential) {
-    const resolved = await resolveGatewayCaller(
-      request,
-      {
-        authMode: mode,
-        db: deps.getIdentityDb ?? deps.getWriteDb ?? getIdentityDbLazy,
-        now: deps.now,
-      },
-      { rejectInvalidExplicit: true, requireIdentity: true },
-    );
-    if ("rejection" in resolved) return resolved.rejection;
-    const caller = resolved.caller;
-    if (!caller) return json({ error: "not logged in" }, 401);
-    const scopeDenied = deviceScopeFailureResponse(caller, requiredDeviceScope);
-    if (scopeDenied) return scopeDenied;
-    return { project: caller.project, requester: queueRequester(caller), caller };
+  const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
+  const identityDb = deps.getIdentityDb ?? deps.getWriteDb ?? getIdentityDbLazy;
+  if (token) {
+    const db = await identityDb();
+    const cookieIdentity = await currentHuman(token, { db }).catch(() => null);
+    if (cookieIdentity) {
+      // A cookie row cannot choose a different account principal or project.
+      const account = await db.execute({
+        sql: "SELECT project FROM human_user WHERE client_key = ? AND human_user_id = ?",
+        args: [cookieIdentity.clientKey!, cookieIdentity.humanUserId],
+      });
+      let consistent = false;
+      try {
+        consistent =
+          account.rows.length === 1 &&
+          account.rows[0]?.project === cookieIdentity.project &&
+          principalIdForHumanUserId(cookieIdentity.humanUserId) ===
+            cookieIdentity.principalId;
+      } catch {
+        /* Malformed stored account identity is not requester evidence. */
+      }
+      if (!consistent) return json({ error: "invalid requester identity" }, 401);
+    }
   }
 
-  const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
-  const identityDb = token
-    ? await (deps.getIdentityDb ?? getIdentityDbLazy)()
-    : undefined;
-  const cookieIdentity = token
-    ? await currentHuman(token, {
-        db: identityDb!,
-      }).catch(() => null)
-    : null;
-  if (cookieIdentity) {
-    // A cookie row cannot choose a different account principal or project.
-    const account = await identityDb!.execute({
-      sql: "SELECT project FROM human_user WHERE client_key = ? AND human_user_id = ?",
-      args: [cookieIdentity.clientKey!, cookieIdentity.humanUserId],
-    });
-    let consistent = false;
-    try {
-      consistent =
-        account.rows.length === 1 &&
-        account.rows[0]?.project === cookieIdentity.project &&
-        principalIdForHumanUserId(cookieIdentity.humanUserId) ===
-          cookieIdentity.principalId;
-    } catch {
-      /* Malformed stored account identity is not requester evidence. */
-    }
-    if (!consistent) return json({ error: "invalid requester identity" }, 401);
-  }
-  const identity =
-    cookieIdentity ??
-    (isDirectLoopbackRequest(request) && isLocalOperatorWebAuthMode(mode)
-      ? localOperatorCaller()
-      : null);
+  const resolved = await resolveGatewayCaller(
+    request,
+    {
+      authMode: mode,
+      db: identityDb,
+      canonicalDb: deps.canonicalDb,
+      now: deps.now,
+      verifyLocalOperatorToken: deps.verifyLocalOperatorToken,
+    },
+    { rejectInvalidExplicit: true, requireIdentity: true },
+  );
+  if ("rejection" in resolved) return resolved.rejection;
+  const identity = resolved.caller;
   if (!identity) return json({ error: "not logged in" }, 401);
+  const scopeDenied = deviceScopeFailureResponse(identity, requiredDeviceScope);
+  if (scopeDenied) return scopeDenied;
   return { project: identity.project, requester: queueRequester(identity), caller: identity };
 }
 

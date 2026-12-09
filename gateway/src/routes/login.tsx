@@ -13,7 +13,9 @@ import {
   loadSavedOwnerDevice,
   pollEnrollmentStatus,
   saveOwnerDevice,
+  signInDiscoverableOwner,
   signInRegisteredDevice,
+  signUpOwnerPasskey,
   type ClaimEnrollmentResult,
   type SavedOwnerDevice,
 } from "@app/deviceAuth";
@@ -88,6 +90,11 @@ export function LoginPage({
   const [deviceError, setDeviceError] = useState<string | null>(null);
   const [claimed, setClaimed] = useState<ClaimEnrollmentResult | null>(null);
   const [enrollmentOutcome, setEnrollmentOutcome] = useState<"waiting" | "refused" | "expired">("waiting");
+  const [ownerEnrolled, setOwnerEnrolled] = useState<boolean | null>(null);
+  const [ownerNameMeta, setOwnerNameMeta] = useState<string | null>(null);
+  const [webAuthnRpId, setWebAuthnRpId] = useState<string | null>(null);
+  const [ownerSignupName, setOwnerSignupName] = useState("");
+  const [showOwnerSignup, setShowOwnerSignup] = useState(false);
 
   const webAuthnAvailable = isBrowserWebAuthnSupported();
   const webAuthnUnavailableMessage =
@@ -101,14 +108,29 @@ export function LoginPage({
   const onSuccessRef = useRef(onSuccess);
   onSuccessRef.current = onSuccess;
 
-  // Detect directLoopback from GET /api/login on mount to choose the default tab.
+  // Detect directLoopback and owner enrollment from GET /api/login on mount.
   useEffect(() => {
     let active = true;
     void Promise.resolve(gatewayFetch("/api/login", { method: "GET", credentials: "include" }))
       .then(async (res) => {
         if (!res) return;
-        const body = (await res.json().catch(() => null)) as { directLoopback?: boolean } | null;
-        if (!active || userPickedTabRef.current) return;
+        const body = (await res.json().catch(() => null)) as {
+          directLoopback?: boolean;
+          ownerEnrolled?: boolean;
+          ownerName?: string | null;
+          webAuthnRpId?: string | null;
+        } | null;
+        if (!active) return;
+        if (typeof body?.ownerEnrolled === "boolean") {
+          setOwnerEnrolled(body.ownerEnrolled);
+        }
+        if (body?.ownerName !== undefined) {
+          setOwnerNameMeta(body.ownerName ?? null);
+        }
+        if (body?.webAuthnRpId !== undefined) {
+          setWebAuthnRpId(body.webAuthnRpId ?? null);
+        }
+        if (userPickedTabRef.current) return;
         if (body?.directLoopback === false) {
           setTab("device");
         } else if (body?.directLoopback === true) {
@@ -270,6 +292,40 @@ export function LoginPage({
       setLocalError("Network error — try again.");
     } finally {
       setLocalPending(false);
+    }
+  }
+
+  async function handleDiscoverableOwnerSignIn() {
+    setDevicePending(true);
+    setDeviceError(null);
+    try {
+      await signInDiscoverableOwner({ rpId: webAuthnRpId });
+      onSuccess();
+    } catch (err) {
+      setDeviceError(err instanceof Error ? err.message : "Passkey sign-in failed.");
+    } finally {
+      setDevicePending(false);
+    }
+  }
+
+  async function handleOwnerSignup(e: React.FormEvent) {
+    e.preventDefault();
+    if (!ownerSignupName.trim()) {
+      setDeviceError("Enter your name to create an owner passkey.");
+      return;
+    }
+    setDevicePending(true);
+    setDeviceError(null);
+    try {
+      await signUpOwnerPasskey({
+        ownerName: ownerSignupName,
+        rpId: webAuthnRpId,
+      });
+      onSuccess();
+    } catch (err) {
+      setDeviceError(err instanceof Error ? err.message : "Failed to create owner passkey.");
+    } finally {
+      setDevicePending(false);
     }
   }
 
@@ -480,6 +536,77 @@ export function LoginPage({
           </div>
         ) : (
           <div className="flex flex-col gap-4">
+            <div
+              title="Your passkey and identity are kept by your own Gateways and copied only between machines you own, encrypted end to end. There is no Egregore account."
+              className="rounded-2 border border-border-subtle bg-bg-tertiary px-3 py-2 text-[11px] text-text-muted"
+            >
+              Stays on your machines. Nothing is sent to Egregore&apos;s servers.
+            </div>
+
+            {ownerEnrolled && (
+              <div className="flex flex-col gap-2 rounded-btn border border-border-subtle bg-bg-tertiary p-3.5">
+                <p className="text-[12px] text-text-muted">
+                  {ownerNameMeta ? `Owner: ${ownerNameMeta}` : "Owner passkey ready on this Gateway"}
+                </p>
+                <button
+                  type="button"
+                  disabled={devicePending || !webAuthnAvailable}
+                  onClick={() => void handleDiscoverableOwnerSignIn()}
+                  className="w-full rounded-btn bg-[color:var(--lens-fill-active)] px-4 py-[9px] text-[13px] font-semibold text-text-normal outline-none transition-colors hover:bg-bg-hover disabled:opacity-50"
+                >
+                  {devicePending
+                    ? "Signing in…"
+                    : ownerNameMeta
+                      ? `Sign in as ${ownerNameMeta}`
+                      : "Sign in with passkey"}
+                </button>
+              </div>
+            )}
+
+            {ownerEnrolled === false && !pairParam && (
+              <div className="flex flex-col gap-2 rounded-btn border border-border-subtle bg-bg-tertiary p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12px] font-semibold text-text-normal">
+                    Claim this workspace
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeviceError(null);
+                      setShowOwnerSignup((prev) => !prev);
+                    }}
+                    className="text-[11px] text-text-muted underline-offset-2 hover:text-text-normal hover:underline"
+                  >
+                    {showOwnerSignup ? "Hide owner setup" : "Create owner passkey"}
+                  </button>
+                </div>
+                {showOwnerSignup && (
+                  <form onSubmit={(e) => void handleOwnerSignup(e)} className="flex flex-col gap-2.5 pt-1">
+                    <div className="flex flex-col gap-1">
+                      <label htmlFor="nexus-owner-name" className="text-[11px] font-medium text-text-muted">
+                        Your name
+                      </label>
+                      <input
+                        id="nexus-owner-name"
+                        type="text"
+                        value={ownerSignupName}
+                        onChange={(e) => setOwnerSignupName(e.target.value)}
+                        placeholder="Earl"
+                        className="w-full rounded-2 border border-border-subtle bg-bg-secondary px-3 py-1.5 text-[13px] text-text-normal outline-none focus:ring-2 focus:ring-[color:var(--lens-focus-halo)]"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={devicePending || !webAuthnAvailable}
+                      className="w-full rounded-btn bg-[color:var(--lens-fill-active)] px-4 py-2 text-[12px] font-semibold text-text-normal outline-none transition-colors hover:bg-bg-hover disabled:opacity-50"
+                    >
+                      {devicePending ? "Creating passkey…" : "Create passkey"}
+                    </button>
+                  </form>
+                )}
+              </div>
+            )}
+
             {savedDevice && !showPairForm && (
               <div className="flex flex-col gap-3 rounded-btn border border-border-subtle bg-bg-tertiary p-4">
                 <div>
