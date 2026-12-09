@@ -1387,4 +1387,227 @@ describe("T-956 owner devices pairing, crypto auth, anti-escalation, and persist
     );
     expect(JSON.stringify(audit)).not.toContain(token);
   });
+
+  it("Batch6 0a: accepts shared relay rpId across multiple owned node subdomains and rejects unrelated or bare-TLD rpIds", async () => {
+    const passkey = generateEs256Device();
+    const relayDomain = "node.egregorelabs.io";
+    const originA = `https://node-alpha.${relayDomain}`;
+    const originB = `https://node-beta.${relayDomain}`;
+
+    // Unit-level: shared rpId works across two different node subdomains.
+    expect(
+      verifyWebAuthnAssertion({
+        publicKeySpkiB64: passkey.spkiB64,
+        expectedChallengeB64: "chg_shared_a",
+        allowedOrigins: [originA, originB],
+        allowedRpIds: [relayDomain],
+        assertion: passkey.buildAssertion({
+          challengeB64: "chg_shared_a",
+          origin: originA,
+          rpId: relayDomain,
+        }),
+      }),
+    ).toMatchObject({ ok: true, origin: originA, rpId: relayDomain });
+
+    expect(
+      verifyWebAuthnAssertion({
+        publicKeySpkiB64: passkey.spkiB64,
+        expectedChallengeB64: "chg_shared_b",
+        allowedOrigins: [originA, originB],
+        allowedRpIds: [relayDomain],
+        assertion: passkey.buildAssertion({
+          challengeB64: "chg_shared_b",
+          origin: originB,
+          rpId: relayDomain,
+        }),
+      }),
+    ).toMatchObject({ ok: true, origin: originB, rpId: relayDomain });
+
+    // Unit-level: unrelated rpId, bare TLD ("io"), and non-subdomain origin MUST be rejected.
+    expect(
+      verifyWebAuthnAssertion({
+        publicKeySpkiB64: passkey.spkiB64,
+        expectedChallengeB64: "chg_evil",
+        allowedOrigins: [originA],
+        allowedRpIds: [relayDomain],
+        assertion: passkey.buildAssertion({
+          challengeB64: "chg_evil",
+          origin: originA,
+          rpId: "evil.example",
+        }),
+      }),
+    ).toEqual({ ok: false, reason: "rpid_hash_mismatch" });
+
+    expect(
+      verifyWebAuthnAssertion({
+        publicKeySpkiB64: passkey.spkiB64,
+        expectedChallengeB64: "chg_tld",
+        allowedOrigins: [originA],
+        allowedRpIds: ["io"],
+        assertion: passkey.buildAssertion({
+          challengeB64: "chg_tld",
+          origin: originA,
+          rpId: "io",
+        }),
+      }),
+    ).toEqual({ ok: false, reason: "rpid_hash_mismatch" });
+
+    expect(
+      verifyWebAuthnAssertion({
+        publicKeySpkiB64: passkey.spkiB64,
+        expectedChallengeB64: "chg_nonsub",
+        allowedOrigins: ["https://badnode.egregorelabs.io"],
+        allowedRpIds: [relayDomain],
+        assertion: passkey.buildAssertion({
+          challengeB64: "chg_nonsub",
+          origin: "https://badnode.egregorelabs.io",
+          rpId: relayDomain,
+        }),
+      }),
+    ).toEqual({ ok: false, reason: "rpid_hash_mismatch" });
+
+    // End-to-end HTTP on TWO relay-mode nodes (no allowedWebAuthnOrigins override).
+    const setupRelayNode = async (suffix: string) => {
+      const folder = await mkdtemp(join(tmpdir(), `nexus-shared-rpid-${suffix}-`));
+      tempDirs.push(folder);
+      const db = createClient({ url: pathToFileURL(join(folder, "gateway.db")).href });
+      openDbs.push(db);
+      await migrateGatewayStore(db);
+      const clock = 1_700_000_000_000;
+      const signing = loadOrCreateNodeSigningIdentity({
+        nexusHome: folder,
+        readMachineId: () => `shared-rpid-machine-${suffix}-${folder}`,
+        now: () => clock,
+      });
+      await updateRemoteAccessPolicy(db, {
+        enabled: true,
+        carrierMode: "relay",
+        relayUrl: `https://${relayDomain}`,
+        now: clock,
+      });
+      const dispatch = makeDispatch({
+        db: async () => db,
+        canonicalDb: () => db,
+        authMode: "local-operator",
+        now: () => clock,
+        nodeSigningIdentity: () => signing,
+        deviceSessionHub: new DeviceSessionHub(),
+        remoteAddress: "127.0.0.1",
+        requireLocalSocket: true,
+      });
+      return { signing, dispatch, origin: `https://${signing.nodeId}.${relayDomain}` };
+    };
+
+    const nodeA = await setupRelayNode("a");
+    const nodeB = await setupRelayNode("b");
+    expect(nodeA.origin).not.toBe(nodeB.origin);
+
+    for (const node of [nodeA, nodeB]) {
+      const issueRes = await node.dispatch(
+        new Request("http://127.0.0.1/api/v1/devices/enrollments", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({}),
+        }),
+      );
+      expect(issueRes.status).toBe(201);
+      const issued = (await issueRes.json()) as {
+        enrollmentId: string;
+        pairingCode: string;
+        confirmationCode: string;
+      };
+
+      const popPayload = canonicalEnrollmentProofPayload({
+        nodeId: node.signing.nodeId,
+        enrollmentCode: issued.pairingCode,
+        publicKeyFingerprint: passkey.fingerprint,
+      });
+
+      // Unrelated rpId rejected at enroll/claim.
+      const badClaim = await node.dispatch(
+        new Request(`${node.origin}/api/v1/device-auth/enroll/claim`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            pairingCode: issued.pairingCode,
+            label: "Shared Passkey",
+            deviceKind: "browser",
+            authKind: "webauthn_es256",
+            publicKeySpkiB64: passkey.spkiB64,
+            proofAssertion: passkey.buildAssertion({
+              challengeB64: sha256Base64Url(popPayload),
+              origin: node.origin,
+              rpId: "evil.example",
+            }),
+          }),
+        }),
+      );
+      expect(badClaim.status).toBe(401);
+
+      // Shared parent relay rpId accepted at enroll/claim.
+      const claimRes = await node.dispatch(
+        new Request(`${node.origin}/api/v1/device-auth/enroll/claim`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            pairingCode: issued.pairingCode,
+            label: "Shared Passkey",
+            deviceKind: "browser",
+            authKind: "webauthn_es256",
+            publicKeySpkiB64: passkey.spkiB64,
+            proofAssertion: passkey.buildAssertion({
+              challengeB64: sha256Base64Url(popPayload),
+              origin: node.origin,
+              rpId: relayDomain,
+            }),
+          }),
+        }),
+      );
+      expect(claimRes.status).toBe(202);
+
+      const approveRes = await node.dispatch(
+        new Request(`http://127.0.0.1/api/v1/devices/enrollments/${issued.enrollmentId}/approve`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ confirmationCode: issued.confirmationCode }),
+        }),
+      );
+      expect(approveRes.status).toBe(200);
+      const { device } = (await approveRes.json()) as { device: { deviceId: string } };
+
+      const chRes = await node.dispatch(
+        new Request(`${node.origin}/api/v1/device-auth/challenge`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ deviceId: device.deviceId }),
+        }),
+      );
+      expect(chRes.status).toBe(200);
+      const ch = (await chRes.json()) as {
+        challengeId: string;
+        challengeB64: string;
+        keyEpoch: number;
+        webAuthnRpId?: string | null;
+      };
+      expect(ch.webAuthnRpId).toBe(relayDomain);
+
+      const verifyRes = await node.dispatch(
+        new Request(`${node.origin}/api/v1/device-auth/verify`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            deviceId: device.deviceId,
+            challengeId: ch.challengeId,
+            keyEpoch: ch.keyEpoch,
+            assertion: passkey.buildAssertion({
+              challengeB64: ch.challengeB64,
+              origin: node.origin,
+              rpId: relayDomain,
+            }),
+          }),
+        }),
+      );
+      expect(verifyRes.status).toBe(200);
+    }
+  });
 });

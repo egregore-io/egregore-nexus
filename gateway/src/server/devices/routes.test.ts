@@ -96,6 +96,7 @@ describe("Device Web-UI auth & enrollment status routes", () => {
       nodeId: env.signing.nodeId,
       keyEpoch: env.signing.keyEpoch,
       remoteAccessEnabled: false,
+      webAuthnRpId: null,
     });
 
     await updateRemoteAccessPolicy(env.db, {
@@ -112,6 +113,7 @@ describe("Device Web-UI auth & enrollment status routes", () => {
       nodeId: env.signing.nodeId,
       keyEpoch: env.signing.keyEpoch,
       remoteAccessEnabled: true,
+      webAuthnRpId: null,
     });
   });
 
@@ -723,6 +725,222 @@ describe("Device Web-UI auth & enrollment status routes", () => {
       enabled: false,
       policyRevision: 3,
       updatedAt: clock,
+    });
+  });
+
+  it("Batch6 0a: exposes overview.remoteAccess.pairing and webAuthnRpId across relay, custom relay, direct HTTPS, and tunnel relayBlind", async () => {
+    const folder = await mkdtemp(join(tmpdir(), "nexus-device-pairing-cap-"));
+    tempDirs.push(folder);
+    const db = createClient({ url: pathToFileURL(join(folder, "gateway.db")).href });
+    openDbs.push(db);
+    await migrateGatewayStore(db);
+
+    let clock = 1_700_000_000_000;
+    const signing = loadOrCreateNodeSigningIdentity({
+      nexusHome: folder,
+      readMachineId: () => `device-pairing-machine-${folder}`,
+      now: () => clock,
+    });
+    let mockRelayBlind = false;
+    const mockTunnelClient = {
+      syncPolicy: () => undefined,
+      getStatus: () => ({
+        state: "connected" as const,
+        publicUrl: `https://${signing.nodeId}.node.egregorelabs.io`,
+        relayUrl: "https://node.egregorelabs.io",
+        lastError: null,
+        connectedAt: null,
+        ...(mockRelayBlind ? { relayBlind: true } : {}),
+      }),
+    };
+    const dispatch = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => db,
+      authMode: "local-operator",
+      now: () => clock,
+      nodeSigningIdentity: () => signing,
+      tunnelClient: () => mockTunnelClient as never,
+      deviceSessionHub: new DeviceSessionHub(),
+      remoteAddress: "127.0.0.1",
+      requireLocalSocket: true,
+    });
+
+    // 1. Default OFF: pairing = { sharedPasskeyDomain: null, relayBlind: false, ready: false }, webAuthnRpId: null.
+    const initialDevices = await dispatch(new Request("http://127.0.0.1/api/v1/devices"));
+    expect(initialDevices.status).toBe(200);
+    expect(await initialDevices.json()).toMatchObject({
+      remoteAccess: {
+        enabled: false,
+        pairing: {
+          sharedPasskeyDomain: null,
+          relayBlind: false,
+          ready: false,
+        },
+      },
+    });
+    const initialInfo = await dispatch(new Request("http://127.0.0.1/api/v1/device-auth/info"));
+    expect(await initialInfo.json()).toMatchObject({
+      remoteAccessEnabled: false,
+      webAuthnRpId: null,
+    });
+
+    // 2. Default relay mode: sharedPasskeyDomain = "node.egregorelabs.io", relayBlind = false, ready = false.
+    const relayPut = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true, carrierMode: "relay" }),
+      }),
+    );
+    expect(relayPut.status).toBe(200);
+    expect(await relayPut.json()).toMatchObject({
+      carrierMode: "relay",
+      pairing: {
+        sharedPasskeyDomain: "node.egregorelabs.io",
+        relayBlind: false,
+        ready: false,
+      },
+    });
+    const relayDevices = await dispatch(new Request("http://127.0.0.1/api/v1/devices"));
+    expect(await relayDevices.json()).toMatchObject({
+      remoteAccess: {
+        pairing: {
+          sharedPasskeyDomain: "node.egregorelabs.io",
+          relayBlind: false,
+          ready: false,
+        },
+      },
+    });
+    const relayInfo = await dispatch(
+      new Request(`https://${signing.nodeId}.node.egregorelabs.io/api/v1/device-auth/info`),
+    );
+    expect(await relayInfo.json()).toMatchObject({
+      remoteAccessEnabled: true,
+      webAuthnRpId: "node.egregorelabs.io",
+    });
+
+    // 3. Custom self-hosted relay: sharedPasskeyDomain = "relay.acme.org", relayBlind = false, ready = false.
+    const customPut = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          carrierMode: "relay",
+          relayUrl: "https://relay.acme.org",
+        }),
+      }),
+    );
+    expect(customPut.status).toBe(200);
+    expect(await customPut.json()).toMatchObject({
+      relayUrl: "https://relay.acme.org",
+      pairing: {
+        sharedPasskeyDomain: "relay.acme.org",
+        relayBlind: false,
+        ready: false,
+      },
+    });
+    const customInfo = await dispatch(
+      new Request(`https://${signing.nodeId}.relay.acme.org/api/v1/device-auth/info`),
+    );
+    expect(await customInfo.json()).toMatchObject({
+      remoteAccessEnabled: true,
+      webAuthnRpId: "relay.acme.org",
+    });
+
+    // 4. Localhost/IP relay: sharedPasskeyDomain = null, relayBlind = false, ready = false.
+    const ipRelayPut = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          carrierMode: "relay",
+          relayUrl: "http://127.0.0.1:8787",
+        }),
+      }),
+    );
+    expect(ipRelayPut.status).toBe(200);
+    expect(await ipRelayPut.json()).toMatchObject({
+      pairing: {
+        sharedPasskeyDomain: null,
+        relayBlind: false,
+        ready: false,
+      },
+    });
+
+    // 5. Tunnel reporting relayBlind: true on a valid domain relay flips ready -> true.
+    mockRelayBlind = true;
+    await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          carrierMode: "relay",
+          relayUrl: "https://node.egregorelabs.io",
+        }),
+      }),
+    );
+    const blindSettings = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access"),
+    );
+    expect(await blindSettings.json()).toMatchObject({
+      pairing: {
+        sharedPasskeyDomain: "node.egregorelabs.io",
+        relayBlind: true,
+        ready: true,
+      },
+    });
+    mockRelayBlind = false;
+
+    // 6. Direct HTTPS: sharedPasskeyDomain = null, relayBlind = true, ready = true.
+    const directHttpsPut = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          carrierMode: "direct",
+          publicUrl: "https://direct.acme.org",
+        }),
+      }),
+    );
+    expect(directHttpsPut.status).toBe(200);
+    expect(await directHttpsPut.json()).toMatchObject({
+      pairing: {
+        sharedPasskeyDomain: null,
+        relayBlind: true,
+        ready: true,
+      },
+    });
+    const directInfo = await dispatch(
+      new Request("https://direct.acme.org/api/v1/device-auth/info"),
+    );
+    expect(await directInfo.json()).toMatchObject({
+      remoteAccessEnabled: true,
+      webAuthnRpId: "direct.acme.org",
+    });
+
+    // 7. Proxy HTTPS: relayBlind = false, ready = false.
+    const proxyPut = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          carrierMode: "proxy",
+          publicUrl: "https://proxy.acme.org",
+        }),
+      }),
+    );
+    expect(proxyPut.status).toBe(200);
+    expect(await proxyPut.json()).toMatchObject({
+      pairing: {
+        sharedPasskeyDomain: null,
+        relayBlind: false,
+        ready: false,
+      },
     });
   });
 });

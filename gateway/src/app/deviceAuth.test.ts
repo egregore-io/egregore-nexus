@@ -65,9 +65,9 @@ function installMockWebAuthn(origin = "https://node.example.com", flags = 0x05, 
           },
         };
       }),
-      get: vi.fn(async (opts: { publicKey: { challenge: ArrayBuffer } }) => {
+      get: vi.fn(async (opts: { publicKey: { challenge: ArrayBuffer; rpId?: string } }) => {
         getCalls.push(opts);
-        const rpId = window.location.hostname || "localhost";
+        const rpId = opts.publicKey.rpId || window.location.hostname || "localhost";
         const authData = Buffer.alloc(37);
         sha256Buffer(rpId).copy(authData, 0);
         authData[32] = flags;
@@ -565,5 +565,91 @@ describe("deviceAuth", () => {
     expect(formatDeviceScopeBadge(["read"])).toBe("Read-only");
     expect(formatDeviceScopeBadge(["read", "message"])).toBe("Message");
     expect(formatDeviceScopeBadge(["read", "message", "operate"])).toBe("Operate");
+  });
+
+  it("Batch6 0a: passes Gateway-supplied webAuthnRpId to navigator.credentials.create (rp.id) and navigator.credentials.get (rpId)", async () => {
+    const mockWa = installMockWebAuthn("https://node-abc.node.egregorelabs.io");
+    const sharedRpId = "node.egregorelabs.io";
+
+    const fakeFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/device-auth/info") {
+        return Response.json({
+          nodeId: "node-abc",
+          keyEpoch: 2,
+          remoteAccessEnabled: true,
+          webAuthnRpId: sharedRpId,
+        });
+      }
+      if (url === "/api/v1/device-auth/enroll/claim") {
+        return Response.json(
+          {
+            status: "pending_approval",
+            enrollmentId: "denr_shared_1",
+            confirmationCode: "111-222",
+            expiresAt: 1_800_000_000_000,
+          },
+          { status: 202 },
+        );
+      }
+      if (url === "/api/v1/device-auth/challenge") {
+        return Response.json({
+          challengeId: "dchg_shared_1",
+          challengeB64: Buffer.from("shared-rpid-challenge-32bytes!!!").toString("base64url"),
+          deviceId: "dev_shared_1",
+          nodeId: "node-abc",
+          keyEpoch: 2,
+          expiresAt: 1_800_000_120_000,
+          webAuthnRpId: sharedRpId,
+        });
+      }
+      if (url === "/api/v1/device-auth/verify") {
+        return Response.json({
+          sessionId: "dvs_shared_1",
+          deviceId: "dev_shared_1",
+          keyEpoch: 2,
+          policyRevision: 1,
+          expiresAt: 1_800_010_000_000,
+          scopes: ["read"],
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as unknown as typeof fetch;
+
+    const claimed = await claimDeviceEnrollment({
+      pairingInput: "nx_pair_shared_rpid",
+      label: "Shared Relay Browser",
+      fetchImpl: fakeFetch,
+    });
+
+    expect(mockWa.createCalls[0]).toMatchObject({
+      publicKey: {
+        rp: { id: sharedRpId },
+      },
+    });
+    expect(mockWa.getCalls[0]).toMatchObject({
+      publicKey: {
+        rpId: sharedRpId,
+      },
+    });
+
+    const saved = {
+      deviceId: "dev_shared_1",
+      label: claimed.label,
+      deviceKind: claimed.deviceKind,
+      authKind: claimed.authKind,
+      nodeId: "node-abc",
+      keyEpoch: 2,
+      publicKeyFingerprint: claimed.publicKeyFingerprint,
+      credentialId: claimed.credentialId,
+    };
+    saveOwnerDevice(saved);
+
+    await signInRegisteredDevice("dev_shared_1", { device: saved, fetchImpl: fakeFetch });
+    expect(mockWa.getCalls[1]).toMatchObject({
+      publicKey: {
+        rpId: sharedRpId,
+      },
+    });
   });
 });
