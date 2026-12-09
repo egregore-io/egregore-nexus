@@ -476,4 +476,139 @@ describe("durable DM receipt recovery", () => {
       await rm(folder, { recursive: true, force: true });
     }
   });
+
+  it("RED-1: recovers 504 peer_delivery_uncertain via bounded retry with the exact frozen deliveryId", async () => {
+    const call = vi.fn<PeerLinkManager["callRpcForGeneration"]>();
+    const waitReady = vi.fn<PeerLinkManager["waitForPeerReady"]>().mockResolvedValue(true);
+    const ensureHealthy = vi.fn<PeerLinkManager["ensurePeerHealthyOrRecover"]>().mockResolvedValue(true);
+    const current = vi.fn(async () => {});
+    const params = { deliveryId: "uncertain-original", toAgentId: "agent-exact", body: "hello uncertain" };
+
+    call
+      .mockRejectedValueOnce(
+        new PeerLinkError("peer_delivery_uncertain", "DM acceptance receipt unavailable", 504, {
+          deliveryId: "uncertain-original",
+        }),
+      )
+      .mockResolvedValueOnce({ ok: true, messageId: "durable-recovered-after-504" });
+
+    const result = await sendDmWithReceiptRecovery<{ ok: boolean; messageId: string }>({
+      manager: {
+        async callRpcForGeneration<T>(...args: Parameters<PeerLinkManager["callRpcForGeneration"]>): Promise<T> {
+          return await call(...args) as T;
+        },
+        waitForPeerReady: waitReady,
+        ensurePeerHealthyOrRecover: ensureHealthy,
+      },
+      node: "peer",
+      generation: 7,
+      deliveryId: "uncertain-original",
+      params,
+      assertCurrentLink: current,
+      recoveryTimeoutMs: 5_000,
+    });
+
+    expect(result).toEqual({ ok: true, messageId: "durable-recovered-after-504" });
+    expect(call).toHaveBeenCalledTimes(2);
+    expect(call.mock.calls[0]!.slice(0, 4)).toEqual(call.mock.calls[1]!.slice(0, 4));
+    expect(call.mock.calls[1]![3]).toEqual(params);
+    expect(ensureHealthy).toHaveBeenCalledWith("peer", 7, expect.any(Number), { forceProbe: false });
+  });
+
+  it("RED-2: ensurePeerHealthyOrRecover forces peer.ping liveness probe when forceProbe is true even if an unrelated frame arrived < 2s ago", async () => {
+    const folder = await mkdtemp(join(tmpdir(), "dm-force-probe-fresh-activity-"));
+    const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
+    const bus = new GatewayChangeBus();
+    let fakeNow = 1_000_000;
+    const manager = new PeerLinkManager({
+      db: () => db,
+      localNodeName: "desk",
+      machineIdReader: () => `machine-${folder}`,
+      changeBus: bus,
+      reconnectInitialMs: 50,
+      reconnectMaxMs: 100,
+      pingIntervalMs: 10_000,
+      now: () => fakeNow,
+    });
+
+    const wss = new WebSocketServer({ noServer: true });
+    const server = createServer((_req, res) => { res.statusCode = 404; res.end(); });
+    server.on("upgrade", (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+    const remoteNodeId = "d315b98b-8ba2-4aba-952b-e824183758cb";
+    let connCount = 0;
+    let conn1Pings = 0;
+    const sockets = new Set<WebSocket>();
+    wss.on("connection", (ws) => {
+      sockets.add(ws);
+      const connIndex = ++connCount;
+      ws.on("message", (raw) => {
+        const frame = JSON.parse(String(raw)) as { t?: string; ts?: number };
+        if (frame.t === "peer.hello") {
+          ws.send(JSON.stringify({
+            t: "peer.welcome",
+            version: PEER_PROTOCOL_VERSION,
+            linkProtocolVersion: LINK_PROTOCOL_VERSION,
+            node: "box2",
+            nodeId: remoteNodeId,
+            ownerName: "earl",
+            fingerprint: "fp-box2",
+            approvalState: "approved",
+            capabilities: ["roster", "bus"],
+          }));
+          if (connIndex === 1) {
+            // Unrelated inbound frame refreshes lastActivityAt right before timeout recovery.
+            ws.send(JSON.stringify({
+              t: "roster.snapshot",
+              node: "box2",
+              revision: 1,
+              agents: [],
+            }));
+          }
+        } else if (frame.t === "peer.ping") {
+          if (connIndex === 1) {
+            conn1Pings += 1;
+            // Connection 1 blackholes pings while still having recent unrelated activity.
+          } else {
+            ws.send(JSON.stringify({ t: "peer.pong", ts: frame.ts }));
+          }
+        }
+      });
+    });
+
+    try {
+      await manager.start();
+      await manager.addOutboundLink("box2", `http://127.0.0.1:${port}`, "nxlink_force_probe_12345678", "owner", {
+        expectedRemoteNodeId: remoteNodeId,
+      });
+      await vi.waitFor(() => expect(manager.isPeerConnected("box2")).toBe(true));
+
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        // Advance by only 100ms (< 2_000ms staleThresholdMs), then forceProbe.
+        fakeNow += 100;
+        const healthy = await manager.ensurePeerHealthyOrRecover("box2", 1, 4_000, { forceProbe: true });
+        expect(healthy).toBe(true);
+        expect(conn1Pings).toBeGreaterThanOrEqual(1);
+        expect(connCount).toBe(2);
+        const abnormalLog = warnSpy.mock.calls.find(
+          (args) => String(args[0]).includes("abnormal disconnect") && String(args[1]).includes("liveness_probe_timeout"),
+        );
+        expect(abnormalLog).toBeTruthy();
+        expect(JSON.stringify(abnormalLog)).not.toContain("nxlink_");
+      } finally {
+        warnSpy.mockRestore();
+      }
+    } finally {
+      for (const s of sockets) s.terminate();
+      await manager.stop();
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
+      await rm(folder, { recursive: true, force: true });
+    }
+  });
 });

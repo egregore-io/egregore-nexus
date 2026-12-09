@@ -207,8 +207,8 @@ export function resolvePeerRelayLimits(limits: PeerRelayLimits = {}): ResolvedPe
     maxGlobalPendingBytes: Math.max(1, limits.maxGlobalPendingBytes ?? 16 * 1024 * 1024),
     maxOutboundBufferedBytes: Math.max(1, limits.maxOutboundBufferedBytes ?? 8 * 1024 * 1024),
     dialerAcceptTimeoutMs: Math.max(10, limits.dialerAcceptTimeoutMs ?? 10_000),
-    idleTimeoutMs: Math.max(50, limits.idleTimeoutMs ?? 60_000),
-    pingIntervalMs: Math.max(50, limits.pingIntervalMs ?? 15_000),
+    idleTimeoutMs: Math.max(50, limits.idleTimeoutMs ?? 30_000),
+    pingIntervalMs: Math.max(50, limits.pingIntervalMs ?? 10_000),
     rateLimitBytesPerSec,
     rateLimitBurstBytes,
     maxTotalSessions: Math.max(1, limits.maxTotalSessions ?? 256),
@@ -586,6 +586,7 @@ export class PeerRelay {
             ws,
             RELAY_CLOSE_RATE_LIMITED,
             "listener capacity exceeded",
+            "listen",
           );
           return;
         }
@@ -599,7 +600,12 @@ export class PeerRelay {
         };
         this.listeners.set(slot, entry);
         if (prev && prev !== entry) {
-          void this.closeWebSocketQuietly(prev.ws, RELAY_CLOSE_SLOT_REPLACED, "slot replaced");
+          void this.closeWebSocketQuietly(
+            prev.ws,
+            RELAY_CLOSE_SLOT_REPLACED,
+            "slot replaced",
+            "listen",
+          );
         }
 
         ws.on("pong", () => {
@@ -687,7 +693,12 @@ export class PeerRelay {
           this.memberReservedSessionCount(liveListener.memberId) >= this.limits.maxSessionsPerMember ||
           this.slotPendingDialerCount(slot) >= this.limits.maxPendingDialersPerSlot
         ) {
-          void this.closeWebSocketQuietly(ws, RELAY_CLOSE_RATE_LIMITED, "relay capacity exceeded");
+          void this.closeWebSocketQuietly(
+            ws,
+            RELAY_CLOSE_RATE_LIMITED,
+            "relay capacity exceeded",
+            "connect",
+          );
           return;
         }
 
@@ -717,7 +728,12 @@ export class PeerRelay {
           if (!this.consumeTokens(pending.bucket, bytes)) {
             this.stats.totalRateLimited += 1;
             this.detachPendingDialer(sessionId, pending);
-            void this.closeWebSocketQuietly(ws, RELAY_CLOSE_RATE_LIMITED, "rate limit exceeded");
+            void this.closeWebSocketQuietly(
+              ws,
+              RELAY_CLOSE_RATE_LIMITED,
+              "rate limit exceeded",
+              "connect",
+            );
             return;
           }
           if (
@@ -731,6 +747,7 @@ export class PeerRelay {
               ws,
               RELAY_CLOSE_BUFFER_OVERFLOW,
               "pending buffer limit exceeded",
+              "connect",
             );
             return;
           }
@@ -760,7 +777,7 @@ export class PeerRelay {
           if (this.pendingSessions?.get(sessionId) !== pending) return;
           this.detachPendingDialer(sessionId, pending);
           this.stats.totalDialerTimeouts += 1;
-          void this.closeWebSocketQuietly(ws, RELAY_CLOSE_TIMEOUT, "accept timeout");
+          void this.closeWebSocketQuietly(ws, RELAY_CLOSE_TIMEOUT, "accept timeout", "connect");
         }, this.limits.dialerAcceptTimeoutMs);
 
         this.pendingSessions.set(sessionId, pending);
@@ -780,6 +797,7 @@ export class PeerRelay {
             liveListener.ws,
             RELAY_CLOSE_BUFFER_OVERFLOW,
             "listener buffer limit exceeded",
+            "listen",
           );
           void this.closeWebSocketQuietly(ws, RELAY_CLOSE_NOT_FOUND, "relay listener unavailable");
           return;
@@ -904,11 +922,13 @@ export class PeerRelay {
             acceptWs,
             RELAY_CLOSE_RATE_LIMITED,
             "relay capacity exceeded",
+            "accept",
           );
           void this.closeWebSocketQuietly(
             pending.dialerWs,
             RELAY_CLOSE_RATE_LIMITED,
             "relay capacity exceeded",
+            "connect",
           );
           return;
         }
@@ -1047,6 +1067,7 @@ export class PeerRelay {
     session.closed = true;
     this.activeSessions?.delete(session.sessionId);
     this.stats.totalSessionsCompleted += 1;
+    this.logAbnormalClose("session", code, reason);
     propagateClose(session.dialerWs, code, reason);
     propagateClose(session.acceptWs, code, reason);
   }
@@ -1176,7 +1197,12 @@ export class PeerRelay {
       for (const entry of [...this.listeners.values()]) {
         if (currentNow - entry.lastActivityAt > this.limits.idleTimeoutMs) {
           this.listeners.delete(entry.slot);
-          void this.closeWebSocketQuietly(entry.ws, RELAY_CLOSE_TIMEOUT, "listener idle timeout");
+          void this.closeWebSocketQuietly(
+            entry.ws,
+            RELAY_CLOSE_TIMEOUT,
+            "listener idle timeout",
+            "listen",
+          );
           continue;
         }
         if (
@@ -1215,7 +1241,37 @@ export class PeerRelay {
     ws.once("close", onClose);
   }
 
-  private closeWebSocketQuietly(ws: WebSocket, code: number, reason: string): Promise<void> {
+  private logAbnormalClose(
+    role: "listen" | "connect" | "accept" | "session",
+    code: number,
+    reason: string,
+  ): void {
+    if (this.stopped) return;
+    if (
+      code !== RELAY_CLOSE_TIMEOUT &&
+      code !== RELAY_CLOSE_SLOT_REPLACED &&
+      code !== RELAY_CLOSE_BUFFER_OVERFLOW &&
+      code !== RELAY_CLOSE_RATE_LIMITED
+    ) {
+      return;
+    }
+    try {
+      console.warn(
+        "[gateway:peer-relay] abnormal close",
+        JSON.stringify({ role, code, reason: truncateCloseReason(reason) }),
+      );
+    } catch {
+      // Logging must never interfere with relay transport.
+    }
+  }
+
+  private closeWebSocketQuietly(
+    ws: WebSocket,
+    code: number,
+    reason: string,
+    role: "listen" | "connect" | "accept" = "connect",
+  ): Promise<void> {
+    this.logAbnormalClose(role, code, reason);
     this.attachSocketErrorGuard(ws);
     if (ws.readyState === WebSocket.CLOSED) return Promise.resolve();
     return new Promise<void>((resolve) => {
@@ -1314,6 +1370,29 @@ function propagateClose(ws: WebSocket, code: number, reason?: Buffer | string): 
     } catch {
       /* ignore */
     }
+    return;
+  }
+  const abnormalClose =
+    code === 1006 || code === 1011 || code >= 4400 || !isValidWsCloseCode(code);
+  if (abnormalClose && (ws as WebSocket).readyState !== WebSocket.CLOSED) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const clear = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    ws.once("close", clear);
+    timer = setTimeout(() => {
+      timer = undefined;
+      ws.removeListener("close", clear);
+      try {
+        ws.terminate();
+      } catch {
+        /* ignore */
+      }
+    }, 1_500);
+    timer.unref?.();
   }
 }
 

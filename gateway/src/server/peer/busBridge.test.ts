@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -2346,5 +2347,86 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
       deliveryId,
       remoteMessageId: "m_milan_remote_2",
     });
+  });
+
+  it("RED-3: waits for peer reconnect on explicit same-idempotencyKey retry of an unacknowledged DM and delivers with zero duplicates", async () => {
+    const desk = await createBusNode("desk", "earl");
+    const box2 = await createBusNode("box2", "operator");
+    await seedLocalAgent(box2.db, { agentId: "a_box2_claude", name: "claude", harness: "claude" });
+    await connectPair(desk, box2);
+
+    await waitFor(async () => {
+      const rows = await desk.db.execute("SELECT 1 FROM peer_remote_agents WHERE agent_id = 'a_box2_claude'");
+      return rows.rows.length === 1;
+    });
+
+    const link = (await getPeerLink(desk.db, "box2"))!;
+    expect(link).toBeTruthy();
+
+    const caller = humanCaller("earl");
+    const callerKey = caller.sessionId!;
+    const idemKey = "retry-while-reconnecting-1";
+    const deliveryId = `dm_${createHash("sha256")
+      .update(`${desk.name}\0${callerKey}\0${idemKey}`, "utf8")
+      .digest("hex")
+      .slice(0, 32)}`;
+    const localMessageId = `peer_dm_out_${createHash("sha256")
+      .update(`${desk.name}\0${deliveryId}`, "utf8")
+      .digest("hex")
+      .slice(0, 24)}`;
+
+    await bindPeerDmDelivery(desk.db, {
+      originNode: desk.name,
+      deliveryId,
+      callerKey,
+      peerNode: "box2",
+      targetName: "claude",
+      targetAgentId: "a_box2_claude",
+      localMessageId,
+      peerLinkId: link.linkId,
+      peerNodeId: link.remoteNodeId,
+      peerLinkGeneration: link.generation,
+      senderName: caller.name,
+      senderKind: Kind.Human,
+      senderLocality: Locality.Local,
+      now: Date.now(),
+    });
+
+    // Drop the active socket so desk is momentarily !isPeerConnected while auto-reconnecting.
+    const activeConn = (desk.manager as unknown as {
+      active: Map<string, { ws: { terminate: () => void } }>;
+    }).active.get("box2")!;
+    expect(activeConn).toBeTruthy();
+    activeConn.ws.terminate();
+    await waitFor(() => !desk.manager.isPeerConnected("box2"));
+
+    const retryReq = {
+      method: "POST" as const,
+      path: "/api/v1/messages",
+      query: {},
+      headers: { "idempotency-key": idemKey },
+      caller,
+      body: { to: { verb: "dm", name: "claude@box2" }, body: "retry during reconnect" },
+    };
+    const retryRes = await handle(retryReq, routerDepsFor(desk));
+    expect(retryRes.status).toBe(201);
+    expect(box2.receivedDms).toHaveLength(1);
+    expect(box2.receivedDms[0]).toMatchObject({
+      to: "claude",
+      from: "earl@desk",
+      body: "retry during reconnect",
+    });
+
+    const row = await desk.db.execute({
+      sql: "SELECT remote_message_id FROM peer_dm_deliveries WHERE origin_node = ? AND delivery_id = ?",
+      args: [desk.name, deliveryId],
+    });
+    expect(row.rows[0]?.remote_message_id).toBeTruthy();
+
+    // Replaying the same idempotency key again must stay idempotent with zero duplicates.
+    const replayRes = await handle(retryReq, routerDepsFor(desk));
+    expect(replayRes.status).toBe(201);
+    expect(replayRes.body).toEqual(retryRes.body);
+    expect(box2.receivedDms).toHaveLength(1);
   });
 });

@@ -776,7 +776,20 @@ export class PeerBusBridge {
       }
     }
 
-    this.assertPeerReachable(target.node);
+    if (!this.manager.isPeerConnected(target.node)) {
+      const recoverable =
+        peerLink.approvalState === "approved" &&
+        peerLink.status !== "error" &&
+        this.manager.currentLinkGeneration(target.node) === peerLink.generation;
+      if (recoverable) {
+        if (existing && !existing.remoteMessageId) {
+          await this.manager.waitForPeerReady(target.node, peerLink.generation, 10_000);
+        } else if (this.manager.isPeerConnecting(target.node)) {
+          await this.manager.waitForInFlightConnection(target.node, peerLink.generation, 2_000);
+        }
+      }
+      this.assertPeerReachable(target.node);
+    }
 
     const createdAt = this.now();
     const bound = await bindPeerDmDelivery(db, {
