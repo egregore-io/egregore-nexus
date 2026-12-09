@@ -22,7 +22,14 @@ import {
   validateCommandArgs,
 } from "./commandRegistry.mjs";
 import { bindWebSocketCsrf } from "../auth/browserMutationAuth.mjs";
-import { currentSocketLocality } from "../auth/requestIdentity";
+import { currentSocketLocality, resolveGatewayCaller } from "../auth/requestIdentity";
+import { webAuthModeFromEnv } from "../auth/webAuthMode";
+import {
+  handleTerminalWs,
+  isAuthorizedLocalTerminalCaller,
+  isTerminalWsPath,
+} from "../terminal/bridge";
+import { subscribeRemoteSessionPush } from "../peer/sessionProxy";
 import {
   checkDeviceOperateGrant,
   DEVICE_SESSION_COOKIE_NAME,
@@ -385,6 +392,36 @@ export function handleWs(socket, request, deps = {}) {
               }),
             );
           }
+        } else if (deps.peerLinkManager && deps.peerLinkManager.currentLinkMode(remoteNode) === "owner") {
+          let pushCancelled = false;
+          let pushUnsub;
+          sessionPushUnsubscribes.push(() => {
+            pushCancelled = true;
+            pushUnsub?.();
+          });
+          void resolvePeerCaller().then((peerCaller) => {
+            if (pushCancelled || finished || !peerCaller) return;
+            pushUnsub = subscribeRemoteSessionPush(
+              deps.peerLinkManager,
+              {
+                node: remoteNode,
+                agentId: boundTarget.agentId,
+                sessionId: boundTarget.expectedSessionId,
+                runtimeId: runtimeId ?? boundTarget.expectedSessionId,
+                remoteName: boundTarget.name,
+                qualifiedName: `${boundTarget.name}@${remoteNode}`,
+              },
+              peerCaller,
+              (frame) => {
+                if (finished || !frame || typeof frame !== "object") return;
+                if (frame.t === "session.model") {
+                  sendSessionModelDeduped(frame);
+                } else {
+                  sendJson(socket, frame);
+                }
+              },
+            );
+          });
         }
       }
       const sseObserver = boundTarget && deps.commandQueueHub?.requestRefresh
@@ -713,6 +750,61 @@ export async function attachAguiWsUpgrade(server, options = {}) {
     if (ACP_WS_PATH.test(url.pathname)) {
       if (options.acpTransport) void options.acpTransport.upgrade(req, socket, head, request).catch(() => socket.destroy());
       else socket.destroy();
+      return;
+    }
+    if (isTerminalWsPath(url.pathname)) {
+      if (isTunneled) {
+        writeUpgradeRejection(socket, 403, "Forbidden");
+        return;
+      }
+      const onErr = () => {};
+      socket.on("error", onErr);
+      const authMode = options.authMode ?? webAuthModeFromEnv(process.env);
+      void resolveGatewayCaller(
+        request,
+        {
+          authMode,
+          db: options.db ?? options.canonicalDb,
+          canonicalDb: options.canonicalDb,
+        },
+        { rejectInvalidExplicit: true, requireIdentity: false },
+      )
+        .then((resolved) => {
+          socket.removeListener("error", onErr);
+          if (stopped || socket.destroyed) return;
+          if ("rejection" in resolved) {
+            const st = resolved.rejection.status === 403 ? 403 : 401;
+            writeUpgradeRejection(socket, st, st === 403 ? "Forbidden" : "Unauthorized");
+            return;
+          }
+          const caller = resolved.caller;
+          if (!caller) {
+            writeUpgradeRejection(socket, 401, "Unauthorized");
+            return;
+          }
+          if (!isAuthorizedLocalTerminalCaller(caller)) {
+            writeUpgradeRejection(socket, 403, "Forbidden");
+            return;
+          }
+          const remoteNode = stringField(url.searchParams.get("node"));
+          if (remoteNode && options.peerLinkManager && options.peerLinkManager.currentLinkMode(remoteNode) !== "owner") {
+            writeUpgradeRejection(socket, 403, "Forbidden");
+            return;
+          }
+          wss.handleUpgrade(req, socket, head, (ws) => {
+            void handleTerminalWs(ws, request, {
+              caller,
+              isTunneled: false,
+              canonicalDb: options.canonicalDb,
+              peerLinkManager: options.peerLinkManager,
+              nexusHome: options.nexusHome,
+            });
+          });
+        })
+        .catch(() => {
+          socket.removeListener("error", onErr);
+          if (!socket.destroyed) writeUpgradeRejection(socket, 401, "Unauthorized");
+        });
       return;
     }
     if (url.pathname !== AGUI_WS_PATH && !SESSION_EVENTS_PATH.test(url.pathname)) {

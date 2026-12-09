@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use nexus::daemon::{command_worker, daemon_ipc, AppState};
-use nexus_common::{now, Config};
+use nexus_common::Config;
 use nexus_contracts::{
     codes, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DeviceCallerAuthority, HarnessId,
     Kind, Locality, RegisterRequest, SendRequest, SendTarget, Tier, DAEMON_IPC_PROTOCOL_VERSION,
@@ -268,671 +268,75 @@ async fn real_dm_roundtrip_commits_with_non_admin_remote_human_attribution() {
     assert_eq!(flight_row.get::<String>(1).unwrap(), target_agent_id);
 }
 
+/// T-1084 Gateway boundary rule: outside device policy/ACL/revocation lives strictly in Gateway.
+/// The daemon trusts the boot-token-authenticated local Gateway without re-checking device policy
+/// tables, while still rejecting structurally malformed or admin-escalated device caller frames.
 #[tokio::test]
-async fn queued_revoke_before_effect_refuses_execution_with_zero_messages() {
+async fn daemon_enforces_structural_device_caller_shape_and_trusts_gateway_policy_boundary() {
     let state = test_state().await;
-    let (target_agent_id, _) = register_target_agent(&state, "nova", "ck_nova_2").await;
+    let (target_agent_id, _) = register_target_agent(&state, "nova", "ck_nova_boundary").await;
 
-    ipc_query(
-        &state,
-        Some(local_operator()),
-        "local.deviceAuthority.syncPolicy",
-        json!({ "enabled": true, "policyRevision": 1 }),
-    )
-    .await;
-    ipc_query(
-        &state,
-        Some(local_operator()),
-        "local.deviceAuthority.syncDevice",
-        json!({
-            "deviceId": "dev_revoke",
-            "label": "Phone",
-            "status": "active",
-            "keyEpoch": 1,
-            "grantRevision": 1,
-            "scopes": ["read", "message"],
-            "resources": { "agentIds": [target_agent_id.clone()] },
-        }),
-    )
-    .await;
+    let send_params = serde_json::to_value(SendRequest {
+        to: SendTarget::Dm {
+            name: Some("nova".into()),
+            agent_id: Some(nexus_contracts::AgentId(target_agent_id)),
+        },
+        summary: None,
+        body: "gateway-verified without daemon policy mirror".into(),
+        mention: vec![],
+        metadata: None,
+        idempotency_key: None,
+        auto_reply: false,
+    })
+    .unwrap();
 
-    let enq = ipc_enqueue(
+    // 1. Valid structural device caller passes without any `remote_device_policy` DB sync.
+    let ok_enq = ipc_enqueue(
         &state,
-        Some(device_caller("dev_revoke", "dvs_rev_1", 1, 1, 1)),
-        "cmd_revoked",
+        Some(device_caller("dev_unmirrored", "dvs_sess_boundary", 1, 1, 1)),
+        "cmd_boundary_ok",
         "message.post.send",
-        json!({
-            "to": { "verb": "dm", "name": "nova", "agentId": target_agent_id },
-            "body": "should not deliver after revoke",
-        }),
+        send_params.clone(),
     )
     .await;
-    assert!(enq.error.is_none(), "{enq:?}");
-
-    let revoke_res = ipc_query(
-        &state,
-        Some(local_operator()),
-        "local.deviceAuthority.syncDevice",
-        json!({
-            "deviceId": "dev_revoke",
-            "label": "Phone",
-            "status": "revoked",
-            "keyEpoch": 1,
-            "grantRevision": 2,
-            "scopes": ["read", "message"],
-            "resources": { "agentIds": [target_agent_id] },
-        }),
-    )
-    .await;
-    assert!(revoke_res.error.is_none(), "{revoke_res:?}");
-
+    assert!(ok_enq.error.is_none(), "expected gateway-boundary admission, got {ok_enq:?}");
     assert!(command_worker::process_next(&state).await.unwrap());
+    assert_eq!(message_count(&state.store).await, 1);
 
-    let row = CommandIntents::new(&state.store)
-        .get("cmd_revoked")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.status, "error");
-    let err = row.error_json.unwrap();
-    assert!(err.contains("device_revoked"), "unexpected error: {err}");
-    assert_eq!(message_count(&state.store).await, 0);
-}
-
-#[tokio::test]
-async fn queued_remote_access_off_refuses_execution_with_zero_messages() {
-    let state = test_state().await;
-    let (target_agent_id, _) = register_target_agent(&state, "nova", "ck_nova_3").await;
-
-    ipc_query(
-        &state,
-        Some(local_operator()),
-        "local.deviceAuthority.syncPolicy",
-        json!({ "enabled": true, "policyRevision": 1 }),
-    )
-    .await;
-    ipc_query(
-        &state,
-        Some(local_operator()),
-        "local.deviceAuthority.syncDevice",
-        json!({
-            "deviceId": "dev_off",
-            "label": "Phone",
-            "status": "active",
-            "keyEpoch": 1,
-            "grantRevision": 1,
-            "scopes": ["read", "message"],
-            "resources": { "agentIds": [target_agent_id.clone()] },
-        }),
-    )
-    .await;
-
-    let enq = ipc_enqueue(
-        &state,
-        Some(device_caller("dev_off", "dvs_off_1", 1, 1, 1)),
-        "cmd_off",
-        "message.post.send",
-        json!({
-            "to": { "verb": "dm", "name": "nova", "agentId": target_agent_id },
-            "body": "should not deliver when remote access off",
-        }),
-    )
-    .await;
-    assert!(enq.error.is_none(), "{enq:?}");
-
-    let off_res = ipc_query(
-        &state,
-        Some(local_operator()),
-        "local.deviceAuthority.syncPolicy",
-        json!({ "enabled": false, "policyRevision": 2 }),
-    )
-    .await;
-    assert!(off_res.error.is_none(), "{off_res:?}");
-
-    assert!(command_worker::process_next(&state).await.unwrap());
-
-    let row = CommandIntents::new(&state.store)
-        .get("cmd_off")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.status, "error");
-    let err = row.error_json.unwrap();
-    assert!(
-        err.contains("remote_access_disabled"),
-        "unexpected error: {err}"
-    );
-    assert_eq!(message_count(&state.store).await, 0);
-}
-
-#[tokio::test]
-async fn queued_grant_removal_refuses_execution_with_zero_messages() {
-    let state = test_state().await;
-    let (target_agent_id, _) = register_target_agent(&state, "nova", "ck_nova_4").await;
-
-    ipc_query(
-        &state,
-        Some(local_operator()),
-        "local.deviceAuthority.syncPolicy",
-        json!({ "enabled": true, "policyRevision": 1 }),
-    )
-    .await;
-    ipc_query(
-        &state,
-        Some(local_operator()),
-        "local.deviceAuthority.syncDevice",
-        json!({
-            "deviceId": "dev_grant",
-            "label": "Phone",
-            "status": "active",
-            "keyEpoch": 1,
-            "grantRevision": 1,
-            "scopes": ["read", "message"],
-            "resources": { "agentIds": [target_agent_id.clone()] },
-        }),
-    )
-    .await;
-
-    let enq = ipc_enqueue(
-        &state,
-        Some(device_caller("dev_grant", "dvs_grant_1", 1, 1, 1)),
-        "cmd_grant_removed",
-        "message.post.send",
-        json!({
-            "to": { "verb": "dm", "name": "nova", "agentId": target_agent_id },
-            "body": "should not deliver after grant removal",
-        }),
-    )
-    .await;
-    assert!(enq.error.is_none(), "{enq:?}");
-
-    let update_res = ipc_query(
-        &state,
-        Some(local_operator()),
-        "local.deviceAuthority.syncDevice",
-        json!({
-            "deviceId": "dev_grant",
-            "label": "Phone",
-            "status": "active",
-            "keyEpoch": 1,
-            "grantRevision": 2,
-            "scopes": ["read"],
-            "resources": { "agentIds": [] },
-        }),
-    )
-    .await;
-    assert!(update_res.error.is_none(), "{update_res:?}");
-
-    assert!(command_worker::process_next(&state).await.unwrap());
-
-    let row = CommandIntents::new(&state.store)
-        .get("cmd_grant_removed")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.status, "error");
-    let err = row.error_json.unwrap();
-    assert!(
-        err.contains("grant_revision_mismatch"),
-        "unexpected error: {err}"
-    );
-    assert_eq!(message_count(&state.store).await, 0);
-}
-
-#[tokio::test]
-async fn r4_action_resource_and_privilege_escalation_enforced_in_core() {
-    let state = test_state().await;
-    let (target_agent_id, target_session_id) =
-        register_target_agent(&state, "nova", "ck_nova_5").await;
-    let (other_agent_id, _) = register_target_agent(&state, "orion", "ck_orion_5").await;
-
-    ipc_query(
-        &state,
-        Some(local_operator()),
-        "local.deviceAuthority.syncPolicy",
-        json!({ "enabled": true, "policyRevision": 1 }),
-    )
-    .await;
-
-    // 1. Message-only device cannot invoke harness.prompt or harness.steer
-    ipc_query(
-        &state,
-        Some(local_operator()),
-        "local.deviceAuthority.syncDevice",
-        json!({
-            "deviceId": "dev_r4",
-            "label": "Phone",
-            "status": "active",
-            "keyEpoch": 1,
-            "grantRevision": 1,
-            "scopes": ["read", "message"],
-            "resources": { "agentIds": [target_agent_id.clone()] },
-        }),
-    )
-    .await;
-
-    for kind in ["harness.prompt", "harness.steer"] {
-        let res = ipc_enqueue(
-            &state,
-            Some(device_caller("dev_r4", "dvs_r4", 1, 1, 1)),
-            &format!("cmd_{kind}"),
-            kind,
-            json!({
-                "name": "nova",
-                "agentId": target_agent_id,
-                "expectedSessionId": target_session_id,
-                "text": "direct prompt bypass",
-            }),
-        )
-        .await;
-        let err = res.error.expect("direct harness input must be rejected");
-        assert_eq!(err.code, codes::FORBIDDEN);
-        assert!(
-            err.message.contains("direct_harness_input_forbidden"),
-            "{err:?}"
-        );
-    }
-
-    // 2. Empty agentIds -> resource_not_granted (never means "all")
-    ipc_query(
-        &state,
-        Some(local_operator()),
-        "local.deviceAuthority.syncDevice",
-        json!({
-            "deviceId": "dev_empty",
-            "label": "Empty",
-            "status": "active",
-            "keyEpoch": 1,
-            "grantRevision": 1,
-            "scopes": ["read", "message"],
-            "resources": { "agentIds": [] },
-        }),
-    )
-    .await;
-    let empty_res = ipc_enqueue(
-        &state,
-        Some(device_caller("dev_empty", "dvs_empty", 1, 1, 1)),
-        "cmd_empty",
-        "message.post.send",
-        json!({
-            "to": { "verb": "dm", "name": "nova", "agentId": target_agent_id },
-            "body": "hi",
-        }),
-    )
-    .await;
-    let err = empty_res.error.expect("empty agentIds must reject");
-    assert_eq!(err.code, codes::FORBIDDEN);
-    assert!(err.message.contains("resource_not_granted"), "{err:?}");
-
-    // 3. Explicit denyAgentIds always wins over agentIds
-    ipc_query(
-        &state,
-        Some(local_operator()),
-        "local.deviceAuthority.syncDevice",
-        json!({
-            "deviceId": "dev_deny",
-            "label": "DenyWins",
-            "status": "active",
-            "keyEpoch": 1,
-            "grantRevision": 1,
-            "scopes": ["read", "message"],
-            "resources": {
-                "agentIds": [target_agent_id.clone(), other_agent_id.clone()],
-                "denyAgentIds": [target_agent_id.clone()],
-            },
-        }),
-    )
-    .await;
-    let deny_res = ipc_enqueue(
-        &state,
-        Some(device_caller("dev_deny", "dvs_deny", 1, 1, 1)),
-        "cmd_deny",
-        "message.post.send",
-        json!({
-            "to": { "verb": "dm", "name": "nova", "agentId": target_agent_id },
-            "body": "hi",
-        }),
-    )
-    .await;
-    let err = deny_res.error.expect("denyAgentIds must win");
-    assert_eq!(err.code, codes::FORBIDDEN);
-    assert!(err.message.contains("resource_not_granted"), "{err:?}");
-
-    // 4. Non-local-operator / device caller trying to syncPolicy or spoof Tier::Admin -> FORBIDDEN
-    let sync_as_device = ipc_query(
-        &state,
-        Some(device_caller("dev_r4", "dvs_r4", 1, 1, 1)),
-        "local.deviceAuthority.syncPolicy",
-        json!({ "enabled": false, "policyRevision": 2 }),
-    )
-    .await;
-    assert_eq!(sync_as_device.error.as_ref().unwrap().code, codes::FORBIDDEN);
-
-    let mut spoofed_admin = device_caller("dev_r4", "dvs_r4", 1, 1, 1);
-    spoofed_admin.tier = Tier::Admin;
-    let spoof_res = ipc_enqueue(
-        &state,
-        Some(spoofed_admin),
-        "cmd_spoof_admin",
-        "message.post.send",
-        json!({
-            "to": { "verb": "dm", "name": "nova", "agentId": target_agent_id },
-            "body": "spoof",
-        }),
-    )
-    .await;
-    let err = spoof_res.error.expect("Tier::Admin device caller must be rejected");
-    assert_eq!(err.code, codes::FORBIDDEN);
-    assert!(
-        err.message.contains("device_admin_tier_forbidden"),
-        "{err:?}"
-    );
-
-    let sync_spoof_admin = ipc_query(
-        &state,
-        Some(DaemonIpcCaller {
-            name: Some("rogue".into()),
-            project: "default".into(),
-            session_id: Some("local-operator".into()),
-            runtime_id: Some("local-operator".into()),
-            agent_id: None,
-            client_key: None,
-            kind: Kind::Human,
-            locality: Locality::Local,
-            access: None,
-            principal_id: None,
-            tier: Tier::Admin,
+    // 2. Structurally invalid or privilege-escalated device callers still fail closed with FORBIDDEN.
+    let valid = device_caller("dev_bad", "dvs_sess_bad", 1, 1, 1);
+    for (idx, bad) in [
+        DaemonIpcCaller { tier: Tier::Admin, ..valid.clone() },
+        DaemonIpcCaller { client_key: Some("ck_spoof".into()), ..valid.clone() },
+        DaemonIpcCaller { agent_id: Some("a_spoof".into()), ..valid.clone() },
+        DaemonIpcCaller { locality: Locality::Local, ..valid.clone() },
+        DaemonIpcCaller { principal_id: Some("device:other".into()), ..valid.clone() },
+        DaemonIpcCaller {
+            session_id: Some("not_dvs".into()),
+            runtime_id: Some("not_dvs".into()),
             device_authority: Some(DeviceCallerAuthority {
-                device_id: "dev_r4".into(),
-                session_id: "dvs_r4".into(),
+                device_id: "dev_bad".into(),
+                session_id: "not_dvs".into(),
                 key_epoch: 1,
                 policy_revision: 1,
                 grant_revision: 1,
                 operation_id: None,
             }),
-        }),
-        "local.deviceAuthority.syncPolicy",
-        json!({ "enabled": false, "policyRevision": 2 }),
-    )
-    .await;
-    assert_eq!(
-        sync_spoof_admin.error.as_ref().unwrap().code,
-        codes::FORBIDDEN
-    );
-
-    // 5. Operate action, expired TTL, and ACP permission-approval refusal
-    ipc_query(
-        &state,
-        Some(local_operator()),
-        "local.deviceAuthority.syncDevice",
-        json!({
-            "deviceId": "dev_op",
-            "label": "OpPhone",
-            "status": "active",
-            "keyEpoch": 1,
-            "grantRevision": 1,
-            "scopes": ["read", "operate"],
-            "resources": {
-                "agentIds": [target_agent_id.clone()],
-                "operateActions": ["stop"],
-            },
-            "operateExpiresAt": now() + 60_000,
-        }),
-    )
-    .await;
-
-    let acp_perm = ipc_query(
-        &state,
-        Some(device_caller("dev_op", "dvs_op", 1, 1, 1)),
-        "agent.acp.call",
-        json!({
-            "agentId": target_agent_id,
-            "expectedSessionId": target_session_id,
-            "method": "session/request_permission/respond",
-            "params": { "sessionId": target_session_id },
-        }),
-    )
-    .await;
-    let err = acp_perm
-        .error
-        .expect("remote permission approval must be forbidden");
-    assert_eq!(err.code, codes::FORBIDDEN);
-    assert!(
-        err.message.contains("remote_permission_approval_disabled"),
-        "{err:?}"
-    );
-
-    let resume_denied = ipc_enqueue(
-        &state,
-        Some(device_caller("dev_op", "dvs_op", 1, 1, 1)),
-        "cmd_resume_denied",
-        "harness.revive",
-        json!({
-            "agentId": target_agent_id,
-            "sessionId": target_session_id,
-        }),
-    )
-    .await;
-    let err = resume_denied
-        .error
-        .expect("missing resume operate action must be rejected");
-    assert_eq!(err.code, codes::FORBIDDEN);
-    assert!(
-        err.message.contains("operate_action_not_granted"),
-        "{err:?}"
-    );
-
-    // Expired operate TTL -> operate_expired
-    ipc_query(
-        &state,
-        Some(local_operator()),
-        "local.deviceAuthority.syncDevice",
-        json!({
-            "deviceId": "dev_op",
-            "label": "OpPhone",
-            "status": "active",
-            "keyEpoch": 1,
-            "grantRevision": 2,
-            "scopes": ["read", "operate"],
-            "resources": {
-                "agentIds": [target_agent_id.clone()],
-                "operateActions": ["stop"],
-            },
-            "operateExpiresAt": now() - 1_000,
-        }),
-    )
-    .await;
-    let expired_res = ipc_enqueue(
-        &state,
-        Some(device_caller("dev_op", "dvs_op", 1, 1, 2)),
-        "cmd_expired_op",
-        "harness.interrupt",
-        json!({
-            "agentId": target_agent_id,
-            "name": "nova",
-            "expectedSessionId": target_session_id,
-        }),
-    )
-    .await;
-    let err = expired_res.error.expect("expired operate TTL must reject");
-    assert_eq!(err.code, codes::FORBIDDEN);
-    assert!(err.message.contains("operate_expired"), "{err:?}");
-
-    // 6. R4 strict operate action enforcement: stop-only device allows interrupt/cancel/session-cancel,
-    //    refuses set_config_option / set_mode / set_model / queued model switch / unknown action with FORBIDDEN,
-    //    and scoped resume/launch positives pass authority.
-    ipc_query(
-        &state,
-        Some(local_operator()),
-        "local.deviceAuthority.syncDevice",
-        json!({
-            "deviceId": "dev_stop_only",
-            "label": "StopOnlyPhone",
-            "status": "active",
-            "keyEpoch": 1,
-            "grantRevision": 1,
-            "scopes": ["read", "operate"],
-            "resources": {
-                "agentIds": [target_agent_id.clone()],
-                "operateActions": ["stop"],
-            },
-            "operateExpiresAt": now() + 60_000,
-        }),
-    )
-    .await;
-
-    let interrupt_ok = ipc_enqueue(
-        &state,
-        Some(device_caller("dev_stop_only", "dvs_stop_1", 1, 1, 1)),
-        "cmd_stop_interrupt_ok",
-        "harness.interrupt",
-        json!({
-            "agentId": target_agent_id,
-            "name": "nova",
-            "expectedSessionId": target_session_id,
-        }),
-    )
-    .await;
-    assert!(interrupt_ok.error.is_none(), "stop-only interrupt must pass: {interrupt_ok:?}");
-
-    let cancel_queue_ok = ipc_query(
-        &state,
-        Some(device_caller("dev_stop_only", "dvs_stop_1", 1, 1, 1)),
-        "local.sessionQueue.mutate",
-        json!({
-            "project": "default",
-            "now": now(),
-            "request": {
-                "action": "cancel",
-                "agentId": target_agent_id,
-                "expectedSessionId": target_session_id,
-                "commandId": "cmd_nonexistent",
-                "expectedRevision": 1,
-                "clientMutationId": "cm_stop_ok",
-            }
-        }),
-    )
-    .await;
-    if let Some(err) = &cancel_queue_ok.error {
-        assert_ne!(
-            err.code,
-            codes::FORBIDDEN,
-            "stop-only queue cancel must pass authority: {cancel_queue_ok:?}"
-        );
-    }
-
-    let session_cancel_ok = ipc_query(
-        &state,
-        Some(device_caller("dev_stop_only", "dvs_stop_1", 1, 1, 1)),
-        "agent.acp.call",
-        json!({
-            "agentId": target_agent_id,
-            "expectedSessionId": target_session_id,
-            "method": "session/cancel",
-            "params": { "sessionId": target_session_id },
-        }),
-    )
-    .await;
-    if let Some(err) = &session_cancel_ok.error {
-        assert_ne!(
-            err.code,
-            codes::FORBIDDEN,
-            "stop-only session/cancel must pass authority: {session_cancel_ok:?}"
-        );
-    }
-
-    for undeclared_acp in [
-        "session/set_config_option",
-        "session/set_mode",
-        "session/set_model",
-        nexus_contracts::headed_models::QUEUE_MODEL_SWITCH,
-        "session/unknown_action",
-    ] {
-        let denied = ipc_query(
+            ..valid.clone()
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let res = ipc_enqueue(
             &state,
-            Some(device_caller("dev_stop_only", "dvs_stop_1", 1, 1, 1)),
-            "agent.acp.call",
-            json!({
-                "agentId": target_agent_id,
-                "expectedSessionId": target_session_id,
-                "method": undeclared_acp,
-                "params": { "sessionId": target_session_id },
-            }),
+            Some(bad),
+            &format!("cmd_bad_{idx}"),
+            "message.post.send",
+            send_params.clone(),
         )
         .await;
-        let err = denied
-            .error
-            .unwrap_or_else(|| panic!("expected FORBIDDEN for {undeclared_acp}"));
-        assert_eq!(err.code, codes::FORBIDDEN, "{undeclared_acp}: {err:?}");
-        assert!(
-            err.message.contains("operate_action_not_granted"),
-            "{undeclared_acp}: {err:?}"
-        );
+        let err = res.error.expect("malformed device caller must be rejected");
+        assert_eq!(err.code, codes::FORBIDDEN, "case {idx}: {err:?}");
     }
-
-    let launch_denied = ipc_enqueue(
-        &state,
-        Some(device_caller("dev_stop_only", "dvs_stop_1", 1, 1, 1)),
-        "cmd_stop_only_launch_denied",
-        "harness.launch",
-        json!({
-            "agentId": target_agent_id,
-            "name": "nova",
-        }),
-    )
-    .await;
-    let err = launch_denied
-        .error
-        .expect("stop-only device must be refused harness.launch");
-    assert_eq!(err.code, codes::FORBIDDEN);
-    assert!(err.message.contains("operate_action_not_granted"), "{err:?}");
-
-    // Scoped resume and launch positives pass authority when explicitly granted.
-    ipc_query(
-        &state,
-        Some(local_operator()),
-        "local.deviceAuthority.syncDevice",
-        json!({
-            "deviceId": "dev_resume_launch",
-            "label": "ResumeLaunchPhone",
-            "status": "active",
-            "keyEpoch": 1,
-            "grantRevision": 1,
-            "scopes": ["read", "operate"],
-            "resources": {
-                "agentIds": [target_agent_id.clone()],
-                "operateActions": ["resume", "launch"],
-            },
-            "operateExpiresAt": now() + 60_000,
-        }),
-    )
-    .await;
-
-    let resume_ok = ipc_enqueue(
-        &state,
-        Some(device_caller("dev_resume_launch", "dvs_rl_1", 1, 1, 1)),
-        "cmd_resume_ok",
-        "harness.revive",
-        json!({
-            "agentId": target_agent_id,
-            "sessionId": target_session_id,
-        }),
-    )
-    .await;
-    assert!(resume_ok.error.is_none(), "scoped resume must pass: {resume_ok:?}");
-
-    let launch_ok = ipc_enqueue(
-        &state,
-        Some(device_caller("dev_resume_launch", "dvs_rl_1", 1, 1, 1)),
-        "cmd_launch_ok",
-        "harness.launch",
-        json!({
-            "agentId": target_agent_id,
-            "name": "nova",
-        }),
-    )
-    .await;
-    assert!(launch_ok.error.is_none(), "scoped launch must pass: {launch_ok:?}");
-
-    assert_eq!(message_count(&state.store).await, 0);
 }

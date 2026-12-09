@@ -39,7 +39,8 @@ impl<'a> MessagePolicy<'a> {
                 if caller.tier == Tier::Admin {
                     return Ok(());
                 }
-                if caller.locality == Locality::Trusted && caller.access.as_deref() == Some("peer")
+                if caller.locality == Locality::Trusted
+                    && matches!(caller.access.as_deref(), Some("peer" | "peer:owner"))
                 {
                     return Ok(());
                 }

@@ -9,6 +9,8 @@ import type { Client } from "@libsql/client";
 import { dispatchApiV1, dispatchPeerAuthorizedApiV1, authorizeGatewayAcp, resolveGatewayAcpContextOwner } from "../httpApi/v1/$";
 import { handleConversationPromptPost } from "../httpApi/conversation.prompt";
 import { handleConversationInterruptPost } from "../httpApi/conversation.interrupt";
+import { handleConversationSteerPost } from "../httpApi/conversation.steer";
+import { handleConversationCompactPost } from "../httpApi/conversation.compact";
 import { createAcpWebSocketTransport, type AcpWebSocketOptions } from "../acp/channel";
 import { initializeAcpContextStore, readAcpStoreInstance } from "../acp/contextStore";
 import { makeAcpContextWiring } from "../acp/contextWiring";
@@ -91,6 +93,7 @@ import {
   publishGatewayPeerLinkManager,
   publishGatewayPeerRelay,
 } from "../peer/registry";
+import { sharedDeviceSessionHub } from "../devices/sessionHub";
 import { registerPeerSessionHandlers } from "../peer/sessionProxy";
 import { TunnelClient, type TunneledWsUpgradeHandler } from "../remote/tunnelClient";
 import { classifyTunnelHttpRoute, inspectTunnelAuthHeaders } from "../remote/tunnelProtocol";
@@ -285,7 +288,12 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
       apiV1: (req, peerAuth) => dispatchPeerAuthorizedApiV1(req, peerAuth),
       prompt: (req, peerAuth) => handleConversationPromptPost(req, { peerAuth }),
       interrupt: (req, peerAuth) => handleConversationInterruptPost(req, { peerAuth }),
+      steer: (req, peerAuth) => handleConversationSteerPost(req, { peerAuth }),
+      compact: (req, peerAuth) => handleConversationCompactPost(req, { peerAuth }),
       hookDecisions: () => getSharedHookDecisionsClient(),
+      pushEvents: gatewayPushEvents,
+      deviceSessionHub: sharedDeviceSessionHub,
+      nexusHome: resolveNexusHome(),
     });
     await manager.start();
     return manager;
@@ -782,6 +790,7 @@ export async function attachHeadlessGatewayWs(
       peerLinkManager: options.peerLinkManager,
       peerRelay: options.peerRelay,
       tunnelRelay: options.tunnelRelay,
+      canonicalDb: () => (options.canonicalDb ? options.canonicalDb() : getGatewayStore()),
       publicOrigin: publicOrigin || undefined,
     });
   } catch (error) {

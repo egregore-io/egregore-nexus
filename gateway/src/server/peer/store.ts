@@ -2421,7 +2421,15 @@ export async function isPeerAuthorizedForAgent(
   if (link.approvalState !== "approved") return false;
   if (link.mode === "owner") return true;
   if (input.capability === "dm") return true;
-  if (input.capability === "session.hitl") return false;
+  if (
+    input.capability === "session.hitl" ||
+    input.capability === "session.switchMode" ||
+    input.capability === "session.control" ||
+    input.capability === "session.terminal" ||
+    input.capability === "agent.lifecycle"
+  ) {
+    return false;
+  }
   const res = await db.execute({
     sql: `SELECT capabilities_json
           FROM peer_grants

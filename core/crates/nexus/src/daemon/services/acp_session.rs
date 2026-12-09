@@ -116,7 +116,11 @@ pub(crate) async fn authorized_grant_for_action(
         .map_err(|e| e.to_contract_error())?
         .ok_or_else(|| error(codes::NOT_FOUND, "unknown agent"))?;
     let caller_agent = caller.agent_id.as_ref().map(|id| id.0.as_str());
-    if caller.tier == Tier::Admin || caller.session == *session || caller_agent == Some(agent_id) {
+    if caller.tier == Tier::Admin
+        || caller.session == *session
+        || caller_agent == Some(agent_id)
+        || crate::daemon::device_authority::is_verified_owner_peer_caller(caller)
+    {
         return Ok(None);
     }
     if crate::daemon::device_authority::is_verified_device_caller(caller) {
@@ -257,7 +261,9 @@ pub(crate) fn configure_check(
 }
 
 async fn check_requesting_principal(store: &Store, caller: &Caller) -> Result<(), &'static str> {
-    if crate::daemon::device_authority::is_verified_device_caller(caller) {
+    if crate::daemon::device_authority::is_verified_device_caller(caller)
+        || crate::daemon::device_authority::is_verified_owner_peer_caller(caller)
+    {
         return Ok(());
     }
     // The boot-authenticated local operator has no registration row.
