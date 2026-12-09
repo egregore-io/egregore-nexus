@@ -1069,7 +1069,7 @@ impl AppState {
                     .as_deref()
                     .or(fresh_row.agent_id.as_deref())
                     .unwrap_or(fresh_name);
-                let (cwd, env) = self.agent_launch_ctx(
+                let (cwd, mut env) = self.agent_launch_ctx(
                     akey,
                     Some(fresh_name),
                     &fresh_row.project,
@@ -1077,6 +1077,21 @@ impl AppState {
                     fresh_ck,
                     fresh_row.cwd.clone(),
                 );
+                if fresh_kind.as_str() == "opencode" {
+                    if let Some(sc) = OpenCodeRuntimeStateRepo::new(&self.store)
+                        .find_by_runtime_id(&fresh_row.session_id)
+                        .await
+                        .map_err(|e| PlanRejection::Ineligible(e.to_contract_error()))?
+                    {
+                        if !sc.opencode_db_path.as_os_str().is_empty() {
+                            env.retain(|(k, _)| k != "NEXUS_OPENCODE_DB_PATH");
+                            env.push((
+                                "NEXUS_OPENCODE_DB_PATH".into(),
+                                sc.opencode_db_path.to_string_lossy().into_owned(),
+                            ));
+                        }
+                    }
+                }
                 let (extra_workspace_dirs, initial_session_mode) = if fresh_kind.as_str() == "agy" {
                     let (_, dirs, mode) = self
                         .antigravity_sidecar_revive_spec(&fresh_row.session_id)

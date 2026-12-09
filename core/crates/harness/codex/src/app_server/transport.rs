@@ -255,9 +255,38 @@ struct Binding {
     operator_released: Arc<tokio::sync::Notify>,
     selection_lock: Arc<AsyncMutex<()>>,
     config_reconcile: Option<Arc<dyn ConfigReconcileGate>>,
+    /// Non-blocking fence held during idle mode-switch teardown so new starts/steers are
+    /// rejected without holding `start_lock` across `interrupt_and_settle`.
+    teardown_fenced: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Exclusive mode-switch teardown fence for an idle headed Codex app-server binding.
+///
+/// Clears automatically on drop so aborted switches restore normal dispatch cleanly.
+pub struct CodexIdleTeardownGuard {
+    teardown_fenced: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for CodexIdleTeardownGuard {
+    fn drop(&mut self) {
+        self.teardown_fenced
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn teardown_fenced_error() -> ContractError {
+    ContractError {
+        code: nexus_contracts::codes::CONFLICT,
+        message: "codex runtime is undergoing mode-switch teardown".into(),
+    }
 }
 
 impl Binding {
+    fn is_teardown_fenced(&self) -> bool {
+        self.teardown_fenced
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn config_reconcile_pending(&self) -> bool {
         self.config_reconcile
             .as_ref()
@@ -1104,6 +1133,7 @@ impl CodexAppServerTransport {
             operator_released: Arc::default(),
             selection_lock: Arc::new(AsyncMutex::new(())),
             config_reconcile,
+            teardown_fenced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         slot.candidate = None;
         slot.candidate_fences_binding = false;
@@ -1153,6 +1183,68 @@ impl CodexAppServerTransport {
             slot.binding
                 .as_ref()
                 .map(|binding| binding.thread_id.clone())
+        })
+    }
+
+    /// Acquire a non-blocking mode-switch teardown fence for a live headed Codex app-server
+    /// runtime after positively verifying `VerifiedIdle`, settled starts, and zero active turns.
+    ///
+    /// Releases `start_lock` before returning so shared-server retirement (`interrupt_and_settle`)
+    /// never deadlocks, while `teardown_fenced` rejects all new starts/steers until drop.
+    pub fn try_acquire_idle_teardown_guard(
+        &self,
+        session: &SessionId,
+    ) -> Result<CodexIdleTeardownGuard, String> {
+        use std::sync::atomic::Ordering;
+
+        if self.owned_process_alive(session) == Some(false) {
+            return Err(format!("headed Codex runtime {} is no longer alive", session.0));
+        }
+        let binding = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session)
+            .and_then(|slot| slot.binding.clone())
+            .ok_or_else(|| format!("live headed Codex runtime {} is not bound", session.0))?;
+        let _start_guard = binding.start_lock.clone().try_lock_owned().map_err(|_| {
+            "an active Codex turn or operator prompt holds the input lane; wait until the agent is idle"
+                .to_string()
+        })?;
+        if !self.owns_binding(session, &binding.tracker)
+            || binding.tracker.is_revoked()
+            || self.owned_process_alive(session) == Some(false)
+        {
+            return Err("headed Codex binding changed before teardown admission".into());
+        }
+        if binding.is_teardown_fenced() {
+            return Err("a mode switch teardown is already in progress for this Codex runtime".into());
+        }
+        if binding.client.check_raw_start_settled().is_err()
+            || binding.client.check_queued_start_settled().is_err()
+        {
+            return Err("a Codex turn start is still settling; wait until the agent is idle".into());
+        }
+        if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
+            return Err("an active Codex turn is in flight; wait until the agent is idle".into());
+        }
+        match binding.tracker.observe_turn(&binding.thread_id).state {
+            nexus_contracts::TurnState::VerifiedIdle => {}
+            nexus_contracts::TurnState::NativeOpen => {
+                return Err(
+                    "an active Codex turn is in flight; wait until the agent is idle".into(),
+                );
+            }
+            nexus_contracts::TurnState::Unknown | nexus_contracts::TurnState::Unavailable => {
+                return Err(
+                    "native Codex turn state is unknown or unavailable; refusing mode switch without verified idle evidence"
+                        .into(),
+                );
+            }
+        }
+        binding.teardown_fenced.store(true, Ordering::SeqCst);
+        Ok(CodexIdleTeardownGuard {
+            teardown_fenced: binding.teardown_fenced.clone(),
         })
     }
 
@@ -1421,10 +1513,16 @@ impl CodexAppServerTransport {
             if binding.tracker.is_revoked() {
                 return Err(binding_revoked());
             }
+            if binding.is_teardown_fenced() {
+                return Err(teardown_fenced_error());
+            }
             if binding.tracker.active_turn_id(&binding.thread_id).is_none() {
                 binding.ensure_config_ready().await?;
                 if binding.tracker.is_revoked() {
                     return Err(binding_revoked());
+                }
+                if binding.is_teardown_fenced() {
+                    return Err(teardown_fenced_error());
                 }
                 if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
                     drop(guard);
@@ -1541,6 +1639,9 @@ impl CodexAppServerTransport {
             if binding.tracker.is_revoked() {
                 return Err(binding_revoked());
             }
+            if binding.is_teardown_fenced() {
+                return Err(teardown_fenced_error());
+            }
             if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
                 drop(guard);
                 continue;
@@ -1548,6 +1649,9 @@ impl CodexAppServerTransport {
             binding.ensure_config_ready().await?;
             if binding.tracker.is_revoked() {
                 return Err(binding_revoked());
+            }
+            if binding.is_teardown_fenced() {
+                return Err(teardown_fenced_error());
             }
             if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
                 drop(guard);
@@ -1820,6 +1924,9 @@ impl CodexAppServerTransport {
             if binding.tracker.is_revoked() {
                 return Err(binding_revoked());
             }
+            if binding.is_teardown_fenced() {
+                return Err(teardown_fenced_error());
+            }
             if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
                 drop(guard);
                 continue;
@@ -1827,6 +1934,9 @@ impl CodexAppServerTransport {
             binding.ensure_config_ready().await?;
             if binding.tracker.is_revoked() {
                 return Err(binding_revoked());
+            }
+            if binding.is_teardown_fenced() {
+                return Err(teardown_fenced_error());
             }
             if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
                 drop(guard);
@@ -2114,6 +2224,9 @@ impl CodexAppServerTransport {
                 recipient.0
             ),
         })?;
+        if binding.is_teardown_fenced() {
+            return Err(teardown_fenced_error());
+        }
         if slot.candidate.is_some()
             && (slot.candidate_fences_binding || binding.config_reconcile_pending())
         {

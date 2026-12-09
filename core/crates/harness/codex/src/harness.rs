@@ -779,6 +779,12 @@ impl Adapter for CodexAdapter {
         self.validate_model_catalog().await
     }
 
+    fn try_lock_turn_for_teardown(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        self.engine
+            .try_lock_turn_owned()
+            .map(|guard| Box::new(guard) as Box<dyn std::any::Any + Send + Sync>)
+    }
+
     fn is_turn_busy(&self) -> bool {
         self.engine.is_turn_busy()
     }

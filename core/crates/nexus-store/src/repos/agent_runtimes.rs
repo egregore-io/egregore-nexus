@@ -1515,7 +1515,10 @@ impl<'a> AgentRuntimes<'a> {
     ) -> Result<TransportModeSwitchOutcome, NexusError> {
         let valid_target = matches!(
             (target_transport, target_mode, target_backend),
-            ("acp", "headless", "acp") | ("pty", "headed", "mux")
+            ("acp", "headless", "acp")
+                | ("pty", "headed", "mux")
+                | ("codex-appserver", "headed", "mux")
+                | ("opencode-plugin", "headed", "mux")
         );
         if !valid_target {
             return Err(NexusError::Invalid(format!(

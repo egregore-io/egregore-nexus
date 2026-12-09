@@ -1782,6 +1782,12 @@ impl Adapter for ClaudeAdapter {
         self.engine.is_turn_busy()
     }
 
+    fn try_lock_turn_for_teardown(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        self.engine
+            .try_lock_turn_owned()
+            .map(|guard| Box::new(guard) as Box<dyn std::any::Any + Send + Sync>)
+    }
+
     async fn wait_for_turn_idle(&self) {
         self.engine.wait_for_turn_idle().await
     }

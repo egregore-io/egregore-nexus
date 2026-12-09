@@ -467,15 +467,21 @@ impl AcpMessageSender for Sender {
         } else {
             let id = bridge.next_id.fetch_add(1, Ordering::SeqCst).to_string();
             let (completion, _rx) = oneshot::channel();
-            bridge.turns.lock().unwrap().queue.push_back(QueuedTurn {
-                id,
-                text: String::new(),
-                receipt_kind: nexus_common::input_receipt::InputReceiptKind::ExactPrompt,
-                completion,
-                observer: None,
-                accepted: None,
-                acp: Some(operation),
-            });
+            {
+                let mut turns = bridge.turns.lock().unwrap();
+                if turns.teardown_held {
+                    return Err(AcpPortError::Closed);
+                }
+                turns.queue.push_back(QueuedTurn {
+                    id,
+                    text: String::new(),
+                    receipt_kind: nexus_common::input_receipt::InputReceiptKind::ExactPrompt,
+                    completion,
+                    observer: None,
+                    accepted: None,
+                    acp: Some(operation),
+                });
+            }
             bridge.notify.notify_one();
         }
         Ok(())

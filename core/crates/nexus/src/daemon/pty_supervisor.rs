@@ -104,6 +104,51 @@ pub struct DeadBindingSnapshot {
 /// Exclusive input-lane guard proving a live headed Antigravity runtime was positively verified
 /// idle with an empty main composer, no saved draft, and no recent human typing. Holding this
 /// guard across teardown prevents bus/operator input from racing in after final admission.
+fn verify_screen_idle_and_empty_for_strategy(
+    screen: &ScreenModelBackend,
+    strategy: TuiSubmitStrategy,
+) -> Result<(), String> {
+    if !TerminalBackend::saved_drafts(screen).is_empty() {
+        return Err(
+            "a saved human composer draft is present; preserve or clear it before switching mode"
+                .into(),
+        );
+    }
+    if let Some((_, Some(last_key))) = TerminalBackend::key_input_snapshot(screen) {
+        if last_key.elapsed() < nexus_pty::HUMAN_TYPING_QUIET_WINDOW {
+            return Err(
+                "recent human keyboard input is active; wait until typing pauses before switching mode"
+                    .into(),
+            );
+        }
+    }
+    let Some(full_screen) = screen.contents_for_input() else {
+        return Err("terminal screen evidence is unavailable; refusing mode switch".into());
+    };
+    if detect_headed_setup_screen(screen, strategy).is_some() {
+        return Err("headed setup or sign-in screen is open; refusing mode switch".into());
+    }
+    if strategy.blocking_dialog(&full_screen).is_some() {
+        return Err("an interactive terminal dialog is open; refusing mode switch".into());
+    }
+    let Some((full, non_dim)) = screen.composer_panes_for_input(strategy) else {
+        return Err("composer input ownership is unavailable; refusing mode switch".into());
+    };
+    if strategy.inspect_terminal_view(&full, &non_dim) != nexus_pty::TerminalViewState::MainConversation {
+        return Err("terminal is showing a subagent transcript view; refusing mode switch".into());
+    }
+    match strategy.inspect_composer_draft(&full, &non_dim) {
+        nexus_pty::ComposerDraftState::Empty => Ok(()),
+        nexus_pty::ComposerDraftState::Readable(_) => Err(
+            "an active human composer draft is present; clear or submit it before switching mode"
+                .into(),
+        ),
+        nexus_pty::ComposerDraftState::Uncertain(reason) => Err(format!(
+            "composer state is unreadable or uncertain ({reason}); refusing mode switch"
+        )),
+    }
+}
+
 pub(crate) struct HeadedAgyTeardownGuard {
     _lane_guard: tokio::sync::OwnedMutexGuard<()>,
     completion: Arc<AntigravityTurnCompletion>,
@@ -114,54 +159,7 @@ pub(crate) struct HeadedAgyTeardownGuard {
 
 impl HeadedAgyTeardownGuard {
     fn verify_screen_idle_and_empty(screen: &ScreenModelBackend) -> Result<(), String> {
-        if !TerminalBackend::saved_drafts(screen).is_empty() {
-            return Err(
-                "a saved human composer draft is present; preserve or clear it before switching mode"
-                    .into(),
-            );
-        }
-        if let Some((_, Some(last_key))) = TerminalBackend::key_input_snapshot(screen) {
-            if last_key.elapsed() < nexus_pty::HUMAN_TYPING_QUIET_WINDOW {
-                return Err(
-                    "recent human keyboard input is active; wait until typing pauses before switching mode"
-                        .into(),
-                );
-            }
-        }
-        let Some(full_screen) = screen.contents_for_input() else {
-            return Err("terminal screen evidence is unavailable; refusing mode switch".into());
-        };
-        if detect_headed_setup_screen(screen, TuiSubmitStrategy::Antigravity).is_some() {
-            return Err("headed setup or sign-in screen is open; refusing mode switch".into());
-        }
-        if TuiSubmitStrategy::Antigravity
-            .blocking_dialog(&full_screen)
-            .is_some()
-        {
-            return Err("an interactive terminal dialog is open; refusing mode switch".into());
-        }
-        let Some((full, non_dim)) =
-            screen.composer_panes_for_input(TuiSubmitStrategy::Antigravity)
-        else {
-            return Err("composer input ownership is unavailable; refusing mode switch".into());
-        };
-        if TuiSubmitStrategy::Antigravity.inspect_terminal_view(&full, &non_dim)
-            != nexus_pty::TerminalViewState::MainConversation
-        {
-            return Err(
-                "terminal is showing a subagent transcript view; refusing mode switch".into(),
-            );
-        }
-        match TuiSubmitStrategy::Antigravity.inspect_composer_draft(&full, &non_dim) {
-            nexus_pty::ComposerDraftState::Empty => Ok(()),
-            nexus_pty::ComposerDraftState::Readable(_) => Err(
-                "an active human composer draft is present; clear or submit it before switching mode"
-                    .into(),
-            ),
-            nexus_pty::ComposerDraftState::Uncertain(reason) => Err(format!(
-                "composer state is unreadable or uncertain ({reason}); refusing mode switch"
-            )),
-        }
+        verify_screen_idle_and_empty_for_strategy(screen, TuiSubmitStrategy::Antigravity)
     }
 
     /// Re-verify immediately before destructive teardown (with zero awaits after this call) that
@@ -184,6 +182,50 @@ impl HeadedAgyTeardownGuard {
             }
             nexus_contracts::TurnState::Unavailable => {
                 return Err("native turn state became unavailable before teardown".into());
+            }
+        }
+        let current = self.screen.human_input_snapshot();
+        if current.seq != self.captured_human_seq
+            || current.mux_viewer_seq != self.captured_mux_viewer_seq
+        {
+            return Err(
+                "human terminal input arrived before teardown; refusing mode switch".into(),
+            );
+        }
+        Self::verify_screen_idle_and_empty(&self.screen)
+    }
+}
+
+/// Exclusive mode-switch teardown guard for a live headed Claude PTY runtime.
+pub(crate) struct HeadedClaudeTeardownGuard {
+    _lane_guard: tokio::sync::OwnedMutexGuard<()>,
+    completion: Arc<ClaudeTurnCompletion>,
+    screen: Arc<ScreenModelBackend>,
+    captured_human_seq: u64,
+    captured_mux_viewer_seq: u64,
+}
+
+impl HeadedClaudeTeardownGuard {
+    fn verify_screen_idle_and_empty(screen: &ScreenModelBackend) -> Result<(), String> {
+        verify_screen_idle_and_empty_for_strategy(screen, TuiSubmitStrategy::Claude)
+    }
+
+    pub(crate) fn verify_unchanged_before_teardown(&self) -> Result<(), String> {
+        if !self.completion.is_current() {
+            return Err("native headed Claude binding changed before teardown".into());
+        }
+        match self.completion.observe_turn().state {
+            nexus_contracts::TurnState::VerifiedIdle => {}
+            nexus_contracts::TurnState::NativeOpen => {
+                return Err(
+                    "an active native turn started before teardown; wait until the agent is idle"
+                        .into(),
+                );
+            }
+            nexus_contracts::TurnState::Unknown | nexus_contracts::TurnState::Unavailable => {
+                return Err(
+                    "native Claude turn state became unknown or unavailable before teardown".into(),
+                );
             }
         }
         let current = self.screen.human_input_snapshot();
@@ -8746,6 +8788,98 @@ impl PtySupervisor {
         })
     }
 
+    /// Acquire exclusive input/dispatch ownership for a live headed Claude PTY runtime and
+    /// positively verify `VerifiedIdle`, healthy input, empty main composer, no saved draft, and
+    /// no recent human typing.
+    pub(crate) fn try_acquire_headed_claude_teardown_guard(
+        &self,
+        id: &SessionId,
+    ) -> Result<HeadedClaudeTeardownGuard, String> {
+        use nexus_contracts::AgentTurnExecutionPort as _;
+
+        let Some(binding) = self.transport.current_binding(id) else {
+            return Err(format!("live headed Claude runtime {} is not bound", id.0));
+        };
+        if !binding.is_alive() {
+            return Err(format!("headed Claude runtime {} is no longer alive", id.0));
+        }
+        let Some(completion) = self.claude_completions.lock().unwrap().get(id).cloned() else {
+            return Err(
+                "native Claude turn observer is unavailable; refusing mode switch".into(),
+            );
+        };
+        let Some(lane_guard) = completion.try_lock_operator_input() else {
+            return Err(
+                "an active turn or operator prompt holds the input lane; wait until the agent is idle"
+                    .into(),
+            );
+        };
+        let still_current = self
+            .transport
+            .current_binding(id)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &binding));
+        if !still_current || !binding.is_alive() || !completion.is_current() {
+            return Err("headed Claude runtime binding changed before teardown admission".into());
+        }
+        if self.transport.active_turn_sessions().contains(id) {
+            return Err(
+                "an active turn or operator prompt is in flight; wait until the agent is idle"
+                    .into(),
+            );
+        }
+        match completion.observe_turn().state {
+            nexus_contracts::TurnState::VerifiedIdle => {}
+            nexus_contracts::TurnState::NativeOpen => {
+                return Err(
+                    "an active native turn is in flight; wait until the agent is idle".into(),
+                );
+            }
+            nexus_contracts::TurnState::Unknown | nexus_contracts::TurnState::Unavailable => {
+                return Err(
+                    "native Claude turn state is unknown or unavailable; refusing mode switch without verified idle evidence"
+                        .into(),
+                );
+            }
+        }
+        if binding.check_input_health() != nexus_pty::InputHealth::Healthy {
+            return Err(
+                "headed terminal input health is degraded or unresponsive; refusing mode switch"
+                    .into(),
+            );
+        }
+        let Some(screen) = self.terminal_screens.lock().unwrap().get(id).cloned() else {
+            return Err("headed terminal screen model is unavailable; refusing mode switch".into());
+        };
+        HeadedClaudeTeardownGuard::verify_screen_idle_and_empty(&screen)?;
+        let snap = screen.human_input_snapshot();
+        Ok(HeadedClaudeTeardownGuard {
+            _lane_guard: lane_guard,
+            completion,
+            screen,
+            captured_human_seq: snap.seq,
+            captured_mux_viewer_seq: snap.mux_viewer_seq,
+        })
+    }
+
+    /// Acquire mode-switch teardown admission for a live headed Codex app-server runtime.
+    pub(crate) fn try_acquire_headed_codex_teardown_guard(
+        &self,
+        id: &SessionId,
+    ) -> Result<nexus_harness_codex::app_server::transport::CodexIdleTeardownGuard, String> {
+        self.codex_transport().try_acquire_idle_teardown_guard(id)
+    }
+
+    /// Acquire mode-switch teardown admission for a live headed OpenCode plugin runtime.
+    pub(crate) fn try_acquire_headed_opencode_teardown_guard(
+        &self,
+        id: &SessionId,
+    ) -> Result<crate::daemon::opencode_plugin_bridge::OpenCodeIdleTeardownGuard, String> {
+        let Some(bridge) = self.opencode_plugins.lock().unwrap().get(id).cloned() else {
+            return Err(format!("live headed OpenCode runtime {} is not bound", id.0));
+        };
+        bridge.try_acquire_idle_teardown_guard()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn terminal_screen_for_test(&self, id: &SessionId) -> Option<Arc<ScreenModelBackend>> {
@@ -10372,8 +10506,31 @@ impl PtySupervisor {
             ),
             ("NEXUS_OPENCODE_BIN".into(), opencode_bin),
         ]);
+        let stored_db_path = if resume_isolated_store {
+            match &self.runtime_store {
+                Some(store) => OpenCodeRuntimeStateRepo::new(store)
+                    .find_by_runtime_id(t.session)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|row| row.opencode_db_path)
+                    .filter(|p| !p.as_os_str().is_empty()),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let resolved_db_path = stored_db_path
+            .clone()
+            .unwrap_or_else(|| files.data_dir.join("opencode.db"));
         if resume_isolated_store {
             env.push(("NEXUS_OPENCODE_RESUME_ISOLATED".into(), "1".into()));
+            if let Some(ref db_path) = stored_db_path {
+                env.push((
+                    "NEXUS_OPENCODE_DB_PATH".into(),
+                    db_path.to_string_lossy().into_owned(),
+                ));
+            }
         }
         let node = std::env::var("NEXUS_NODE_BIN").unwrap_or_else(|_| "node".into());
         let scope_limits = resolved_memory.scope_limits();
@@ -10408,7 +10565,7 @@ impl PtySupervisor {
             session: t.session.clone(),
             bridge,
             viewer,
-            db_path: files.data_dir.join("opencode.db"),
+            db_path: resolved_db_path,
             opencode_session_id: ready.session_id,
             cwd: t.cwd.into(),
             pid: ready.pid,
