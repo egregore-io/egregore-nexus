@@ -793,6 +793,10 @@ impl Adapter for CodexAdapter {
         self.engine.wait_for_turn_idle().await
     }
 
+    fn settles_bus_at_first_model_event(&self) -> bool {
+        true
+    }
+
     async fn inject_with_owned_live_relay(
         &self,
         prompt: String,
