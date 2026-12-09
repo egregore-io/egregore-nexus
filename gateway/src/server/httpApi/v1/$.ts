@@ -1705,200 +1705,208 @@ export function makeDispatch(deps: DispatchDeps) {
       );
     }
 
-    // ── T-1084: POST /api/v1/agents/:agentId/lifecycle & GET /api/v1/agents/:agentId/lifecycle/:commandId ──
+    // ── T-1084: Remote/Owner-peer POST /api/v1/agents/:agentId/lifecycle (local requests fall through to T-795 durable router) ──
     const lifecyclePostMatch = /^\/api\/v1\/agents\/([^/]+)\/lifecycle$/.exec(apiReq.path);
     if (lifecyclePostMatch && apiReq.method.toUpperCase() === "POST") {
-      if (!apiReq.caller) {
-        return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
-      }
-      if (apiReq.caller.devicePrincipal) {
-        return json({ error: { code: "forbidden", message: "agent lifecycle is forbidden for remote devices" } }, 403);
-      }
-      const agentId = decodeURIComponent(lifecyclePostMatch[1]!).trim();
       const body =
         apiReq.body && typeof apiReq.body === "object" && !Array.isArray(apiReq.body)
           ? (apiReq.body as Record<string, unknown>)
           : null;
-      const sessionId = typeof body?.sessionId === "string" ? body.sessionId.trim() : "";
-      const action = typeof body?.action === "string" ? body.action.trim() : "";
-      if (!agentId || !sessionId || (action !== "restart" && action !== "stop" && action !== "resume")) {
-        return json(
-          { error: { code: "bad_request", message: "agentId, sessionId, and action (restart|stop|resume) are required" } },
-          400,
-        );
+      const lifecycleQuery = new URL(request.url).searchParams;
+      if (lifecycleQuery.has("node") && !(lifecycleQuery.get("node") ?? "").trim()) {
+        return json({ error: { code: "bad_request", message: "invalid node selector" } }, 400);
       }
-      const idemHeader = request.headers.get("idempotency-key")?.trim() || undefined;
       const remoteNode =
         typeof body?.node === "string" && body.node.trim()
           ? body.node.trim()
-          : new URL(request.url).searchParams.get("node")?.trim() || undefined;
+          : lifecycleQuery.get("node")?.trim() || undefined;
+      if (peerAuth || remoteNode) {
+        if (!apiReq.caller) {
+          return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
+        }
+        if (apiReq.caller.devicePrincipal) {
+          return json({ error: { code: "forbidden", message: "agent lifecycle is forbidden for remote devices" } }, 403);
+        }
+        const agentId = decodeURIComponent(lifecyclePostMatch[1]!).trim();
+        const sessionId = typeof body?.sessionId === "string" ? body.sessionId.trim() : "";
+        const action = typeof body?.action === "string" ? body.action.trim() : "";
+        if (!agentId || !sessionId || (action !== "restart" && action !== "stop" && action !== "resume")) {
+          return json(
+            { error: { code: "bad_request", message: "agentId, sessionId, and action (restart|stop|resume) are required" } },
+            400,
+          );
+        }
+        const idemHeader = request.headers.get("idempotency-key")?.trim() || undefined;
 
-      if (!peerAuth && remoteNode) {
-        const peerManager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
-        if (!peerManager) {
-          return json({ error: { code: "peer_unavailable", message: "peer link manager is unavailable" } }, 503);
+        if (!peerAuth && remoteNode) {
+          const peerManager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+          if (!peerManager) {
+            return json({ error: { code: "peer_unavailable", message: "peer link manager is unavailable" } }, 503);
+          }
+          const originAuth = authorizeOriginRemoteSessionCaller(
+            apiReq.caller,
+            peerManager.localNodeName,
+            "agent.lifecycle",
+          );
+          if (!originAuth.ok) {
+            return json({ error: { code: originAuth.code, message: originAuth.message } }, originAuth.status);
+          }
+          return proxyRemoteAgentLifecycleSubmit(peerManager, remoteNode, originAuth.peerCaller, {
+            agentId,
+            sessionId,
+            action,
+            ...(idemHeader ? { idempotencyKey: idemHeader } : {}),
+          });
         }
-        const originAuth = authorizeOriginRemoteSessionCaller(
-          apiReq.caller,
-          peerManager.localNodeName,
-          "agent.lifecycle",
-        );
-        if (!originAuth.ok) {
-          return json({ error: { code: originAuth.code, message: originAuth.message } }, originAuth.status);
+
+        if (peerAuth && (peerAuth.linkMode !== "owner" || peerAuth.operation !== "agent.lifecycle")) {
+          return json({ error: { code: "forbidden", message: "agent lifecycle is restricted to owner links" } }, 403);
         }
-        return proxyRemoteAgentLifecycleSubmit(peerManager, remoteNode, originAuth.peerCaller, {
+
+        const idemScope = idemHeader ? `${agentId}:${sessionId}:${action}:${idemHeader}` : undefined;
+        if (idemScope) {
+          const existingId = lifecycleIdemKeys.get(idemScope);
+          const existing = existingId ? lifecycleJobs.get(existingId) : undefined;
+          if (existing) {
+            return json(
+              {
+                commandId: existing.commandId,
+                status: existing.journalStatus,
+                createdAt: existing.createdAt,
+                revision: existing.revision,
+                seq: existing.seq,
+                sessionId: existing.sessionId,
+              },
+              202,
+            );
+          }
+        }
+
+        const nowMs = deps.now?.() ?? Date.now();
+        lifecycleSeq += 1;
+        const commandId = `cmd_lc_${randomUUID()}`;
+        const record: LifecycleRecord = {
+          commandId,
           agentId,
           sessionId,
           action,
-          ...(idemHeader ? { idempotencyKey: idemHeader } : {}),
-        });
-      }
+          journalStatus: "pending",
+          phase: "queued",
+          createdAt: nowMs,
+          revision: 1,
+          seq: lifecycleSeq,
+        };
+        rememberLifecycleJob(record, idemScope);
 
-      if (peerAuth && (peerAuth.linkMode !== "owner" || peerAuth.operation !== "agent.lifecycle")) {
-        return json({ error: { code: "forbidden", message: "agent lifecycle is restricted to owner links" } }, 403);
-      }
-
-      const idemScope = idemHeader ? `${agentId}:${sessionId}:${action}:${idemHeader}` : undefined;
-      if (idemScope) {
-        const existingId = lifecycleIdemKeys.get(idemScope);
-        const existing = existingId ? lifecycleJobs.get(existingId) : undefined;
-        if (existing) {
-          return json(
-            {
-              commandId: existing.commandId,
-              status: existing.journalStatus,
-              createdAt: existing.createdAt,
-              revision: existing.revision,
-              seq: existing.seq,
-              sessionId: existing.sessionId,
-            },
-            202,
-          );
-        }
-      }
-
-      const nowMs = deps.now?.() ?? Date.now();
-      lifecycleSeq += 1;
-      const commandId = `cmd_lc_${randomUUID()}`;
-      const record: LifecycleRecord = {
-        commandId,
-        agentId,
-        sessionId,
-        action,
-        journalStatus: "pending",
-        phase: "queued",
-        createdAt: nowMs,
-        revision: 1,
-        seq: lifecycleSeq,
-      };
-      rememberLifecycleJob(record, idemScope);
-
-      const callerForJob = apiReq.caller;
-      void (async () => {
-        record.journalStatus = "claimed";
-        record.phase = action === "resume" ? "resuming" : "stopping";
-        record.revision += 1;
-        try {
-          if (action === "stop" || action === "restart") {
-            await commands.submit(
-              COMMAND_KINDS.adminRemove,
-              { name: agentId, agentId, kill: true },
-              callerForJob,
-            );
-          }
-          if (action === "resume" || action === "restart") {
-            record.phase = "resuming";
+        const callerForJob = apiReq.caller;
+        void (async () => {
+          record.journalStatus = "claimed";
+          record.phase = action === "resume" ? "resuming" : "stopping";
+          record.revision += 1;
+          try {
+            if (action === "stop" || action === "restart") {
+              await commands.submit(
+                COMMAND_KINDS.adminRemove,
+                { name: agentId, agentId, kill: true },
+                callerForJob,
+              );
+            }
+            if (action === "resume" || action === "restart") {
+              record.phase = "resuming";
+              record.revision += 1;
+              await commands.submit(
+                COMMAND_KINDS.harnessRevive,
+                { sessionId },
+                callerForJob,
+              );
+            }
+            record.journalStatus = "done";
+            record.phase = action === "stop" ? "stopped" : "resumed";
             record.revision += 1;
-            await commands.submit(
-              COMMAND_KINDS.harnessRevive,
-              { sessionId },
-              callerForJob,
-            );
+          } catch {
+            record.journalStatus = "error";
+            record.phase = "failed";
+            record.reason = action === "resume" ? "resume_failed" : "outcome_unconfirmed";
+            record.revision += 1;
           }
-          record.journalStatus = "done";
-          record.phase = action === "stop" ? "stopped" : "resumed";
-          record.revision += 1;
-        } catch {
-          record.journalStatus = "error";
-          record.phase = "failed";
-          record.reason = action === "resume" ? "resume_failed" : "outcome_unconfirmed";
-          record.revision += 1;
-        }
-      })();
+        })();
 
-      return json(
-        {
-          commandId: record.commandId,
-          status: record.journalStatus,
-          createdAt: record.createdAt,
-          revision: record.revision,
-          seq: record.seq,
-          sessionId: record.sessionId,
-        },
-        202,
-      );
+        return json(
+          {
+            commandId: record.commandId,
+            status: record.journalStatus,
+            createdAt: record.createdAt,
+            revision: record.revision,
+            seq: record.seq,
+            sessionId: record.sessionId,
+          },
+          202,
+        );
+      }
     }
 
     const lifecycleGetMatch = /^\/api\/v1\/agents\/([^/]+)\/lifecycle\/([^/]+)$/.exec(apiReq.path);
     if (lifecycleGetMatch && apiReq.method.toUpperCase() === "GET") {
-      if (!apiReq.caller) {
-        return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
-      }
-      if (apiReq.caller.devicePrincipal) {
-        return json({ error: { code: "forbidden", message: "agent lifecycle is forbidden for remote devices" } }, 403);
-      }
-      const agentId = decodeURIComponent(lifecycleGetMatch[1]!).trim();
-      const commandId = decodeURIComponent(lifecycleGetMatch[2]!).trim();
       const query = new URL(request.url).searchParams;
-      const sessionId = query.get("sessionId")?.trim() || "";
       if (query.has("node") && !(query.get("node") ?? "").trim()) {
         return json({ error: { code: "bad_request", message: "invalid node selector" } }, 400);
       }
       const remoteNode = query.get("node")?.trim() || undefined;
-      if (!agentId || !commandId || !sessionId) {
-        return json({ error: { code: "bad_request", message: "agentId, commandId, and sessionId are required" } }, 400);
-      }
-
-      if (!peerAuth && remoteNode) {
-        const peerManager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
-        if (!peerManager) {
-          return json({ error: { code: "peer_unavailable", message: "peer link manager is unavailable" } }, 503);
+      if (peerAuth || remoteNode) {
+        if (!apiReq.caller) {
+          return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
         }
-        const originAuth = authorizeOriginRemoteSessionCaller(
-          apiReq.caller,
-          peerManager.localNodeName,
-          "agent.lifecycle",
+        if (apiReq.caller.devicePrincipal) {
+          return json({ error: { code: "forbidden", message: "agent lifecycle is forbidden for remote devices" } }, 403);
+        }
+        const agentId = decodeURIComponent(lifecycleGetMatch[1]!).trim();
+        const commandId = decodeURIComponent(lifecycleGetMatch[2]!).trim();
+        const sessionId = query.get("sessionId")?.trim() || "";
+        if (!agentId || !commandId || !sessionId) {
+          return json({ error: { code: "bad_request", message: "agentId, commandId, and sessionId are required" } }, 400);
+        }
+
+        if (!peerAuth && remoteNode) {
+          const peerManager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+          if (!peerManager) {
+            return json({ error: { code: "peer_unavailable", message: "peer link manager is unavailable" } }, 503);
+          }
+          const originAuth = authorizeOriginRemoteSessionCaller(
+            apiReq.caller,
+            peerManager.localNodeName,
+            "agent.lifecycle",
+          );
+          if (!originAuth.ok) {
+            return json({ error: { code: originAuth.code, message: originAuth.message } }, originAuth.status);
+          }
+          return proxyRemoteAgentLifecycleStatus(peerManager, remoteNode, originAuth.peerCaller, {
+            agentId,
+            commandId,
+            sessionId,
+          });
+        }
+
+        if (peerAuth && (peerAuth.linkMode !== "owner" || peerAuth.operation !== "agent.lifecycle")) {
+          return json({ error: { code: "forbidden", message: "agent lifecycle is restricted to owner links" } }, 403);
+        }
+
+        const rec = lifecycleJobs.get(commandId);
+        if (!rec || rec.agentId !== agentId || rec.sessionId !== sessionId) {
+          return json({ error: { code: "not_found", message: "lifecycle command not found" } }, 404);
+        }
+        return json(
+          {
+            commandId: rec.commandId,
+            agentId: rec.agentId,
+            sessionId: rec.sessionId,
+            action: rec.action,
+            phase: rec.phase,
+            ...(rec.reason ? { reason: rec.reason } : {}),
+            revision: rec.revision,
+          },
+          200,
         );
-        if (!originAuth.ok) {
-          return json({ error: { code: originAuth.code, message: originAuth.message } }, originAuth.status);
-        }
-        return proxyRemoteAgentLifecycleStatus(peerManager, remoteNode, originAuth.peerCaller, {
-          agentId,
-          commandId,
-          sessionId,
-        });
       }
-
-      if (peerAuth && (peerAuth.linkMode !== "owner" || peerAuth.operation !== "agent.lifecycle")) {
-        return json({ error: { code: "forbidden", message: "agent lifecycle is restricted to owner links" } }, 403);
-      }
-
-      const rec = lifecycleJobs.get(commandId);
-      if (!rec || rec.agentId !== agentId || rec.sessionId !== sessionId) {
-        return json({ error: { code: "not_found", message: "lifecycle command not found" } }, 404);
-      }
-      return json(
-        {
-          commandId: rec.commandId,
-          agentId: rec.agentId,
-          sessionId: rec.sessionId,
-          action: rec.action,
-          phase: rec.phase,
-          ...(rec.reason ? { reason: rec.reason } : {}),
-          revision: rec.revision,
-        },
-        200,
-      );
     }
 
     // ── T-1084: Remote Owner-peer POST /api/v1/agents (spawn) & DELETE /api/v1/agents/:id ──
