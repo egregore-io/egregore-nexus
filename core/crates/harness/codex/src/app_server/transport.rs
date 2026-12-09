@@ -1235,11 +1235,14 @@ impl CodexAppServerTransport {
                     "an active Codex turn is in flight; wait until the agent is idle".into(),
                 );
             }
-            nexus_contracts::TurnState::Unknown | nexus_contracts::TurnState::Unavailable => {
+            nexus_contracts::TurnState::Unknown => {
                 return Err(
-                    "native Codex turn state is unknown or unavailable; refusing mode switch without verified idle evidence"
+                    "native Codex turn state is unknown; refusing mode switch without verified idle evidence"
                         .into(),
                 );
+            }
+            nexus_contracts::TurnState::Unavailable => {
+                return Err("native Codex turn state is unavailable; refusing mode switch".into());
             }
         }
         binding.teardown_fenced.store(true, Ordering::SeqCst);

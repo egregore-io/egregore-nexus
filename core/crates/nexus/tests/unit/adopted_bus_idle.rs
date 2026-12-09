@@ -198,3 +198,182 @@ fn t588_adopted_fresh_claude_idle_after_unclipped_startup_session_start() {
         "uncertain SessionStart(clear) must stay deferred"
     );
 }
+
+#[test]
+fn t1166_adopted_claude_compaction_and_model_switch_hooks_preserve_idle_proof() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("hooks.jsonl");
+    let pre_compact = concat!(
+        r#"{"event":"PreCompact","payload":{"session_id":"root","prompt_id":"pc1","hook_event_name":"PreCompact"}}"#,
+        "\n",
+    );
+    let subagent_stop = concat!(
+        r#"{"event":"SubagentStop","payload":{"session_id":"root","prompt_id":"pc1","hook_event_name":"SubagentStop"}}"#,
+        "\n",
+    );
+    let session_compact = concat!(
+        r#"{"event":"SessionStart","payload":{"session_id":"root","prompt_id":"pc1","hook_event_name":"SessionStart","source":"compact"}}"#,
+        "\n",
+    );
+    let post_compact = concat!(
+        r#"{"event":"PostCompact","payload":{"session_id":"root","prompt_id":"pc1","hook_event_name":"PostCompact"}}"#,
+        "\n",
+    );
+    let model_switch = concat!(
+        r#"{"event":"PostModelSwitch","payload":{"session_id":"root","hook_event_name":"PostModelSwitch","source":"picker"}}"#,
+        "\n",
+    );
+    let start2 = CLAUDE_START.replace("p1", "p2");
+    let stop2 = CLAUDE_STOP.replace("p1", "p2");
+
+    // 1. Pliny's exact post-compaction live tail:
+    //    UserPromptSubmit(p1) -> Stop(p1) -> PreCompact -> SubagentStop -> SessionStart(compact)
+    //    -> UserPromptSubmit(p2) -> Stop(p2)
+    fs::write(
+        &path,
+        [
+            CLAUDE_START,
+            CLAUDE_STOP,
+            pre_compact,
+            subagent_stop,
+            session_compact,
+            &start2,
+            &stop2,
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let pliny = ClaudeTurnCompletion::for_adoption(Some(path.clone()));
+    pliny.attach_resume_identity(Some("root".to_owned()));
+    pliny.seed_adopted_idle(&path);
+    assert!(
+        pliny.recovery_idle(),
+        "completed turn after PreCompact + SessionStart(compact) must prove adopted idle"
+    );
+
+    // 2. Mid-turn auto-compaction (including legacy PostCompact) that completed with Stop(p2).
+    fs::write(
+        &path,
+        [
+            CLAUDE_START,
+            CLAUDE_STOP,
+            &start2,
+            pre_compact,
+            post_compact,
+            session_compact,
+            &stop2,
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let mid_compact = ClaudeTurnCompletion::for_adoption(Some(path.clone()));
+    mid_compact.attach_resume_identity(Some("root".to_owned()));
+    mid_compact.seed_adopted_idle(&path);
+    assert!(
+        mid_compact.recovery_idle(),
+        "mid-turn compaction followed by matching Stop must prove adopted idle"
+    );
+
+    // 3. PostModelSwitch between completed turns.
+    fs::write(
+        &path,
+        [CLAUDE_START, CLAUDE_STOP, model_switch, &start2, &stop2].concat(),
+    )
+    .unwrap();
+    let switched = ClaudeTurnCompletion::for_adoption(Some(path.clone()));
+    switched.attach_resume_identity(Some("root".to_owned()));
+    switched.seed_adopted_idle(&path);
+    assert!(
+        switched.recovery_idle(),
+        "PostModelSwitch before a completed turn must preserve adopted idle proof"
+    );
+
+    // 4. Negative controls: open compaction / open mid-turn / unmatched earlier start MUST fail closed.
+    for (label, history) in [
+        (
+            "open mid-turn compaction without Stop",
+            [CLAUDE_START, pre_compact, session_compact].concat(),
+        ),
+        (
+            "in-progress PreCompact without Stop",
+            [CLAUDE_START, CLAUDE_STOP, pre_compact].concat(),
+        ),
+        (
+            "earlier unmatched Start before compaction",
+            [
+                CLAUDE_START,
+                pre_compact,
+                session_compact,
+                &start2,
+                &stop2,
+            ]
+            .concat(),
+        ),
+    ] {
+        fs::write(&path, history).unwrap();
+        let owner = ClaudeTurnCompletion::for_adoption(Some(path.clone()));
+        owner.attach_resume_identity(Some("root".to_owned()));
+        owner.seed_adopted_idle(&path);
+        assert!(
+            !owner.recovery_idle(),
+            "{label} must stay fail-closed (not idle)"
+        );
+    }
+}
+
+#[test]
+fn t1166_adopted_claude_live_stop_closing_pre_restart_turn_refreshes_idle_proof() {
+    use nexus_harness_claude::native::{
+        forwarder::ClaudeHookObservationSink, transcript::parse_hook_record,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("hooks.jsonl");
+
+    // Daemon restarted while turn p1 was open (UserPromptSubmit without Stop).
+    fs::write(&path, CLAUDE_START).unwrap();
+    let owner = ClaudeTurnCompletion::for_adoption(Some(path.clone()));
+    owner.attach_resume_identity(Some("root".to_owned()));
+    owner.seed_adopted_idle(&path);
+    assert!(
+        !owner.recovery_idle(),
+        "open pre-restart turn must stay non-idle"
+    );
+
+    // Matching Stop(p1) lands after daemon restart.
+    append(&path, CLAUDE_STOP);
+    let len = fs::metadata(&path).unwrap().len();
+    owner.observe_hooks(
+        &[parse_hook_record(
+            &serde_json::from_str(CLAUDE_STOP).unwrap(),
+            len - 1,
+        )],
+        Some(len),
+        true,
+    );
+    assert!(
+        owner.recovery_idle(),
+        "live Stop closing a pre-restart open turn must establish adopted idle proof"
+    );
+
+    // Negative control: mismatched Stop(p2) must NOT establish idle proof.
+    let bad_path = temp.path().join("hooks-mismatch.jsonl");
+    fs::write(&bad_path, CLAUDE_START).unwrap();
+    let bad_owner = ClaudeTurnCompletion::for_adoption(Some(bad_path.clone()));
+    bad_owner.attach_resume_identity(Some("root".to_owned()));
+    bad_owner.seed_adopted_idle(&bad_path);
+    let bad_stop = CLAUDE_STOP.replace("p1", "p2");
+    append(&bad_path, &bad_stop);
+    let bad_len = fs::metadata(&bad_path).unwrap().len();
+    bad_owner.observe_hooks(
+        &[parse_hook_record(
+            &serde_json::from_str(&bad_stop).unwrap(),
+            bad_len - 1,
+        )],
+        Some(bad_len),
+        true,
+    );
+    assert!(
+        !bad_owner.recovery_idle(),
+        "mismatched Stop prompt_id must remain fail-closed"
+    );
+}
