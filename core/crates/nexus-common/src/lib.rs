@@ -11,6 +11,7 @@ pub mod credential;
 pub mod error;
 pub mod ids;
 pub mod input_receipt;
+pub mod keyring;
 pub mod log;
 pub mod mcp_hub;
 pub mod node_identity;
@@ -45,6 +46,9 @@ pub use error::NexusError;
 pub use ids::{
     new_binding_id, new_message_id, new_project_id, new_session_id, new_source_token, new_thread_id,
 };
+pub use keyring::isolate_child_session_keyring_for_pre_exec;
+#[cfg(target_os = "linux")]
+pub use keyring::join_anonymous_session_keyring;
 pub use log::init_tracing;
 pub use mcp_hub::{
     is_loopback_http_url, mcp_hub_allow_stub_from_env, mcp_hub_discovery_path,

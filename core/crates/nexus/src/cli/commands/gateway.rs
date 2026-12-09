@@ -362,6 +362,9 @@ async fn run_delivery_mode(
             serde_json::json!({ "deliveryMode": delivery_mode_token(configured) })
         }
     };
+    if let Err(denial) = crate::operator_provenance::check_current_process_operator_eligibility() {
+        return Err(GatewayLifecycleError::lifecycle(denial.message()));
+    }
     let response = crate::daemon::daemon_ipc::call_daemon_ipc(
         &paths.home,
         DaemonIpcRequest {

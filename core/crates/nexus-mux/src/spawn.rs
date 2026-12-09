@@ -339,6 +339,7 @@ fn build_detached_command(
         unsafe {
             cmd.pre_exec(|| {
                 libc::setsid();
+                nexus_common::isolate_child_session_keyring_for_pre_exec()?;
                 Ok(())
             });
         }
@@ -366,6 +367,7 @@ fn build_detached_command(
         unsafe {
             cmd.pre_exec(|| {
                 libc::setsid();
+                nexus_common::isolate_child_session_keyring_for_pre_exec()?;
                 Ok(())
             });
         }
