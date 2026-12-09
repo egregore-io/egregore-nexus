@@ -37,6 +37,7 @@ export interface TunnelStatusSnapshot {
   relayUrl: string | null;
   lastError: string | null;
   connectedAt: string | null;
+  relayBlind?: boolean;
 }
 
 export type TunneledWsUpgradeHandler = (

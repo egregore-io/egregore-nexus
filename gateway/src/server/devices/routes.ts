@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import type { Client } from "@libsql/client";
 import { z } from "zod";
 
@@ -268,11 +269,13 @@ async function dispatchRemoteAccessSettings(
     const policy = await readRemoteAccessPolicy(db);
     const tunnelStatus = resolveTunnelStatusSnapshot(policy, tunnelClient);
     const effectivePublicUrl = resolveEffectivePublicUrl(policy, tunnelStatus, signing.nodeId);
+    const pairing = resolveRemoteAccessPairing(policy, tunnelStatus);
     return json({
       ...policy,
       defaultRelayUrl,
       effectivePublicUrl,
       tunnelStatus,
+      pairing,
       nodeId: signing.nodeId,
       keyEpoch: signing.keyEpoch,
       signingFingerprint: signing.fingerprint,
@@ -298,11 +301,13 @@ async function dispatchRemoteAccessSettings(
     });
     const tunnelStatus = resolveTunnelStatusSnapshot(updated, tunnelClient);
     const effectivePublicUrl = resolveEffectivePublicUrl(updated, tunnelStatus, signing.nodeId);
+    const pairing = resolveRemoteAccessPairing(updated, tunnelStatus);
     return json({
       ...updated,
       defaultRelayUrl,
       effectivePublicUrl,
       tunnelStatus,
+      pairing,
       nodeId: signing.nodeId,
       keyEpoch: signing.keyEpoch,
       signingFingerprint: signing.fingerprint,
@@ -338,6 +343,7 @@ async function dispatchLocalDeviceAdmin(
     ]);
     const tunnelStatus = resolveTunnelStatusSnapshot(remoteAccess, tunnelClient);
     const effectivePublicUrl = resolveEffectivePublicUrl(remoteAccess, tunnelStatus, signing.nodeId);
+    const pairing = resolveRemoteAccessPairing(remoteAccess, tunnelStatus);
     return json({
       nodeId: signing.nodeId,
       keyEpoch: signing.keyEpoch,
@@ -348,6 +354,7 @@ async function dispatchLocalDeviceAdmin(
         defaultRelayUrl,
         effectivePublicUrl,
         tunnelStatus,
+        pairing,
       },
       devices,
       enrollments,
@@ -364,6 +371,9 @@ async function dispatchLocalDeviceAdmin(
     const policy = await readRemoteAccessPolicy(db);
     const tunnelStatus = resolveTunnelStatusSnapshot(policy, tunnelClient);
     const effectivePublicUrl = resolveEffectivePublicUrl(policy, tunnelStatus, signing.nodeId);
+    const webAuthnRpId = policy.enabled
+      ? resolveEffectiveWebAuthnRpId(policy, effectivePublicUrl)
+      : null;
     const qrStatement = `nexus-enroll-qr-v1|${signing.nodeId}|${signing.keyEpoch}|${issued.enrollmentId}|${issued.expiresAt}`;
     return json(
       {
@@ -379,6 +389,7 @@ async function dispatchLocalDeviceAdmin(
           confirmationCode: issued.confirmationCode,
           expiresAt: issued.expiresAt,
           publicUrl: effectivePublicUrl,
+          webAuthnRpId,
           nodeSignature: signing.signNodeStatement(qrStatement),
         },
       },
@@ -475,12 +486,17 @@ async function dispatchRemoteDeviceAuth(
     ? await Promise.resolve(deps.remoteAccessEnabled())
     : policy.enabled;
   const signing = (deps.nodeSigningIdentity ?? (() => loadOrCreateNodeSigningIdentity()))();
+  const tunnelClient = (deps.tunnelClient ?? gatewayTunnelClient)();
+  const tunnelStatus = resolveTunnelStatusSnapshot(policy, tunnelClient);
+  const effectivePublicUrl = resolveEffectivePublicUrl(policy, tunnelStatus, signing.nodeId);
+  const webAuthnRpId = enabled ? resolveEffectiveWebAuthnRpId(policy, effectivePublicUrl) : null;
 
   if (path === "/api/v1/device-auth/info" && method === "GET") {
     return json({
       nodeId: signing.nodeId,
       keyEpoch: signing.keyEpoch,
       remoteAccessEnabled: enabled,
+      webAuthnRpId,
     });
   }
 
@@ -497,9 +513,6 @@ async function dispatchRemoteDeviceAuth(
   }
 
   const now = (deps.now ?? Date.now)();
-  const tunnelClient = (deps.tunnelClient ?? gatewayTunnelClient)();
-  const tunnelStatus = resolveTunnelStatusSnapshot(policy, tunnelClient);
-  const effectivePublicUrl = resolveEffectivePublicUrl(policy, tunnelStatus, signing.nodeId);
   const allowedOrigins = resolveAllowedWebAuthnOrigins(
     request,
     policy,
@@ -507,6 +520,7 @@ async function dispatchRemoteDeviceAuth(
     effectivePublicUrl,
     signing.nodeId,
   );
+  const allowedRpIds = resolveAllowedWebAuthnRpIds(allowedOrigins, policy);
   const hub = deps.deviceSessionHub ?? sharedDeviceSessionHub;
 
   if (path === "/api/v1/device-auth/enroll/claim" && method === "POST") {
@@ -522,6 +536,7 @@ async function dispatchRemoteDeviceAuth(
       proofSignatureB64: body.proofSignatureB64,
       proofAssertion: body.proofAssertion as WebAuthnAssertionInput | undefined,
       allowedOrigins,
+      allowedRpIds,
       now,
     });
     return json(result, 202);
@@ -547,7 +562,7 @@ async function dispatchRemoteDeviceAuth(
       keyEpoch: signing.keyEpoch,
       now,
     });
-    return json(result, 200);
+    return json({ ...result, webAuthnRpId }, 200);
   }
 
   if (path === "/api/v1/device-auth/verify" && method === "POST") {
@@ -561,6 +576,7 @@ async function dispatchRemoteDeviceAuth(
       signatureB64: body.signatureB64,
       assertion: body.assertion as WebAuthnAssertionInput | undefined,
       allowedOrigins,
+      allowedRpIds,
       now,
     });
     const isHttps = new URL(request.url).protocol === "https:" || isForwardedHttps(request.headers);
@@ -713,6 +729,101 @@ export function resolveAllowedWebAuthnOrigins(
     }
   }
   return [...origins];
+}
+
+function isRegistrableDomainHost(host: string): boolean {
+  if (!host || host === "localhost" || host.endsWith(".localhost")) return false;
+  const unbracketed = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  if (isIP(unbracketed) !== 0) return false;
+  return host.includes(".") && !host.startsWith(".") && !host.endsWith(".") && !host.includes("..");
+}
+
+export function resolveSharedPasskeyDomain(
+  policy: Pick<RemoteAccessPolicyState, "carrierMode" | "relayUrl">,
+  defaultRelayUrl: string = resolveDefaultRemoteRelayUrl(),
+): string | null {
+  if (policy.carrierMode !== "relay") return null;
+  const rawRelay = policy.relayUrl?.trim() || defaultRelayUrl;
+  if (!rawRelay) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawRelay);
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname.replace(/\.+$/, "").toLowerCase();
+  return isRegistrableDomainHost(host) ? host : null;
+}
+
+export function resolveWebAuthnRpId(
+  origin: string,
+  policy: Pick<RemoteAccessPolicyState, "carrierMode" | "relayUrl">,
+  defaultRelayUrl: string = resolveDefaultRemoteRelayUrl(),
+): string | null {
+  let host: string;
+  try {
+    host = new URL(origin.trim()).hostname.replace(/\.+$/, "").toLowerCase();
+  } catch {
+    return null;
+  }
+  if (!host) return null;
+  const sharedDomain = resolveSharedPasskeyDomain(policy, defaultRelayUrl);
+  if (sharedDomain && (host === sharedDomain || host.endsWith(`.${sharedDomain}`))) {
+    return sharedDomain;
+  }
+  return host;
+}
+
+export function resolveEffectiveWebAuthnRpId(
+  policy: Pick<RemoteAccessPolicyState, "enabled" | "carrierMode" | "relayUrl">,
+  effectivePublicUrl: string | null,
+): string | null {
+  if (!policy.enabled) return null;
+  if (effectivePublicUrl) {
+    return resolveWebAuthnRpId(effectivePublicUrl, policy);
+  }
+  return resolveSharedPasskeyDomain(policy);
+}
+
+export function resolveAllowedWebAuthnRpIds(
+  allowedOrigins: readonly string[],
+  policy: Pick<RemoteAccessPolicyState, "carrierMode" | "relayUrl">,
+): readonly string[] {
+  const rpIds = new Set<string>();
+  const sharedDomain = resolveSharedPasskeyDomain(policy);
+  if (sharedDomain) {
+    rpIds.add(sharedDomain);
+  }
+  for (const origin of allowedOrigins) {
+    const rpId = resolveWebAuthnRpId(origin, policy);
+    if (rpId) rpIds.add(rpId);
+  }
+  return [...rpIds];
+}
+
+export function resolveRemoteAccessPairing(
+  policy: Pick<RemoteAccessPolicyState, "carrierMode" | "publicUrl" | "relayUrl">,
+  tunnelStatus: Pick<TunnelStatusSnapshot, "relayBlind">,
+): {
+  sharedPasskeyDomain: string | null;
+  relayBlind: boolean;
+  ready: boolean;
+} {
+  const sharedPasskeyDomain = resolveSharedPasskeyDomain(policy);
+  const isDirectHttps =
+    policy.carrierMode === "direct" &&
+    Boolean(policy.publicUrl?.trim().toLowerCase().startsWith("https://"));
+  const relayBlind =
+    policy.carrierMode === "relay"
+      ? tunnelStatus.relayBlind === true
+      : isDirectHttps || tunnelStatus.relayBlind === true;
+  const ready =
+    relayBlind && (policy.carrierMode !== "relay" || Boolean(sharedPasskeyDomain));
+  return {
+    sharedPasskeyDomain,
+    relayBlind,
+    ready,
+  };
 }
 
 function parseZod<T>(raw: unknown, schema: z.ZodType<T>): T {
