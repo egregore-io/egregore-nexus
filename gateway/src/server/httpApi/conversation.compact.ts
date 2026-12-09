@@ -35,6 +35,8 @@ export interface ConversationCompactDeps {
   canonicalDb?: () => Client | Promise<Client>;
   peerLinks?: () => PeerLinkManager | undefined;
   peerAuth?: PeerHomeAuthorizedContext;
+  /** Optional verifier for daemon-minted `nx_op_...` operator tokens (as prompt/steer/interrupt). */
+  verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
 }
 
 // Native compaction may wait for an active turn to settle and then perform model-backed
@@ -115,7 +117,13 @@ export async function handleConversationCompactPost(
     const mode = webAuthModeFromEnv(deps.env ?? process.env);
     const resolved = await resolveGatewayCaller(
       request,
-      { authMode: mode, now: deps.now, db: deps.getWriteDb ?? getWriteDbLazy, canonicalDb: deps.canonicalDb },
+      {
+        authMode: mode,
+        now: deps.now,
+        db: deps.getWriteDb ?? getWriteDbLazy,
+        canonicalDb: deps.canonicalDb,
+        verifyLocalOperatorToken: deps.verifyLocalOperatorToken,
+      },
       { rejectInvalidExplicit: true, requireIdentity: true },
     );
     if ("rejection" in resolved) return resolved.rejection;

@@ -6,6 +6,7 @@ import { registerHuman } from "../identity/human";
 import { issueOperatorBearerToken, refreshBearerToken } from "../identity/bearer";
 import type { CommandIntentSender } from "../api/http";
 import { makeAcpContextOwnerResolver } from "./contextOwner";
+import { TEST_LOCAL_OPERATOR_TOKEN, testLocalOperatorDeps } from "../../test/localOperator";
 
 const clients: Client[] = [];
 afterEach(() => { for (const db of clients.splice(0)) db.close(); });
@@ -74,13 +75,21 @@ it("retains cookie precedence, bearer fallback, strict explicit rejection, and b
 
 it("requires explicit trusted local mode and durable instance; never accepts ambient marker fallback", async () => {
   const f = await fixture();
-  const local = makeAcpContextOwnerResolver({ ...f.deps, authMode: "local" });
-  expect((await local(request(), binding, "connect")).owner).toEqual({ namespace: "local-store", id: instance, project: "default" });
-  const other = makeAcpContextOwnerResolver({ ...f.deps, authMode: "local", storeInstanceId: async () => "aci_22222222-2222-4222-8222-222222222222" });
-  expect((await other(request(), binding, "connect")).owner).not.toEqual((await local(request(), binding, "connect")).owner);
+  // The local operator (Lens, the CLI) presents its daemon token since T-1108 Part B.
+  const operator = () => {
+    const r = request();
+    r.headers.set("x-nexus-operator-token", TEST_LOCAL_OPERATOR_TOKEN);
+    return r;
+  };
+  const localDeps = { ...f.deps, ...testLocalOperatorDeps, authMode: "local" as const };
+  const local = makeAcpContextOwnerResolver(localDeps);
+  expect((await local(operator(), binding, "connect")).owner).toEqual({ namespace: "local-store", id: instance, project: "default" });
+  const other = makeAcpContextOwnerResolver({ ...localDeps, storeInstanceId: async () => "aci_22222222-2222-4222-8222-222222222222" });
+  expect((await other(operator(), binding, "connect")).owner).not.toEqual((await local(operator(), binding, "connect")).owner);
   await expect(local(request("invalid"), binding, "connect")).rejects.toThrow();
+  await expect(local(request(), binding, "connect")).rejects.toThrow();
   await expect(f.resolve(request(), binding, "connect")).rejects.toThrow();
-  await expect(makeAcpContextOwnerResolver({ ...f.deps, authMode: "local", storeInstanceId: async () => "local-operator" })(request(), binding, "connect")).rejects.toThrow();
+  await expect(makeAcpContextOwnerResolver({ ...localDeps, storeInstanceId: async () => "local-operator" })(operator(), binding, "connect")).rejects.toThrow();
 });
 
 it("does not turn ownership into scope/target access and sanitizes unavailable-store failures", async () => {

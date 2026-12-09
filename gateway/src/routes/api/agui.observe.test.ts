@@ -10,6 +10,7 @@ import { sessionFanout } from "@server/stream/sessionFanout";
 import { EventEmitter } from "node:events";
 import { CommandQueueHub, handleWs } from "@server/agui/ws.mjs";
 import { handleConversationQueueGet } from "@server/command/sessionQueue";
+import { asLocalOperatorHandler } from "../../test/localOperator";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -214,7 +215,7 @@ describe("observeScoped cursor compatibility", () => {
       commandQueueEventPollMs: 1,
       commandQueueObservationPollMs: 60_000,
       fetchHandler: (request) =>
-        handleConversationQueueGet(request, {
+        asLocalOperatorHandler(handleConversationQueueGet)(request, {
           env: { NEXUS_WEB_AUTH_MODE: "local" },
           daemonQueueRead: async (input) => {
             if (input.eventsAfter !== undefined)
@@ -285,7 +286,7 @@ describe("observeScoped cursor compatibility", () => {
         ),
         {
           observe: (request) =>
-            observeScoped(request, {
+            asLocalOperatorHandler(observeScoped)(request, {
               canonicalDb: () => db,
               submitCommand: warm,
             }),
@@ -324,7 +325,7 @@ describe("observeScoped cursor compatibility", () => {
         ["a_other", "s_old"],
         ["a_other", "s_collision"],
       ]) {
-        const response = await observeScoped(
+        const response = await asLocalOperatorHandler(observeScoped)(
           new Request(
             `http://localhost/api/agui/observe?agentId=${agent}&expectedSessionId=${session}`,
           ),
@@ -365,7 +366,7 @@ describe("observeScoped cursor compatibility", () => {
       return { ready: Promise.resolve(), close() {} };
     });
 
-    const response = await observeScoped(
+    const response = await asLocalOperatorHandler(observeScoped)(
       new Request("http://localhost/api/agui/observe?session=ada&afterId=42"),
       {
         canonicalDb: () => db,

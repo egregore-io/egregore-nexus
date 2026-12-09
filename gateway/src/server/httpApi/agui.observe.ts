@@ -87,6 +87,8 @@ export interface AguiObserveDeps {
   env?: NodeJS.ProcessEnv;
   /** Optional clock override for deterministic tests. */
   now?: () => number;
+  /** Optional verifier for daemon-minted `nx_op_...` operator tokens (as prompt/steer/interrupt). */
+  verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
 }
 
 function getWriteDbLazy(): Promise<Client> {
@@ -132,6 +134,7 @@ async function identityFromRequest(
       now: deps.now,
       db: deps.getWriteDb ?? getWriteDbLazy,
       canonicalDb: deps.canonicalDb,
+      verifyLocalOperatorToken: deps.verifyLocalOperatorToken,
     },
     {
       rejectInvalidExplicit: deviceCred.hasExplicitDeviceCredential,

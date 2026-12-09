@@ -13,6 +13,7 @@ vi.mock("@server/command/ingress", async (importOriginal) => {
 });
 
 import { handleConversationCompactPost } from "./conversation.compact";
+import { asLocalOperatorHandler } from "../../test/localOperator";
 
 describe("POST /api/conversation/compact", () => {
   beforeEach(() => {
@@ -23,7 +24,7 @@ describe("POST /api/conversation/compact", () => {
   it.each([null, "", " ", {}])(
     "rejects malformed exact selector before ingress %j",
     async (expectedSessionId) => {
-      const response = await handleConversationCompactPost(
+      const response = await asLocalOperatorHandler(handleConversationCompactPost)(
         new Request("http://localhost/api/conversation/compact", {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -39,7 +40,7 @@ describe("POST /api/conversation/compact", () => {
     "carries exact compact identity and checks actual session %s",
     async (sessionId) => {
       commandIngress.submit.mockResolvedValue({ started: true, sessionId });
-      const response = await handleConversationCompactPost(
+      const response = await asLocalOperatorHandler(handleConversationCompactPost)(
         new Request("http://localhost/api/conversation/compact", {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -61,7 +62,7 @@ describe("POST /api/conversation/compact", () => {
     const previous = process.env.NEXUS_WEB_AUTH_MODE;
     process.env.NEXUS_WEB_AUTH_MODE = "local";
     try {
-      const response = await handleConversationCompactPost(
+      const response = await asLocalOperatorHandler(handleConversationCompactPost)(
         new Request("http://localhost/api/conversation/compact", {
           method: "POST",
           headers: { "content-type": "application/json" },

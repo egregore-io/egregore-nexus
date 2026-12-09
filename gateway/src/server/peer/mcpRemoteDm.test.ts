@@ -22,6 +22,7 @@ import { GatewayChangeBus } from "@server/store/changeBus";
 import { createGatewayStore } from "@server/store/client";
 import { Kind, Tier, type SendRequest } from "@shared/types";
 import { makeDispatch } from "../../routes/api/v1/$";
+import { asLocalOperator, testLocalOperatorDeps } from "../../test/localOperator";
 import { PeerBusBridge } from "./busBridge";
 import { PeerLinkManager } from "./manager";
 import { PEER_WS_PATH } from "./protocol";
@@ -131,7 +132,8 @@ async function createNode(
   const { port } = server.address() as AddressInfo;
   const url = `http://127.0.0.1:${port}`;
 
-  const dispatch = makeDispatch({
+  const rawDispatch = makeDispatch({
+    ...(authMode === "local" ? testLocalOperatorDeps : {}),
     db: async () => authDb,
     canonicalDb: () => db,
     authMode,
@@ -145,6 +147,8 @@ async function createNode(
     verifyLocalIpcToken: async (presented) => presented === ipcToken,
     resolveLocalClientKey: async (clientKey) => localCallers.get(clientKey) ?? null,
   });
+  // The local operator (Lens, the CLI) sends its daemon token; remote mode has no local operator.
+  const dispatch = authMode === "local" ? asLocalOperator(rawDispatch) : rawDispatch;
 
   const harness: McpNodeHarness = {
     name,

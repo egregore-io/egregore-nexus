@@ -12,6 +12,7 @@ import { createGatewayStore } from "@server/store/client";
 import { GatewayChangeBus } from "@server/store/changeBus";
 import { Kind, Locality, Tier } from "@shared/types";
 import { makeDispatch } from "../../routes/api/v1/$";
+import { asLocalOperator, testLocalOperatorDeps } from "../../test/localOperator";
 import { PeerLinkManager } from "./manager";
 import { PEER_WS_PATH } from "./protocol";
 
@@ -190,12 +191,13 @@ describe("GET /api/v1/members/events (SSE roster & presence push)", () => {
   it("closes immediately without registering listeners when request.signal is already aborted", async () => {
     const { db, bus } = await createSqliteFixture();
     const subscribeSpy = vi.spyOn(bus, "subscribe");
-    const dispatch = makeDispatch({
+    const dispatch = asLocalOperator(makeDispatch({
+      ...testLocalOperatorDeps,
       db: async () => db,
       canonicalDb: () => db,
       changeBus: bus,
       authMode: "local-operator",
-    });
+    }));
 
     const ac = new AbortController();
     ac.abort();
@@ -221,7 +223,8 @@ describe("GET /api/v1/members/events (SSE roster & presence push)", () => {
       return wrapped;
     });
 
-    const dispatch = makeDispatch({
+    const dispatch = asLocalOperator(makeDispatch({
+      ...testLocalOperatorDeps,
       db: async () => db,
       canonicalDb: () => db,
       changeBus: bus,
@@ -229,7 +232,7 @@ describe("GET /api/v1/members/events (SSE roster & presence push)", () => {
       memberEventsHeartbeatMs: 30,
       memberEventsDebounceMs: 15,
       now: () => 123_456,
-    });
+    }));
 
     // Case 1: cancel() cleanup
     const res1 = await dispatch(new Request("http://localhost/api/v1/members/events"));
@@ -302,14 +305,15 @@ describe("GET /api/v1/members/events (SSE roster & presence push)", () => {
     box2.bus.publish("runtime-snapshots");
     box2.bus.publish("fleet-roster");
 
-    const dispatch = makeDispatch({
+    const dispatch = asLocalOperator(makeDispatch({
+      ...testLocalOperatorDeps,
       db: async () => desk.db,
       canonicalDb: () => desk.db,
       peerLinks: () => desk.manager,
       changeBus: desk.bus,
       authMode: "local-operator",
       memberEventsDebounceMs: 10,
-    });
+    }));
 
     const sseResponse = await dispatch(new Request("http://localhost/api/v1/members/events"));
     expect(sseResponse.status).toBe(200);

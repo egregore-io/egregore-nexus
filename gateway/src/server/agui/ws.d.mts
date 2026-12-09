@@ -126,6 +126,8 @@ export interface AguiWsDeps {
   deviceDb?: () => Promise<import("@libsql/client").Client> | import("@libsql/client").Client;
   canonicalDb?: () => Promise<import("@libsql/client").Client> | import("@libsql/client").Client;
   authMode?: import("../auth/webAuthMode").WebAuthMode;
+  /** Verifier for daemon-minted `nx_op_...` operator tokens; ws.mjs already passes it to auth. */
+  verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
   nexusHome?: string;
   now?: () => number;
   resolveDevicePrincipal?: (

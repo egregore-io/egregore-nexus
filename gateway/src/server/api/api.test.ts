@@ -2440,6 +2440,13 @@ describe("public API — EXTENDED surface dispatches to command ingress", () => 
     );
 
     expect(capabilities.status).toBe(200);
+    // T-1108 Part B removed the open loopback operator-token route: the local operator now gets
+    // its token from daemon IPC, so the Gateway must not advertise it.
+    expect(
+      (capabilities.body as { routes: Array<{ path: string }> }).routes.some(
+        (route) => route.path === "/api/v1/auth/operator-token",
+      ),
+    ).toBe(false);
     expect(capabilities.body).toMatchObject({
       version: 1,
       protocol: {
@@ -2460,7 +2467,6 @@ describe("public API — EXTENDED surface dispatches to command ingress", () => 
         expect.objectContaining({ method: "GET", path: "/api/v1/health", auth: false, read: "health" }),
         expect.objectContaining({ method: "GET", path: "/api/v1/search", read: "search.messages" }),
         expect.objectContaining({ method: "GET", path: "/api/v1/messages/{id}", read: "message.get" }),
-        expect.objectContaining({ method: "POST", path: "/api/v1/auth/operator-token", credential: "auth.operatorToken" }),
         expect.objectContaining({ method: "POST", path: "/api/v1/auth/tokens", credential: "auth.token.issue" }),
         expect.objectContaining({ method: "POST", path: "/api/v1/auth/tokens/refresh", auth: false, credential: "auth.token.refresh" }),
         expect.objectContaining({ method: "DELETE", path: "/api/v1/auth/tokens/{tokenId}", credential: "auth.token.revoke" }),
@@ -2495,6 +2501,9 @@ describe("public API — EXTENDED surface dispatches to command ingress", () => 
     expect((capabilities.body as { routes: unknown[] }).routes).toEqual(registeredRoutes);
 
     expect(openapi.status).toBe(200);
+    expect(Object.keys((openapi.body as { paths: Record<string, unknown> }).paths)).not.toContain(
+      "/api/v1/auth/operator-token",
+    );
     expect(openapi.body).toMatchObject({
       openapi: expect.stringMatching(/^3\./),
       paths: expect.objectContaining({
@@ -2503,7 +2512,6 @@ describe("public API — EXTENDED surface dispatches to command ingress", () => 
         "/api/v1/agents/{id}/tier": expect.any(Object),
         "/api/v1/agents/{id}/access": expect.any(Object),
         "/api/v1/agents/{id}/access/{principal}": expect.any(Object),
-        "/api/v1/auth/operator-token": expect.any(Object),
         "/api/v1/auth/tokens": expect.any(Object),
         "/api/v1/auth/tokens/refresh": expect.any(Object),
         "/api/v1/auth/tokens/{tokenId}": expect.any(Object),
