@@ -1921,7 +1921,9 @@ describe("Gateway projection service", () => {
       },
     });
     await waitFor(() => acked.length === 6);
-    expect(wakes).toEqual(["topic:fence"]);
+    // topic.declared never emits a change wake: topic:<name> keys index a topic's message stream
+    // (store/repos/messages.ts, messagePost/readView.ts), and a bare declaration changes none.
+    expect(wakes).toEqual([]);
     expect(receipts).toEqual([]);
     expect(acked.at(-1)).toEqual({ daemonEpoch: "boot-2", throughSeq: 2 });
     expect(service.status().daemonEpoch).toBe("boot-2");
