@@ -5075,63 +5075,15 @@ fn acp_session_update_hook_metadata(
 
 const MAX_PERMISSION_RAW_INPUT_BYTES: usize = 8 * 1024;
 
-const MAX_PERMISSION_OPTIONS: usize = 128;
-
-/// `rawInput` as disclosed to the operator, and whether that disclosure is complete. A summary
-/// (over-budget or unserializable input) is incomplete: the caller then strips every affirmative
-/// allow option (T-771), so nobody approves an action they could not fully see.
-struct PermissionRawInputDisclosure {
-    raw_input: Option<serde_json::Value>,
-    complete: bool,
-}
-
 fn bound_permission_raw_input(
     raw_input: Option<serde_json::Value>,
-) -> PermissionRawInputDisclosure {
-    let Some(value) = raw_input else {
-        return PermissionRawInputDisclosure {
-            raw_input: None,
-            complete: true,
-        };
-    };
-    if serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() <= MAX_PERMISSION_RAW_INPUT_BYTES) {
-        return PermissionRawInputDisclosure {
-            raw_input: Some(value),
-            complete: true,
-        };
-    }
-    PermissionRawInputDisclosure {
-        raw_input: summarize_permission_raw_input(value),
-        complete: false,
-    }
-}
-
-/// A malformed native request (blank toolCallId, no or too many options, blank option id/name,
-/// unsupported kind, duplicate option ids) fails closed before disclosure filtering, so stripping
-/// allow options can never hide a collision (T-771).
-fn validate_original_permission_request(
-    tool_call_id: &str,
-    options: &[nexus_harness_core::PermissionOptionSpec],
-) -> bool {
-    if tool_call_id.trim().is_empty()
-        || options.is_empty()
-        || options.len() > MAX_PERMISSION_OPTIONS
+) -> Option<serde_json::Value> {
+    let value = raw_input?;
+    if serde_json::to_vec(&value)
+        .is_ok_and(|bytes| bytes.len() <= MAX_PERMISSION_RAW_INPUT_BYTES)
     {
-        return false;
+        return Some(value);
     }
-    let mut seen_ids = std::collections::HashSet::with_capacity(options.len());
-    options.iter().all(|opt| {
-        !opt.option_id.trim().is_empty()
-            && !opt.name.trim().is_empty()
-            && !matches!(
-                opt.kind,
-                nexus_harness_core::PermissionOptionKindSpec::Other
-            )
-            && seen_ids.insert(opt.option_id.as_str())
-    })
-}
-
-fn summarize_permission_raw_input(value: serde_json::Value) -> Option<serde_json::Value> {
     match value {
         serde_json::Value::Object(map) => {
             let mut summary = serde_json::Map::new();
@@ -5384,7 +5336,7 @@ async fn run_connection(
                                 connection_owner.clone(),
                             )
                         };
-                        let mut options_spec: Vec<nexus_harness_core::PermissionOptionSpec> = request
+                        let options_spec: Vec<nexus_harness_core::PermissionOptionSpec> = request
                             .options
                             .iter()
                             .map(|opt| nexus_harness_core::PermissionOptionSpec {
@@ -5407,37 +5359,20 @@ async fn run_connection(
                                 },
                             })
                             .collect();
-                        let tool_call_id = request.tool_call.tool_call_id.0.to_string();
-                        let original_valid =
-                            validate_original_permission_request(&tool_call_id, &options_spec);
-                        let disclosure =
-                            bound_permission_raw_input(request.tool_call.fields.raw_input.clone());
-                        let disclosure_incomplete = !disclosure.complete;
-                        if !original_valid {
-                            options_spec.clear();
-                        } else if disclosure_incomplete {
-                            // Never offer an affirmative allow over a truncated disclosure: keep only
-                            // the native reject options (never invent one). None left: fail closed.
-                            options_spec.retain(|opt| {
-                                matches!(
-                                    opt.kind,
-                                    nexus_harness_core::PermissionOptionKindSpec::RejectOnce
-                                        | nexus_harness_core::PermissionOptionKindSpec::RejectAlways
-                                )
-                            });
-                        }
                         let perm_req = nexus_harness_core::PermissionRequestRecord {
                             request_id: request_id.clone(),
                             session_id,
                             runtime_id,
                             harness: harness_name.clone(),
                             mode: nexus_harness_core::HarnessMode::HeadlessAcp,
-                            tool_call_id,
+                            tool_call_id: request.tool_call.tool_call_id.0.to_string(),
                             tool_title: request.tool_call.fields.title.clone(),
                             options: options_spec,
                             deadline_ms: permission_deadline
                                 .map(|d| d.as_millis().min(u64::MAX as u128) as u64),
-                            raw_input: disclosure.raw_input,
+                            raw_input: bound_permission_raw_input(
+                                request.tool_call.fields.raw_input.clone(),
+                            ),
                         };
                         let settled_record_timeout = permission_deadline.map_or(
                             PERMISSION_SETTLED_RECORD_MAX_TIMEOUT,
@@ -5542,16 +5477,6 @@ async fn run_connection(
                                 nexus_harness_core::PermissionDecisionOutcome::Cancelled {
                                     reason: nexus_harness_core::DecisionCancelReason::RecordWriteFailed,
                                     answered_by: "system:record_write_failed".to_string(),
-                                }
-                            } else if !original_valid {
-                                nexus_harness_core::PermissionDecisionOutcome::Cancelled {
-                                    reason: nexus_harness_core::DecisionCancelReason::InvalidOption,
-                                    answered_by: "system:invalid_options".to_string(),
-                                }
-                            } else if disclosure_incomplete && perm_req.options.is_empty() {
-                                nexus_harness_core::PermissionDecisionOutcome::Cancelled {
-                                    reason: nexus_harness_core::DecisionCancelReason::Unsupported,
-                                    answered_by: "system:incomplete_disclosure".to_string(),
                                 }
                             } else if perm_req.options.is_empty() {
                                 nexus_harness_core::PermissionDecisionOutcome::Cancelled {
