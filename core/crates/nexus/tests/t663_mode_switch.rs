@@ -2689,3 +2689,162 @@ async fn t1178_headed_to_headless_switch_cleans_stale_managed_plugin_and_preserv
 
     state.teardown_owned_transports_for_shutdown().await;
 }
+
+async fn invoke_method(
+    state: &AppState,
+    caller: Option<Caller>,
+    method: &str,
+    params: Value,
+) -> Response {
+    route_request(
+        state,
+        caller,
+        serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params
+        }))
+        .unwrap(),
+    )
+    .await
+}
+
+/// T-795: `harness.restart` (method `restart`) cycles a live runtime in its CURRENT mode through
+/// the mode-switch machinery: same canonical session, a fresh native resume, `switched: true`,
+/// while a same-mode `switchMode` stays a no-op. Restart and stop refuse non-human callers
+/// exactly like switch.
+#[tokio::test]
+async fn t795_restart_cycles_live_headless_runtime_in_same_mode_and_refuses_non_operators() {
+    let root = tempfile::tempdir().unwrap();
+    let nexus_home = root.path().join("nexus-home");
+    std::fs::create_dir_all(&nexus_home).unwrap();
+    let args_log = root.path().join("fake-agy-args.log");
+    let fake_agy = write_fake_agy_script(root.path(), &args_log);
+    let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
+
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+    let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
+    let fail_resume = Arc::new(AtomicBool::new(false));
+    let busy_turn = Arc::new(AtomicBool::new(false));
+    let (log_f, fail_f, busy_f) = (log.clone(), fail_resume.clone(), busy_turn.clone());
+    let mut registry = AdapterRegistry::new();
+    registry.register_observed(
+        &hid("agy"),
+        Arc::new(move |_| {
+            Arc::new(RecordingAgyAcpAdapter::new(
+                log_f.clone(),
+                fail_f.clone(),
+                busy_f.clone(),
+            ))
+        }),
+        AntigravityAdapter::model_reporting_profile(),
+    );
+    let state = AppState::wire_pty_with_registry(store.clone(), &Config::default(), registry)
+        .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    state.skip_revive_readiness_for_test();
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    let key = "07950795-1111-2222-3333-444444444444";
+    let sid = register_split_agy_runtime(
+        &state,
+        "s_t795_restart",
+        "a_t795_restart",
+        "restarter",
+        "/tmp",
+        "pty",
+        "headed",
+        "mux",
+        Some(key),
+    )
+    .await;
+    AgentRuntimes::new(&store).stop(&sid.0).await.unwrap();
+    Sessions::new(&store)
+        .set_presence(&sid, Presence::Offline)
+        .await
+        .unwrap();
+
+    // Authority: restart and stop refuse exactly the callers switch refuses, before parsing.
+    let mut non_admin = operator();
+    non_admin.tier = Tier::Agent;
+    non_admin.session = SessionId::from("s_other");
+    let mut admin_agent = operator();
+    admin_agent.agent_id = Some(AgentId("a_admin_agent".into()));
+    admin_agent.session = SessionId::from("s_admin_agent");
+    for method in ["restart", "stop"] {
+        for caller in [None, Some(non_admin.clone()), Some(admin_agent.clone())] {
+            let resp = invoke_method(&state, caller, method, json!({ "sessionId": sid.0 })).await;
+            assert_eq!(
+                resp.error.map(|e| e.code),
+                Some(codes::UNAUTHORIZED),
+                "{method} must refuse non-operator callers like switchMode"
+            );
+        }
+        let strict = invoke_method(
+            &state,
+            Some(operator()),
+            method,
+            json!({ "sessionId": sid.0, "headless": true }),
+        )
+        .await;
+        assert_eq!(strict.error.map(|e| e.code), Some(codes::INVALID_PARAMS));
+    }
+
+    // Bring the runtime live headless.
+    let live = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": true }),
+    )
+    .await;
+    assert!(live.error.is_none(), "switch failed: {:?}", live.error);
+    let same_mode = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": true }),
+    )
+    .await;
+    let same_mode: SwitchModeResponse = serde_json::from_value(same_mode.result.unwrap()).unwrap();
+    assert!(!same_mode.switched, "same-mode switch stays a no-op");
+    let (resumes_before, kills_before) = {
+        let log = log.lock().unwrap();
+        (log.resumes.len(), log.kills)
+    };
+
+    let restarted = invoke_method(
+        &state,
+        Some(operator()),
+        "restart",
+        json!({ "sessionId": sid.0 }),
+    )
+    .await;
+    assert!(
+        restarted.error.is_none(),
+        "restart failed: {:?}",
+        restarted.error
+    );
+    let restarted: SwitchModeResponse = serde_json::from_value(restarted.result.unwrap()).unwrap();
+    assert!(restarted.switched, "restart must cycle a live runtime");
+    assert!(restarted.headless, "restart keeps the current mode");
+    assert_eq!(restarted.session_id, sid);
+    assert_eq!(restarted.native_session_id, key);
+    {
+        let log = log.lock().unwrap();
+        assert_eq!(log.kills, kills_before + 1, "old runtime torn down");
+        assert_eq!(log.resumes.len(), resumes_before + 1, "new runtime resumed");
+        assert_eq!(log.resumes.last().map(String::as_str), Some(key));
+        assert_eq!(log.opens, 0, "restart never opens a fresh conversation");
+    }
+    let row = Sessions::new(&store)
+        .find_by_session_id(&sid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.transport.as_deref(), Some("acp"));
+    assert_eq!(row.agent_id.as_deref(), Some("a_t795_restart"));
+
+    state.teardown_owned_transports_for_shutdown().await;
+}

@@ -3369,3 +3369,86 @@ async fn agent_policy_gates_mutations_but_treats_project_as_an_explicit_list_fil
 fn hid(s: &str) -> nexus_contracts::HarnessId {
     nexus_contracts::HarnessId::new(s).expect("valid harness id literal")
 }
+
+/// T-795: operator `stop` (`harness.stop`) selects the exact session, records the stop and marks it
+/// offline, but keeps the agent's access grants and never announces `agent.removed`; `admin.remove
+/// --kill` on a sibling still purges grants and announces removal.
+#[tokio::test]
+async fn t795_stop_keeps_access_grants_and_skips_agent_removed_unlike_admin_remove_kill() {
+    let state = state().await;
+    let _target = create_agent(&state, "ember").await;
+    let alpha = register_agent_runtime(&state, "alpha", "demo").await;
+    let beta = register_agent_runtime(&state, "beta", "demo").await;
+    for principal in ["alpha", "beta"] {
+        let _: AgentAccessGrantResponse = call_ok(
+            &state,
+            caller("operator", "demo", Tier::Admin),
+            "agent.grantAccess",
+            &AgentAccessGrantRequest {
+                agent_id: None,
+                name: "ember".into(),
+                principal_agent_id: None,
+                principal: principal.into(),
+                project: None,
+                role: AgentAccessRole::Viewer,
+            },
+        )
+        .await;
+    }
+    assert_eq!(acl_rows_named(&state, "alpha").await, 1);
+    assert_eq!(acl_rows_named(&state, "beta").await, 1);
+    let mut events = state.ws.subscribe();
+
+    let stopped: RemoveResponse = call_ok(
+        &state,
+        caller("operator", "demo", Tier::Admin),
+        "stop",
+        &serde_json::json!({ "sessionId": alpha.session_id.0 }),
+    )
+    .await;
+    assert_eq!(stopped.status, "stopped");
+    assert_eq!(stopped.name.as_deref(), Some("alpha"));
+    assert_eq!(
+        acl_rows_named(&state, "alpha").await,
+        1,
+        "operator stop must keep the agent's access grants"
+    );
+    let alpha_row = Sessions::new(&state.store)
+        .find_by_session_id(&alpha.session_id)
+        .await
+        .unwrap()
+        .expect("stop keeps the session row");
+    assert_eq!(alpha_row.presence.as_deref(), Some("offline"));
+    while let Ok(event) = events.try_recv() {
+        assert_ne!(
+            event.method, "agent.removed",
+            "stop must not announce removal"
+        );
+    }
+
+    let removed: RemoveResponse = call_ok(
+        &state,
+        caller("operator", "demo", Tier::Admin),
+        "admin.remove",
+        &RemoveRequest {
+            agent_id: beta.agent_id.clone(),
+            name: "beta".into(),
+            kill: true,
+        },
+    )
+    .await;
+    assert_eq!(removed.status, "removed");
+    assert_eq!(
+        acl_rows_named(&state, "beta").await,
+        0,
+        "admin.remove --kill still purges grants"
+    );
+    let mut announced = false;
+    while let Ok(event) = events.try_recv() {
+        announced |= event.method == "agent.removed";
+    }
+    assert!(
+        announced,
+        "admin.remove --kill still announces agent.removed"
+    );
+}
