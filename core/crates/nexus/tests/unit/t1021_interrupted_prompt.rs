@@ -6027,3 +6027,96 @@ async fn redirect_is_not_marked_interrupted_by_the_earlier_turn_its_own_esc_inte
         vec![text.to_string()]
     );
 }
+
+/// Theo's residual (b6e4f20f review): the human-Enter (`submit_with_operator_text`) path. Nexus
+/// never presses Enter, so no Enter-time stamp exists; the receipt carries no Claude prompt id.
+/// Native order: receipt written < interruption written < Nexus observes the receipt (credit)
+/// < Nexus observes the interruption. The interruption is for this very prompt and must mark it.
+#[tokio::test]
+async fn residual_human_enter_omitted_id_interruption_after_receipt_marks_the_prompt() {
+    use nexus_harness_claude::native::turn_observation::{
+        ClaudeNativeTurnRecord, ClaudeNativeTurnRecordKind,
+    };
+    let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+    let text = "operator text submitted by the human's own Enter";
+    let observer = Arc::new(RecordingAcceptance::default());
+    // Registered exactly as submit_observed registers an operator prompt.
+    let accepted = rig
+        .completion
+        .register_accepted_input(rig.raw_input.submitted_text(text).into_owned(), observer);
+    // 1. The human presses Enter; Claude writes its receipt (no prompt id on this hook).
+    let receipt_ms = u64::try_from(nexus_common::now()).unwrap_or(1);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    // 2. Claude is interrupted right after; its interrupted row is written now.
+    let interrupted_ms = u64::try_from(nexus_common::now()).unwrap_or(1);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    // 3. Nexus observes the receipt (hook without id, then the transcript row): delivery credit.
+    let hook = ClaudeHookRecord {
+        end_offset: 100,
+        hook_at_ms: Some(receipt_ms),
+        session_id: Some("native_t1021".into()),
+        prompt_id: None,
+        kind: Some("UserPromptSubmit".into()),
+        valid: true,
+        prompt: Some(text.to_string()),
+        agent_id: None,
+        agent_type: None,
+        agent_transcript_path: None,
+        model: None,
+        task: None,
+        model_switch: None,
+        background_tasks: None,
+    };
+    rig.completion.observe_hooks(&[hook], Some(100), true);
+    let row = TranscriptUserInputRow {
+        input: TranscriptUserInput {
+            end_offset: 100,
+            session_id: Some("native_t1021".into()),
+            text: text.to_string(),
+            at_ms: Some(receipt_ms),
+        },
+        uuid: Some("uuid_human_enter".into()),
+        raw_timestamp: None,
+        timestamp: None,
+    };
+    rig.completion.accept_transcript_input_rows(&[row]).await;
+    // 4. Nexus observes the interrupted row later in the same file.
+    let record = ClaudeNativeTurnRecord {
+        native_session_id: "native_t1021".into(),
+        record_id: "uuid_human_enter_interrupted".into(),
+        parent_record_id: Some("uuid_human_enter_partial".into()),
+        at_ms: interrupted_ms,
+        kind: ClaudeNativeTurnRecordKind::Interrupted {
+            prompt_id: "p_human_enter_unbound".into(),
+            message_id: "msg_human_enter_partial".into(),
+        },
+    };
+    {
+        let mut state = rig.completion.activity.lock().unwrap();
+        rig.completion.observe_turn_records_and_notify(
+            &mut state,
+            &[],
+            &[(record, 200)],
+            Some("native_t1021"),
+            None,
+        );
+    }
+    let state = rig.completion.activity.lock().unwrap();
+    let tracked = state
+        .interrupted
+        .prompts
+        .iter()
+        .rev()
+        .find(|t| t.pending_id == accepted.id)
+        .cloned();
+    drop(state);
+    let tracked = tracked.expect("operator prompt is tracked");
+    assert!(
+        tracked.delivered_to_tui,
+        "the native receipt credited delivery"
+    );
+    assert!(
+        tracked.interrupted,
+        "an interruption Claude recorded after this prompt's own receipt must mark it"
+    );
+}
