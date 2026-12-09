@@ -77,3 +77,86 @@ describe("spawnSchema launch options", () => {
     expect(spawnSchema.safeParse({ kind: "codex", initialPrompt }).success).toBe(false);
   });
 });
+
+describe("T-1103 spawnSchema launchConfig", () => {
+  it("accepts a valid bounded launchConfig v1 with settings, mcpServers, hubGrants, and skills", () => {
+    const body = {
+      kind: "claude",
+      name: "worker-1",
+      cwd: "/repo",
+      launchConfig: {
+        version: 1,
+        settings: { promptSuggestionEnabled: false },
+        mcpServers: {
+          "custom-docs": {
+            type: "stdio" as const,
+            command: "/usr/local/bin/docs-mcp",
+            args: ["--read-only"],
+            env: { DOCS_MODE: "strict" },
+          },
+        },
+        hubGrants: [
+          { target: "chrome_devtools", effect: "allow" as const },
+          { target: "playwright", effect: "deny" as const },
+        ],
+        skills: [
+          {
+            name: "review-helper",
+            content: "---\nname: review-helper\ndescription: Review helper\n---\n# Review\n",
+          },
+        ],
+      },
+    };
+
+    expect(spawnSchema.parse(body)).toStrictEqual(body);
+  });
+
+  it("rejects unsupported launchConfig version, reserved nexus-bus names, traversal skill names, and oversized settings", () => {
+    expect(
+      spawnSchema.safeParse({
+        kind: "claude",
+        launchConfig: { version: 2, settings: {} },
+      }).success,
+    ).toBe(false);
+
+    expect(
+      spawnSchema.safeParse({
+        kind: "claude",
+        launchConfig: {
+          version: 1,
+          mcpServers: { "nexus-bus": { type: "stdio", command: "/bin/false" } },
+        },
+      }).success,
+    ).toBe(false);
+
+    expect(
+      spawnSchema.safeParse({
+        kind: "claude",
+        launchConfig: {
+          version: 1,
+          skills: [{ name: "../escape", content: "# bad" }],
+        },
+      }).success,
+    ).toBe(false);
+
+    expect(
+      spawnSchema.safeParse({
+        kind: "claude",
+        launchConfig: {
+          version: 1,
+          skills: [{ name: "nexus-bus", content: "# reserved" }],
+        },
+      }).success,
+    ).toBe(false);
+
+    expect(
+      spawnSchema.safeParse({
+        kind: "claude",
+        launchConfig: {
+          version: 1,
+          settings: { huge: "x".repeat(70 * 1024) },
+        },
+      }).success,
+    ).toBe(false);
+  });
+});
