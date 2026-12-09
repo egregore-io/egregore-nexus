@@ -25,7 +25,9 @@ use tokio::sync::watch;
 
 use nexus_common::now;
 use nexus_common::provenance::render_identified_input_for;
-use nexus_contracts::{codes, ContractError, Kind, NexusBatch, RegisterRequest, Scope};
+use nexus_contracts::{
+    codes, ContractError, InboxSubscriptionBatch, Kind, NexusBatch, RegisterRequest, Scope,
+};
 
 use crate::cli::commands::listen::{
     ack_subscription_batch, next_batch, split_ack, subscribe, unsubscribe,
@@ -741,14 +743,52 @@ where
 pub async fn run_watch_bridge_io<W>(
     client: StoreClient,
     identity: RegisterRequest,
+    writer: W,
+    config: BridgeLoopConfig,
+    json_output: bool,
+    once: bool,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    run_watch_bridge_io_with_acker(
+        client,
+        identity,
+        writer,
+        config,
+        json_output,
+        once,
+        shutdown_rx,
+        |c, durable| {
+            let c = c.clone();
+            let durable = durable.clone();
+            async move {
+                split_ack(&c, &durable.batch).await?;
+                ack_subscription_batch(&c, &durable).await?;
+                Ok(())
+            }
+        },
+    )
+    .await
+}
+
+/// Watcher fallback loop parameterized by an ack closure so transient ack retries without
+/// duplicate stdout writes can be exercised deterministically in tests.
+pub async fn run_watch_bridge_io_with_acker<W, A, Fut>(
+    client: StoreClient,
+    identity: RegisterRequest,
     mut writer: W,
     config: BridgeLoopConfig,
     json_output: bool,
     once: bool,
     mut shutdown_rx: watch::Receiver<bool>,
+    mut ack_batch: A,
 ) -> Result<(), String>
 where
     W: AsyncWrite + Unpin,
+    A: FnMut(&StoreClient, &InboxSubscriptionBatch) -> Fut,
+    Fut: Future<Output = Result<(), ContractError>>,
 {
     let reg = ensure_external_mcp_registered(&client, &identity)
         .await
@@ -761,6 +801,8 @@ where
         .subscription_id;
 
     let mut consecutive_failures = 0u32;
+    let mut ack_failures = 0u32;
+    let mut last_emitted_batch_id: Option<String> = None;
     loop {
         if *shutdown_rx.borrow() {
             break;
@@ -811,29 +853,47 @@ where
             continue;
         }
 
-        let text = render_identified_input_for(&durable.batch, &receiver_id);
-        let mut out = if json_output {
-            serde_json::to_vec(&json!({
-                "batchId": durable.batch_id,
-                "sessionId": receiver_id,
-                "text": text,
-                "messages": batch_messages_json(&durable.batch),
-            }))
-            .map_err(|e| format!("failed to serialize watch batch: {e}"))?
-        } else {
-            text.into_bytes()
-        };
-        out.push(b'\n');
-        if writer.write_all(&out).await.is_err() || writer.flush().await.is_err() {
-            break;
+        if last_emitted_batch_id.as_deref() != Some(durable.batch_id.as_str()) {
+            let text = render_identified_input_for(&durable.batch, &receiver_id);
+            let mut out = if json_output {
+                serde_json::to_vec(&json!({
+                    "batchId": durable.batch_id,
+                    "sessionId": receiver_id,
+                    "text": text,
+                    "messages": batch_messages_json(&durable.batch),
+                }))
+                .map_err(|e| format!("failed to serialize watch batch: {e}"))?
+            } else {
+                text.into_bytes()
+            };
+            out.push(b'\n');
+            if writer.write_all(&out).await.is_err() || writer.flush().await.is_err() {
+                break;
+            }
+            last_emitted_batch_id = Some(durable.batch_id.clone());
         }
 
-        split_ack(&client, &durable.batch)
-            .await
-            .map_err(|e| e.message)?;
-        ack_subscription_batch(&client, &durable)
-            .await
-            .map_err(|e| e.message)?;
+        if let Err(err) = ack_batch(&client, &durable).await {
+            if is_permanent_bridge_rejection(&err) {
+                return Err(err.message);
+            }
+            ack_failures += 1;
+            if ack_failures >= MAX_CONSECUTIVE_ERRORS {
+                return Err(err.message);
+            }
+            tracing::warn!(
+                batch_id = %durable.batch_id,
+                error = %err.message,
+                "watch bridge ack failed after emit; will retry ack without re-emitting"
+            );
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = tokio::time::sleep(config.nack_backoff) => {}
+            }
+            continue;
+        }
+        ack_failures = 0;
+        last_emitted_batch_id = None;
 
         if once {
             break;
@@ -893,7 +953,7 @@ pub async fn push_via_codex_app_server(
     }
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::null());
 
     let mut child = cmd
         .spawn()
@@ -1274,7 +1334,6 @@ pub fn install_desktop_config(args: &InstallArgs) -> Result<InstallSummary, Stri
                 shell_quote(&args.project),
                 shell_quote(&client_key),
             );
-            let marker = "desktop codex-session-start";
             let already_present = session_start_list.iter().any(|entry| {
                 entry
                     .get("hooks")
@@ -1283,7 +1342,7 @@ pub fn install_desktop_config(args: &InstallArgs) -> Result<InstallSummary, Stri
                         arr.iter().any(|h| {
                             h.get("command")
                                 .and_then(Value::as_str)
-                                .is_some_and(|c| c.contains(marker) && c.contains(&client_key))
+                                .is_some_and(|c| codex_hook_matches_client_key(c, &client_key))
                         })
                     })
             });
@@ -1396,6 +1455,91 @@ fn shell_quote(s: &str) -> String {
         return s.to_string();
     }
     format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+fn split_shell_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                in_word = true;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    current.push(c);
+                }
+            }
+            '"' => {
+                in_word = true;
+                while let Some(c) = chars.next() {
+                    if c == '"' {
+                        break;
+                    }
+                    if c == '\\' {
+                        if let Some(next) = chars.next() {
+                            current.push(next);
+                        }
+                    } else {
+                        current.push(c);
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut current));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                current.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(current);
+    }
+    words
+}
+
+fn codex_hook_matches_client_key(command: &str, client_key: &str) -> bool {
+    let words = split_shell_words(command);
+    let Some(subcmd_pos) = words
+        .windows(2)
+        .position(|w| w[0] == "desktop" && w[1] == "codex-session-start")
+    else {
+        return false;
+    };
+    let tail = &words[subcmd_pos + 2..];
+    let mut i = 0;
+    while i < tail.len() {
+        if tail[i] == "--client-key" {
+            if let Some(val) = tail.get(i + 1) {
+                if val == client_key {
+                    return true;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = tail[i].strip_prefix("--client-key=") {
+            if val == client_key {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn run_install(args: InstallArgs, json_output: bool) -> ExitCode {
@@ -1526,6 +1670,80 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&hooks_json).unwrap()).unwrap();
         let list = parsed["hooks"]["SessionStart"].as_array().unwrap();
         assert_eq!(list.len(), 2, "existing hook + single nexus hook: {parsed}");
+    }
+
+    #[test]
+    fn install_codex_dedup_does_not_false_match_client_key_prefix_or_other_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks_json = dir.path().join("hooks.json");
+        // Pre-existing hooks:
+        // 1) A different agent whose client_key has `mcp:desk-cx` as a prefix (`mcp:desk-cx-2`).
+        // 2) A different agent whose `--as` happens to contain `mcp:desk-cx`, with a different `--client-key`.
+        std::fs::write(
+            &hooks_json,
+            r#"{"hooks":{"SessionStart":[
+                {"hooks":[{"type":"command","command":"'/usr/local/bin/nexus' desktop codex-session-start --as 'desk-cx-2' --project 'default' --client-key 'mcp:desk-cx-2'"}]},
+                {"hooks":[{"type":"command","command":"'/usr/local/bin/nexus' desktop codex-session-start --as 'mcp:desk-cx' --project 'default' --client-key 'mcp:other'"}]}
+            ]}}"#,
+        )
+        .unwrap();
+
+        let args = InstallArgs {
+            app: DesktopApp::Codex,
+            name: "desk-cx".into(),
+            project: "default".into(),
+            client_key: Some("mcp:desk-cx".into()),
+            config_dir: Some(dir.path().to_path_buf()),
+            directory: None,
+            nexus_bin: Some("/usr/local/bin/nexus".into()),
+            dry_run: false,
+        };
+        install_desktop_config(&args).unwrap();
+        // Second call for the same exact client_key must still be idempotent.
+        install_desktop_config(&args).unwrap();
+
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_json).unwrap()).unwrap();
+        let list = parsed["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(
+            list.len(),
+            3,
+            "must add hook for exact client_key 'mcp:desk-cx' without false-matching prefix or --as: {parsed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_via_codex_app_server_does_not_deadlock_on_large_stderr_output() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake_codex = dir.path().join("fake-codex.sh");
+        // Emit 256 KiB (> OS pipe buffer) to stderr before responding on stdout.
+        std::fs::write(
+            &fake_codex,
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             python3 -c 'import sys; sys.stderr.write(\"X\" * 262144); sys.stderr.flush()'\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"id\":1'*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}' ;;\n\
+                 *'\"id\":2'*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"t1\"}}}' ;;\n\
+                 *'\"id\":3'*) echo '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"turn_1\"}}}' ; break ;;\n\
+               esac\n\
+             done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            push_via_codex_app_server(fake_codex.to_str().unwrap(), "t1", "hello", None),
+        )
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => panic!("push_via_codex_app_server returned error: {e}"),
+            Err(_) => panic!("push_via_codex_app_server deadlocked on stderr pipe buffer"),
+        }
     }
 
     #[test]

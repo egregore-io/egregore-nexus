@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 
 const PLUGIN_ID = "nexus-desktop-bridge";
 const MAX_RESTART_BACKOFF_MS = 15_000;
+const activeBridges = new Map();
 
 function log(message) {
   process.stderr.write(`[${PLUGIN_ID}] ${message}\n`);
@@ -67,12 +68,22 @@ function pickRootSessionId(listResult) {
   return best ? best.id : null;
 }
 
-function extractSessionIdFromEvent(ev) {
+function extractRawSessionIdFromEvent(ev) {
   const data = ev?.data;
   if (!data || typeof data !== "object") return null;
   if (data.parentID || data.info?.parentID) return null;
   const candidate = data.sessionID || data.info?.id || (String(ev?.type || "").startsWith("session.") ? data.id : null);
   return typeof candidate === "string" && candidate.length > 0 ? candidate : null;
+}
+
+function extractSessionIdFromEvent(ev) {
+  if (ev?.type === "session.deleted") return null;
+  return extractRawSessionIdFromEvent(ev);
+}
+
+function extractDeletedSessionId(ev) {
+  if (ev?.type !== "session.deleted") return null;
+  return extractRawSessionIdFromEvent(ev);
 }
 
 export default {
@@ -94,6 +105,17 @@ export default {
       return;
     }
 
+    const effectiveClientKey = cfg.clientKey || `mcp:${cfg.name}`;
+    const bridgeKey = `${cfg.nexusHome}\0${cfg.project}\0${effectiveClientKey}`;
+    if (activeBridges.has(bridgeKey)) {
+      log(
+        `bridge already active for ${effectiveClientKey}; skipping duplicate setup for ${directory || "(no directory)"}`,
+      );
+      return;
+    }
+    const bridgeToken = Symbol(bridgeKey);
+    activeBridges.set(bridgeKey, bridgeToken);
+
     let activeSessionId = null;
     let stopped = false;
     let child = null;
@@ -105,7 +127,7 @@ export default {
       try {
         const listed = await ctx.session.list();
         const found = pickRootSessionId(listed);
-        if (found) activeSessionId = found;
+        activeSessionId = found || null;
       } catch (err) {
         log(`session.list failed: ${err?.message || err}`);
       }
@@ -145,6 +167,9 @@ export default {
         await ctx.session.prompt({ sessionID: sid, text });
         sendReply(proc, { type: "ack", batchId: msg.batchId });
       } catch (err) {
+        if (activeSessionId === sid) {
+          activeSessionId = null;
+        }
         log(`session.prompt(${sid}) failed: ${err?.message || err}`);
         sendReply(proc, {
           type: "nack",
@@ -156,6 +181,9 @@ export default {
 
     function stopBridge() {
       stopped = true;
+      if (activeBridges.get(bridgeKey) === bridgeToken) {
+        activeBridges.delete(bridgeKey);
+      }
       if (restartTimer) {
         clearTimeout(restartTimer);
         restartTimer = null;
@@ -217,7 +245,11 @@ export default {
           const line = stdoutBuf.slice(0, idx).trim();
           stdoutBuf = stdoutBuf.slice(idx + 1);
           if (!line) continue;
-          inflight = inflight.then(() => handleBridgeLine(proc, line));
+          inflight = inflight
+            .then(() => handleBridgeLine(proc, line))
+            .catch((err) => {
+              log(`unexpected error handling bridge line: ${err?.message || err}`);
+            });
         }
       });
       proc.stderr.setEncoding("utf8");
@@ -246,29 +278,41 @@ export default {
       }, delay);
     }
 
-    await refreshActiveSession();
+    try {
+      await refreshActiveSession();
 
-    if (ctx?.event && typeof ctx.event.subscribe === "function") {
-      const sub = ctx.event.subscribe();
-      if (sub && sub[Symbol.asyncIterator]) {
-        (async () => {
-          try {
-            for await (const ev of sub) {
-              if (ev?.type === "location.shutdown") {
-                stopBridge();
-                break;
+      if (ctx?.event && typeof ctx.event.subscribe === "function") {
+        const sub = ctx.event.subscribe();
+        if (sub && sub[Symbol.asyncIterator]) {
+          (async () => {
+            try {
+              for await (const ev of sub) {
+                if (ev?.type === "location.shutdown") {
+                  stopBridge();
+                  break;
+                }
+                if (ev?.type === "session.deleted") {
+                  const deletedId = extractDeletedSessionId(ev);
+                  if (deletedId && activeSessionId === deletedId) {
+                    activeSessionId = null;
+                  }
+                  continue;
+                }
+                const sid = extractSessionIdFromEvent(ev);
+                if (sid) activeSessionId = sid;
               }
-              const sid = extractSessionIdFromEvent(ev);
-              if (sid) activeSessionId = sid;
+            } catch (err) {
+              if (!stopped) log(`event stream ended: ${err?.message || err}`);
             }
-          } catch (err) {
-            if (!stopped) log(`event stream ended: ${err?.message || err}`);
-          }
-        })();
+          })();
+        }
       }
-    }
 
-    process.once("exit", stopBridge);
-    startBridge();
+      process.once("exit", stopBridge);
+      startBridge();
+    } catch (err) {
+      stopBridge();
+      throw err;
+    }
   },
 };
