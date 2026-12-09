@@ -1576,7 +1576,7 @@ fn claude_suggestion_hint_row(screen: &MuxScreen) -> Option<u16> {
     let mut top = None;
     let mut prompt_row = None;
     for r in (0..bottom).rev() {
-        if is_agy_pure_rule_border(row_refs[r]) {
+        if nexus_harness_claude::native::input_recovery::is_composer_top_border(row_refs[r]) {
             top = Some(r);
             break;
         }
