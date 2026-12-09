@@ -790,7 +790,6 @@ export async function attachHeadlessGatewayWs(
       peerLinkManager: options.peerLinkManager,
       peerRelay: options.peerRelay,
       tunnelRelay: options.tunnelRelay,
-      canonicalDb: () => (options.canonicalDb ? options.canonicalDb() : getGatewayStore()),
       publicOrigin: publicOrigin || undefined,
     });
   } catch (error) {

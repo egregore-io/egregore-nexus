@@ -22,7 +22,6 @@ import {
   type PrincipalScope,
   type SourceRegistryReader,
 } from "@server/api/http";
-import { GatewayError } from "@server/api/http";
 import { createReadDb, type ReadDb } from "@drizzle/client";
 import {
   BearerTokenError,
