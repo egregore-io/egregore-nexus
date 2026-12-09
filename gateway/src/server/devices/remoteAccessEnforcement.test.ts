@@ -25,6 +25,7 @@ import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
 import { PEER_WS_PATH } from "../peer/protocol";
 import { GatewayChangeBus } from "../store/changeBus";
 import { migrateGatewayStore } from "../store/migrations";
+import { seedSignedUpOwner } from "../../test/ownerFixture";
 import { QUEUE_MODEL_SWITCH } from "../acp/session";
 import type { DeviceAuthoritySync } from "./coreSync";
 import { canonicalDeviceAuthPayload, canonicalEnrollmentProofPayload, sha256Buffer } from "./crypto";
@@ -100,6 +101,7 @@ async function setupNode() {
   const db = createClient({ url: pathToFileURL(join(folder, "gateway.db")).href });
   cleanups.push(() => db.close());
   await migrateGatewayStore(db);
+  await seedSignedUpOwner(db);
   await seedTestAgent(db);
 
   let clock = Date.now();
@@ -113,7 +115,7 @@ async function setupNode() {
   const sentMessages: Array<{ to: unknown; body: string }> = [];
   const sentCallers: unknown[] = [];
 
-  const dispatch = makeDispatch({
+  const rawDispatch = makeDispatch({
     db: async () => db,
     canonicalDb: () => db,
     authMode: "local-operator",
@@ -122,6 +124,7 @@ async function setupNode() {
     deviceSessionHub: hub,
     remoteAddress: "127.0.0.1",
     requireLocalSocket: true,
+    verifyLocalOperatorToken: async (tok) => tok === "nx_op_ra_enforcement",
     commands: {
       submit: async <T>(kind: string, params: unknown, caller?: unknown) => {
         submittedCommands.push({ kind, params });
@@ -137,6 +140,26 @@ async function setupNode() {
       },
     },
   });
+  const dispatch = (req: Request) => {
+    const url = new URL(req.url);
+    const isAdminPath =
+      url.pathname.startsWith("/api/v1/devices") ||
+      url.pathname === "/api/v1/admin/settings/remote-access";
+    if (
+      url.hostname === "127.0.0.1" &&
+      isAdminPath &&
+      !req.headers.has("authorization") &&
+      !req.headers.has("cookie") &&
+      !req.headers.has("x-forwarded-for") &&
+      !req.headers.has("x-forwarded-proto") &&
+      !req.headers.has("forwarded")
+    ) {
+      const headers = new Headers(req.headers);
+      headers.set("x-nexus-operator-token", "nx_op_ra_enforcement");
+      return rawDispatch(new Request(req, { headers }));
+    }
+    return rawDispatch(req);
+  };
 
   const commandIngress = {
     nexusHome: folder,
@@ -270,7 +293,7 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
     expect(getSettings.status).toBe(200);
     expect(await getSettings.json()).toMatchObject({
       enabled: false,
-      carrierMode: "none",
+      carrierMode: "direct",
       nodeId: env.signing.nodeId,
     });
 
@@ -1493,7 +1516,7 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
       },
     };
 
-    const r3Dispatch = makeDispatch({
+    const rawR3Dispatch = makeDispatch({
       db: async () => env.db,
       canonicalDb: () => env.db,
       authMode: "local-operator",
@@ -1503,10 +1526,28 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
       syncDeviceAuthority,
       remoteAddress: "127.0.0.1",
       requireLocalSocket: true,
+      verifyLocalOperatorToken: async (tok) => tok === "nx_op_r3_timing",
       messagePost: {
         send: async () => ({ messageId: "m_r3_ok", fanout: 1 }),
       },
     });
+    const r3Dispatch = (req: Request) => {
+      const url = new URL(req.url);
+      const isAdminPath =
+        url.pathname.startsWith("/api/v1/devices") ||
+        url.pathname === "/api/v1/admin/settings/remote-access";
+      if (
+        url.hostname === "127.0.0.1" &&
+        isAdminPath &&
+        !req.headers.has("authorization") &&
+        !req.headers.has("cookie")
+      ) {
+        const headers = new Headers(req.headers);
+        headers.set("x-nexus-operator-token", "nx_op_r3_timing");
+        return rawR3Dispatch(new Request(req, { headers }));
+      }
+      return rawR3Dispatch(req);
+    };
 
     const deskServer = createServer((_req, res) => {
       res.statusCode = 404;

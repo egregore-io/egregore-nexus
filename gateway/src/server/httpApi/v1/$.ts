@@ -175,6 +175,7 @@ import {
   checkDeviceOperateGrant,
   checkDevicePrincipalApiRoute,
   isDeviceResourceAllowed,
+  isOwnerPasskeyCaller,
 } from "@server/devices/auth";
 import {
   createDaemonDeviceAuthoritySync,
@@ -188,7 +189,8 @@ import {
   type RemoteAccessPolicyState,
 } from "@server/devices/store";
 import type { NodeSigningIdentity } from "@server/peer/nodeIdentity";
-import { gatewayTunnelClient } from "@server/remote/registry";
+import type { TunnelRelay } from "@server/remote/tunnelRelay";
+import { gatewayTunnelClient, gatewayTunnelRelay } from "@server/remote/registry";
 import type { TunnelClient } from "@server/remote/tunnelClient";
 import { inspectTunnelAuthHeaders } from "@server/remote/tunnelProtocol";
 
@@ -319,6 +321,8 @@ export interface DispatchDeps {
   authMode?: WebAuthMode;
   /** Optional local Gateway bus-token verifier for local CLI/MCP bridge requests. */
   verifyLocalIpcToken?: (token: string) => Promise<boolean>;
+  /** Optional verifier for daemon-minted `nx_op_...` operator tokens. */
+  verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
   /** Optional local daemon client-key resolver for local CLI/MCP agent requests. */
   resolveLocalClientKey?: (clientKey: string) => Promise<ResolvedLocalCaller | null>;
   /** Authoritative daemon reply-context resolver for implicit `{ verb: "reply" }` sends. */
@@ -358,6 +362,8 @@ export interface DispatchDeps {
   peerBus?: () => PeerBusBridge | undefined;
   /** Process-local opt-in peer relay for NATed peer links. */
   peerRelay?: () => PeerRelay | undefined;
+  /** Process-local remote tunnel relay. */
+  tunnelRelay?: () => TunnelRelay | undefined;
   /** Process-owned recording service. Called only after exact-session authorization. */
   recording?: () => RecordingReader | undefined;
   /** Native ACP session state/configuration. No new agent or subscriber is opened. */
@@ -434,6 +440,18 @@ const realDispatchDeps: DispatchDeps = {
   ): Promise<T> => {
     const ipcCaller = caller?.devicePrincipal
       ? toDeviceDaemonIpcCaller(caller)
+      : isOwnerPasskeyCaller(caller) && caller?.ownerSession
+        ? {
+            name: caller.name || "owner",
+            project: caller.project || "default",
+            sessionId: caller.ownerSession.sessionId,
+            runtimeId: caller.ownerSession.sessionId,
+            kind: "human" as const,
+            locality: "external" as const,
+            access: "owner",
+            principalId: `owner:${caller.ownerSession.deviceId}`,
+            tier: "admin" as const,
+          }
       : caller?.clientKey
         ? await daemonQueryCaller(caller)
         : caller && isLocalOperatorCaller(caller)
@@ -471,6 +489,7 @@ const realDispatchDeps: DispatchDeps = {
   peerLinks: gatewayPeerLinkManager,
   peerBus: gatewayPeerBusBridge,
   peerRelay: gatewayPeerRelay,
+  tunnelRelay: gatewayTunnelRelay,
   mcpHub: gatewayMcpHub,
   resolveReplyTarget: resolveDaemonReplyTarget,
   recording: gatewayRecordingReader,
@@ -589,6 +608,7 @@ export function makeDispatch(deps: DispatchDeps) {
       const publicHealth = !isTunneled && apiReq.method === "GET"
         && (apiReq.path === "/api/v1/health" || apiReq.path === "/api/v1/health/live");
       const publicDeviceAuth = isDeviceAuthPublicRoute(apiReq.method, apiReq.path);
+      const isDeviceAuthInfo = apiReq.method === "GET" && apiReq.path === "/api/v1/device-auth/info";
       if (isTunneled && !isDeviceAuthRoute(apiReq.path)) {
         const authCheck = inspectTunnelAuthHeaders(request.headers);
         if (authCheck.hasDisallowedAuth) {
@@ -614,14 +634,17 @@ export function makeDispatch(deps: DispatchDeps) {
           );
         }
       }
-      const identity = (publicHealth || publicDeviceAuth) ? { caller: undefined } : await resolveGatewayCaller(request, { ...deps, authMode: mode }, {
+      const identity = (publicHealth || (publicDeviceAuth && !isDeviceAuthInfo)) ? { caller: undefined } : await resolveGatewayCaller(request, { ...deps, authMode: mode }, {
         rejectInvalidExplicit:
-          isTunneled
-          || isCredentialManagementRoute(apiReq) || isSessionAcpRoute(apiReq) || isRelayAdminRoute(apiReq)
-          || isDeviceAdminRoute(apiReq.path) || isDeviceAuthRoute(apiReq.path)
-          || isRemoteAccessSettingsRoute(apiReq.path) || isAgentLifecyclePath(apiReq.path),
+          isDeviceAuthInfo
+            ? false
+            : isTunneled
+              || isCredentialManagementRoute(apiReq) || isSessionAcpRoute(apiReq) || isRelayAdminRoute(apiReq)
+              || isDeviceAdminRoute(apiReq.path) || isDeviceAuthRoute(apiReq.path)
+              || isRemoteAccessSettingsRoute(apiReq.path) || isAgentLifecyclePath(apiReq.path),
         requireIdentity:
-          !isBearerRefreshRoute(apiReq)
+          !isDeviceAuthInfo
+          && !isBearerRefreshRoute(apiReq)
           && !isDeviceAuthRoute(apiReq.path)
           && !(isLocalOperatorWebAuthMode(mode) && isLocalLinkAdminPath(apiReq.path))
           && (isTunneled || requiresHumanLogin(apiReq.method, apiReq.path)),
@@ -642,7 +665,7 @@ export function makeDispatch(deps: DispatchDeps) {
             401,
           );
         }
-        if (!apiReq.caller.devicePrincipal) {
+        if (!apiReq.caller.devicePrincipal && !isOwnerPasskeyCaller(apiReq.caller)) {
           return json(
             {
               error: {
@@ -667,7 +690,8 @@ export function makeDispatch(deps: DispatchDeps) {
         deviceSessionHub: deps.deviceSessionHub,
         syncDeviceAuthority: deps.syncDeviceAuthority,
         tunnelClient: deps.tunnelClient,
-        isLocalAdmin: (req, caller) => isLocalLinkAdminRequest(req, caller, deps),
+        peerLinks: deps.peerLinks,
+        isLocalAdmin: (req, caller) => isLocalLinkAdminRequest(req, caller, deps, mode),
       });
       if (deviceRoute) return deviceRoute;
 
@@ -701,7 +725,11 @@ export function makeDispatch(deps: DispatchDeps) {
           403,
         );
       }
-      if (policy.localOnly && (apiReq.caller?.locality ?? Locality.Local) !== Locality.Local) {
+      if (
+        policy.localOnly &&
+        !isOwnerPasskeyCaller(apiReq.caller) &&
+        (apiReq.caller?.locality ?? Locality.Local) !== Locality.Local
+      ) {
         return json(
           { error: { code: "forbidden", message: "requires a local operator" } },
           403,
@@ -716,7 +744,7 @@ export function makeDispatch(deps: DispatchDeps) {
           403,
         );
       }
-      if (policy.localLinkAdmin && !isLocalLinkAdminRequest(request, apiReq.caller, deps)) {
+      if (policy.localLinkAdmin && !isLocalLinkAdminRequest(request, apiReq.caller, deps, mode)) {
         return json(
           {
             error: {
@@ -1513,7 +1541,7 @@ export function makeDispatch(deps: DispatchDeps) {
         target,
         observedRuntimeId,
       );
-      return apiReq.caller.devicePrincipal
+      return (apiReq.caller.devicePrincipal || apiReq.caller.ownerSession)
         ? abortableSseResponse(sessionEventsRes, boundRequest.signal)
         : sessionEventsRes;
     }
@@ -1947,6 +1975,7 @@ export function makeDispatch(deps: DispatchDeps) {
           peerLinks: deps.peerLinks,
           peerBus: deps.peerBus,
           peerRelay: deps.peerRelay,
+      tunnelRelay: deps.tunnelRelay,
         });
         return json(res.body, res.status);
       }
@@ -1993,6 +2022,7 @@ export function makeDispatch(deps: DispatchDeps) {
           peerLinks: deps.peerLinks,
           peerBus: deps.peerBus,
           peerRelay: deps.peerRelay,
+      tunnelRelay: deps.tunnelRelay,
         });
         return json(res.body, res.status);
       }
@@ -2055,6 +2085,7 @@ export function makeDispatch(deps: DispatchDeps) {
       peerLinks: deps.peerLinks,
       peerBus: deps.peerBus,
       peerRelay: deps.peerRelay,
+      tunnelRelay: deps.tunnelRelay,
       resolveReplyTarget: deps.resolveReplyTarget,
       humanReads,
       notifyHmacSecret: deps.notifyHmacSecret ?? process.env.NEXUS_HMAC_SECRET,
@@ -2079,43 +2110,6 @@ async function handleBearerTokenRoute(
 ): Promise<Response | null> {
   const path = apiReq.path.replace(/\/+$/, "") || "/";
   const method = apiReq.method.toUpperCase();
-  if (path === "/api/v1/auth/operator-token" && method === "POST") {
-    if (apiReq.caller?.credentialFacet !== "local") {
-      return json(
-        {
-          error: {
-            code: "forbidden",
-            message: "operator token bootstrap is available only in local mode",
-          },
-        },
-        403,
-      );
-    }
-    const body = recordBody(apiReq);
-    const name = stringField(body?.name);
-    if (!name) {
-      return json(
-        { error: { code: "bad_request", message: "name is required" } },
-        400,
-      );
-    }
-    try {
-      const issued = await issueOperatorBearerToken(
-        {
-          name,
-          project: stringField(body?.project) ?? apiReq.caller.project,
-          scopes: stringArray(body?.scopes),
-          ttlMs: numberField(body?.ttlMs),
-          refreshTtlMs: numberField(body?.refreshTtlMs),
-        },
-        await bearerDeps(deps),
-      );
-      return json(issued, 201);
-    } catch (err) {
-      return bearerError(err);
-    }
-  }
-
   if (path === "/api/v1/auth/tokens" && method === "POST") {
     if (!apiReq.caller) {
       return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
@@ -2128,10 +2122,15 @@ async function handleBearerTokenRoute(
     }
     const body = recordBody(apiReq);
     const scopes = stringArray(body?.scopes);
+    const requestedName = isLocalOperatorCaller(apiReq.caller) ? stringField(body?.name)?.trim() : undefined;
+    const requestedProject = isLocalOperatorCaller(apiReq.caller) ? stringField(body?.project)?.trim() : undefined;
+    const actor = requestedName
+      ? { ...apiReq.caller, name: requestedName, ...(requestedProject ? { project: requestedProject } : {}) }
+      : apiReq.caller;
     try {
       const issued = await issueBearerToken(
         {
-          actor: apiReq.caller,
+          actor,
           scopes,
           ttlMs: numberField(body?.ttlMs),
           refreshTtlMs: numberField(body?.refreshTtlMs),
@@ -2207,7 +2206,7 @@ function isCredentialManagementRoute(apiReq: ApiRequest): boolean {
   const path = apiReq.path.replace(/\/+$/, "") || "/";
   const method = apiReq.method.toUpperCase();
   return (method === "POST" && [
-    "/api/v1/auth/operator-token", "/api/v1/auth/tokens", "/api/v1/auth/tokens/refresh",
+    "/api/v1/auth/tokens", "/api/v1/auth/tokens/refresh",
   ].includes(path)) || (method === "DELETE" && /^\/api\/v1\/auth\/tokens\/[^/]+$/.test(path));
 }
 
@@ -2255,8 +2254,10 @@ function isLocalLinkAdminRequest(
   request: Request,
   caller: GatewayCallerIdentity | undefined,
   deps: Pick<DispatchDeps, "remoteAddress" | "requireLocalSocket">,
+  mode?: WebAuthMode,
 ): boolean {
   if (!caller) return false;
+  if (isOwnerPasskeyCaller(caller)) return true;
   if (caller.credentialFacet === "device" || caller.devicePrincipal) return false;
   if (caller.kind !== Kind.Human || caller.tier !== Tier.Admin) return false;
   if (caller.locality !== Locality.Local) return false;
@@ -2279,7 +2280,7 @@ function isLocalLinkAdminRequest(
   }
 
   if (caller.credentialFacet === "human") {
-    return caller.sessionLocality === "local";
+    return !isLocalOperatorWebAuthMode(mode) && caller.sessionLocality === "local";
   }
   if (isLocalOperatorCaller(caller)) {
     return true;

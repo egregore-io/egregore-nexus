@@ -10,6 +10,7 @@ import type {
   MessagePostSendOptions,
 } from "@server/api/http";
 import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
+import { isOwnerPasskeyCaller } from "@server/devices/auth";
 import { Kind, Locality, Tier, type Ack, type SendRequest } from "@shared/types";
 import {
   COMMAND_KINDS,
@@ -54,6 +55,7 @@ function requireHumanCaller(
   caller: GatewayCallerIdentity,
 ): asserts caller is GatewayCallerIdentity & { sessionId: string } {
   if (isLocalOperatorCaller(caller)) return;
+  if (isOwnerPasskeyCaller(caller) && caller.sessionId?.startsWith("dvs_")) return;
   if (
     caller.sessionId?.startsWith("transport:") &&
     caller.kind === "human" &&

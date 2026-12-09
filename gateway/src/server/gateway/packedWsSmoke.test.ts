@@ -248,9 +248,23 @@ async function exerciseLocalFacet(
       (seen) => seen.some((frame) => frame.t === "pong"),
     );
     expect(frames).toContainEqual({ t: "pong" });
-    const mutation = await fetch(`http://127.0.0.1:${port}/api/conversation/prompt`, {
+    const unauthMutation = await fetch(`http://127.0.0.1:${port}/api/conversation/prompt`, {
       method: "POST",
       headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "packed-agent",
+        text: "should fail without daemon operator token",
+        clientMessageId: "cm_packed_unauth",
+      }),
+    });
+    expect(unauthMutation.status).toBe(401);
+
+    const mutation = await fetch(`http://127.0.0.1:${port}/api/conversation/prompt`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-nexus-operator-token": "nx_op_packed_test",
+      },
       body: JSON.stringify({
         name: "packed-agent",
         text: "cookie-free local packed mutation",
@@ -761,6 +775,14 @@ function daemonResult(request: Record<string, unknown>, sequence: number): unkno
   }
   if (kind === "message.post.send") {
     return { messageId: "m_live_packed", delivered: 1 };
+  }
+  if (call?.mode === "query" && call.method === "local.operator.token") {
+    return {
+      token: "nx_op_packed_test",
+      daemonBootId: "boot-packed",
+      name: "operator",
+      project: "default",
+    };
   }
   if (call?.mode === "query" && call.method === "local.sessionQueue.read") {
     return {

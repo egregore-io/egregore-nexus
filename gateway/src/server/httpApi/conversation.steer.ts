@@ -64,6 +64,8 @@ export interface ConversationSteerDeps {
   commandIngress?: CommandIngressOptions;
   peerLinks?: () => PeerLinkManager | undefined;
   peerAuth?: PeerHomeAuthorizedContext;
+  /** Optional verifier for daemon-minted `nx_op_...` operator tokens. */
+  verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
 }
 
 function statusForError(err: unknown): number {
@@ -134,6 +136,7 @@ export async function handleConversationSteerPost(
         now: deps.now,
         db: getWriteDb,
         canonicalDb: deps.canonicalDb,
+        verifyLocalOperatorToken: deps.verifyLocalOperatorToken,
       },
       { rejectInvalidExplicit: false, requireIdentity: false },
     );

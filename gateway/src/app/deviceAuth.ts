@@ -35,6 +35,10 @@ export interface DeviceAuthInfoResponse {
   keyEpoch: number;
   remoteAccessEnabled: boolean;
   webAuthnRpId?: string | null;
+  ownerEnrolled?: boolean;
+  ownerName?: string | null;
+  directLoopback?: boolean;
+  principalType?: string | null;
 }
 
 export interface ClaimEnrollmentResult {
@@ -63,6 +67,8 @@ export interface EnrollmentStatusResponse {
 export interface VerifyDeviceSessionResponse {
   sessionId: string;
   deviceId: string;
+  role?: "owner" | "device";
+  ownerName?: string | null;
   keyEpoch: number;
   policyRevision: number;
   expiresAt: number;
@@ -827,6 +833,201 @@ export async function signInRegisteredDevice(
     keyEpoch: verified.keyEpoch,
   });
   return verified;
+}
+
+export async function signUpOwnerPasskey(params: {
+  ownerName: string;
+  label?: string;
+  rpId?: string | null;
+  fetchImpl?: typeof gatewayFetch;
+}): Promise<VerifyDeviceSessionResponse> {
+  const fetchImpl = params.fetchImpl ?? gatewayFetch;
+  const ownerName = params.ownerName.trim();
+  if (!ownerName) {
+    throw new Error("Enter your name to claim this workspace.");
+  }
+  const label = params.label?.trim() || `${ownerName}'s ${detectBrowserDeviceLabel()}`;
+  assertBrowserWebAuthnSupported();
+
+  const chRes = await performFetch(fetchImpl, "/api/v1/devices/owner/challenge", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ownerName, label }),
+  });
+  if (!chRes.ok) {
+    throw await readApiError(chRes, `Owner passkey setup failed (HTTP ${chRes.status})`);
+  }
+  const chg = await readJsonResponse<{
+    challengeId: string;
+    challengeB64: string;
+    nodeId: string;
+    keyEpoch: number;
+    rpId?: string | null;
+  }>(chRes, "owner registration challenge");
+
+  const rpId =
+    params.rpId?.trim() ||
+    chg.rpId?.trim() ||
+    (typeof window !== "undefined" ? window.location.hostname : "localhost");
+  const challengeBytes = fromBase64Url(chg.challengeB64);
+  const userId = crypto.getRandomValues(new Uint8Array(16));
+  let created: PublicKeyCredential | null;
+  try {
+    created = (await navigator.credentials.create({
+      publicKey: {
+        challenge: bufferSourceOf(challengeBytes),
+        rp: { name: "Nexus Gateway", id: rpId },
+        user: { id: bufferSourceOf(userId), name: ownerName, displayName: ownerName },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        authenticatorSelection: {
+          residentKey: "required",
+          userVerification: "required",
+        },
+        timeout: 60_000,
+      },
+    })) as PublicKeyCredential | null;
+  } catch (error) {
+    throw formatWebAuthnError(error, "create");
+  }
+  if (!created) {
+    throw new Error("Passkey creation was cancelled.");
+  }
+  const attest = created.response as AuthenticatorAttestationResponse;
+  const spkiBuf = typeof attest.getPublicKey === "function" ? attest.getPublicKey() : null;
+  if (!spkiBuf) {
+    throw new Error("Browser passkey did not return an SPKI public key.");
+  }
+  const spkiBytes = new Uint8Array(spkiBuf);
+  const publicKeySpkiB64 = toBase64(spkiBytes);
+  const publicKeyFingerprint = await sha256Hex(spkiBytes);
+  const credentialId = toBase64Url(new Uint8Array(created.rawId));
+
+  let assertion: PublicKeyCredential | null;
+  try {
+    assertion = (await navigator.credentials.get({
+      publicKey: {
+        challenge: bufferSourceOf(challengeBytes),
+        rpId,
+        allowCredentials: [{ id: created.rawId, type: "public-key" }],
+        userVerification: "required",
+        timeout: 60_000,
+      },
+    })) as PublicKeyCredential | null;
+  } catch (error) {
+    throw formatWebAuthnError(error, "get");
+  }
+  if (!assertion) {
+    throw new Error("Passkey confirmation was cancelled.");
+  }
+  const assertionPayload = buildAssertionPayload(assertion);
+  const res = await performFetch(fetchImpl, "/api/v1/devices/owner/register", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify({
+      challengeId: chg.challengeId,
+      ownerName,
+      label,
+      deviceKind: "browser",
+      authKind: "webauthn_es256",
+      publicKeySpkiB64,
+      credentialId,
+      proofAssertion: {
+        ...assertionPayload,
+        type: "webauthn.create",
+      },
+    }),
+  });
+  if (!res.ok) {
+    throw await readApiError(res, `Owner passkey registration failed (HTTP ${res.status})`);
+  }
+  const reg = await readJsonResponse<{
+    device: { deviceId: string; keyEpoch: number; ownerName?: string | null };
+    sessionId: string;
+    expiresAt: number;
+  }>(res, "owner passkey registration");
+  saveOwnerDevice({
+    deviceId: reg.device.deviceId,
+    label: ownerName,
+    deviceKind: "browser",
+    authKind: "webauthn_es256",
+    nodeId: chg.nodeId,
+    keyEpoch: reg.device.keyEpoch,
+    publicKeyFingerprint,
+    credentialId,
+  });
+  return {
+    sessionId: reg.sessionId,
+    deviceId: reg.device.deviceId,
+    role: "owner",
+    ownerName: reg.device.ownerName ?? ownerName,
+    keyEpoch: reg.device.keyEpoch,
+    policyRevision: 1,
+    expiresAt: reg.expiresAt,
+    scopes: ["read", "message", "operate"],
+  };
+}
+
+export async function signInDiscoverableOwner(options?: {
+  rpId?: string | null;
+  fetchImpl?: typeof gatewayFetch;
+}): Promise<VerifyDeviceSessionResponse> {
+  const fetchImpl = options?.fetchImpl ?? gatewayFetch;
+  assertBrowserWebAuthnSupported();
+
+  const chRes = await performFetch(fetchImpl, "/api/v1/device-auth/challenge", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ role: "owner" }),
+  });
+  if (!chRes.ok) {
+    throw await readApiError(chRes, `Passkey sign-in challenge failed (HTTP ${chRes.status})`);
+  }
+  const challenge = await readJsonResponse<{
+    challengeId: string;
+    challengeB64: string;
+    nodeId: string;
+    keyEpoch: number;
+    webAuthnRpId?: string | null;
+  }>(chRes, "discoverable owner sign-in challenge");
+
+  const rpId =
+    options?.rpId?.trim() ||
+    challenge.webAuthnRpId?.trim() ||
+    (typeof window !== "undefined" ? window.location.hostname : "localhost");
+  const challengeBytes = fromBase64Url(challenge.challengeB64);
+  let assertion: PublicKeyCredential | null;
+  try {
+    assertion = (await navigator.credentials.get({
+      publicKey: {
+        challenge: bufferSourceOf(challengeBytes),
+        rpId,
+        userVerification: "required",
+        timeout: 60_000,
+      },
+    })) as PublicKeyCredential | null;
+  } catch (error) {
+    throw formatWebAuthnError(error, "get");
+  }
+  if (!assertion) {
+    throw new Error("Passkey sign-in was cancelled.");
+  }
+  const credentialId = toBase64Url(new Uint8Array(assertion.rawId));
+  const verifyRes = await performFetch(fetchImpl, "/api/v1/device-auth/verify", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify({
+      credentialId,
+      challengeId: challenge.challengeId,
+      keyEpoch: challenge.keyEpoch,
+      assertion: buildAssertionPayload(assertion),
+    }),
+  });
+  if (!verifyRes.ok) {
+    throw await readApiError(verifyRes, `Passkey sign-in failed (HTTP ${verifyRes.status})`);
+  }
+  return await readJsonResponse<VerifyDeviceSessionResponse>(verifyRes, "discoverable owner verify");
 }
 
 export async function logoutDeviceSession(

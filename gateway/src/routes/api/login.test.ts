@@ -46,6 +46,7 @@ import {
   updateRemoteAccessPolicy,
   verifyDeviceAuthChallenge,
 } from "@server/devices/store";
+import { seedSignedUpOwner } from "../../test/ownerFixture";
 
 describe("POST /api/login", () => {
   let db: Client;
@@ -63,6 +64,8 @@ describe("POST /api/login", () => {
       commands,
       genId: () => `id_${++idSeq}`,
       now: () => 1_000_000,
+      authMode: "remote-human",
+      remoteAddress: "127.0.0.1",
     });
 
     const req = new Request("http://localhost/api/login", {
@@ -134,6 +137,8 @@ describe("POST /api/login", () => {
       commands,
       genId: () => `id_${++idSeq}`,
       now: () => 1_000_000,
+      authMode: "remote-human",
+      remoteAddress: "127.0.0.1",
     });
 
     await handler(new Request("http://localhost/api/login", {
@@ -158,6 +163,8 @@ describe("POST /api/login", () => {
       commands,
       genId: () => `id_${++idSeq}`,
       now: () => 1_000_000,
+      authMode: "remote-human",
+      remoteAddress: "127.0.0.1",
     });
     const login = (name: string) => handler(new Request("http://localhost/api/login", {
       method: "POST",
@@ -523,18 +530,34 @@ describe("GET /api/login — session check", () => {
     expect(res.status).toBe(401);
   });
 
-  it("returns the local operator in local mode only on direct loopback without requiring a cookie", async () => {
-    const handler = makeGetLoginHandler({ db: async () => db, authMode: "local" });
-    const req = new Request("http://127.0.0.1:4100/api/login");
+  it("fails closed on unauthenticated direct loopback GET /api/login and succeeds when daemon-verified operator token is presented", async () => {
+    const handler = makeGetLoginHandler({
+      db: async () => db,
+      authMode: "local",
+      verifyLocalOperatorToken: async (token) => token === "nx_op_login_test",
+    });
 
-    const res = await runWithSocketLocality(
+    const unauthRes = await runWithSocketLocality(
       { remoteAddress: "127.0.0.1", forwarded: false },
-      () => handler(req),
+      () => handler(new Request("http://127.0.0.1:4100/api/login")),
     );
+    expect(unauthRes.status).toBe(401);
+    expect(await unauthRes.json()).toMatchObject({
+      error: "not logged in",
+      directLoopback: true,
+    });
 
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { name: string; project: string; mode: string };
-    expect(body).toEqual({
+    const authedRes = await runWithSocketLocality(
+      { remoteAddress: "127.0.0.1", forwarded: false },
+      () =>
+        handler(
+          new Request("http://127.0.0.1:4100/api/login", {
+            headers: { "x-nexus-operator-token": "nx_op_login_test" },
+          }),
+        ),
+    );
+    expect(authedRes.status).toBe(200);
+    expect(await authedRes.json()).toMatchObject({
       name: localOperatorCaller().name,
       project: "default",
       mode: "local",
@@ -544,10 +567,19 @@ describe("GET /api/login — session check", () => {
   });
 
   it("U1: refuses credential-free GET /api/login with 401 directLoopback=false on remote sockets or forwarded proxy headers even in local-operator mode", async () => {
-    const handler = makeGetLoginHandler({ db: async () => db, authMode: "local" });
+    const handler = makeGetLoginHandler({
+      db: async () => db,
+      authMode: "local",
+      verifyLocalOperatorToken: async (token) => token === "nx_op_login_test",
+    });
     const directRes = await runWithSocketLocality(
       { remoteAddress: "127.0.0.1", forwarded: false },
-      () => handler(new Request("http://127.0.0.1:4100/api/login")),
+      () =>
+        handler(
+          new Request("http://127.0.0.1:4100/api/login", {
+            headers: { "x-nexus-operator-token": "nx_op_login_test" },
+          }),
+        ),
     );
     expect(directRes.status).toBe(200);
     expect(await directRes.json()).toMatchObject({
@@ -570,6 +602,11 @@ describe("GET /api/login — session check", () => {
       expect(await proxiedRes.json()).toEqual({
         error: "not logged in",
         directLoopback: false,
+        ownerEnrolled: false,
+        ownerName: null,
+        remoteAccessEnabled: false,
+        webAuthnRpId: null,
+        principalType: null,
       });
     }
 
@@ -584,6 +621,11 @@ describe("GET /api/login — session check", () => {
     expect(await remoteRes.json()).toEqual({
       error: "not logged in",
       directLoopback: false,
+      ownerEnrolled: false,
+      ownerName: null,
+      remoteAccessEnabled: false,
+      webAuthnRpId: null,
+      principalType: null,
     });
 
     const unauthRemote = makeGetLoginHandler({
@@ -596,6 +638,11 @@ describe("GET /api/login — session check", () => {
     expect(await unauthRes.json()).toEqual({
       error: "not logged in",
       directLoopback: false,
+      ownerEnrolled: false,
+      ownerName: null,
+      remoteAccessEnabled: false,
+      webAuthnRpId: null,
+      principalType: null,
     });
   });
 
@@ -604,6 +651,7 @@ describe("GET /api/login — session check", () => {
     const canonicalDb = createClient({ url: pathToFileURL(join(tmpDir, "gateway.db")).href });
     try {
       await migrateGatewayStore(canonicalDb);
+      await seedSignedUpOwner(canonicalDb);
       const now = 1_700_000_000_000;
       await updateRemoteAccessPolicy(canonicalDb, {
         enabled: true,
@@ -696,8 +744,13 @@ describe("GET /api/login — session check", () => {
       expect(await activeRes.json()).toEqual({
         name: "Remote Desktop",
         project: "default",
+        role: "device",
         principalType: "device",
         directLoopback: false,
+        ownerEnrolled: true,
+        ownerName: "Owner",
+        remoteAccessEnabled: true,
+        webAuthnRpId: null,
         devicePrincipal: {
           deviceId: approved.device.deviceId,
           sessionId: session.sessionId,
@@ -729,6 +782,11 @@ describe("GET /api/login — session check", () => {
       expect(await conflictRes.json()).toEqual({
         error: "conflicting credentials",
         directLoopback: false,
+        ownerEnrolled: true,
+        ownerName: "Owner",
+        remoteAccessEnabled: true,
+        webAuthnRpId: null,
+        principalType: null,
       });
 
       // Disabling remote access rejects with 403 remote_access_disabled (never falls back to local-operator).
@@ -750,6 +808,11 @@ describe("GET /api/login — session check", () => {
         error: "remote access is disabled on this node",
         code: "remote_access_disabled",
         directLoopback: true,
+        ownerEnrolled: true,
+        ownerName: "Owner",
+        remoteAccessEnabled: false,
+        webAuthnRpId: null,
+        principalType: null,
       });
 
       // Re-enable remote access, then revoke the device -> 401 device_revoked.
@@ -772,6 +835,11 @@ describe("GET /api/login — session check", () => {
         error: "device session revoked or expired",
         code: "device_revoked",
         directLoopback: false,
+        ownerEnrolled: true,
+        ownerName: "Owner",
+        remoteAccessEnabled: true,
+        webAuthnRpId: null,
+        principalType: null,
       });
     } finally {
       canonicalDb.close();

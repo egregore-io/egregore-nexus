@@ -10,6 +10,7 @@ import { PeerLinkError, type PeerLinkManager } from "../peer/manager";
 import type { PeerHomeAuthorizedContext } from "../peer/sessionProxy";
 import type { ApiDeps } from "./http";
 import { handle, restCapabilityRoutes } from "./router";
+import { asLocalOperator, testLocalOperatorDeps } from "../../test/localOperator";
 
 function fixture() {
   const link = { node: "earl", visibility: { mode: "none", agentIds: [] } };
@@ -87,7 +88,8 @@ describe("T1005 link visibility and T1006 invite preview controls", () => {
 
   it("uses the existing local link-admin fence, including socket and forwarded-header checks", async () => {
     const f = fixture();
-    const local = makeDispatch({ db: f.db, peerLinks: f.peerLinks, authMode: "local-operator", remoteAddress: "127.0.0.1", requireLocalSocket: true });
+    // The local link admin is the local operator (its daemon token); forwarded requests stay refused.
+    const local = asLocalOperator(makeDispatch({ ...testLocalOperatorDeps, db: f.db, peerLinks: f.peerLinks, authMode: "local-operator", remoteAddress: "127.0.0.1", requireLocalSocket: true }));
     expect((await local(request("/links/earl/visibility", { visibility: "none" }))).status).toBe(200);
     expect(f.setVisibility).toHaveBeenCalledOnce();
     const forwardedHeaders: Record<string, string>[] = [{ "x-forwarded-for": "127.0.0.1" }, { forwarded: "for=127.0.0.1" }];

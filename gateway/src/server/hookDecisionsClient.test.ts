@@ -11,6 +11,8 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { observeScoped } from "../routes/api/agui.observe";
 import { makeDispatch } from "../routes/api/v1/$";
+import { isLocalOperatorWebAuthMode } from "./auth/webAuthMode";
+import { asLocalOperator, asLocalOperatorHandler, testLocalOperatorDeps } from "../test/localOperator";
 import { Kind, Locality, Tier } from "../shared/types";
 import { handleWs } from "./agui/ws.mjs";
 import * as headlessGateway from "./gateway/headless";
@@ -624,12 +626,16 @@ async function createHttpFixture(
   );
   const hookDecisions = await createClientUnderTest({ nexusHome });
   cleanups.push(() => hookDecisions.close());
-  const dispatch = makeDispatch({
+  const authMode = opts.authMode ?? "remote";
+  const rawDispatch = makeDispatch({
+    ...(isLocalOperatorWebAuthMode(authMode) ? testLocalOperatorDeps : {}),
     db: async () => db,
     canonicalDb: () => db,
-    authMode: opts.authMode ?? "remote",
+    authMode,
     hookDecisions,
   } as Parameters<typeof makeDispatch>[0]);
+  // The local operator (Lens, the CLI) sends its daemon token; remote mode has no local operator.
+  const dispatch = isLocalOperatorWebAuthMode(authMode) ? asLocalOperator(rawDispatch) : rawDispatch;
 
   async function token(
     scopes: string[] = ["agent:read", "message:send", "agent:configure"],
@@ -1313,7 +1319,7 @@ describe("T-118 Gateway hook-decisions relay", () => {
           agentName: "target",
           agentId: "a_target",
           sessionId: "s_target",
-          observe: (req) => observeScoped(req, { canonicalDb: () => f.db }),
+          observe: (req) => asLocalOperatorHandler(observeScoped)(req, { canonicalDb: () => f.db }),
         });
         await expect
           .poll(() =>
@@ -1336,7 +1342,7 @@ describe("T-118 Gateway hook-decisions relay", () => {
           agentName: "stopped-only",
           agentId: "a_stopped_only",
           sessionId: "s_shared",
-          observe: (req) => observeScoped(req, { canonicalDb: () => f.db }),
+          observe: (req) => asLocalOperatorHandler(observeScoped)(req, { canonicalDb: () => f.db }),
         });
         await expect
           .poll(() =>

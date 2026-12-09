@@ -394,7 +394,7 @@ export async function handleHeadlessGatewayRequest(
     if (routeClass === "static") {
       return serveWebconsoleStatic(request, options.webconsoleStatic);
     }
-    if (routeClass === "device_auth") {
+    if (routeClass === "device_auth" || routeClass === "owner_auth") {
       const authCheck = inspectTunnelAuthHeaders(request.headers);
       if (authCheck.hasDisallowedAuth) {
         return json(

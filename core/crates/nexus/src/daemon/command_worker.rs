@@ -2276,6 +2276,10 @@ async fn resolve_command_caller_with_kind(
         ));
     }
 
+    if let Some(caller) = gateway_delegated_owner_caller(row) {
+        return Ok((caller, Some(Kind::Human)));
+    }
+
     if is_verified_source_push(row) {
         return Ok((
             Caller {
@@ -2586,6 +2590,45 @@ fn is_local_operator(row: &CommandIntentRow) -> bool {
         && row.caller_kind.as_deref()
             == Some(entity_kind::dotted(Locality::Local, Kind::Human).as_str())
         && row.caller_tier.as_deref() == Some("admin")
+}
+
+fn gateway_delegated_owner_caller(row: &CommandIntentRow) -> Option<Caller> {
+    if row.caller_device_authority_json.is_some()
+        || row.caller_client_key.is_some()
+        || row.caller_agent_id.is_some()
+        || row.caller_tier.as_deref() != Some("admin")
+    {
+        return None;
+    }
+    let (locality, kind) = row.caller_kind.as_deref().and_then(entity_kind::parse)?;
+    if kind != Kind::Human || locality == Locality::Local {
+        return None;
+    }
+    let session_id = row.caller_session_id.as_deref()?;
+    if !session_id.starts_with("dvs_") || session_id.len() <= 4 {
+        return None;
+    }
+    if row
+        .caller_runtime_id
+        .as_deref()
+        .is_some_and(|runtime_id| runtime_id != session_id)
+    {
+        return None;
+    }
+    let principal_id = row.caller_principal_id.as_deref()?;
+    if !principal_id.starts_with("owner:") || principal_id.len() <= 6 {
+        return None;
+    }
+    Some(Caller {
+        agent_id: None,
+        session: SessionId(session_id.to_string()),
+        name: row.caller_name.clone(),
+        project: row.project.clone(),
+        tier: Tier::Admin,
+        locality,
+        access: Some("owner".into()),
+        principal_id: Some(principal_id.to_string()),
+    })
 }
 
 fn is_verified_source_push(row: &CommandIntentRow) -> bool {

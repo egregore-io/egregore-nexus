@@ -14,10 +14,8 @@ import type { Client } from "@libsql/client";
 
 import { handleRun } from "@server/agui/http";
 import type { RunDeps } from "@server/agui/run";
-import { currentHuman } from "@server/identity/human";
+import { resolveGatewayCaller, type GatewayIdentityDeps } from "@server/auth/requestIdentity";
 import {
-  localOperatorCaller,
-  isLocalOperatorWebAuthMode,
   webAuthModeFromEnv,
   type WebAuthMode,
 } from "@server/auth/webAuthMode";
@@ -30,17 +28,6 @@ import {
 
 function getWriteDbLazy(): Promise<Client> {
   return getConversationStore();
-}
-
-function humanCookie(request: Request): string | undefined {
-  const header = request.headers.get("cookie");
-  if (!header) return undefined;
-  for (const part of header.split(";")) {
-    const eq = part.indexOf("=");
-    if (eq === -1) continue;
-    if (part.slice(0, eq).trim() === "nexus_human") return part.slice(eq + 1).trim();
-  }
-  return undefined;
 }
 
 type HandleRun = (request: Request, deps?: RunDeps) => Promise<Response>;
@@ -58,6 +45,8 @@ export interface AguiRunWithHumanDeps {
   commandIngress?: Omit<CommandIngressSenderOptions, "db">;
   /** Test seam for avoiding a real SSE run. */
   handleRun?: HandleRun;
+  /** Optional verifier for daemon-minted `nx_op_...` operator tokens. */
+  verifyLocalOperatorToken?: GatewayIdentityDeps["verifyLocalOperatorToken"];
 }
 
 export function makeRunWithHuman(deps: AguiRunWithHumanDeps) {
@@ -71,12 +60,17 @@ export function makeRunWithHuman(deps: AguiRunWithHumanDeps) {
 
   return async function runWithHuman(request: Request): Promise<Response> {
     const mode = deps.authMode ?? webAuthModeFromEnv(process.env);
-    const token = humanCookie(request);
-    const identity = token
-      ? await currentHuman(token, { db: await deps.db() }).catch(() => null)
-      : null;
-    const caller =
-      identity ?? (isLocalOperatorWebAuthMode(mode) ? localOperatorCaller() : null);
+    const resolved = await resolveGatewayCaller(
+      request,
+      {
+        authMode: mode,
+        db: deps.db,
+        verifyLocalOperatorToken: deps.verifyLocalOperatorToken,
+      },
+      { rejectInvalidExplicit: true, requireIdentity: true },
+    );
+    if ("rejection" in resolved) return resolved.rejection;
+    const caller = resolved.caller;
     if (!caller) {
       return new Response(JSON.stringify({ error: "not logged in" }), {
         status: 401,

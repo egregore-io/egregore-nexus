@@ -29,7 +29,7 @@ function request(path: string, cookie?: string, authorization?: string, method =
 
 describe("credential management never acquires local authority from invalid explicit auth", () => {
   for (const cookie of ["nexus_human=unknown", "nexus_human=", "nexus_human", "other=ok; nexus_human", "nexus_human = invalid"])
-    it.each(["mint", "bootstrap", "revoke", "refresh"])(`${JSON.stringify(cookie)} refuses %s without credential mutation`, async operation => {
+    it.each(["mint", "revoke", "refresh"])(`${JSON.stringify(cookie)} refuses %s without credential mutation`, async operation => {
       const db = createClient({ url: ":memory:" });
       await initSchema(db);
       try {
@@ -37,7 +37,6 @@ describe("credential management never acquires local authority from invalid expl
         const dispatch = makeDispatch({ db: async () => db, authMode: "local", now });
         const before = await rows(db);
         const path = operation === "mint" ? "/api/v1/auth/tokens"
-          : operation === "bootstrap" ? "/api/v1/auth/operator-token"
           : operation === "refresh" ? "/api/v1/auth/tokens/refresh"
           : `/api/v1/auth/tokens/${existing.tokenId}`;
         const response = await dispatch(request(path, cookie, undefined,
@@ -61,12 +60,12 @@ describe("credential management never acquires local authority from invalid expl
     } finally { db.close(); }
   });
 
-  it.each(["", "Bearer", "Basic invalid", "Bearer   "])("malformed explicit Authorization %j does not bootstrap", async authorization => {
+  it.each(["", "Bearer", "Basic invalid", "Bearer   "])("malformed explicit Authorization %j does not mint tokens", async authorization => {
     const db = createClient({ url: ":memory:" });
     await initSchema(db);
     try {
       const dispatch = makeDispatch({ db: async () => db, authMode: "local", now });
-      const response = await dispatch(request("/api/v1/auth/operator-token", undefined, authorization, "POST", { name: "operator", scopes }));
+      const response = await dispatch(request("/api/v1/auth/tokens", undefined, authorization, "POST", { name: "operator", scopes }));
       expect({ status: response.status, rows: await rows(db) }).toEqual({ status: 401, rows: [] });
     } finally { db.close(); }
   });
@@ -105,20 +104,45 @@ describe("credential management never acquires local authority from invalid expl
     } finally { db.close(); }
   });
 
-  it("unsigned local bootstrap and refresh-secret rotation remain supported", async () => {
+  it("requires verified local daemon token to mint scoped tokens, removes legacy operator-token, and fails closed on invalid cookies", async () => {
     const db = createClient({ url: ":memory:" });
     await initSchema(db);
     try {
-      const local = makeDispatch({ db: async () => db, authMode: "local", now });
-      const bootstrap = await local(request("/api/v1/auth/operator-token", "unrelated=ok", undefined, "POST", { name: "operator", scopes }));
-      expect(bootstrap.status).toBe(201);
-      const token = await bootstrap.json() as { refreshToken: string };
-      const remote = makeDispatch({ db: async () => db, authMode: "remote", now });
-      expect((await remote(request("/api/v1/auth/operator-token", undefined, undefined, "POST", { name: "operator", scopes }))).status).toBe(401);
+      const local = makeDispatch({
+        db: async () => db,
+        authMode: "local",
+        verifyLocalOperatorToken: async (token) => token === "nx_op_test_mint",
+        now,
+      });
+      expect((await local(request("/api/v1/auth/operator-token", undefined, undefined, "POST", { name: "operator", scopes }))).status).toBe(401);
+      expect((await local(new Request("http://localhost/api/v1/auth/operator-token", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-nexus-operator-token": "nx_op_test_mint" },
+        body: JSON.stringify({ name: "operator", scopes }),
+      }))).status).toBe(404);
+      expect((await local(request("/api/v1/auth/tokens", "unrelated=ok", undefined, "POST", { name: "operator", scopes }))).status).toBe(401);
+      const minted = await local(new Request("http://localhost/api/v1/auth/tokens", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-nexus-operator-token": "nx_op_test_mint" },
+        body: JSON.stringify({ name: "operator", scopes }),
+      }));
+      expect(minted.status).toBe(201);
+      const token = await minted.json() as { refreshToken: string };
+      const remote = makeDispatch({
+        db: async () => db,
+        authMode: "remote",
+        verifyLocalOperatorToken: async (tok) => tok === "nx_op_test_mint",
+        now,
+      });
+      expect((await remote(new Request("http://localhost/api/v1/auth/tokens", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-nexus-operator-token": "nx_op_test_mint" },
+        body: JSON.stringify({ name: "operator", scopes }),
+      }))).status).toBe(401);
       const refresh = await remote(request("/api/v1/auth/tokens/refresh", undefined, undefined, "POST", { refreshToken: token.refreshToken }));
       expect(refresh.status).toBe(201);
       expect((await refresh.json() as { scopes: string[] }).scopes).toEqual(scopes);
-      expect((await local(new Request("http://localhost/api/v1/whoami", { headers: { cookie: "nexus_human=invalid" } }))).status).toBe(200);
+      expect((await local(new Request("http://localhost/api/v1/whoami", { headers: { cookie: "nexus_human=invalid" } }))).status).toBe(401);
     } finally { db.close(); }
   });
 });

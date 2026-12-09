@@ -162,7 +162,7 @@ describe("/api/agui route wiring", () => {
     });
   });
 
-  it("allows local-mode AG-UI sends without a login and stamps the local operator", async () => {
+  it("fails closed on unauthenticated local-mode AG-UI sends (401) and stamps daemon-verified local operator", async () => {
     const webDb = await makeWebDb();
     const commandDb = await makeCommandDb();
     const handleRun = vi.fn(async (_request: Request, deps?: RunDeps) => {
@@ -178,11 +178,24 @@ describe("/api/agui route wiring", () => {
       commandIngress: { pollIntervalMs: 1, timeoutMs: 500 },
       handleRun,
       authMode: "local",
+      verifyLocalOperatorToken: async (tok) => tok === "nx_op_agui_test",
     });
+
+    const unauthRes = await runWithHuman(
+      new Request("http://localhost/api/agui?thread=backend", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ messages: [] }),
+      }),
+    );
+    expect(unauthRes.status).toBe(401);
 
     const request = new Request("http://localhost/api/agui?thread=backend", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-nexus-operator-token": "nx_op_agui_test",
+      },
       body: JSON.stringify({ messages: [] }),
     });
 

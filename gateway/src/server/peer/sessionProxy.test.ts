@@ -14,6 +14,7 @@ import { GatewayChangeBus } from "@server/store/changeBus";
 import { canonicalMembers } from "@server/read/canonical";
 import { Kind, Locality, Tier } from "@shared/types";
 import { makeDispatch } from "../../routes/api/v1/$";
+import { asLocalOperator, asLocalOperatorHandler, testLocalOperatorDeps } from "../../test/localOperator";
 import { handleConversationPromptPost } from "../../routes/api/conversation.prompt";
 import { handleConversationInterruptPost } from "../../routes/api/conversation.interrupt";
 import { handleConversationSteerPost } from "../../routes/api/conversation.steer";
@@ -319,12 +320,13 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
       (await canonicalMembers(desk.db)).some((m) => m.name === "claude@box2" && m.presence === "online"),
     );
 
-    const deskDispatch = makeDispatch({
+    const deskDispatch = asLocalOperator(makeDispatch({
+      ...testLocalOperatorDeps,
       db: async () => desk.db,
       canonicalDb: () => desk.db,
       authMode: "local-operator",
       peerLinks: () => desk.manager,
-    });
+    }));
 
     // 1. Session history proxies transparently over the peer link.
     const histRes = await deskDispatch(
@@ -356,7 +358,7 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
     expect(await configRes.json()).toMatchObject({ cwd: "/work/repo" });
 
     // 3. Direct session prompt & Stop/interrupt proxy with unqualified home name (`claude`).
-    const promptRes = await handleConversationPromptPost(
+    const promptRes = await asLocalOperatorHandler(handleConversationPromptPost)(
       new Request("http://127.0.0.1/api/conversation/prompt", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -393,7 +395,7 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
     expect(receivedPrompts[0]!.auth.caller.principalId).toMatch(/^peer:lnk_[0-9a-f-]+:/);
     expect(receivedPrompts[0]!.auth.caller.sessionId).toMatch(/^peer:lnk_[0-9a-f-]+:/);
 
-    const interruptRes = await handleConversationInterruptPost(
+    const interruptRes = await asLocalOperatorHandler(handleConversationInterruptPost)(
       new Request("http://127.0.0.1/api/conversation/interrupt", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -424,7 +426,7 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
 
     // 4. Live SSE events stream in real time (both via `/api/v1/agent-sessions/:id/events` and `/api/agui/observe`).
     const sseAbort = new AbortController();
-    const sseRes = await observeScoped(
+    const sseRes = await asLocalOperatorHandler(observeScoped)(
       new Request("http://127.0.0.1/api/agui/observe?session=claude@box2", {
         signal: sseAbort.signal,
       }),
@@ -603,7 +605,7 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
         );
       },
       interrupt: async (req, peerAuth) =>
-        handleConversationInterruptPost(req, {
+        asLocalOperatorHandler(handleConversationInterruptPost)(req, {
           canonicalDb: () => host.db,
           peerAuth,
         }),
@@ -698,12 +700,13 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
 
     // 5. Missing observed binding headers from home handler fail closed 409 (never synthesized).
     omitBindingHeaders = true;
-    const deskDispatch = makeDispatch({
+    const deskDispatch = asLocalOperator(makeDispatch({
+      ...testLocalOperatorDeps,
       db: async () => desk.db,
       canonicalDb: () => desk.db,
       authMode: "local-operator",
       peerLinks: () => desk.manager,
-    });
+    }));
     const missingBindingRes = await deskDispatch(
       new Request(
         "http://127.0.0.1/api/v1/agent-sessions/s_live/history?agentId=a_live&expectedSessionId=s_live&node=host",
@@ -750,7 +753,7 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
       caller: delegated,
       target: { agentId: "a_live", sessionId: "s_live", runtimeId: "rt_live_1" },
     };
-    const rolledPromptRes = await handleConversationPromptPost(
+    const rolledPromptRes = await asLocalOperatorHandler(handleConversationPromptPost)(
       new Request("http://127.0.0.1/api/conversation/prompt", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -769,7 +772,7 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
     );
     expect(rolledPromptRes.status).toBe(409);
 
-    const rolledInterruptRes = await handleConversationInterruptPost(
+    const rolledInterruptRes = await asLocalOperatorHandler(handleConversationInterruptPost)(
       new Request("http://127.0.0.1/api/conversation/interrupt", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1000,7 +1003,8 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
       list: async () => [],
       subscribe: () => () => {},
     } as unknown as import("@server/hookDecisionsClient.mjs").HookDecisionsClient;
-    const deskDispatch = makeDispatch({
+    const deskDispatch = asLocalOperator(makeDispatch({
+      ...testLocalOperatorDeps,
       db: async () => desk.db,
       canonicalDb: () => desk.db,
       authMode: "local-operator",
@@ -1023,7 +1027,7 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
         }),
         call: async () => ({ modelSwitch: { requested: { modelId: "local-model" } } }) as never,
       },
-    });
+    }));
 
     // 2. Node-less HTTP routes stay strictly LOCAL (zero peer RPCs to box2 or box3).
     const localHist = await deskDispatch(
@@ -1051,7 +1055,7 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
     expect(localHitl.status).toBe(200);
 
     const localObserveAbort = new AbortController();
-    const localObserve = await observeScoped(
+    const localObserve = await asLocalOperatorHandler(observeScoped)(
       new Request("http://127.0.0.1/api/agui/observe?agentId=a_shared&expectedSessionId=s_shared", {
         signal: localObserveAbort.signal,
       }),
@@ -1078,7 +1082,7 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
     );
     expect(box2Hitl.status).toBe(200);
 
-    const box2Prompt = await handleConversationPromptPost(
+    const box2Prompt = await asLocalOperatorHandler(handleConversationPromptPost)(
       new Request("http://127.0.0.1/api/conversation/prompt", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1105,7 +1109,7 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
     expect(box3Calls).toHaveLength(0);
     expect(localCommandMock).not.toHaveBeenCalled();
 
-    const box2Interrupt = await handleConversationInterruptPost(
+    const box2Interrupt = await asLocalOperatorHandler(handleConversationInterruptPost)(
       new Request("http://127.0.0.1/api/conversation/interrupt", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1137,7 +1141,7 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
         new Request(`http://127.0.0.1/api/v1/sessions/s_shared/models?agentId=a_shared&${badQuery}`),
       );
       expect([400, 404]).toContain(badModels.status);
-      const badObserve = await observeScoped(
+      const badObserve = await asLocalOperatorHandler(observeScoped)(
         new Request(`http://127.0.0.1/api/agui/observe?agentId=a_shared&expectedSessionId=s_shared&${badQuery}`),
         { canonicalDb: () => desk.db, peerLinks: () => desk.manager },
       );
@@ -1149,12 +1153,12 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
     }
 
     // Remote hint with unavailable canonicalDb or peerLinks returns 503 (never falls back to local).
-    const unavailObserve = await observeScoped(
+    const unavailObserve = await asLocalOperatorHandler(observeScoped)(
       new Request("http://127.0.0.1/api/agui/observe?session=shared-box2@box2"),
       {},
     );
     expect(unavailObserve.status).toBe(503);
-    const unavailPrompt = await handleConversationPromptPost(
+    const unavailPrompt = await asLocalOperatorHandler(handleConversationPromptPost)(
       new Request("http://127.0.0.1/api/conversation/prompt", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1169,7 +1173,7 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
       },
     );
     expect(unavailPrompt.status).toBe(503);
-    const unavailInterrupt = await handleConversationInterruptPost(
+    const unavailInterrupt = await asLocalOperatorHandler(handleConversationInterruptPost)(
       new Request("http://127.0.0.1/api/conversation/interrupt", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1193,7 +1197,7 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
 
     // 5. T-1084: Remote steer proxies strictly to the addressed peer (never local or box3) and
     // fails closed with 503 when canonicalDb is unavailable; SessionQueue still refuses remote targets.
-    const steerRemote = await handleConversationSteerPost(
+    const steerRemote = await asLocalOperatorHandler(handleConversationSteerPost)(
       new Request("http://127.0.0.1/api/conversation/steer", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1217,7 +1221,7 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
     expect(box3Calls).toHaveLength(0);
     expect(localCommandMock).not.toHaveBeenCalled();
 
-    const steerQualified = await handleConversationSteerPost(
+    const steerQualified = await asLocalOperatorHandler(handleConversationSteerPost)(
       new Request("http://127.0.0.1/api/conversation/steer", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1235,7 +1239,7 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
     expect(box2Calls).toContain("steer:steer qualified");
     expect(box3Calls).toHaveLength(0);
 
-    const unavailSteer = await handleConversationSteerPost(
+    const unavailSteer = await asLocalOperatorHandler(handleConversationSteerPost)(
       new Request("http://127.0.0.1/api/conversation/steer", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1257,7 +1261,7 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
     );
     expect(queueGetRemote.status).toBe(501);
 
-    const queuePostRemote = await handleConversationQueuePost(
+    const queuePostRemote = await asLocalOperatorHandler(handleConversationQueuePost)(
       new Request("http://127.0.0.1/api/conversation/prompt", {
         method: "PATCH",
         headers: { "content-type": "application/json" },

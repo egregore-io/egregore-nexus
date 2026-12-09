@@ -649,6 +649,8 @@ const DEVICE_ACCESS_SCHEMA: InStatement[] = [
     public_key_spki_b64 TEXT NOT NULL,
     credential_id TEXT,
     key_epoch INTEGER NOT NULL,
+    role TEXT NOT NULL DEFAULT 'device' CHECK (role IN ('device', 'owner')),
+    owner_name TEXT,
     status TEXT NOT NULL CHECK (status IN ('active','revoked')),
     grant_revision INTEGER NOT NULL DEFAULT 1,
     resources_json TEXT NOT NULL DEFAULT '{}',
@@ -727,6 +729,8 @@ const DEVICE_ACCESS_SCHEMA: InStatement[] = [
     carrier_mode TEXT NOT NULL DEFAULT 'none' CHECK (carrier_mode IN ('none','direct','proxy','relay')),
     public_url TEXT,
     relay_url TEXT,
+    relay_consent_at INTEGER,
+    relay_consent_host TEXT,
     policy_revision INTEGER NOT NULL DEFAULT 1,
     core_sync_pending INTEGER NOT NULL DEFAULT 0,
     last_synced_policy_revision INTEGER NOT NULL DEFAULT 0,
@@ -743,6 +747,8 @@ const DEVICE_ACCESS_COLUMNS: ReadonlyArray<readonly [string, ReadonlyArray<reado
     ["public_key_spki_b64", "TEXT", true, false],
     ["credential_id", "TEXT", false, false],
     ["key_epoch", "INTEGER", true, false],
+    ["role", "TEXT", true, false],
+    ["owner_name", "TEXT", false, false],
     ["status", "TEXT", true, false],
     ["grant_revision", "INTEGER", true, false],
     ["resources_json", "TEXT", true, false],
@@ -814,6 +820,8 @@ const DEVICE_ACCESS_COLUMNS: ReadonlyArray<readonly [string, ReadonlyArray<reado
     ["carrier_mode", "TEXT", true, false],
     ["public_url", "TEXT", false, false],
     ["relay_url", "TEXT", false, false],
+    ["relay_consent_at", "INTEGER", false, false],
+    ["relay_consent_host", "TEXT", false, false],
     ["policy_revision", "INTEGER", true, false],
     ["core_sync_pending", "INTEGER", true, false],
     ["last_synced_policy_revision", "INTEGER", true, false],
@@ -2026,6 +2034,16 @@ async function ensureDeviceAccessTables(db: Client): Promise<void> {
       "ALTER TABLE owner_devices ADD COLUMN last_synced_grant_revision INTEGER NOT NULL DEFAULT 0",
     );
   }
+  if (!(await columnExists(db, "owner_devices", "role"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN role TEXT NOT NULL DEFAULT 'device' CHECK (role IN ('device', 'owner'))",
+    );
+  }
+  if (!(await columnExists(db, "owner_devices", "owner_name"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN owner_name TEXT",
+    );
+  }
   if (!(await columnExists(db, "remote_access_policy", "core_sync_pending"))) {
     await db.execute(
       "ALTER TABLE remote_access_policy ADD COLUMN core_sync_pending INTEGER NOT NULL DEFAULT 0",
@@ -2036,6 +2054,23 @@ async function ensureDeviceAccessTables(db: Client): Promise<void> {
       "ALTER TABLE remote_access_policy ADD COLUMN last_synced_policy_revision INTEGER NOT NULL DEFAULT 0",
     );
   }
+  if (!(await columnExists(db, "remote_access_policy", "relay_consent_at"))) {
+    await db.execute(
+      "ALTER TABLE remote_access_policy ADD COLUMN relay_consent_at INTEGER",
+    );
+  }
+  if (!(await columnExists(db, "remote_access_policy", "relay_consent_host"))) {
+    await db.execute(
+      "ALTER TABLE remote_access_policy ADD COLUMN relay_consent_host TEXT",
+    );
+  }
+  await db.execute(
+    `UPDATE remote_access_policy
+     SET carrier_mode = 'direct',
+         relay_url = NULL
+     WHERE carrier_mode = 'relay'
+       AND (relay_consent_at IS NULL OR relay_consent_host IS NULL OR trim(relay_consent_host) = '')`,
+  );
   if (!(await columnExists(db, "device_sessions", "last_activity_at"))) {
     await db.execute(
       "ALTER TABLE device_sessions ADD COLUMN last_activity_at INTEGER",
@@ -2057,7 +2092,7 @@ async function ensureDeviceAccessTables(db: Client): Promise<void> {
   await db.execute({
     sql: `INSERT OR IGNORE INTO remote_access_policy
             (id, enabled, carrier_mode, public_url, relay_url, policy_revision, updated_at)
-          VALUES (1, 0, 'none', NULL, NULL, 1, 0)`,
+          VALUES (1, 0, 'direct', NULL, NULL, 1, 0)`,
     args: [],
   });
 }

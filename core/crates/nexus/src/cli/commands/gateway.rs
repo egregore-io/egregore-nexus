@@ -8,9 +8,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use nexus_common::{
     persist_gateway_projection_delivery_mode, Config, GatewayProjectionDeliveryMode,
 };
-use nexus_contracts::{
-    DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, Kind, Tier, DAEMON_IPC_PROTOCOL_VERSION,
-};
+use nexus_contracts::{DaemonIpcCall, DaemonIpcRequest, DAEMON_IPC_PROTOCOL_VERSION};
 
 use crate::gateway_lifecycle::{
     gateway_logs, gateway_status, restart_gateway, start_gateway, stop_gateway,
@@ -371,20 +369,7 @@ async fn run_delivery_mode(
             version: DAEMON_IPC_PROTOCOL_VERSION,
             token: String::new(),
             request_id: format!("gateway-delivery-mode-{}", uuid::Uuid::new_v4()),
-            caller: Some(DaemonIpcCaller {
-                name: Some(crate::local_operator::display_name()),
-                project: "default".into(),
-                session_id: Some(crate::local_operator::LOCAL_OPERATOR_SESSION_ID.into()),
-                agent_id: None,
-                runtime_id: Some(crate::local_operator::LOCAL_OPERATOR_SESSION_ID.into()),
-                client_key: None,
-                kind: Kind::Human,
-                locality: Default::default(),
-                access: None,
-                principal_id: None,
-                tier: Tier::Admin,
-                device_authority: None,
-            }),
+            caller: Some(crate::local_operator::local_operator_ipc_caller("default")),
             call: DaemonIpcCall::Query {
                 method: method.into(),
                 params,

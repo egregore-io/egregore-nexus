@@ -4,6 +4,7 @@ import { Kind, Locality, Tier } from "@shared/types";
 import type { GatewayCallerIdentity, PrincipalScope } from "../api/http";
 import {
   resolveLocalCallerByClientKey,
+  verifyDaemonOperatorToken,
   type ResolvedLocalCaller,
 } from "../daemon/ipc";
 import { verifyGatewayLocalBusToken } from "../gateway/discovery";
@@ -24,6 +25,7 @@ import {
 
 export const LOCAL_IPC_TOKEN_HEADER = "x-nexus-local-ipc-token";
 export const LOCAL_CLIENT_KEY_HEADER = "x-nexus-client-key";
+export const LOCAL_OPERATOR_TOKEN_HEADER = "x-nexus-operator-token";
 export const LOCAL_BUS_BRIDGE_SESSION_ID = "local-bus-cli";
 const LOCAL_IPC_BUS_SCOPES: PrincipalScope[] = [
   "message:send",
@@ -111,6 +113,7 @@ export interface GatewayIdentityDeps {
   authMode?: WebAuthMode;
   now?: () => number;
   verifyLocalIpcToken?: (token: string) => Promise<boolean>;
+  verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
   resolveLocalClientKey?: (clientKey: string) => Promise<ResolvedLocalCaller | null>;
   remoteAddress?: string | null;
   requireLocalSocket?: boolean;
@@ -158,15 +161,25 @@ export async function resolveGatewayCaller(
   const deviceCred = extractDeviceTokenFromRequest(request);
   const hasLocalIpcToken = request.headers.has(LOCAL_IPC_TOKEN_HEADER);
   const hasClientKey = request.headers.has(LOCAL_CLIENT_KEY_HEADER);
+  const opHeader = request.headers.get(LOCAL_OPERATOR_TOKEN_HEADER);
+  const hasOpHeader = request.headers.has(LOCAL_OPERATOR_TOKEN_HEADER);
+  const hasOpBearer = Boolean(bearer && bearer.startsWith("nx_op_"));
 
   if (hasLocalIpcToken || hasClientKey) {
     if (!policy.allowLocalIpc) {
       return unauthorized("local IPC auth is not permitted on this route");
     }
-    if (cookie || bearer || deviceCred.hasExplicitDeviceCredential) {
-      return unauthorized("cannot combine local IPC headers with cookie, bearer, or device auth");
+    if (cookie || bearer || deviceCred.hasExplicitDeviceCredential || hasOpHeader) {
+      return unauthorized("cannot combine local IPC headers with cookie, bearer, operator, or device auth");
     }
     return resolveLocalIpcCaller(request, deps);
+  }
+
+  if (hasOpHeader || hasOpBearer) {
+    if (cookie || deviceCred.hasExplicitDeviceCredential || (bearer && !hasOpBearer)) {
+      return unauthorized("cannot combine local operator token with cookie, bearer, or device auth");
+    }
+    return resolveLocalOperatorTokenCaller(request, deps, opHeader, hasOpBearer ? bearer : undefined);
   }
 
   if (deviceCred.hasExplicitDeviceCredential) {
@@ -216,11 +229,60 @@ export async function resolveGatewayCaller(
     return caller ? { caller } : unauthorized("invalid bearer token");
   }
   if (policy.rejectInvalidExplicit && hasExplicitCredential(request)) return unauthorized("invalid explicit credential");
-  if (directLoopback && isLocalOperatorWebAuthMode(deps.authMode ?? webAuthModeFromEnv(process.env))) {
-    return { caller: localOperatorCaller() };
-  }
   if (policy.requireIdentity) return unauthorized("not logged in");
   return { caller: undefined };
+}
+
+async function resolveLocalOperatorTokenCaller(
+  request: Request,
+  deps: GatewayIdentityDeps,
+  headerValue: string | null,
+  bearerValue: string | undefined,
+): Promise<GatewayIdentityResult> {
+  if (!isLocalOperatorWebAuthMode(deps.authMode ?? webAuthModeFromEnv(process.env))) {
+    return unauthorized("local operator auth is disabled in remote-human mode");
+  }
+  if (hasForwardedProxyHeaders(request.headers)) {
+    return unauthorized("local operator auth is not permitted on forwarded requests");
+  }
+  if (!isLoopbackRequestUrl(request.url)) {
+    return unauthorized("local operator auth requires a loopback request host");
+  }
+  const socketCtx =
+    deps.remoteAddress !== undefined
+      ? { remoteAddress: deps.remoteAddress, forwarded: false }
+      : currentSocketLocality();
+  if (socketCtx) {
+    if (socketCtx.forwarded) {
+      return unauthorized("local operator auth is not permitted on forwarded requests");
+    }
+    if (!isLoopbackSocketAddress(socketCtx.remoteAddress)) {
+      return unauthorized("local operator auth requires a direct loopback socket");
+    }
+  } else if (deps.requireLocalSocket) {
+    return unauthorized("local operator auth requires verified loopback socket provenance");
+  }
+
+  const h = headerValue?.trim() ?? "";
+  const b = bearerValue?.trim() ?? "";
+  if (h && b && h !== b) {
+    return unauthorized("conflicting local operator token credentials");
+  }
+  const token = h || b;
+  if (!token) {
+    return unauthorized("local operator token is required");
+  }
+  const verify = deps.verifyLocalOperatorToken ?? verifyDaemonOperatorToken;
+  let valid = false;
+  try {
+    valid = await verify(token);
+  } catch {
+    valid = false;
+  }
+  if (!valid) {
+    return unauthorized("invalid local operator token");
+  }
+  return { caller: localOperatorCaller() };
 }
 
 async function resolveLocalIpcCaller(
@@ -373,7 +435,13 @@ export async function identityFromBearer(token: string, deps: GatewayIdentityDep
 
 export function hasExplicitCredential(request: Request): boolean {
   if (request.headers.has("authorization")) return true;
-  if (request.headers.has(LOCAL_IPC_TOKEN_HEADER) || request.headers.has(LOCAL_CLIENT_KEY_HEADER)) return true;
+  if (
+    request.headers.has(LOCAL_IPC_TOKEN_HEADER) ||
+    request.headers.has(LOCAL_CLIENT_KEY_HEADER) ||
+    request.headers.has(LOCAL_OPERATOR_TOKEN_HEADER)
+  ) {
+    return true;
+  }
   if (extractDeviceTokenFromRequest(request).hasExplicitDeviceCredential) return true;
   // Include empty/name-only cookies, which the ordinary cookie parser drops.
   return (request.headers.get("cookie") ?? "").split(";").some(part =>

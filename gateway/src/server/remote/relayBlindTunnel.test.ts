@@ -48,6 +48,7 @@ import {
   buildTlsAlpn01CertPem,
   NodeTlsCertManager,
 } from "./acmeTlsAlpn01";
+import { seedSignedUpOwner } from "../../test/ownerFixture";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -226,6 +227,7 @@ async function createTempDb(prefix: string): Promise<{ dir: string; db: Client }
   const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
   cleanups.push(() => db.close());
   await migrateGatewayStore(db);
+  await seedSignedUpOwner(db);
   return { dir, db };
 }
 
@@ -379,7 +381,7 @@ async function startBlindTunnelHarness(options: {
   cleanups.push(() => tlsCertManager.close());
 
   const hub = new DeviceSessionHub();
-  const nodeDispatch = makeDispatch({
+  const rawNodeDispatch = makeDispatch({
     db: async () => nodeDb,
     canonicalDb: () => nodeDb,
     authMode: "local-operator",
@@ -388,7 +390,28 @@ async function startBlindTunnelHarness(options: {
     tunnelClient: () => tunnelClient,
     remoteAddress: "127.0.0.1",
     requireLocalSocket: true,
+    verifyLocalOperatorToken: async (tok) => tok === "nx_op_blind_tunnel",
   });
+  const nodeDispatch = (req: Request) => {
+    const url = new URL(req.url);
+    const isAdminPath =
+      url.pathname.startsWith("/api/v1/devices") ||
+      url.pathname === "/api/v1/admin/settings/remote-access";
+    if (
+      url.hostname === "127.0.0.1" &&
+      isAdminPath &&
+      !req.headers.has("authorization") &&
+      !req.headers.has("cookie") &&
+      !req.headers.has("x-forwarded-for") &&
+      !req.headers.has("x-forwarded-proto") &&
+      !req.headers.has("forwarded")
+    ) {
+      const headers = new Headers(req.headers);
+      headers.set("x-nexus-operator-token", "nx_op_blind_tunnel");
+      return rawNodeDispatch(new Request(req, { headers }));
+    }
+    return rawNodeDispatch(req);
+  };
 
   const getLoginHandler = makeGetLoginHandler({
     db: async () => nodeDb,
@@ -410,7 +433,7 @@ async function startBlindTunnelHarness(options: {
         status: 200,
         headers: { "content-type": "text/event-stream" },
       }),
-    apiV1: (req) => nodeDispatch(req),
+    apiV1: (req) => rawNodeDispatch(req),
     networkMcp: async () => Response.json({ ok: true }),
     webuiApi: async (req) => {
       const path = new URL(req.url).pathname;
@@ -672,6 +695,7 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
           enabled: true,
           carrierMode: "relay",
           relayUrl: harness.relayPublicUrl,
+          relayConsentAccepted: true,
         }),
       }),
     );
@@ -831,7 +855,11 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
     });
     await nodeDb.execute({
       sql: `UPDATE remote_access_policy
-            SET enabled = 1, carrier_mode = 'relay', relay_url = 'https://node.egregorelabs.io'
+            SET enabled = 1,
+                carrier_mode = 'relay',
+                relay_url = 'https://node.egregorelabs.io',
+                relay_consent_at = 1,
+                relay_consent_host = 'node.egregorelabs.io'
             WHERE id = 1`,
       args: [],
     });
@@ -1102,6 +1130,7 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
           enabled: true,
           carrierMode: "relay",
           relayUrl: harness.relayPublicUrl,
+          relayConsentAccepted: true,
         }),
       }),
     );
@@ -1155,6 +1184,7 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
           enabled: true,
           carrierMode: "relay",
           relayUrl: harness.relayPublicUrl,
+          relayConsentAccepted: true,
         }),
       }),
     );
@@ -1215,7 +1245,11 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
     });
     await nodeDb.execute({
       sql: `UPDATE remote_access_policy
-            SET enabled = 1, carrier_mode = 'relay', relay_url = 'https://node.egregorelabs.io'
+            SET enabled = 1,
+                carrier_mode = 'relay',
+                relay_url = 'https://node.egregorelabs.io',
+                relay_consent_at = 1,
+                relay_consent_host = 'node.egregorelabs.io'
             WHERE id = 1`,
       args: [],
     });
@@ -1541,12 +1575,17 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
       });
 
     // 1. Forbidden WS paths -> 403 without invoking wsUpgradeHandler
-    for (const badWsPath of ["/api/v1/peer/ws", "/api/v1/agent-sessions/s1/terminal"]) {
+    for (const badWsPath of ["/api/v1/peer/ws", "/api/v1/remote/tunnel"]) {
       const res = await dialWs(badWsPath, {
         authorization: "Bearer nx_dev_valid_token",
       });
       expect(res.status).toBe(403);
     }
+    // Terminal WS is owner_auth: unauthenticated / unknown device token fails 401 before wsUpgradeHandler.
+    const unknownTermRes = await dialWs("/api/v1/agent-sessions/s1/terminal", {
+      authorization: "Bearer nx_dev_valid_token",
+    });
+    expect(unknownTermRes.status).toBe(401);
     expect(spy.wsUpgradeSpy).not.toHaveBeenCalled();
 
     // 2. nexus_human cookie on allowed WS path -> 403 without invoking wsUpgradeHandler

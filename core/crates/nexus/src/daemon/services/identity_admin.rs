@@ -269,7 +269,9 @@ impl IdentityAdminService {
         &self,
         caller: &Caller,
     ) -> Result<bool, ContractError> {
-        if crate::daemon::device_authority::is_verified_owner_peer_caller(caller) {
+        if crate::daemon::device_authority::is_verified_owner_peer_caller(caller)
+            || crate::daemon::device_authority::is_verified_gateway_owner_caller(caller)
+        {
             return Ok(true);
         }
         if caller.tier != Tier::Admin {

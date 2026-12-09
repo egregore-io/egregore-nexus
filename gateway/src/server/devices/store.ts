@@ -15,12 +15,21 @@ import {
   timingSafeEqualString,
   verifyDeviceAuthProof,
   verifyEnrollmentProof,
+  verifyWebAuthnAssertion,
   type DeviceAuthKind,
   type DeviceKind,
   type DeviceResourceSelection,
   type DeviceScope,
   type WebAuthnAssertionInput,
 } from "./crypto";
+
+import {
+  DEFAULT_REVOKE_SCOPE,
+  FIRST_PASSKEY_DEFAULT,
+  MULTI_PASSKEY_OWNER,
+  REQUIRE_SIGNUP_BEFORE_PAIRING,
+  type DeviceRole,
+} from "../../shared/devicePolicy";
 
 export const DEFAULT_ENROLLMENT_TTL_MS = 10 * 60_000;
 export const MIN_ENROLLMENT_TTL_MS = 30_000;
@@ -29,6 +38,16 @@ export const DEFAULT_CHALLENGE_TTL_MS = 2 * 60_000;
 export const DEFAULT_DEVICE_SESSION_TTL_MS = 8 * 60 * 60_000;
 export const DEFAULT_DEVICE_IDLE_TIMEOUT_MS = 15 * 60_000;
 export const MAX_OPERATE_GRANT_TTL_MS = 24 * 60 * 60_000;
+
+export {
+  DEFAULT_REVOKE_SCOPE,
+  FIRST_PASSKEY_DEFAULT,
+  MULTI_PASSKEY_OWNER,
+  REQUIRE_SIGNUP_BEFORE_PAIRING,
+  type DeviceRole,
+};
+export const OWNER_DISCOVERABLE_CHALLENGE_SENTINEL = "__owner_discoverable__";
+export const OWNER_REGISTER_CHALLENGE_SENTINEL = "__owner_register__";
 
 export class DeviceStoreError extends Error {
   readonly status: number;
@@ -45,6 +64,8 @@ export class DeviceStoreError extends Error {
 export interface OwnerDeviceRecord {
   deviceId: string;
   label: string;
+  role: DeviceRole;
+  ownerName: string | null;
   deviceKind: DeviceKind;
   authKind: DeviceAuthKind;
   publicKeySpkiB64: string;
@@ -96,6 +117,8 @@ export interface RemoteAccessPolicyState {
   carrierMode: "none" | "direct" | "proxy" | "relay";
   publicUrl: string | null;
   relayUrl: string | null;
+  relayConsentAt: number | null;
+  relayConsentHost: string | null;
   policyRevision: number;
   updatedAt: number;
 }
@@ -130,6 +153,8 @@ export interface RevokeDeviceResult {
 export interface ResolvedDeviceSession {
   sessionId: string;
   deviceId: string;
+  role: DeviceRole;
+  ownerName: string | null;
   label: string;
   deviceKind: DeviceKind;
   authKind: DeviceAuthKind;
@@ -192,19 +217,15 @@ export function validateRequestedDeviceScopes(raw: unknown): DeviceScope[] {
   return ALLOWED_DEVICE_SCOPES.filter((scope) => seen.has(scope));
 }
 
-export const DEFAULT_REMOTE_RELAY_URL = "https://node.egregorelabs.io";
 export const REMOTE_ACCESS_CARRIER_MODES = ["none", "direct", "proxy", "relay"] as const;
 export type RemoteAccessCarrierMode = (typeof REMOTE_ACCESS_CARRIER_MODES)[number];
 
-export function resolveDefaultRemoteRelayUrl(env: NodeJS.ProcessEnv = process.env): string {
+export function resolveDefaultRemoteRelayUrl(env: NodeJS.ProcessEnv = process.env): string | null {
   const raw = env.NEXUS_REMOTE_RELAY_URL?.trim() || env.NEXUS_PEER_RELAY_URL?.trim();
   if (raw) {
-    return (
-      validateOptionalEndpointUrl(raw, ["http:", "https:", "ws:", "wss:"], "relayUrl") ??
-      DEFAULT_REMOTE_RELAY_URL
-    );
+    return validateOptionalEndpointUrl(raw, ["http:", "https:", "ws:", "wss:"], "relayUrl");
   }
-  return DEFAULT_REMOTE_RELAY_URL;
+  return null;
 }
 
 function validateOptionalEndpointUrl(
@@ -290,7 +311,8 @@ export async function reconcilePendingCoreDeviceAuthoritySync(
     sql: `SELECT device_id, label, status, key_epoch, grant_revision, resources_json,
                  operate_expires_at, approved_at, revoked_at
           FROM owner_devices
-          WHERE core_sync_pending = 1`,
+          WHERE core_sync_pending = 1
+            AND COALESCE(role, 'device') = 'device'`,
     args: [],
   });
   for (const row of devRes.rows) {
@@ -340,6 +362,7 @@ export async function updateRemoteAccessPolicy(
     carrierMode?: RemoteAccessCarrierMode;
     publicUrl?: string | null;
     relayUrl?: string | null;
+    relayConsentAccepted?: boolean;
     actorId?: string;
     now?: number;
     sync?: DeviceAuthoritySync;
@@ -369,20 +392,29 @@ export async function updateRemoteAccessPolicy(
         params.relayUrl !== undefined
           ? validateOptionalEndpointUrl(params.relayUrl, ["http:", "https:", "ws:", "wss:"], "relayUrl")
           : current.relayUrl;
-      const nextRelayUrl =
-        nextCarrier === "relay" && !explicitRelay ? resolveDefaultRemoteRelayUrl() : explicitRelay;
+      const nextRelayUrl = explicitRelay;
+      const nextConsentAt =
+        nextCarrier === "relay" && params.relayConsentAccepted
+          ? now
+          : current.relayConsentAt;
+      const nextConsentHost =
+        nextCarrier === "relay" && params.relayConsentAccepted && nextRelayUrl
+          ? new URL(nextRelayUrl).host
+          : current.relayConsentHost;
       const nextRevision = current.policyRevision + 1;
 
       if (syncCols) {
         await tx.execute({
           sql: `INSERT INTO remote_access_policy
-                  (id, enabled, carrier_mode, public_url, relay_url, policy_revision, core_sync_pending, updated_at)
-                VALUES (1, 0, ?, ?, ?, ?, ?, ?)
+                  (id, enabled, carrier_mode, public_url, relay_url, relay_consent_at, relay_consent_host, policy_revision, core_sync_pending, updated_at)
+                VALUES (1, 0, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                   enabled = excluded.enabled,
                   carrier_mode = excluded.carrier_mode,
                   public_url = excluded.public_url,
                   relay_url = excluded.relay_url,
+                  relay_consent_at = excluded.relay_consent_at,
+                  relay_consent_host = excluded.relay_consent_host,
                   policy_revision = excluded.policy_revision,
                   core_sync_pending = excluded.core_sync_pending,
                   updated_at = excluded.updated_at`,
@@ -390,6 +422,8 @@ export async function updateRemoteAccessPolicy(
             nextCarrier,
             nextPublicUrl,
             nextRelayUrl,
+            nextConsentAt,
+            nextConsentHost,
             nextRevision,
             params.sync ? 1 : 0,
             now,
@@ -440,6 +474,8 @@ export async function updateRemoteAccessPolicy(
         carrierMode: nextCarrier,
         publicUrl: nextPublicUrl,
         relayUrl: nextRelayUrl,
+        relayConsentAt: nextConsentAt,
+        relayConsentHost: nextConsentHost,
         policyRevision: nextRevision,
         updatedAt: now,
       };
@@ -493,7 +529,7 @@ export async function updateRemoteAccessPolicy(
   let nextState: RemoteAccessPolicyState | undefined;
   try {
     const current = await readRemoteAccessPolicy(tx);
-    const nextCarrier = params.carrierMode ?? (current.carrierMode === "none" ? "relay" : current.carrierMode);
+    const nextCarrier = params.carrierMode ?? (current.carrierMode === "none" ? "direct" : current.carrierMode);
     const nextPublicUrl =
       params.publicUrl !== undefined
         ? validateOptionalEndpointUrl(params.publicUrl, ["http:", "https:"], "publicUrl")
@@ -502,20 +538,42 @@ export async function updateRemoteAccessPolicy(
       params.relayUrl !== undefined
         ? validateOptionalEndpointUrl(params.relayUrl, ["http:", "https:", "ws:", "wss:"], "relayUrl")
         : current.relayUrl;
-    const nextRelayUrl =
-      nextCarrier === "relay" && !explicitRelay ? resolveDefaultRemoteRelayUrl() : explicitRelay;
+    const nextRelayUrl = explicitRelay ?? (nextCarrier === "relay" ? resolveDefaultRemoteRelayUrl() : null);
+
+    let nextConsentAt = current.relayConsentAt;
+    let nextConsentHost = current.relayConsentHost;
+    if (nextCarrier === "relay") {
+      if (!nextRelayUrl) {
+        throw new DeviceStoreError(400, "relay_url_required", "relayUrl is required when carrierMode is relay");
+      }
+      const relayHost = new URL(nextRelayUrl).host;
+      const consentChangedHost =
+        current.relayConsentHost !== null && current.relayConsentHost !== relayHost;
+      if (params.relayConsentAccepted === true) {
+        nextConsentAt = now;
+        nextConsentHost = relayHost;
+      } else if (!current.relayConsentAt || consentChangedHost) {
+        throw new DeviceStoreError(
+          400,
+          "relay_consent_required",
+          "explicit relayConsentAccepted=true is required to enable relay mode",
+        );
+      }
+    }
     const nextRevision = current.policyRevision;
 
     if (syncCols) {
       await tx.execute({
         sql: `INSERT INTO remote_access_policy
-                (id, enabled, carrier_mode, public_url, relay_url, policy_revision, core_sync_pending, last_synced_policy_revision, updated_at)
-              VALUES (1, 1, ?, ?, ?, ?, 0, ?, ?)
+                (id, enabled, carrier_mode, public_url, relay_url, relay_consent_at, relay_consent_host, policy_revision, core_sync_pending, last_synced_policy_revision, updated_at)
+              VALUES (1, 1, ?, ?, ?, ?, ?, ?, 0, ?, ?)
               ON CONFLICT(id) DO UPDATE SET
                 enabled = excluded.enabled,
                 carrier_mode = excluded.carrier_mode,
                 public_url = excluded.public_url,
                 relay_url = excluded.relay_url,
+                relay_consent_at = excluded.relay_consent_at,
+                relay_consent_host = excluded.relay_consent_host,
                 policy_revision = excluded.policy_revision,
                 core_sync_pending = 0,
                 last_synced_policy_revision = CASE
@@ -527,6 +585,8 @@ export async function updateRemoteAccessPolicy(
           nextCarrier,
           nextPublicUrl,
           nextRelayUrl,
+          nextConsentAt,
+          nextConsentHost,
           nextRevision,
           params.sync ? nextRevision : 0,
           now,
@@ -583,6 +643,8 @@ export async function updateRemoteAccessPolicy(
       carrierMode: nextCarrier,
       publicUrl: nextPublicUrl,
       relayUrl: nextRelayUrl,
+      relayConsentAt: nextConsentAt,
+      relayConsentHost: nextConsentHost,
       policyRevision: nextRevision,
       updatedAt: now,
     };
@@ -602,37 +664,43 @@ export async function readRemoteAccessPolicy(db: Pick<Client, "execute">): Promi
     if (exists.rows.length === 0) {
       return {
         enabled: false,
-        carrierMode: "none",
+        carrierMode: "direct",
         publicUrl: null,
         relayUrl: null,
+        relayConsentAt: null,
+        relayConsentHost: null,
         policyRevision: 1,
         updatedAt: 0,
       };
     }
     const res = await db.execute(
-      "SELECT enabled, carrier_mode, public_url, relay_url, policy_revision, updated_at FROM remote_access_policy WHERE id = 1 LIMIT 1",
+      "SELECT enabled, carrier_mode, public_url, relay_url, relay_consent_at, relay_consent_host, policy_revision, updated_at FROM remote_access_policy WHERE id = 1 LIMIT 1",
     );
     const row = res.rows[0];
     if (!row) {
       return {
         enabled: false,
-        carrierMode: "none",
+        carrierMode: "direct",
         publicUrl: null,
         relayUrl: null,
+        relayConsentAt: null,
+        relayConsentHost: null,
         policyRevision: 1,
         updatedAt: 0,
       };
     }
-    const carrierRaw = String(row.carrier_mode ?? "none");
+    const carrierRaw = String(row.carrier_mode ?? "direct");
     const carrierMode =
-      carrierRaw === "direct" || carrierRaw === "proxy" || carrierRaw === "relay"
+      carrierRaw === "direct" || carrierRaw === "proxy" || carrierRaw === "relay" || carrierRaw === "none"
         ? carrierRaw
-        : "none";
+        : "direct";
     return {
       enabled: Number(row.enabled) === 1,
       carrierMode,
       publicUrl: typeof row.public_url === "string" ? row.public_url : null,
       relayUrl: typeof row.relay_url === "string" ? row.relay_url : null,
+      relayConsentAt: typeof row.relay_consent_at === "number" ? row.relay_consent_at : null,
+      relayConsentHost: typeof row.relay_consent_host === "string" ? row.relay_consent_host : null,
       policyRevision: Number(row.policy_revision ?? 1),
       updatedAt: Number(row.updated_at ?? 0),
     };
@@ -640,9 +708,11 @@ export async function readRemoteAccessPolicy(db: Pick<Client, "execute">): Promi
     // Fail closed if policy storage cannot be read.
     return {
       enabled: false,
-      carrierMode: "none",
+      carrierMode: "direct",
       publicUrl: null,
       relayUrl: null,
+      relayConsentAt: null,
+      relayConsentHost: null,
       policyRevision: 1,
       updatedAt: 0,
     };
@@ -952,12 +1022,19 @@ export async function approveDeviceEnrollment(
     enrollmentId: string;
     confirmationCode: string;
     keyEpoch: number;
+    role?: DeviceRole;
+    ownerName?: string;
     actorId?: string;
     now?: number;
     sync?: DeviceAuthoritySync;
   },
 ): Promise<{ device: OwnerDeviceRecord; grants: DeviceScope[] }> {
-  await reconcilePendingCoreDeviceAuthoritySync(db, params.sync);
+  const role: DeviceRole = params.role === "owner" ? "owner" : "device";
+  const ownerName =
+    role === "owner" ? (params.ownerName?.trim().slice(0, 80) || "Owner") : null;
+  if (role === "device") {
+    await reconcilePendingCoreDeviceAuthoritySync(db, params.sync);
+  }
   const now = params.now ?? Date.now();
   const confirmationCode = params.confirmationCode.trim();
   if (!confirmationCode) {
@@ -1011,11 +1088,28 @@ export async function approveDeviceEnrollment(
       throw new DeviceStoreError(403, "confirmation_code_mismatch", "confirmation code does not match");
     }
 
+    // Sign-up before pairing: with no owner, the Gateway cannot know whose device this is. The
+    // owner's own first passkey (phone QR, approved as role "owner") is the sign-up and stays open.
+    if (REQUIRE_SIGNUP_BEFORE_PAIRING && role === "device" && !(await getOwnerEnrollmentSummary(tx)).ownerEnrolled) {
+      throw new DeviceStoreError(
+        409,
+        "owner_signup_required",
+        "sign up as the owner before pairing a device",
+      );
+    }
+
     const label = String(row.label ?? "");
     const deviceKind = String(row.device_kind ?? "") as DeviceKind;
     const authKind = String(row.auth_kind ?? "") as DeviceAuthKind;
     const publicKeySpkiB64 = String(row.public_key_spki_b64 ?? "");
     const credentialId = typeof row.credential_id === "string" ? row.credential_id : null;
+    if (role === "owner" && (authKind !== "webauthn_es256" || !credentialId?.trim())) {
+      throw new DeviceStoreError(
+        400,
+        "owner_webauthn_required",
+        "owner approval requires a WebAuthn passkey credential",
+      );
+    }
     const fingerprint = normalizeAndValidateDevicePublicKey(authKind, publicKeySpkiB64).fingerprint;
 
     deviceId = `dev_${randomUUID()}`;
@@ -1034,14 +1128,17 @@ export async function approveDeviceEnrollment(
     }
 
     const initialResources = emptyDeviceResources();
+    const initialGrants: DeviceScope[] = role === "owner" ? ["read", "message", "operate"] : ["read"];
     await tx.execute({
       sql: `INSERT INTO owner_devices
-              (device_id, label, device_kind, auth_kind, public_key_spki_b64, credential_id,
+              (device_id, label, role, owner_name, device_kind, auth_kind, public_key_spki_b64, credential_id,
                key_epoch, status, grant_revision, resources_json, operate_expires_at, created_at, approved_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, NULL, ?, ?)`,
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, NULL, ?, ?)`,
       args: [
         deviceId,
         label,
+        role,
+        ownerName,
         deviceKind,
         authKind,
         publicKeySpkiB64,
@@ -1053,12 +1150,13 @@ export async function approveDeviceEnrollment(
       ],
     });
 
-    // Newly approved owner devices strictly default to ["read"] ONLY with empty resources (deny-by-default).
-    await tx.execute({
-      sql: `INSERT INTO device_grants (device_id, scope, granted_at, updated_at)
-            VALUES (?, 'read', ?, ?)`,
-      args: [deviceId, now, now],
-    });
+    for (const scope of initialGrants) {
+      await tx.execute({
+        sql: `INSERT INTO device_grants (device_id, scope, granted_at, updated_at)
+              VALUES (?, ?, ?, ?)`,
+        args: [deviceId, scope, now, now],
+      });
+    }
 
     await recordAccessAudit(tx, {
       occurredAt: now,
@@ -1066,12 +1164,12 @@ export async function approveDeviceEnrollment(
       actorKind: "local_admin",
       actorId: params.actorId ?? "local-operator",
       deviceId,
-      targetScope: "read",
+      targetScope: initialGrants.join(","),
       outcome: "ok",
       reason: params.enrollmentId,
     });
 
-    if (params.sync) {
+    if (params.sync && role === "device") {
       try {
         await params.sync.syncDevice({
           deviceId,
@@ -1079,7 +1177,7 @@ export async function approveDeviceEnrollment(
           status: "active",
           keyEpoch: params.keyEpoch,
           grantRevision: 1,
-          scopes: ["read"],
+          scopes: initialGrants,
           resources: initialResources,
           operateExpiresAt: null,
           updatedAt: now,
@@ -1094,6 +1192,8 @@ export async function approveDeviceEnrollment(
     createdDevice = {
       deviceId,
       label,
+      role,
+      ownerName,
       deviceKind,
       authKind,
       publicKeySpkiB64,
@@ -1102,7 +1202,7 @@ export async function approveDeviceEnrollment(
       keyEpoch: params.keyEpoch,
       grantRevision: 1,
       status: "active",
-      scopes: ["read"],
+      scopes: initialGrants,
       resources: initialResources,
       operateExpiresAt: null,
       createdAt: now,
@@ -1115,7 +1215,7 @@ export async function approveDeviceEnrollment(
     if (!committed) await tx.rollback().catch(() => undefined);
   }
 
-  return { device: createdDevice!, grants: ["read"] };
+  return { device: createdDevice!, grants: role === "owner" ? ["read", "message", "operate"] : ["read"] };
 }
 
 export async function refuseDeviceEnrollment(
@@ -1554,13 +1654,16 @@ export async function updateDeviceGrants(
   }
 
   const existing = await db.execute({
-    sql: "SELECT status, resources_json, operate_expires_at FROM owner_devices WHERE device_id = ? LIMIT 1",
+    sql: "SELECT COALESCE(role, 'device') AS role, status, resources_json, operate_expires_at FROM owner_devices WHERE device_id = ? LIMIT 1",
     args: [params.deviceId],
   });
   if (existing.rows.length === 0) {
     throw new DeviceStoreError(404, "device_not_found", "device not found");
   }
   const devRow = existing.rows[0]!;
+  if (String(devRow.role ?? "device") === "owner") {
+    throw new DeviceStoreError(403, "owner_grants_immutable", "cannot restrict or modify grants on an owner passkey");
+  }
   if (String(devRow.status) !== "active") {
     throw new DeviceStoreError(409, "device_revoked", "cannot update grants on a revoked device");
   }
@@ -1727,16 +1830,18 @@ export async function revokeDevice(
   let resources = emptyDeviceResources();
   let operateExpiresAt: number | null = null;
   let scopes: DeviceScope[] = [];
+  let role: DeviceRole = "device";
   let policyEnabled = false;
   try {
     const existing = await tx.execute({
-      sql: "SELECT label, status, key_epoch, grant_revision, resources_json, operate_expires_at FROM owner_devices WHERE device_id = ? LIMIT 1",
+      sql: "SELECT COALESCE(role, 'device') AS role, label, status, key_epoch, grant_revision, resources_json, operate_expires_at FROM owner_devices WHERE device_id = ? LIMIT 1",
       args: [params.deviceId],
     });
     if (existing.rows.length === 0) {
       throw new DeviceStoreError(404, "device_not_found", "device not found");
     }
     const devRow = existing.rows[0]!;
+    role = String(devRow.role ?? "device") === "owner" ? "owner" : "device";
     label = String(devRow.label);
     keyEpoch = Number(devRow.key_epoch);
     nextGrantRevision = Number(devRow.grant_revision ?? 1) + 1;
@@ -1744,6 +1849,7 @@ export async function revokeDevice(
     operateExpiresAt =
       typeof devRow.operate_expires_at === "number" ? devRow.operate_expires_at : null;
 
+    const markPending = params.sync && role === "device" ? 1 : 0;
     if (syncCols) {
       await tx.execute({
         sql: `UPDATE owner_devices
@@ -1753,7 +1859,7 @@ export async function revokeDevice(
                   revoked_reason = COALESCE(?, revoked_reason),
                   core_sync_pending = ?
               WHERE device_id = ?`,
-        args: [nextGrantRevision, now, reason, params.sync ? 1 : 0, params.deviceId],
+        args: [nextGrantRevision, now, reason, markPending, params.deviceId],
       });
     } else {
       await tx.execute({
@@ -1815,29 +1921,31 @@ export async function revokeDevice(
   }
 
   let syncFailure: string | undefined;
-  try {
-    await params.sync.syncDevice({
-      deviceId: params.deviceId,
-      label,
-      status: "revoked",
-      keyEpoch,
-      grantRevision: nextGrantRevision,
-      scopes,
-      resources,
-      operateExpiresAt,
-      updatedAt: now,
-    });
-    if (syncCols) {
-      await db.execute({
-        sql: `UPDATE owner_devices
-              SET core_sync_pending = CASE WHEN grant_revision = ? THEN 0 ELSE core_sync_pending END,
-                  last_synced_grant_revision = MAX(last_synced_grant_revision, ?)
-              WHERE device_id = ?`,
-        args: [nextGrantRevision, nextGrantRevision, params.deviceId],
+  if (role === "device") {
+    try {
+      await params.sync.syncDevice({
+        deviceId: params.deviceId,
+        label,
+        status: "revoked",
+        keyEpoch,
+        grantRevision: nextGrantRevision,
+        scopes,
+        resources,
+        operateExpiresAt,
+        updatedAt: now,
       });
+      if (syncCols) {
+        await db.execute({
+          sql: `UPDATE owner_devices
+                SET core_sync_pending = CASE WHEN grant_revision = ? THEN 0 ELSE core_sync_pending END,
+                    last_synced_grant_revision = MAX(last_synced_grant_revision, ?)
+                WHERE device_id = ?`,
+          args: [nextGrantRevision, nextGrantRevision, params.deviceId],
+        });
+      }
+    } catch (error) {
+      syncFailure = error instanceof Error ? error.message : "daemon device authority sync failed";
     }
-  } catch (error) {
-    syncFailure = error instanceof Error ? error.message : "daemon device authority sync failed";
   }
 
   try {
@@ -1878,6 +1986,112 @@ export async function revokeDevice(
   return { ...baseResult, synced: true };
 }
 
+export interface RevokeOwnerPasskeysResult {
+  revokedDeviceIds: string[];
+  revokedCount: number;
+  revokedSessions: number;
+  policyRevision: number;
+}
+
+export async function revokeAllOwnerPasskeys(
+  db: Client,
+  params: {
+    reason?: string;
+    actorId?: string;
+    now?: number;
+    onLocalCommit?: (result: RevokeOwnerPasskeysResult) => void;
+  } = {},
+): Promise<RevokeOwnerPasskeysResult> {
+  const now = params.now ?? Date.now();
+  const reason = params.reason?.trim() || "owner_revoked";
+  const syncCols = await hasDeviceSyncColumns(db);
+  const tx = await db.transaction("write");
+  let committed = false;
+  let revokedDeviceIds: string[] = [];
+  let revokedSessions = 0;
+  let policyRevision = 1;
+  try {
+    const activeOwners = await tx.execute({
+      sql: `SELECT device_id
+            FROM owner_devices
+            WHERE COALESCE(role, 'device') = 'owner'
+              AND status = 'active'
+            ORDER BY device_id ASC`,
+      args: [],
+    });
+    revokedDeviceIds = activeOwners.rows.map((r) => String(r.device_id));
+
+    if (revokedDeviceIds.length > 0) {
+      if (syncCols) {
+        await tx.execute({
+          sql: `UPDATE owner_devices
+                SET status = 'revoked',
+                    grant_revision = grant_revision + 1,
+                    revoked_at = COALESCE(revoked_at, ?),
+                    revoked_reason = COALESCE(?, revoked_reason),
+                    core_sync_pending = 0
+                WHERE COALESCE(role, 'device') = 'owner'
+                  AND status = 'active'`,
+          args: [now, reason],
+        });
+      } else {
+        await tx.execute({
+          sql: `UPDATE owner_devices
+                SET status = 'revoked',
+                    grant_revision = grant_revision + 1,
+                    revoked_at = COALESCE(revoked_at, ?),
+                    revoked_reason = COALESCE(?, revoked_reason)
+                WHERE COALESCE(role, 'device') = 'owner'
+                  AND status = 'active'`,
+          args: [now, reason],
+        });
+      }
+
+      const sessionRes = await tx.execute({
+        sql: `UPDATE device_sessions
+              SET revoked_at = COALESCE(revoked_at, ?)
+              WHERE revoked_at IS NULL
+                AND device_id IN (
+                  SELECT device_id FROM owner_devices WHERE COALESCE(role, 'device') = 'owner'
+                )`,
+        args: [now],
+      });
+      revokedSessions = sessionRes.rowsAffected;
+
+      policyRevision = await bumpPolicyRevisionInTx(tx, now, false);
+      for (const deviceId of revokedDeviceIds) {
+        await recordAccessAudit(tx, {
+          occurredAt: now,
+          eventType: "owner.passkeys_revoked",
+          actorKind: "local_admin",
+          actorId: params.actorId ?? "local-operator",
+          deviceId,
+          targetScope: "owner",
+          outcome: "ok",
+          reason,
+        });
+      }
+    } else {
+      const policy = await readRemoteAccessPolicy(tx);
+      policyRevision = policy.policyRevision;
+    }
+
+    await tx.commit();
+    committed = true;
+  } finally {
+    if (!committed) await tx.rollback().catch(() => undefined);
+  }
+
+  const result: RevokeOwnerPasskeysResult = {
+    revokedDeviceIds,
+    revokedCount: revokedDeviceIds.length,
+    revokedSessions,
+    policyRevision,
+  };
+  params.onLocalCommit?.(result);
+  return result;
+}
+
 async function bumpPolicyRevisionInTx(
   tx: { execute(stmt: InStatement): Promise<{ rows: Row[]; rowsAffected: number }> },
   now: number,
@@ -1915,10 +2129,276 @@ async function bumpPolicyRevisionInTx(
   return Number(revRes.rows[0]?.policy_revision ?? 1);
 }
 
+export async function getOwnerEnrollmentSummary(
+  db: Pick<Client, "execute">,
+): Promise<{ ownerEnrolled: boolean; ownerName: string | null }> {
+  try {
+    const res = await db.execute(
+      `SELECT owner_name, label
+       FROM owner_devices
+       WHERE COALESCE(role, 'device') = 'owner'
+         AND status = 'active'
+       ORDER BY approved_at ASC, device_id ASC
+       LIMIT 1`,
+    );
+    const row = res.rows[0];
+    if (!row) return { ownerEnrolled: false, ownerName: null };
+    const name =
+      typeof row.owner_name === "string" && row.owner_name.trim()
+        ? row.owner_name.trim()
+        : typeof row.label === "string" && row.label.trim()
+          ? row.label.trim()
+          : "Owner";
+    return { ownerEnrolled: true, ownerName: name };
+  } catch {
+    return { ownerEnrolled: false, ownerName: null };
+  }
+}
+
+export async function issueOwnerRegistrationChallenge(
+  db: Client,
+  params: {
+    nodeId: string;
+    keyEpoch: number;
+    ttlMs?: number;
+    now?: number;
+  },
+): Promise<{
+  challengeId: string;
+  challengeB64: string;
+  nodeId: string;
+  keyEpoch: number;
+  expiresAt: number;
+}> {
+  const now = params.now ?? Date.now();
+  const challengeId = `ochg_${randomUUID()}`;
+  const challengeB64 = randomBytes(32).toString("base64url");
+  const expiresAt = now + (params.ttlMs ?? DEFAULT_CHALLENGE_TTL_MS);
+
+  await db.execute({
+    sql: `INSERT INTO device_challenges
+            (challenge_id, device_id, challenge_b64, expires_at, created_at)
+          VALUES (?, ?, ?, ?, ?)`,
+    args: [challengeId, OWNER_REGISTER_CHALLENGE_SENTINEL, challengeB64, expiresAt, now],
+  });
+
+  return {
+    challengeId,
+    challengeB64,
+    nodeId: params.nodeId,
+    keyEpoch: params.keyEpoch,
+    expiresAt,
+  };
+}
+
+export async function registerOwnerPasskey(
+  db: Client,
+  params: {
+    challengeId: string;
+    ownerName: string;
+    label: string;
+    deviceKind?: DeviceKind;
+    authKind?: DeviceAuthKind;
+    publicKeySpkiB64: string;
+    credentialId: string;
+    keyEpoch: number;
+    proofAssertion?: WebAuthnAssertionInput;
+    allowedOrigins: readonly string[];
+    allowedRpIds?: readonly string[];
+    sessionTtlMs?: number;
+    actorId?: string;
+    now?: number;
+    genToken?: () => string;
+  },
+): Promise<{
+  device: OwnerDeviceRecord;
+  sessionId: string;
+  token: string;
+  expiresAt: number;
+}> {
+  const now = params.now ?? Date.now();
+  const ownerName = params.ownerName.trim().slice(0, 80);
+  const label = params.label.trim().slice(0, 80) || "Owner Passkey";
+  const credentialId = params.credentialId.trim().slice(0, 512);
+  const deviceKind: DeviceKind = params.deviceKind ?? "browser";
+  const authKind: DeviceAuthKind = params.authKind ?? "webauthn_es256";
+  if (!ownerName) {
+    throw new DeviceStoreError(400, "owner_name_required", "ownerName is required");
+  }
+  if (!credentialId) {
+    throw new DeviceStoreError(400, "credential_id_required", "credentialId is required for owner passkey");
+  }
+
+  let normalizedPublicKey: string;
+  let fingerprint: string;
+  try {
+    const normalized = normalizeAndValidateDevicePublicKey(authKind, params.publicKeySpkiB64);
+    normalizedPublicKey = normalized.spkiB64;
+    fingerprint = normalized.fingerprint;
+  } catch (error) {
+    throw new DeviceStoreError(
+      400,
+      "invalid_public_key",
+      error instanceof Error ? error.message : "invalid passkey public key",
+    );
+  }
+
+  if (!MULTI_PASSKEY_OWNER) {
+    const existingOwner = await getOwnerEnrollmentSummary(db);
+    if (existingOwner.ownerEnrolled) {
+      throw new DeviceStoreError(409, "owner_already_enrolled", "an owner passkey is already enrolled");
+    }
+  }
+
+  const chgRes = await db.execute({
+    sql: `SELECT challenge_id, device_id, challenge_b64, expires_at, used_at
+          FROM device_challenges
+          WHERE challenge_id = ?
+          LIMIT 1`,
+    args: [params.challengeId],
+  });
+  const chg = chgRes.rows[0];
+  if (!chg || String(chg.device_id) !== OWNER_REGISTER_CHALLENGE_SENTINEL) {
+    throw new DeviceStoreError(401, "invalid_challenge", "invalid owner registration challenge");
+  }
+  if (chg.used_at !== null && chg.used_at !== undefined) {
+    throw new DeviceStoreError(401, "challenge_already_used", "owner registration challenge already used");
+  }
+  if (Number(chg.expires_at) <= now) {
+    throw new DeviceStoreError(401, "challenge_expired", "owner registration challenge expired");
+  }
+
+  if (authKind !== "webauthn_es256") {
+    throw new DeviceStoreError(400, "invalid_auth_kind", "owner registration requires a WebAuthn passkey");
+  }
+  if (!params.proofAssertion) {
+    throw new DeviceStoreError(401, "missing_webauthn_assertion", "WebAuthn attestation assertion is required");
+  }
+  const proof = verifyWebAuthnAssertion({
+    publicKeySpkiB64: normalizedPublicKey,
+    expectedChallengeB64: String(chg.challenge_b64),
+    allowedOrigins: params.allowedOrigins,
+    allowedRpIds: params.allowedRpIds,
+    expectedType: "webauthn.create",
+    assertion: params.proofAssertion,
+  });
+  if (!proof.ok) {
+    const code = SPECIFIC_WEBAUTHN_FAILURE_CODES.has(proof.reason)
+      ? proof.reason
+      : "invalid_proof_of_possession";
+    throw new DeviceStoreError(401, code, `owner passkey proof failed: ${proof.reason}`);
+  }
+
+  const deviceId = `dev_${randomUUID()}`;
+  const token = params.genToken?.() ?? `nx_dev_${randomBytes(32).toString("base64url")}`;
+  const tokenHash = sha256Hex(token);
+  const sessionId = `dvs_${randomUUID()}`;
+  const effectiveTtl = Math.min(
+    params.sessionTtlMs ?? DEFAULT_DEVICE_SESSION_TTL_MS,
+    DEFAULT_DEVICE_SESSION_TTL_MS,
+  );
+  const expiresAt = now + Math.max(1, Math.floor(effectiveTtl));
+  const initialResources = emptyDeviceResources();
+
+  const tx = await db.transaction("write");
+  let committed = false;
+  let createdDevice: OwnerDeviceRecord | undefined;
+  try {
+    const consumeRes = await tx.execute({
+      sql: `UPDATE device_challenges
+            SET used_at = ?
+            WHERE challenge_id = ?
+              AND device_id = ?
+              AND used_at IS NULL
+              AND expires_at > ?`,
+      args: [now, params.challengeId, OWNER_REGISTER_CHALLENGE_SENTINEL, now],
+    });
+    if (consumeRes.rowsAffected !== 1) {
+      throw new DeviceStoreError(401, "challenge_already_used", "owner registration challenge already used or expired");
+    }
+
+    await tx.execute({
+      sql: `INSERT INTO owner_devices
+              (device_id, label, role, owner_name, device_kind, auth_kind, public_key_spki_b64, credential_id,
+               key_epoch, status, grant_revision, resources_json, operate_expires_at, created_at, approved_at)
+            VALUES (?, ?, 'owner', ?, ?, ?, ?, ?, ?, 'active', 1, ?, NULL, ?, ?)`,
+      args: [
+        deviceId,
+        label,
+        ownerName,
+        deviceKind,
+        authKind,
+        normalizedPublicKey,
+        credentialId,
+        params.keyEpoch,
+        JSON.stringify(initialResources),
+        now,
+        now,
+      ],
+    });
+    for (const scope of ALLOWED_DEVICE_SCOPES) {
+      await tx.execute({
+        sql: `INSERT INTO device_grants (device_id, scope, granted_at, updated_at)
+              VALUES (?, ?, ?, ?)`,
+        args: [deviceId, scope, now, now],
+      });
+    }
+
+    const policy = await readRemoteAccessPolicy(tx);
+    await tx.execute({
+      sql: `INSERT INTO device_sessions
+              (session_id, token_hash, device_id, key_epoch, policy_revision, expires_at, created_at, last_seen_at, last_activity_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [sessionId, tokenHash, deviceId, params.keyEpoch, policy.policyRevision, expiresAt, now, now, now],
+    });
+
+    await recordAccessAudit(tx, {
+      occurredAt: now,
+      eventType: "owner.passkey_registered",
+      actorKind: "local_admin",
+      actorId: params.actorId ?? "local-operator",
+      deviceId,
+      targetScope: "owner",
+      outcome: "ok",
+      reason: ownerName,
+    });
+
+    await tx.commit();
+    committed = true;
+    createdDevice = {
+      deviceId,
+      label,
+      role: "owner",
+      ownerName,
+      deviceKind,
+      authKind,
+      publicKeySpkiB64: normalizedPublicKey,
+      publicKeyFingerprint: fingerprint,
+      credentialId,
+      keyEpoch: params.keyEpoch,
+      grantRevision: 1,
+      status: "active",
+      scopes: [...ALLOWED_DEVICE_SCOPES],
+      resources: initialResources,
+      operateExpiresAt: null,
+      createdAt: now,
+      approvedAt: now,
+      lastSeenAt: null,
+      revokedAt: null,
+      revokedReason: null,
+    };
+  } finally {
+    if (!committed) await tx.rollback().catch(() => undefined);
+  }
+
+  return { device: createdDevice!, sessionId, token, expiresAt };
+}
+
 export async function issueDeviceAuthChallenge(
   db: Client,
   params: {
-    deviceId: string;
+    deviceId?: string;
+    role?: DeviceRole;
     nodeId: string;
     keyEpoch: number;
     ttlMs?: number;
@@ -1928,37 +2408,53 @@ export async function issueDeviceAuthChallenge(
   challengeId: string;
   challengeB64: string;
   deviceId: string;
+  role?: DeviceRole;
   nodeId: string;
   keyEpoch: number;
   expiresAt: number;
 }> {
   const now = params.now ?? Date.now();
-  const deviceRes = await db.execute({
-    sql: "SELECT device_id, status, key_epoch FROM owner_devices WHERE device_id = ? LIMIT 1",
-    args: [params.deviceId],
-  });
-  const device = deviceRes.rows[0];
-  if (!device || String(device.status) !== "active") {
-    await recordAccessAudit(db, {
-      occurredAt: now,
-      eventType: "device.challenge_denied",
-      actorKind: "remote_device",
-      deviceId: params.deviceId,
-      outcome: "denied",
-      reason: !device ? "device_not_found" : "device_revoked",
+  const isOwnerDiscoverable = params.role === "owner" && !params.deviceId?.trim();
+  const targetDeviceId = isOwnerDiscoverable
+    ? OWNER_DISCOVERABLE_CHALLENGE_SENTINEL
+    : (params.deviceId?.trim() ?? "");
+
+  if (isOwnerDiscoverable) {
+    const ownerSummary = await getOwnerEnrollmentSummary(db);
+    if (!ownerSummary.ownerEnrolled) {
+      throw new DeviceStoreError(404, "owner_not_enrolled", "no active owner passkey is enrolled on this node");
+    }
+  } else {
+    if (!targetDeviceId) {
+      throw new DeviceStoreError(400, "device_id_required", "deviceId is required");
+    }
+    const deviceRes = await db.execute({
+      sql: "SELECT device_id, COALESCE(role, 'device') AS role, status, key_epoch FROM owner_devices WHERE device_id = ? LIMIT 1",
+      args: [targetDeviceId],
     });
-    throw new DeviceStoreError(403, "device_not_active", "device is not active");
-  }
-  if (Number(device.key_epoch) !== params.keyEpoch) {
-    await recordAccessAudit(db, {
-      occurredAt: now,
-      eventType: "device.challenge_denied",
-      actorKind: "remote_device",
-      deviceId: params.deviceId,
-      outcome: "denied",
-      reason: "key_epoch_mismatch",
-    });
-    throw new DeviceStoreError(409, "key_epoch_mismatch", "device key epoch does not match node signing epoch");
+    const device = deviceRes.rows[0];
+    if (!device || String(device.status) !== "active") {
+      await recordAccessAudit(db, {
+        occurredAt: now,
+        eventType: "device.challenge_denied",
+        actorKind: "remote_device",
+        deviceId: targetDeviceId,
+        outcome: "denied",
+        reason: !device ? "device_not_found" : "device_revoked",
+      });
+      throw new DeviceStoreError(403, "device_not_active", "device is not active");
+    }
+    if (String(device.role ?? "device") !== "owner" && Number(device.key_epoch) !== params.keyEpoch) {
+      await recordAccessAudit(db, {
+        occurredAt: now,
+        eventType: "device.challenge_denied",
+        actorKind: "remote_device",
+        deviceId: targetDeviceId,
+        outcome: "denied",
+        reason: "key_epoch_mismatch",
+      });
+      throw new DeviceStoreError(409, "key_epoch_mismatch", "device key epoch does not match node signing epoch");
+    }
   }
 
   const challengeId = `dchg_${randomUUID()}`;
@@ -1969,13 +2465,13 @@ export async function issueDeviceAuthChallenge(
     sql: `INSERT INTO device_challenges
             (challenge_id, device_id, challenge_b64, expires_at, created_at)
           VALUES (?, ?, ?, ?, ?)`,
-    args: [challengeId, params.deviceId, challengeB64, expiresAt, now],
+    args: [challengeId, targetDeviceId, challengeB64, expiresAt, now],
   });
   await recordAccessAudit(db, {
     occurredAt: now,
     eventType: "device.challenge_issued",
     actorKind: "remote_device",
-    deviceId: params.deviceId,
+    deviceId: targetDeviceId,
     outcome: "ok",
     reason: challengeId,
   });
@@ -1983,7 +2479,8 @@ export async function issueDeviceAuthChallenge(
   return {
     challengeId,
     challengeB64,
-    deviceId: params.deviceId,
+    deviceId: targetDeviceId,
+    ...(isOwnerDiscoverable ? { role: "owner" as const } : {}),
     nodeId: params.nodeId,
     keyEpoch: params.keyEpoch,
     expiresAt,
@@ -1993,7 +2490,8 @@ export async function issueDeviceAuthChallenge(
 export async function verifyDeviceAuthChallenge(
   db: Client,
   params: {
-    deviceId: string;
+    deviceId?: string;
+    credentialId?: string;
     challengeId: string;
     nodeId: string;
     expectedNodeKeyEpoch: number;
@@ -2010,6 +2508,8 @@ export async function verifyDeviceAuthChallenge(
   sessionId: string;
   token: string;
   deviceId: string;
+  role: DeviceRole;
+  ownerName: string | null;
   keyEpoch: number;
   policyRevision: number;
   grantRevision: number;
@@ -2032,13 +2532,15 @@ export async function verifyDeviceAuthChallenge(
       occurredAt: now,
       eventType: "device.auth_denied",
       actorKind: "remote_device",
-      deviceId: params.deviceId,
+      deviceId: params.deviceId ?? null,
       outcome: "denied",
       reason: "invalid_challenge",
     });
     throw new DeviceStoreError(401, "invalid_challenge", "invalid authentication challenge");
   }
-  if (String(chg.device_id) !== params.deviceId) {
+  const challengeDeviceId = String(chg.device_id);
+  const isDiscoverableOwnerChallenge = challengeDeviceId === OWNER_DISCOVERABLE_CHALLENGE_SENTINEL;
+  if (!isDiscoverableOwnerChallenge && params.deviceId && challengeDeviceId !== params.deviceId) {
     await recordAccessAudit(db, {
       occurredAt: now,
       eventType: "device.auth_denied",
@@ -2049,12 +2551,15 @@ export async function verifyDeviceAuthChallenge(
     });
     throw new DeviceStoreError(401, "challenge_device_mismatch", "challenge does not belong to device");
   }
+  if (!isDiscoverableOwnerChallenge && !params.deviceId) {
+    throw new DeviceStoreError(400, "device_id_required", "deviceId is required for non-discoverable challenge");
+  }
   if (chg.used_at !== null && chg.used_at !== undefined) {
     await recordAccessAudit(db, {
       occurredAt: now,
       eventType: "device.auth_denied",
       actorKind: "remote_device",
-      deviceId: params.deviceId,
+      deviceId: params.deviceId ?? null,
       outcome: "denied",
       reason: "challenge_already_used",
     });
@@ -2065,41 +2570,89 @@ export async function verifyDeviceAuthChallenge(
       occurredAt: now,
       eventType: "device.auth_denied",
       actorKind: "remote_device",
-      deviceId: params.deviceId,
+      deviceId: params.deviceId ?? null,
       outcome: "denied",
       reason: "challenge_expired",
     });
     throw new DeviceStoreError(401, "challenge_expired", "challenge has expired");
   }
 
-  const devRes = await db.execute({
-    sql: `SELECT device_id, auth_kind, public_key_spki_b64, key_epoch, status,
-                 grant_revision, resources_json, operate_expires_at
-          FROM owner_devices
-          WHERE device_id = ?
-          LIMIT 1`,
-    args: [params.deviceId],
-  });
-  const dev = devRes.rows[0];
+  let dev: Row | undefined;
+  if (isDiscoverableOwnerChallenge) {
+    const cred = params.credentialId?.trim();
+    if (cred) {
+      const devRes = await db.execute({
+        sql: `SELECT device_id, COALESCE(role, 'device') AS role, owner_name, auth_kind, public_key_spki_b64, key_epoch, status,
+                     grant_revision, resources_json, operate_expires_at
+              FROM owner_devices
+              WHERE COALESCE(role, 'device') = 'owner'
+                AND credential_id = ?
+              ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, approved_at DESC
+              LIMIT 1`,
+        args: [cred],
+      });
+      dev = devRes.rows[0];
+    } else if (params.deviceId?.trim()) {
+      const devRes = await db.execute({
+        sql: `SELECT device_id, COALESCE(role, 'device') AS role, owner_name, auth_kind, public_key_spki_b64, key_epoch, status,
+                     grant_revision, resources_json, operate_expires_at
+              FROM owner_devices
+              WHERE COALESCE(role, 'device') = 'owner'
+                AND device_id = ?
+              LIMIT 1`,
+        args: [params.deviceId.trim()],
+      });
+      dev = devRes.rows[0];
+    } else {
+      throw new DeviceStoreError(400, "credential_id_required", "credentialId is required for discoverable owner sign-in");
+    }
+  } else {
+    const devRes = await db.execute({
+      sql: `SELECT device_id, COALESCE(role, 'device') AS role, owner_name, auth_kind, public_key_spki_b64, key_epoch, status,
+                   grant_revision, resources_json, operate_expires_at
+            FROM owner_devices
+            WHERE device_id = ?
+            LIMIT 1`,
+      args: [challengeDeviceId],
+    });
+    dev = devRes.rows[0];
+  }
+
   if (!dev || String(dev.status) !== "active") {
     await recordAccessAudit(db, {
       occurredAt: now,
       eventType: "device.auth_denied",
       actorKind: "remote_device",
-      deviceId: params.deviceId,
+      deviceId: dev ? String(dev.device_id) : (params.deviceId ?? null),
       outcome: "denied",
       reason: !dev ? "device_not_found" : "device_revoked",
     });
     throw new DeviceStoreError(403, "device_not_active", "device is not active");
   }
 
+  const resolvedDeviceId = String(dev.device_id);
+  const devRole: DeviceRole = String(dev.role ?? "device") === "owner" ? "owner" : "device";
+  const devOwnerName =
+    typeof dev.owner_name === "string" && dev.owner_name.trim() ? dev.owner_name.trim() : null;
   const deviceKeyEpoch = Number(dev.key_epoch);
-  if (params.keyEpoch !== deviceKeyEpoch || params.keyEpoch !== params.expectedNodeKeyEpoch) {
+  if (devRole === "owner") {
+    if (params.keyEpoch !== params.expectedNodeKeyEpoch) {
+      await recordAccessAudit(db, {
+        occurredAt: now,
+        eventType: "device.auth_denied",
+        actorKind: "remote_device",
+        deviceId: resolvedDeviceId,
+        outcome: "denied",
+        reason: "key_epoch_mismatch",
+      });
+      throw new DeviceStoreError(401, "key_epoch_mismatch", "keyEpoch does not match active node epoch");
+    }
+  } else if (params.keyEpoch !== deviceKeyEpoch || params.keyEpoch !== params.expectedNodeKeyEpoch) {
     await recordAccessAudit(db, {
       occurredAt: now,
       eventType: "device.auth_denied",
       actorKind: "remote_device",
-      deviceId: params.deviceId,
+      deviceId: resolvedDeviceId,
       outcome: "denied",
       reason: "key_epoch_mismatch",
     });
@@ -2110,7 +2663,7 @@ export async function verifyDeviceAuthChallenge(
     authKind: String(dev.auth_kind) as DeviceAuthKind,
     publicKeySpkiB64: String(dev.public_key_spki_b64),
     nodeId: params.nodeId,
-    deviceId: params.deviceId,
+    deviceId: resolvedDeviceId,
     keyEpoch: params.keyEpoch,
     challengeB64: String(chg.challenge_b64),
     signatureB64: params.signatureB64,
@@ -2123,7 +2676,7 @@ export async function verifyDeviceAuthChallenge(
       occurredAt: now,
       eventType: "device.auth_denied",
       actorKind: "remote_device",
-      deviceId: params.deviceId,
+      deviceId: resolvedDeviceId,
       outcome: "denied",
       reason: proof.reason,
     });
@@ -2158,7 +2711,7 @@ export async function verifyDeviceAuthChallenge(
               AND device_id = ?
               AND used_at IS NULL
               AND expires_at > ?`,
-      args: [now, params.challengeId, params.deviceId, now],
+      args: [now, params.challengeId, challengeDeviceId, now],
     });
     if (consumeRes.rowsAffected !== 1) {
       throw new DeviceStoreError(401, "challenge_already_used", "challenge has already been used or expired");
@@ -2174,8 +2727,8 @@ export async function verifyDeviceAuthChallenge(
       args: [
         sessionId,
         tokenHash,
-        params.deviceId,
-        params.keyEpoch,
+        resolvedDeviceId,
+        deviceKeyEpoch,
         policyRevision,
         expiresAt,
         now,
@@ -2185,22 +2738,26 @@ export async function verifyDeviceAuthChallenge(
     });
     await tx.execute({
       sql: "UPDATE owner_devices SET last_seen_at = ? WHERE device_id = ?",
-      args: [now, params.deviceId],
+      args: [now, resolvedDeviceId],
     });
 
-    const grantRows = await tx.execute({
-      sql: "SELECT scope FROM device_grants WHERE device_id = ?",
-      args: [params.deviceId],
-    });
-    scopes = validateRequestedDeviceScopes(grantRows.rows.map((r) => String(r.scope)));
+    if (devRole === "owner") {
+      scopes = [...ALLOWED_DEVICE_SCOPES];
+    } else {
+      const grantRows = await tx.execute({
+        sql: "SELECT scope FROM device_grants WHERE device_id = ?",
+        args: [resolvedDeviceId],
+      });
+      scopes = validateRequestedDeviceScopes(grantRows.rows.map((r) => String(r.scope)));
+    }
 
     await recordAccessAudit(tx, {
       occurredAt: now,
       eventType: "device.session_created",
       actorKind: "remote_device",
       actorId: sessionId,
-      deviceId: params.deviceId,
-      targetScope: scopes.join(",") || "none",
+      deviceId: resolvedDeviceId,
+      targetScope: devRole === "owner" ? "owner" : scopes.join(",") || "none",
       outcome: "ok",
     });
 
@@ -2213,8 +2770,10 @@ export async function verifyDeviceAuthChallenge(
   return {
     sessionId,
     token,
-    deviceId: params.deviceId,
-    keyEpoch: params.keyEpoch,
+    deviceId: resolvedDeviceId,
+    role: devRole,
+    ownerName: devOwnerName,
+    keyEpoch: deviceKeyEpoch,
     policyRevision,
     grantRevision,
     expiresAt,
@@ -2253,6 +2812,7 @@ export async function resolveActiveDeviceSession(
   const res = await db.execute({
     sql: `SELECT s.session_id, s.device_id, s.key_epoch AS session_key_epoch,
                  s.policy_revision, s.expires_at, s.revoked_at, s.created_at, s.last_seen_at, s.last_activity_at,
+                 COALESCE(d.role, 'device') AS role, d.owner_name,
                  d.label, d.device_kind, d.auth_kind, d.key_epoch AS device_key_epoch, d.status,
                  d.grant_revision, d.resources_json, d.operate_expires_at
           FROM device_sessions s
@@ -2286,11 +2846,19 @@ export async function resolveActiveDeviceSession(
 
   const deviceId = String(row.device_id);
   const sessionId = String(row.session_id);
-  const grantRows = await db.execute({
-    sql: "SELECT scope FROM device_grants WHERE device_id = ?",
-    args: [deviceId],
-  });
-  const scopes = validateRequestedDeviceScopes(grantRows.rows.map((r) => String(r.scope)));
+  const role: DeviceRole = String(row.role ?? "device") === "owner" ? "owner" : "device";
+  const ownerName =
+    typeof row.owner_name === "string" && row.owner_name.trim() ? row.owner_name.trim() : null;
+  let scopes: DeviceScope[];
+  if (role === "owner") {
+    scopes = [...ALLOWED_DEVICE_SCOPES];
+  } else {
+    const grantRows = await db.execute({
+      sql: "SELECT scope FROM device_grants WHERE device_id = ?",
+      args: [deviceId],
+    });
+    scopes = validateRequestedDeviceScopes(grantRows.rows.map((r) => String(r.scope)));
+  }
   const grantRevision = Number(row.grant_revision ?? 1);
   const resources = parseResourcesJson(row.resources_json);
   const operateExpiresAt =
@@ -2312,6 +2880,8 @@ export async function resolveActiveDeviceSession(
     session: {
       sessionId,
       deviceId,
+      role,
+      ownerName,
       label: String(row.label),
       deviceKind: String(row.device_kind) as DeviceKind,
       authKind: String(row.auth_kind) as DeviceAuthKind,
@@ -2357,6 +2927,7 @@ export async function isDeviceSessionStillActive(
   const res = await db.execute({
     sql: `SELECT s.session_id, s.device_id, s.key_epoch AS session_key_epoch,
                  s.policy_revision, s.expires_at, s.revoked_at, s.created_at, s.last_seen_at, s.last_activity_at,
+                 COALESCE(d.role, 'device') AS role,
                  d.key_epoch AS device_key_epoch, d.status, d.grant_revision, d.resources_json, d.operate_expires_at
           FROM device_sessions s
           JOIN owner_devices d ON d.device_id = s.device_id
@@ -2393,7 +2964,9 @@ export async function isDeviceSessionStillActive(
   }
 
   const grantRevision = Number(row.grant_revision ?? 1);
+  const role: DeviceRole = String(row.role ?? "device") === "owner" ? "owner" : "device";
   if (
+    role !== "owner" &&
     expectedGrantRevision !== undefined &&
     grantRevision !== expectedGrantRevision
   ) {
@@ -2456,7 +3029,8 @@ export async function logoutDeviceSession(
 export async function listOwnerDevices(db: Pick<Client, "execute">): Promise<OwnerDeviceRecord[]> {
   const [devRes, grantRes] = await Promise.all([
     db.execute(
-      `SELECT device_id, label, device_kind, auth_kind, public_key_spki_b64, credential_id,
+      `SELECT device_id, label, COALESCE(role, 'device') AS role, owner_name,
+              device_kind, auth_kind, public_key_spki_b64, credential_id,
               key_epoch, status, grant_revision, resources_json, operate_expires_at,
               created_at, approved_at, last_seen_at, revoked_at, revoked_reason
        FROM owner_devices
@@ -2477,16 +3051,19 @@ export async function listOwnerDevices(db: Pick<Client, "execute">): Promise<Own
     const deviceId = String(row.device_id);
     const authKind = String(row.auth_kind) as DeviceAuthKind;
     const publicKeySpkiB64 = String(row.public_key_spki_b64);
+    const role: DeviceRole = String(row.role ?? "device") === "owner" ? "owner" : "device";
     let fingerprint = "";
     try {
       fingerprint = normalizeAndValidateDevicePublicKey(authKind, publicKeySpkiB64).fingerprint;
     } catch {
       fingerprint = "";
     }
-    const rawScopes = grantsByDevice.get(deviceId) ?? [];
+    const rawScopes = role === "owner" ? [...ALLOWED_DEVICE_SCOPES] : (grantsByDevice.get(deviceId) ?? []);
     return {
       deviceId,
       label: String(row.label),
+      role,
+      ownerName: typeof row.owner_name === "string" && row.owner_name.trim() ? row.owner_name.trim() : null,
       deviceKind: String(row.device_kind) as DeviceKind,
       authKind,
       publicKeySpkiB64,

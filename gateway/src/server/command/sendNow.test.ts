@@ -6,6 +6,7 @@ import { initSchema } from "@server/conversation/store";
 import type { DaemonIpcCaller } from "@server/daemon/ipc";
 import { registerHuman } from "@server/identity/human";
 import { handleConversationSendNowPost } from "@server/command/sendNow";
+import { asLocalOperatorHandler } from "../../test/localOperator";
 
 const LOCAL = { env: { NEXUS_WEB_AUTH_MODE: "local" } as NodeJS.ProcessEnv };
 
@@ -23,7 +24,7 @@ function req(body: unknown, method = "POST", cookie?: string): Request {
 describe("send_now route", () => {
   it("forwards the exact lane with the authorized caller and returns the daemon result", async () => {
     const sendNow = vi.fn(async () => ({ sent: true, sessionId: "s_1" }));
-    const res = await handleConversationSendNowPost(
+    const res = await asLocalOperatorHandler(handleConversationSendNowPost)(
       req({ name: "trisha", agentId: "a_1", expectedSessionId: "s_1" }),
       { ...LOCAL, sendNow },
     );
@@ -58,7 +59,7 @@ describe("send_now route", () => {
       });
       const getIdentityDb = async () => db;
       const body = { name: "target", agentId: "a_1", expectedSessionId: "s_1" };
-      const send = (mode: string) => handleConversationSendNowPost(
+      const send = (mode: string) => asLocalOperatorHandler(handleConversationSendNowPost)(
         req(body, "POST", cookieToken), { env: { NEXUS_WEB_AUTH_MODE: mode }, getIdentityDb, sendNow },
       );
       const local = await send("local-operator");
@@ -77,7 +78,7 @@ describe("send_now route", () => {
   });
 
   it("treats sent:false as a valid no-op", async () => {
-    const res = await handleConversationSendNowPost(req({ name: "trisha", agentId: "a_1", expectedSessionId: "s_1" }), {
+    const res = await asLocalOperatorHandler(handleConversationSendNowPost)(req({ name: "trisha", agentId: "a_1", expectedSessionId: "s_1" }), {
       ...LOCAL, sendNow: async () => ({ sent: false, sessionId: "s_1" }),
     });
     expect(res.status).toBe(200);
@@ -86,14 +87,14 @@ describe("send_now route", () => {
 
   it("only accepts POST", async () => {
     const sendNow = vi.fn();
-    const res = await handleConversationSendNowPost(req(null, "GET"), { ...LOCAL, sendNow });
+    const res = await asLocalOperatorHandler(handleConversationSendNowPost)(req(null, "GET"), { ...LOCAL, sendNow });
     expect(res.status).toBe(405);
     expect(sendNow).not.toHaveBeenCalled();
   });
 
   it("refuses an unauthenticated caller without calling the daemon", async () => {
     const sendNow = vi.fn();
-    const res = await handleConversationSendNowPost(req({ name: "trisha" }), {
+    const res = await asLocalOperatorHandler(handleConversationSendNowPost)(req({ name: "trisha" }), {
       env: { NEXUS_WEB_AUTH_MODE: "remote-human" } as NodeJS.ProcessEnv, sendNow,
     });
     expect(res.status).toBe(401);
@@ -103,20 +104,20 @@ describe("send_now route", () => {
   it("rejects an incomplete or mismatched exact reply", async () => {
     const body = { name: "trisha", agentId: "a_1", expectedSessionId: "s_1" };
     for (const reply of [{ sent: true }, { sessionId: "s_1" }, { sent: "yes", sessionId: "s_1" }, { sent: true, sessionId: "s_other" }]) {
-      const res = await handleConversationSendNowPost(req(body), { ...LOCAL, sendNow: async () => reply });
+      const res = await asLocalOperatorHandler(handleConversationSendNowPost)(req(body), { ...LOCAL, sendNow: async () => reply });
       expect(res.status).toBe(502);
     }
   });
 
   it("rejects bad bodies without calling the daemon", async () => {
     const sendNow = vi.fn();
-    expect((await handleConversationSendNowPost(req("not json"), { ...LOCAL, sendNow })).status).toBe(400);
-    expect((await handleConversationSendNowPost(req({}), { ...LOCAL, sendNow })).status).toBe(400);
+    expect((await asLocalOperatorHandler(handleConversationSendNowPost)(req("not json"), { ...LOCAL, sendNow })).status).toBe(400);
+    expect((await asLocalOperatorHandler(handleConversationSendNowPost)(req({}), { ...LOCAL, sendNow })).status).toBe(400);
     expect(sendNow).not.toHaveBeenCalled();
   });
 
   it("maps a daemon error to 502 with its message", async () => {
-    const res = await handleConversationSendNowPost(req({ name: "trisha" }), {
+    const res = await asLocalOperatorHandler(handleConversationSendNowPost)(req({ name: "trisha" }), {
       ...LOCAL, sendNow: async () => { throw new Error("no native queue"); },
     });
     expect(res.status).toBe(502);

@@ -13,6 +13,12 @@ import { createGatewayStore } from "@server/store/client";
 import { GatewayChangeBus } from "@server/store/changeBus";
 import { canonicalMembers } from "@server/read/canonical";
 import { makeDispatch } from "../../routes/api/v1/$";
+import {
+  asLocalOperator,
+  asLocalOperatorHandler,
+  TEST_LOCAL_OPERATOR_TOKEN,
+  testLocalOperatorDeps,
+} from "../../test/localOperator";
 import { handleConversationSteerPost } from "../../routes/api/conversation.steer";
 import { handleConversationCompactPost } from "../../routes/api/conversation.compact";
 import { attachAguiWsUpgrade } from "@server/agui/ws.mjs";
@@ -195,7 +201,8 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
 
     await seedRemoteAgent(box.db, "a_box_claude", "claude", "s_box_claude");
 
-    const boxDispatch = makeDispatch({
+    const boxDispatch = asLocalOperator(makeDispatch({
+      ...testLocalOperatorDeps,
       db: async () => box.db,
       canonicalDb: () => box.db,
       authMode: "local-operator",
@@ -231,7 +238,7 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
           return { ok: true, kind, params };
         }) as unknown as <T = unknown>(kind: string, req: unknown) => Promise<T>,
       },
-    });
+    }));
 
     registerPeerSessionHandlers(box.manager, {
       db: () => box.db,
@@ -252,18 +259,20 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
       (await canonicalMembers(talkPeer.db)).some((m) => m.name === "claude@box" && m.presence === "online"),
     );
 
-    const deskDispatch = makeDispatch({
+    const deskDispatch = asLocalOperator(makeDispatch({
+      ...testLocalOperatorDeps,
       db: async () => desk.db,
       canonicalDb: () => desk.db,
       authMode: "local-operator",
       peerLinks: () => desk.manager,
-    });
-    const talkDispatch = makeDispatch({
+    }));
+    const talkDispatch = asLocalOperator(makeDispatch({
+      ...testLocalOperatorDeps,
       db: async () => talkPeer.db,
       canonicalDb: () => talkPeer.db,
       authMode: "local-operator",
       peerLinks: () => talkPeer.manager,
-    });
+    }));
 
     // 1. POST /api/v1/sessions/:sessionId/switch-mode (Owner = 200, Talk = 403)
     const switchRes = await deskDispatch(
@@ -344,7 +353,7 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
     expect(deleteRes.status).toBe(200);
 
     // 4. Remote steer & compact (Owner = 201, Talk = 403)
-    const steerRes = await handleConversationSteerPost(
+    const steerRes = await asLocalOperatorHandler(handleConversationSteerPost)(
       new Request("http://127.0.0.1/api/conversation/steer", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -364,7 +373,7 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
     );
     expect(steerRes.status).toBe(201);
 
-    const talkSteerRes = await handleConversationSteerPost(
+    const talkSteerRes = await asLocalOperatorHandler(handleConversationSteerPost)(
       new Request("http://127.0.0.1/api/conversation/steer", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -384,7 +393,7 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
     );
     expect(talkSteerRes.status).toBe(403);
 
-    const compactRes = await handleConversationCompactPost(
+    const compactRes = await asLocalOperatorHandler(handleConversationCompactPost)(
       new Request("http://127.0.0.1/api/conversation/compact", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -403,7 +412,7 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
     );
     expect(compactRes.status).toBe(201);
 
-    const talkCompactRes = await handleConversationCompactPost(
+    const talkCompactRes = await asLocalOperatorHandler(handleConversationCompactPost)(
       new Request("http://127.0.0.1/api/conversation/compact", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -459,6 +468,7 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
       peerLinkManager: desk.manager,
       canonicalDb: () => desk.db,
       authMode: "local-operator",
+      verifyLocalOperatorToken: testLocalOperatorDeps.verifyLocalOperatorToken,
     });
     await new Promise<void>((resolve) => deskWsServer.listen(0, "127.0.0.1", () => resolve()));
     const deskWsPort = (deskWsServer.address() as AddressInfo).port;
@@ -470,6 +480,7 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
 
     const ws = new WebSocket(
       `ws://127.0.0.1:${deskWsPort}/api/v1/agent-sessions/s_box_term/terminal?node=box&agentId=a_box_term`,
+      { headers: { "x-nexus-operator-token": TEST_LOCAL_OPERATOR_TOKEN } },
     );
     cleanupFns.push(async () => {
       try { ws.terminate(); } catch {}
@@ -521,6 +532,7 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
       peerLinkManager: talkPeer.manager,
       canonicalDb: () => talkPeer.db,
       authMode: "local-operator",
+      verifyLocalOperatorToken: testLocalOperatorDeps.verifyLocalOperatorToken,
     });
     await new Promise<void>((resolve) => talkWsServer.listen(0, "127.0.0.1", () => resolve()));
     const talkWsPort = (talkWsServer.address() as AddressInfo).port;
@@ -533,6 +545,7 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
     const talkOutcome = await new Promise<{ status?: number; closeCode?: number; errorFrame?: Record<string, unknown> }>((resolve) => {
       const tws = new WebSocket(
         `ws://127.0.0.1:${talkWsPort}/api/v1/agent-sessions/s_box_term/terminal?node=box&agentId=a_box_term`,
+        { headers: { "x-nexus-operator-token": TEST_LOCAL_OPERATOR_TOKEN } },
       );
       tws.once("unexpected-response", (_req, res) => resolve({ status: res.statusCode }));
       tws.on("message", (raw) => {

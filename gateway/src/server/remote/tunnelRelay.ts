@@ -107,6 +107,28 @@ interface ActiveTunnel {
   closed: boolean;
 }
 
+export interface TunnelRelayStats {
+  enabled: boolean;
+  requestsPerMinute: number;
+  activeTunnels: number;
+  bytesIn: number;
+  bytesOut: number;
+  refusedCount: number;
+  failedCount: number;
+}
+
+export function emptyTunnelRelayStats(enabled = false): TunnelRelayStats {
+  return {
+    enabled,
+    requestsPerMinute: 0,
+    activeTunnels: 0,
+    bytesIn: 0,
+    bytesOut: 0,
+    refusedCount: 0,
+    failedCount: 0,
+  };
+}
+
 export class TunnelRelay {
   readonly enabled: boolean;
   readonly requireToken: boolean;
@@ -126,6 +148,11 @@ export class TunnelRelay {
   private readonly pendingSniSockets = new Set<NetSocket>();
   private readonly tunnels = new Map<string, ActiveTunnel>();
   private readonly pendingAuthSockets = new Set<WebSocket>();
+  private readonly requestTimestamps: number[] = [];
+  private totalBytesIn = 0;
+  private totalBytesOut = 0;
+  private refusedCount = 0;
+  private failedCount = 0;
   private sweepTimer?: ReturnType<typeof setInterval>;
   private stopped = false;
 
@@ -251,6 +278,31 @@ export class TunnelRelay {
     return this.tunnels.has(nodeId);
   }
 
+  private recordRequest(): void {
+    const nowMs = this.now();
+    this.requestTimestamps.push(nowMs);
+    const cutoff = nowMs - 60_000;
+    while (this.requestTimestamps.length > 0 && this.requestTimestamps[0]! < cutoff) {
+      this.requestTimestamps.shift();
+    }
+  }
+
+  getStats(): TunnelRelayStats {
+    const cutoff = this.now() - 60_000;
+    while (this.requestTimestamps.length > 0 && this.requestTimestamps[0]! < cutoff) {
+      this.requestTimestamps.shift();
+    }
+    return {
+      enabled: this.enabled,
+      requestsPerMinute: this.requestTimestamps.length,
+      activeTunnels: this.tunnels.size,
+      bytesIn: this.totalBytesIn,
+      bytesOut: this.totalBytesOut,
+      refusedCount: this.refusedCount,
+      failedCount: this.failedCount,
+    };
+  }
+
   matchesSubdomainRequest(req: IncomingMessage): boolean {
     if (!this.enabled) return false;
     return extractTunnelNodeIdFromHost(readRequestHost(req), this.relayBaseHost) !== undefined;
@@ -331,27 +383,33 @@ export class TunnelRelay {
       return true;
     }
 
+    this.recordRequest();
     if (!isAllowedTunnelWsPath(pathname)) {
+      this.refusedCount += 1;
       rejectHttpUpgrade(socket, 403, "Forbidden");
       return true;
     }
 
     const authCheck = inspectTunnelAuthHeaders(req.headers);
     if (authCheck.hasDisallowedAuth) {
+      this.refusedCount += 1;
       rejectHttpUpgrade(socket, 403, "Forbidden");
       return true;
     }
     if (!authCheck.hasDeviceCred) {
+      this.refusedCount += 1;
       rejectHttpUpgrade(socket, 401, "Unauthorized");
       return true;
     }
 
     const tunnel = this.tunnels.get(hostResult);
     if (!tunnel || tunnel.closed || tunnel.ws.readyState !== WebSocket.OPEN) {
+      this.failedCount += 1;
       rejectHttpUpgrade(socket, 503, "Service Unavailable");
       return true;
     }
     if (tunnel.streams.size >= MAX_CONCURRENT_STREAMS) {
+      this.failedCount += 1;
       rejectHttpUpgrade(socket, 503, "Service Unavailable");
       return true;
     }
@@ -389,6 +447,7 @@ export class TunnelRelay {
       clientWs.on("message", (data, isBinary) => {
         if (stream.ended || tunnel.closed) return;
         const buf = rawDataToBuffer(data);
+        this.totalBytesIn += buf.length;
         if (!stream.opened) {
           if (stream.earlyBufferedBytes + buf.length > MAX_STREAM_BUFFER_BYTES) {
             stream.ended = true;
@@ -491,8 +550,10 @@ export class TunnelRelay {
       return true;
     }
 
+    this.recordRequest();
     const method = (req.method ?? "GET").toUpperCase();
     if (!isAllowedTunnelHttpRoute(method, pathname)) {
+      this.refusedCount += 1;
       writeJsonResponse(res, 403, {
         error: { code: "forbidden", message: "route is not reachable over remote tunnel" },
       });
@@ -501,12 +562,14 @@ export class TunnelRelay {
 
     const tunnel = this.tunnels.get(hostResult);
     if (!tunnel || tunnel.closed || tunnel.ws.readyState !== WebSocket.OPEN) {
+      this.failedCount += 1;
       writeJsonResponse(res, 503, {
         error: { code: "tunnel_offline", message: "target node tunnel is offline" },
       });
       return true;
     }
     if (tunnel.streams.size >= MAX_CONCURRENT_STREAMS) {
+      this.failedCount += 1;
       writeJsonResponse(res, 503, {
         error: { code: "tunnel_overloaded", message: "too many concurrent tunnel streams" },
       });
@@ -558,6 +621,7 @@ export class TunnelRelay {
       if (stream.ended || tunnel.closed) return;
       const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
       receivedBytes += buf.length;
+      this.totalBytesIn += buf.length;
       if (receivedBytes > MAX_REQ_BODY_BYTES) {
         abortStream("request_body_too_large");
         if (!res.headersSent && !res.destroyed) {
@@ -827,14 +891,12 @@ export class TunnelRelay {
         await tx.execute({
           sql: `INSERT INTO remote_tunnel_nodes
                   (node_id, public_key_fingerprint, public_key_spki_b64, key_epoch, first_seen_at, last_seen_at)
-                VALUES (?, ?, ?, ?, ?, ?)`,
+                VALUES (?, ?, ?, ?, 0, 0)`,
           args: [
             params.nodeId,
             params.fingerprint,
             params.publicKeySpkiB64,
             params.keyEpoch,
-            params.now,
-            params.now,
           ],
         });
       } else {
@@ -856,30 +918,31 @@ export class TunnelRelay {
             verifyNodeStatement(rotateStatement, params.previousKeySignatureB64!, pinnedSpkiB64);
           if (!validRotation) {
             await tx.rollback().catch(() => undefined);
+            this.refusedCount += 1;
             return { ok: false, reason: "node public key mismatch" };
           }
           await tx.execute({
             sql: `UPDATE remote_tunnel_nodes
-                  SET public_key_fingerprint = ?, public_key_spki_b64 = ?, key_epoch = ?, last_seen_at = ?
+                  SET public_key_fingerprint = ?, public_key_spki_b64 = ?, key_epoch = ?, last_seen_at = 0
                   WHERE node_id = ?`,
             args: [
               params.fingerprint,
               params.publicKeySpkiB64,
               params.keyEpoch,
-              params.now,
               params.nodeId,
             ],
           });
         } else {
           if (params.keyEpoch < pinnedEpoch) {
             await tx.rollback().catch(() => undefined);
+            this.refusedCount += 1;
             return { ok: false, reason: "node key epoch rollback rejected" };
           }
           await tx.execute({
             sql: `UPDATE remote_tunnel_nodes
-                  SET key_epoch = ?, last_seen_at = ?
+                  SET key_epoch = ?, last_seen_at = 0
                   WHERE node_id = ?`,
-            args: [params.keyEpoch, params.now, params.nodeId],
+            args: [params.keyEpoch, params.nodeId],
           });
         }
       }
@@ -1019,6 +1082,7 @@ export class TunnelRelay {
         }
         for (let offset = 0; offset < data.length; offset += MAX_TCP_TUNNEL_CHUNK_BYTES) {
           const slice = data.subarray(offset, offset + MAX_TCP_TUNNEL_CHUNK_BYTES);
+          this.totalBytesIn += slice.length;
           sendTunnelFrame(tunnel.ws, {
             t: "tcp.data",
             streamId,
@@ -1105,6 +1169,7 @@ export class TunnelRelay {
     if (frame.t === "tcp.data") {
       if (stream.socket.destroyed || !stream.socket.writable) return;
       const chunk = Buffer.from(frame.chunkB64, "base64");
+      this.totalBytesOut += chunk.length;
       if (stream.socket.writableLength + chunk.length > MAX_STREAM_BUFFER_BYTES) {
         stream.ended = true;
         stream.cleanupListeners();
@@ -1143,6 +1208,8 @@ export class TunnelRelay {
   ): void {
     const { res } = stream;
     if (frame.t === "http.res.start") {
+      if (frame.status === 401 || frame.status === 403) this.refusedCount += 1;
+      else if (frame.status >= 500) this.failedCount += 1;
       if (stream.headersSent) return;
       stream.headersSent = true;
       res.statusCode = frame.status;
@@ -1171,6 +1238,7 @@ export class TunnelRelay {
 
     if (frame.t === "http.res.body") {
       const chunk = Buffer.from(frame.chunkB64, "base64");
+      this.totalBytesOut += chunk.length;
       stream.bufferedBytes = res.writableLength + chunk.length;
       if (stream.bufferedBytes > MAX_STREAM_BUFFER_BYTES) {
         stream.ended = true;
@@ -1201,6 +1269,8 @@ export class TunnelRelay {
     }
 
     if (frame.t === "http.res.error") {
+      if (frame.status === 401 || frame.status === 403) this.refusedCount += 1;
+      else this.failedCount += 1;
       stream.ended = true;
       stream.cleanupListeners();
       tunnel.streams.delete(stream.streamId);
@@ -1249,6 +1319,7 @@ export class TunnelRelay {
         return;
       }
       const data = Buffer.from(frame.dataB64, "base64");
+      this.totalBytesOut += data.length;
       stream.ws.send(data, { binary: frame.isBinary });
       return;
     }

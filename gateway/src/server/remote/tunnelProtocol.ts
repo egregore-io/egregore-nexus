@@ -25,6 +25,17 @@ export const TUNNEL_NODE_ID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[45][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 const TUNNEL_SESSION_EVENTS_PATH_REGEX = /^\/api\/v1\/agent-sessions\/[^/]+\/events$/;
+const TUNNEL_SESSION_TERMINAL_PATH_REGEX = /^\/api\/v1\/agent-sessions\/[^/]+\/terminal$/;
+
+const TUNNEL_HTTP_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
+
+const TUNNEL_DENIED_PATHS = new Set([
+  "/api/v1/remote/tunnel",
+  "/api/v1/peer/ws",
+  "/api/v1/peer/relay",
+  "/api/v1/relay",
+  "/api/v1/relay/members",
+]);
 
 const TUNNEL_PUBLIC_POST_PATHS = new Set([
   "/api/v1/device-auth/enroll/claim",
@@ -64,7 +75,8 @@ const DEVICE_ALLOWED_V1_GET_PATTERNS: readonly RegExp[] = [
   /^\/api\/v1\/sessions\/[^/]+\/(config|models|hitl-status|presence)$/,
 ];
 
-export type TunnelHttpRouteClass = "static" | "public" | "device_auth" | "denied";
+export type TunnelHttpRouteClass = "static" | "public" | "device_auth" | "owner_auth" | "denied";
+export type TunnelWsRouteClass = "device_auth" | "owner_auth" | "denied";
 
 export type TunnelHeaderPair = [name: string, value: string];
 
@@ -321,18 +333,24 @@ export function isDevicePrincipalAllowedApiV1Route(
 
 /**
  * Strict WS upgrade path allowlist for tunneled WebSockets.
- * Permits ONLY AG-UI WS (`/api/agui/ws`) and agent-session events WS (`/api/v1/agent-sessions/:id/events`).
+ * Permits AG-UI WS (`/api/agui/ws`), session events WS (`/api/v1/agent-sessions/:id/events`)
+ * for device/owner, and interactive terminal WS (`/api/v1/agent-sessions/:id/terminal`) for owner only.
  * Refuses `/api/v1/agents/:id/acp`, `/api/v1/peer/ws`, `/api/v1/peer/relay`, and `/api/v1/remote/tunnel`.
  */
-export function isAllowedTunnelWsPath(rawPathname: string): boolean {
+export function classifyTunnelWsPath(rawPathname: string): TunnelWsRouteClass {
   const decoded = decodePathSafely(rawPathname);
-  if (decoded === null) return false;
+  if (decoded === null) return "denied";
   const canonical = canonicalApiPath(decoded);
-  if (!canonical) return false;
-  if (canonical.split("/").includes("..")) return false;
-  if (canonical === "/api/agui/ws") return true;
-  if (TUNNEL_SESSION_EVENTS_PATH_REGEX.test(canonical)) return true;
-  return false;
+  if (!canonical) return "denied";
+  if (canonical.split("/").includes("..")) return "denied";
+  if (canonical === "/api/agui/ws") return "device_auth";
+  if (TUNNEL_SESSION_EVENTS_PATH_REGEX.test(canonical)) return "device_auth";
+  if (TUNNEL_SESSION_TERMINAL_PATH_REGEX.test(canonical)) return "owner_auth";
+  return "denied";
+}
+
+export function isAllowedTunnelWsPath(rawPathname: string): boolean {
+  return classifyTunnelWsPath(rawPathname) !== "denied";
 }
 
 /**
@@ -351,6 +369,18 @@ export function classifyTunnelHttpRoute(
   const upper = method.toUpperCase();
   if ((upper === "GET" || upper === "HEAD") && canonical !== "/api" && !canonical.startsWith("/api/")) {
     return "static";
+  }
+
+  if (
+    TUNNEL_DENIED_PATHS.has(canonical) ||
+    canonical.startsWith("/api/v1/remote/") ||
+    canonical.startsWith("/api/v1/peer/") ||
+    canonical.startsWith("/api/v1/relay/")
+  ) {
+    return "denied";
+  }
+  if (canonical === "/api/login" && upper !== "GET") {
+    return "denied";
   }
 
   if (upper === "GET" && (canonical === "/api/login" || canonical === "/api/v1/device-auth/info")) {
@@ -376,7 +406,62 @@ export function classifyTunnelHttpRoute(
     return "device_auth";
   }
 
+  if (
+    TUNNEL_HTTP_METHODS.has(upper) &&
+    (canonical === "/api/v1" ||
+      canonical.startsWith("/api/v1/") ||
+      canonical.startsWith("/api/conversation/") ||
+      canonical === "/api/projects" ||
+      canonical.startsWith("/api/projects/") ||
+      canonical === "/api/mcp" ||
+      canonical.startsWith("/api/mcp/") ||
+      canonical === "/api/agui")
+  ) {
+    return "owner_auth";
+  }
+
   return "denied";
+}
+
+export function extractTunnelDeviceToken(
+  headers:
+    | ReadonlyArray<TunnelHeaderPair>
+    | Headers
+    | Record<string, string | string[] | undefined>,
+): string | undefined {
+  let authHeader: string | undefined;
+  const cookieParts: string[] = [];
+  const handle = (k: string, v: string) => {
+    const lower = k.toLowerCase();
+    if (lower === "authorization") authHeader = v;
+    else if (lower === "cookie") cookieParts.push(v);
+  };
+  if (Array.isArray(headers)) {
+    for (const [k, v] of headers) handle(k, v);
+  } else if (headers instanceof Headers) {
+    headers.forEach((v, k) => handle(k, v));
+  } else {
+    for (const [k, v] of Object.entries(headers as Record<string, string | string[] | undefined>)) {
+      if (Array.isArray(v)) {
+        for (const item of v) handle(k, item);
+      } else if (v !== undefined) {
+        handle(k, v);
+      }
+    }
+  }
+  if (authHeader) {
+    const bearer = /^Bearer\s+(.+)$/i.exec(authHeader.trim())?.[1]?.trim();
+    if (bearer && bearer.startsWith("nx_dev_")) return bearer;
+  }
+  for (const part of cookieParts.join("; ").split(";")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    if (part.slice(0, eq).trim() === "nexus_device_session") {
+      const val = part.slice(eq + 1).trim();
+      if (val) return val;
+    }
+  }
+  return undefined;
 }
 
 export function isAllowedTunnelHttpRoute(method: string, rawPathname: string): boolean {
@@ -458,6 +543,7 @@ const HOP_BY_HOP_HEADERS = new Set([
 
 const STRIPPED_SPOOFING_HEADERS = new Set([
   "x-nexus-local-ipc-token",
+  "x-nexus-operator-token",
   "x-nexus-client-key",
   "forwarded",
   "x-real-ip",

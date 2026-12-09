@@ -65,6 +65,8 @@ export interface ConversationInterruptDeps {
   peerAuth?: PeerHomeAuthorizedContext;
   /** Optional Core device-authority sync client for pending reduction reconciliation. */
   syncDeviceAuthority?: DeviceAuthoritySync;
+  /** Optional verifier for daemon-minted `nx_op_...` operator tokens. */
+  verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
 }
 
 function statusForError(err: unknown): number {
@@ -142,6 +144,7 @@ export async function handleConversationInterruptPost(
         now: deps.now,
         db: getWriteDb,
         canonicalDb: deps.canonicalDb,
+        verifyLocalOperatorToken: deps.verifyLocalOperatorToken,
       },
       { rejectInvalidExplicit: false, requireIdentity: true },
     );

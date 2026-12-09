@@ -17,7 +17,7 @@ import { gatewayPushEvents } from "@server/agui/pushEventsBus.mjs";
 import type { Client } from "@libsql/client";
 import { boundAcpGrants } from "@server/acp/authority";
 import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
-import { isDeviceResourceAllowed } from "@server/devices/auth";
+import { isDeviceResourceAllowed, isOwnerPasskeyCaller } from "@server/devices/auth";
 import {
   extractPeerStamp,
   type PeerDmRouteWitness,
@@ -28,6 +28,8 @@ import { PeerLinkError } from "@server/peer/manager";
 import { isValidNodeName } from "@server/peer/protocol";
 import { emptyPeerRelayStats } from "@server/peer/relay";
 import { gatewayPeerBusBridge, gatewayPeerLinkManager, gatewayPeerRelay } from "@server/peer/registry";
+import { gatewayTunnelRelay } from "@server/remote/registry";
+import { emptyTunnelRelayStats } from "@server/remote/tunnelRelay";
 import {
   authorizeOriginRemoteSessionCaller,
   proxyRemoteSessionHitlStatus,
@@ -362,7 +364,7 @@ export const getDmHistory: Handler = async ({ deps, params, req }) => {
     const db = await deps.canonicalDb();
     const includeOperatorFailureNotices =
       caller.kind === Kind.Human
-      && caller.locality === Locality.Local
+      && (caller.locality === Locality.Local || isOwnerPasskeyCaller(caller))
       && !caller.agentId
       && !caller.clientKey;
     const read = () => canonicalDmHistory(db, params.name!, caller.name, {
@@ -442,7 +444,7 @@ export function readerName(req: Parameters<Handler>[0]["req"]): string | undefin
   if (!me || me === caller?.name) return caller?.name ?? me;
   const localHumanOperator = !!caller
     && (caller.kind ?? Kind.Human) === Kind.Human
-    && (caller.locality ?? Locality.Local) === Locality.Local
+    && ((caller.locality ?? Locality.Local) === Locality.Local || isOwnerPasskeyCaller(caller))
     && caller.tier === Tier.Admin
     && caller.agentId === undefined;
   if (!localHumanOperator) {
@@ -545,6 +547,11 @@ export const getWhoami: Handler = async ({ req }) => {
   if (!caller) return fail(401, "not logged in", "unauthorized");
   const kind = caller.kind ?? Kind.Human;
   const locality = caller.locality ?? Locality.Local;
+  const role = isOwnerPasskeyCaller(caller)
+    ? "owner"
+    : caller.devicePrincipal
+      ? "device"
+      : undefined;
   return ok({
     name: caller.name,
     ...(caller.agentId ? { agentId: caller.agentId } : {}),
@@ -553,6 +560,8 @@ export const getWhoami: Handler = async ({ req }) => {
     locality,
     entityKind: dottedEntityKind(locality, kind),
     ...(caller.access ? { access: caller.access } : {}),
+    ...(role ? { role } : {}),
+    ...(caller.ownerSession?.ownerName ? { ownerName: caller.ownerSession.ownerName } : {}),
     ...(caller.principalId ? { principalId: caller.principalId } : {}),
     ...(caller.devicePrincipal
       ? {
@@ -3094,8 +3103,24 @@ export const deleteRelayMember: Handler = async ({ deps, params }) => {
 };
 
 export const getRelayStatus: Handler = async ({ deps }) => {
-  const relay = deps.peerRelay?.() ?? gatewayPeerRelay();
-  return ok(relay ? relay.getStats() : emptyPeerRelayStats(false));
+  const peerRelay = deps.peerRelay?.() ?? gatewayPeerRelay();
+  const tunnelRelay = deps.tunnelRelay?.() ?? gatewayTunnelRelay();
+  const peerStats = peerRelay ? peerRelay.getStats() : emptyPeerRelayStats(false);
+  const tunnelStats = tunnelRelay ? tunnelRelay.getStats() : emptyTunnelRelayStats(false);
+  return ok({
+    ...peerStats,
+    tunnel: tunnelStats,
+    requestsPerMinute: tunnelStats.requestsPerMinute,
+    activeTunnels: tunnelStats.activeTunnels,
+    bytesIn: tunnelStats.bytesIn,
+    bytesOut: tunnelStats.bytesOut + peerStats.totalBytesForwarded,
+    refusedCount: tunnelStats.refusedCount,
+    failedCount:
+      tunnelStats.failedCount +
+      peerStats.abnormalCloses +
+      peerStats.totalDialerTimeouts +
+      peerStats.totalSocketErrors,
+  });
 };
 
 // ── MCP hub provider registry proxy (`/mcp/providers`) ───────────────────────

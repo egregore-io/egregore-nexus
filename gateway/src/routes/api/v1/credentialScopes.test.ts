@@ -65,27 +65,37 @@ describe("credential management scope", () => {
     } finally { db.close(); }
   });
 
-  it("admin:* retains mint/revoke; local operator bootstrap remains explicit", async () => {
+  it("admin:* retains mint/revoke; legacy operator-token route is removed and daemon token mints scoped tokens", async () => {
     const db = createClient({ url: ":memory:" });
     await initSchema(db);
-    const dispatch = makeDispatch({ db: async () => db, authMode: "local", now: () => 1000 });
-    const bootstrap = await dispatch(new Request("http://localhost/api/v1/auth/operator-token", {
-      method: "POST", headers: { "content-type": "application/json" },
+    const dispatch = makeDispatch({
+      db: async () => db,
+      authMode: "local",
+      verifyLocalOperatorToken: async (token) => token === "nx_op_scope_admin",
+      now: () => 1000,
+    });
+    const removed = await dispatch(new Request("http://localhost/api/v1/auth/operator-token", {
+      method: "POST", headers: { "content-type": "application/json", "x-nexus-operator-token": "nx_op_scope_admin" },
       body: JSON.stringify({ name: "operator", scopes: ["admin:*"] }),
     }));
-    expect(bootstrap.status).toBe(201);
-    const admin = await bootstrap.json() as { accessToken: string };
+    expect(removed.status).toBe(404);
+    const mintAdmin = await dispatch(new Request("http://localhost/api/v1/auth/tokens", {
+      method: "POST", headers: { "x-nexus-operator-token": "nx_op_scope_admin", "content-type": "application/json" },
+      body: JSON.stringify({ name: "operator", scopes: ["admin:*"] }),
+    }));
+    expect(mintAdmin.status).toBe(201);
+    const admin = await mintAdmin.json() as { accessToken: string };
     const issued = await dispatch(new Request("http://localhost/api/v1/auth/tokens", {
       method: "POST", headers: { authorization: `Bearer ${admin.accessToken}`, "content-type": "application/json" },
       body: JSON.stringify({ scopes: ["message:read", "agent:read"] }),
     }));
     expect(issued.status).toBe(201);
     const child = await issued.json() as { tokenId: string; accessToken: string };
-    const forbiddenBootstrap = await dispatch(new Request("http://localhost/api/v1/auth/operator-token", {
+    const forbiddenMint = await dispatch(new Request("http://localhost/api/v1/auth/tokens", {
       method: "POST", headers: { authorization: `Bearer ${child.accessToken}`, "content-type": "application/json" },
       body: JSON.stringify({ name: "not-local", scopes: ["admin:*"] }),
     }));
-    expect(forbiddenBootstrap.status).toBe(403);
+    expect(forbiddenMint.status).toBe(403);
     const revoked = await dispatch(new Request(`http://localhost/api/v1/auth/tokens/${child.tokenId}`, {
       method: "DELETE", headers: { authorization: `Bearer ${admin.accessToken}` },
     }));

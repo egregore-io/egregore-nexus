@@ -7,6 +7,7 @@ import type {
   GatewayCallerIdentity,
   PrincipalScope,
 } from "../api/http";
+import { HUMAN_ADMIN_SCOPES } from "../auth/principal";
 import { resolveLocalOperatorName } from "../auth/webAuthMode";
 import { parseCookies } from "../http/cookies";
 import { isDevicePrincipalAllowedApiV1Route } from "../remote/tunnelProtocol";
@@ -71,6 +72,16 @@ export type DeviceCallerResolution =
   | { kind: "disabled" }
   | { kind: "invalid" };
 
+export function isOwnerPasskeyCaller(caller: GatewayCallerIdentity | undefined): boolean {
+  return Boolean(
+    caller?.ownerSession &&
+      caller.access === "owner" &&
+      !caller.devicePrincipal &&
+      caller.tier === Tier.Admin &&
+      caller.kind === Kind.Human,
+  );
+}
+
 export async function resolveDeviceCallerFromToken(
   db: Client,
   token: string,
@@ -83,6 +94,35 @@ export async function resolveDeviceCallerFromToken(
   });
   if (!res.ok) {
     return res.reason === "remote_access_disabled" ? { kind: "disabled" } : { kind: "invalid" };
+  }
+  if (res.session.role === "owner") {
+    const ownerName = res.session.ownerName?.trim() || resolveLocalOperatorName();
+    const caller: GatewayCallerIdentity = {
+      id: `owner:${res.session.deviceId}`,
+      name: ownerName,
+      project: "default",
+      kind: Kind.Human,
+      locality: Locality.External,
+      access: "owner",
+      principalId: `owner:${res.session.deviceId}`,
+      tier: Tier.Admin,
+      credentialFacet: "device",
+      sessionLocality: "remote",
+      sessionId: res.session.sessionId,
+      runtimeId: res.session.sessionId,
+      scopes: [...HUMAN_ADMIN_SCOPES],
+      expiresAt: res.session.expiresAt,
+      ownerSession: {
+        deviceId: res.session.deviceId,
+        sessionId: res.session.sessionId,
+        keyEpoch: res.session.keyEpoch,
+        policyRevision: res.session.policyRevision,
+        expiresAt: res.session.expiresAt,
+        idleTimeoutMs: res.session.idleTimeoutMs,
+        ownerName: res.session.ownerName,
+      },
+    };
+    return { kind: "caller", caller };
   }
   const scopeSet = new Set<DevicePrincipalScope>(res.session.scopes);
   const caller: GatewayCallerIdentity = {
@@ -338,7 +378,15 @@ export async function bindDeviceSseStream(
   extraOptions?: Omit<BindDeviceSseOptions, "hub">,
 ): Promise<Request> {
   const dp = caller?.devicePrincipal;
-  if (!dp) return request;
+  const owner = caller?.ownerSession;
+  if (!dp && !owner) return request;
+
+  const deviceId = dp?.deviceId ?? owner!.deviceId;
+  const sessionId = dp?.sessionId ?? owner!.sessionId;
+  const expiresAt = dp?.expiresAt ?? owner!.expiresAt;
+  const idleTimeoutMs = dp?.idleTimeoutMs ?? owner!.idleTimeoutMs;
+  const policyRevision = dp?.policyRevision ?? owner!.policyRevision;
+  const grantRevision = dp?.grantRevision;
 
   const opts: BindDeviceSseOptions =
     "register" in hubOrOptions
@@ -348,28 +396,32 @@ export async function bindDeviceSseStream(
   const controller = new AbortController();
 
   const reg = hub.register(
-    dp.deviceId,
+    deviceId,
     (_code, reason) => {
       controller.abort(new Error(reason));
     },
     {
-      sessionId: dp.sessionId,
-      expiresAt: dp.expiresAt,
-      idleTimeoutMs: dp.idleTimeoutMs,
+      sessionId,
+      expiresAt,
+      idleTimeoutMs,
       now: opts.now,
-      onGrantsUpdated: (nextPrincipal) => {
-        if (!nextPrincipal.scopes.has("read")) {
-          controller.abort(new Error("device_grants_changed"));
-          return;
-        }
-        if (
-          opts.resourceKind &&
-          opts.resourceId &&
-          !isDeviceResourceAllowed(nextPrincipal, opts.resourceKind, opts.resourceId)
-        ) {
-          controller.abort(new Error("device_grants_changed"));
-        }
-      },
+      ...(dp
+        ? {
+            onGrantsUpdated: (nextPrincipal: DevicePrincipal) => {
+              if (!nextPrincipal.scopes.has("read")) {
+                controller.abort(new Error("device_grants_changed"));
+                return;
+              }
+              if (
+                opts.resourceKind &&
+                opts.resourceId &&
+                !isDeviceResourceAllowed(nextPrincipal, opts.resourceKind, opts.resourceId)
+              ) {
+                controller.abort(new Error("device_grants_changed"));
+              }
+            },
+          }
+        : {}),
     },
   );
   const onParentAbort = () => {
@@ -389,19 +441,20 @@ export async function bindDeviceSseStream(
   if (opts.db && !controller.signal.aborted) {
     const check = await isDeviceSessionStillActive(
       opts.db,
-      dp.sessionId,
-      dp.deviceId,
-      dp.policyRevision,
-      dp.grantRevision,
+      sessionId,
+      deviceId,
+      policyRevision,
+      grantRevision,
       {
         now: opts.now?.(),
-        idleTimeoutMs: dp.idleTimeoutMs,
+        idleTimeoutMs,
       },
     ).catch(() => ({ active: false, reason: "device_revoked", principal: undefined }));
     if (!check.active) {
       reg();
       controller.abort(new Error(check.reason ?? "device_revoked"));
     } else if (
+      dp &&
       check.principal &&
       opts.resourceKind &&
       opts.resourceId &&

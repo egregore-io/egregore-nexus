@@ -18,6 +18,7 @@ import {
 import { registerHuman } from "../identity/human";
 import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
 import { migrateGatewayStore } from "../store/migrations";
+import { seedSignedUpOwner } from "../../test/ownerFixture";
 import {
   canonicalDeviceAuthPayload,
   canonicalEnrollmentProofPayload,
@@ -112,6 +113,7 @@ async function createTestEnv() {
   const db = createClient({ url: dbUrl });
   openDbs.push(db);
   await migrateGatewayStore(db);
+  await seedSignedUpOwner(db);
 
   let clock = Date.now();
   const signing = loadOrCreateNodeSigningIdentity({
@@ -133,8 +135,30 @@ async function createTestEnv() {
       deviceSessionHub: hub,
       remoteAddress: "127.0.0.1",
       requireLocalSocket: true,
+      verifyLocalOperatorToken: async (tok) => tok === "nx_op_devices_auth_test",
       ...overrides,
     });
+  const rawDispatch = makeDispatcher();
+  const dispatch = (req: Request) => {
+    const url = new URL(req.url);
+    const isAdminPath =
+      url.pathname.startsWith("/api/v1/devices") ||
+      url.pathname === "/api/v1/admin/settings/remote-access";
+    if (
+      url.hostname === "127.0.0.1" &&
+      isAdminPath &&
+      !req.headers.has("authorization") &&
+      !req.headers.has("cookie") &&
+      !req.headers.has("x-forwarded-for") &&
+      !req.headers.has("x-forwarded-proto") &&
+      !req.headers.has("forwarded")
+    ) {
+      const headers = new Headers(req.headers);
+      headers.set("x-nexus-operator-token", "nx_op_devices_auth_test");
+      return rawDispatch(new Request(req, { headers }));
+    }
+    return rawDispatch(req);
+  };
 
   return {
     folder,
@@ -147,7 +171,7 @@ async function createTestEnv() {
     setClock: (t: number) => {
       clock = t;
     },
-    dispatch: makeDispatcher(),
+    dispatch,
     makeDispatcher,
   };
 }
@@ -1473,6 +1497,7 @@ describe("T-956 owner devices pairing, crypto auth, anti-escalation, and persist
       const db = createClient({ url: pathToFileURL(join(folder, "gateway.db")).href });
       openDbs.push(db);
       await migrateGatewayStore(db);
+      await seedSignedUpOwner(db);
       const clock = 1_700_000_000_000;
       const signing = loadOrCreateNodeSigningIdentity({
         nexusHome: folder,
@@ -1483,9 +1508,10 @@ describe("T-956 owner devices pairing, crypto auth, anti-escalation, and persist
         enabled: true,
         carrierMode: "relay",
         relayUrl: `https://${relayDomain}`,
+        relayConsentAccepted: true,
         now: clock,
       });
-      const dispatch = makeDispatch({
+      const rawNodeDispatch = makeDispatch({
         db: async () => db,
         canonicalDb: () => db,
         authMode: "local-operator",
@@ -1494,7 +1520,17 @@ describe("T-956 owner devices pairing, crypto auth, anti-escalation, and persist
         deviceSessionHub: new DeviceSessionHub(),
         remoteAddress: "127.0.0.1",
         requireLocalSocket: true,
+        verifyLocalOperatorToken: async (tok) => tok === "nx_op_shared_rpid",
       });
+      const dispatch = (req: Request) => {
+        const url = new URL(req.url);
+        if (url.hostname === "127.0.0.1" && url.pathname.startsWith("/api/v1/devices")) {
+          const headers = new Headers(req.headers);
+          headers.set("x-nexus-operator-token", "nx_op_shared_rpid");
+          return rawNodeDispatch(new Request(req, { headers }));
+        }
+        return rawNodeDispatch(req);
+      };
       return { signing, dispatch, origin: `https://${signing.nodeId}.${relayDomain}` };
     };
 

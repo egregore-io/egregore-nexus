@@ -12,6 +12,7 @@ import {
 } from "./crypto";
 import {
   listOwnerDevices,
+  type DeviceRole,
   type OwnerDeviceRecord,
 } from "./store";
 import type { DeviceSessionHub } from "./sessionHub";
@@ -104,10 +105,17 @@ export function parseReplicatedOwnerDevice(raw: unknown): OwnerDeviceRecord | nu
     typeof raw.credentialId === "string" && raw.credentialId.trim()
       ? raw.credentialId.trim().slice(0, 512)
       : null;
+  const role: DeviceRole = raw.role === "owner" ? "owner" : "device";
+  const ownerName =
+    role === "owner" && typeof raw.ownerName === "string" && raw.ownerName.trim()
+      ? raw.ownerName.trim().slice(0, 80)
+      : null;
 
   return {
     deviceId,
     label,
+    role,
+    ownerName,
     deviceKind: deviceKind as DeviceKind,
     authKind: authKind as DeviceAuthKind,
     publicKeySpkiB64: normalizedKey.spkiB64,
@@ -116,7 +124,7 @@ export function parseReplicatedOwnerDevice(raw: unknown): OwnerDeviceRecord | nu
     keyEpoch,
     grantRevision,
     status,
-    scopes: validScopeList(raw.scopes),
+    scopes: role === "owner" ? ["read", "message", "operate"] : validScopeList(raw.scopes),
     resources: normalizeDeviceResources(raw.resources),
     operateExpiresAt,
     createdAt,
@@ -159,14 +167,16 @@ export async function mergeReplicatedOwnerDevices(
         [
           {
             sql: `INSERT OR IGNORE INTO owner_devices (
-              device_id, label, device_kind, auth_kind, public_key_spki_b64,
+              device_id, label, role, owner_name, device_kind, auth_kind, public_key_spki_b64,
               credential_id, key_epoch, grant_revision,
               status, resources_json, operate_expires_at,
               created_at, approved_at, last_seen_at, revoked_at, revoked_reason
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             args: [
               rec.deviceId,
               rec.label,
+              rec.role,
+              rec.ownerName,
               rec.deviceKind,
               rec.authKind,
               rec.publicKeySpkiB64,
@@ -227,6 +237,8 @@ export async function mergeReplicatedOwnerDevices(
       {
         sql: `UPDATE owner_devices
               SET label = ?,
+                  role = ?,
+                  owner_name = ?,
                   public_key_spki_b64 = ?,
                   credential_id = COALESCE(?, credential_id),
                   key_epoch = ?,
@@ -239,6 +251,8 @@ export async function mergeReplicatedOwnerDevices(
               WHERE device_id = ?`,
         args: [
           rec.label,
+          rec.role,
+          rec.ownerName,
           rec.publicKeySpkiB64,
           rec.credentialId,
           nextKeyEpoch,

@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -8,15 +9,16 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use nexus_contracts::{
-    codes, Ack, AgentId, ContractError, HistoryEntry, HistoryRequest, HistoryResponse, Locality,
-    MemberSummary, Message, SearchHit, SearchMode, SearchRequest, SearchResponse, SendRequest,
-    SessionId,
+    codes, Ack, AgentId, ContractError, DaemonIpcCall, DaemonIpcRequest, HistoryEntry,
+    HistoryRequest, HistoryResponse, Locality, MemberSummary, Message, SearchHit, SearchMode,
+    SearchRequest, SearchResponse, SendRequest, SessionId, DAEMON_IPC_PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 const LOCAL_IPC_TOKEN_HEADER: &str = "x-nexus-local-ipc-token";
 const LOCAL_CLIENT_KEY_HEADER: &str = "x-nexus-client-key";
+const LOCAL_OPERATOR_TOKEN_HEADER: &str = "x-nexus-operator-token";
 const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 
 /// Local Gateway-discovery authentication context for CLI/MCP calls so cross-node requests carry
@@ -119,7 +121,8 @@ impl GatewayHttpError {
 }
 
 #[derive(Clone)]
-pub(crate) struct GatewayReadClient {
+pub struct GatewayReadClient {
+    nexus_home: PathBuf,
     base_url: String,
     local_bus_token: Option<String>,
     bearer_token: Option<String>,
@@ -149,6 +152,7 @@ impl GatewayReadClient {
             return Err(unavailable("discovery URL must use local http"));
         }
         Ok(Self {
+            nexus_home: home.to_path_buf(),
             base_url: discovery.url.trim_end_matches('/').to_string(),
             local_bus_token: discovery
                 .local_bus_token
@@ -192,7 +196,7 @@ impl GatewayReadClient {
         auth: &GatewayLocalAuth,
         request: SearchRequest,
     ) -> Result<SearchResponse, ContractError> {
-        let headers = self.local_auth_headers(auth)?;
+        let headers = self.local_auth_headers(auth).await?;
         let hits: Vec<GatewaySearchHit> = self
             .request_json_with_headers(Method::GET, "/api/v1/search", &search_query(request), None, &headers, true)
             .await?;
@@ -216,7 +220,7 @@ impl GatewayReadClient {
         auth: &GatewayLocalAuth,
         request: HistoryRequest,
     ) -> Result<HistoryResponse, ContractError> {
-        let headers = self.local_auth_headers(auth)?;
+        let headers = self.local_auth_headers(auth).await?;
         let entries: Vec<GatewayHistoryEntry> = self
             .request_json_with_headers(Method::GET, "/api/v1/history", &history_query(request), None, &headers, true)
             .await?;
@@ -236,7 +240,7 @@ impl GatewayReadClient {
         before: Option<i64>,
         before_id: Option<&str>,
     ) -> Result<Vec<GatewayHistoryWindowEntry>, ContractError> {
-        let headers = self.local_auth_headers(auth)?;
+        let headers = self.local_auth_headers(auth).await?;
         let mut query = vec![
             ("with", with.to_string()),
             ("since", since.to_string()),
@@ -259,7 +263,7 @@ impl GatewayReadClient {
 
     /// One message as the authenticated caller (see [`Self::search_as`]).
     pub(crate) async fn message_as(&self, auth: &GatewayLocalAuth, id: &str) -> Result<Message, ContractError> {
-        let headers = self.local_auth_headers(auth)?;
+        let headers = self.local_auth_headers(auth).await?;
         self.request_json_with_headers(
             Method::GET,
             &format!("/api/v1/messages/{}", encode_component(id)),
@@ -272,7 +276,9 @@ impl GatewayReadClient {
     }
 
     pub(crate) async fn get_json(&self, path: &str) -> Result<serde_json::Value, ContractError> {
-        self.get(path, &[]).await
+        self.request_local_admin_json(Method::GET, path, None, false)
+            .await
+            .map_err(GatewayHttpError::into_contract_error)
     }
 
     pub(crate) async fn post_json(
@@ -280,18 +286,22 @@ impl GatewayReadClient {
         path: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, ContractError> {
-        self.request_json(Method::POST, path, &[], Some(body)).await
+        self.request_local_admin_json(Method::POST, path, Some(body), false)
+            .await
+            .map_err(GatewayHttpError::into_contract_error)
     }
 
     pub(crate) async fn delete_json(&self, path: &str) -> Result<serde_json::Value, ContractError> {
-        self.request_json(Method::DELETE, path, &[], None).await
+        self.request_local_admin_json(Method::DELETE, path, None, false)
+            .await
+            .map_err(GatewayHttpError::into_contract_error)
     }
 
     pub(crate) async fn get_link_json(
         &self,
         path: &str,
     ) -> Result<serde_json::Value, GatewayHttpError> {
-        self.request_json_detailed(Method::GET, path, &[], None, &[], true)
+        self.request_local_admin_json(Method::GET, path, None, true)
             .await
     }
 
@@ -300,7 +310,7 @@ impl GatewayReadClient {
         path: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, GatewayHttpError> {
-        self.request_json_detailed(Method::POST, path, &[], Some(body), &[], true)
+        self.request_local_admin_json(Method::POST, path, Some(body), true)
             .await
     }
 
@@ -308,7 +318,7 @@ impl GatewayReadClient {
         &self,
         path: &str,
     ) -> Result<serde_json::Value, GatewayHttpError> {
-        self.request_json_detailed(Method::DELETE, path, &[], None, &[], true)
+        self.request_local_admin_json(Method::DELETE, path, None, true)
             .await
     }
 
@@ -316,7 +326,7 @@ impl GatewayReadClient {
         &self,
         path: &str,
     ) -> Result<serde_json::Value, GatewayHttpError> {
-        self.request_json_detailed(Method::GET, path, &[], None, &[], true)
+        self.request_local_admin_json(Method::GET, path, None, true)
             .await
     }
 
@@ -325,7 +335,7 @@ impl GatewayReadClient {
         path: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, GatewayHttpError> {
-        self.request_json_detailed(Method::POST, path, &[], Some(body), &[], true)
+        self.request_local_admin_json(Method::POST, path, Some(body), true)
             .await
     }
 
@@ -334,7 +344,7 @@ impl GatewayReadClient {
         path: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, GatewayHttpError> {
-        self.request_json_detailed(Method::PUT, path, &[], Some(body), &[], true)
+        self.request_local_admin_json(Method::PUT, path, Some(body), true)
             .await
     }
 
@@ -355,7 +365,7 @@ impl GatewayReadClient {
         idempotency_key: Option<&str>,
         auth: &GatewayLocalAuth,
     ) -> Result<Ack, ContractError> {
-        let mut headers = self.local_auth_headers(auth)?;
+        let mut headers = self.local_auth_headers(auth).await?;
         let mut body = serde_json::to_value(req).map_err(|error| ContractError {
             code: codes::INVALID_PARAMS,
             message: format!("cannot encode send request: {error}"),
@@ -391,7 +401,7 @@ impl GatewayReadClient {
         include_offline: bool,
         auth: &GatewayLocalAuth,
     ) -> Result<Vec<MemberSummary>, ContractError> {
-        let headers = self.local_auth_headers(auth)?;
+        let headers = self.local_auth_headers(auth).await?;
         let query = [(
             "includeOffline",
             if include_offline { "true" } else { "false" }.to_string(),
@@ -423,7 +433,73 @@ impl GatewayReadClient {
             .collect())
     }
 
-    fn local_auth_headers(
+    /// Resolve the per-boot local operator secret when `NEXUS_REST_TOKEN` is unset and the current
+    /// OS process is an eligible non-agent operator: first from Linux `@s` session keyring, then
+    /// falling back to `"local.operator.token"` over `daemon-ipc.sock`.
+    pub async fn resolve_local_operator_token(&self) -> Option<String> {
+        if self.bearer_token.is_some() {
+            return None;
+        }
+        if crate::operator_provenance::check_current_process_operator_eligibility().is_err() {
+            return None;
+        }
+        if !matches!(crate::cli::ambient::identity_from_env_result(), Ok(None)) {
+            return None;
+        }
+        if let Some(secret) = nexus_common::read_session_operator_secret(&self.nexus_home) {
+            return Some(secret);
+        }
+        let response = crate::daemon::daemon_ipc::call_daemon_ipc(
+            &self.nexus_home,
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: String::new(),
+                request_id: format!("op-token-{}", uuid::Uuid::new_v4()),
+                caller: Some(crate::local_operator::local_operator_ipc_caller("default")),
+                call: DaemonIpcCall::Query {
+                    method: "local.operator.token".into(),
+                    params: serde_json::Value::Null,
+                },
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .ok()?;
+        if response.error.is_some() {
+            return None;
+        }
+        response
+            .result?
+            .get("token")?
+            .as_str()
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(ToString::to_string)
+    }
+
+    async fn local_admin_headers(&self) -> Vec<(&'static str, String)> {
+        if ensure_loopback_for_local_auth(&self.base_url).is_err() {
+            return Vec::new();
+        }
+        match self.resolve_local_operator_token().await {
+            Some(token) => vec![(LOCAL_OPERATOR_TOKEN_HEADER, token)],
+            None => Vec::new(),
+        }
+    }
+
+    async fn request_local_admin_json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        suppress_bearer: bool,
+    ) -> Result<T, GatewayHttpError> {
+        let headers = self.local_admin_headers().await;
+        self.request_json_detailed(method, path, &[], body, &headers, suppress_bearer)
+            .await
+    }
+
+    async fn local_auth_headers(
         &self,
         auth: &GatewayLocalAuth,
     ) -> Result<Vec<(&'static str, String)>, ContractError> {
@@ -442,7 +518,11 @@ impl GatewayReadClient {
                 (LOCAL_CLIENT_KEY_HEADER, client_key.clone()),
             ],
             GatewayLocalAuth::LocalOperator => {
-                vec![(LOCAL_IPC_TOKEN_HEADER, bus_token.to_string())]
+                let mut headers = vec![(LOCAL_IPC_TOKEN_HEADER, bus_token.to_string())];
+                if let Some(op_token) = self.resolve_local_operator_token().await {
+                    headers.push((LOCAL_OPERATOR_TOKEN_HEADER, op_token));
+                }
+                headers
             }
         })
     }
@@ -701,5 +781,200 @@ fn history_response(entries: Vec<GatewayHistoryEntry>) -> HistoryResponse {
                 body: entry.body,
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::{
+        extract::State,
+        http::{HeaderMap, Method as AxumMethod},
+        routing::any,
+        Json, Router,
+    };
+    use serde_json::json;
+
+    use super::*;
+    use crate::cli::ambient::with_test_env_vars;
+    use crate::daemon::{daemon_ipc, AppState};
+    use crate::operator_provenance::{ProcessProvenanceProbe, ProcessSnapshot};
+    use nexus_common::Config;
+    use nexus_store::Store;
+
+    struct CleanTerminalProbe {
+        uid: u32,
+    }
+
+    impl ProcessProvenanceProbe for CleanTerminalProbe {
+        fn current_euid(&self) -> Option<u32> {
+            Some(self.uid)
+        }
+
+        fn inspect_process(&self, pid: u32) -> Result<ProcessSnapshot, String> {
+            Ok(ProcessSnapshot {
+                pid,
+                ppid: (pid != 1).then_some(1),
+                comm: Some(if pid == 1 { "systemd" } else { "nexus" }.into()),
+                cmdline: vec![if pid == 1 { "/sbin/init" } else { "nexus" }.into()],
+                cgroup_text: Some(
+                    "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n"
+                        .into(),
+                ),
+            })
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordedRequests {
+        entries: Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>>,
+    }
+
+    async fn record_handler(
+        State(recorded): State<RecordedRequests>,
+        method: AxumMethod,
+        headers: HeaderMap,
+    ) -> Json<serde_json::Value> {
+        let op = headers
+            .get(LOCAL_OPERATOR_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let ipc = headers
+            .get(LOCAL_IPC_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        recorded
+            .entries
+            .lock()
+            .unwrap()
+            .push((method.to_string(), op, ipc));
+        Json(json!([]))
+    }
+
+    #[tokio::test]
+    async fn local_admin_methods_and_local_operator_auth_attach_operator_token() {
+        let store = Arc::new(Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::wire(store, &Config::default());
+        state.wait_for_runtime_identity_ready().await.unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        let probe = Arc::new(CleanTerminalProbe {
+            uid: unsafe { libc::geteuid() },
+        });
+        let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
+            state,
+            "boot-gw-client-unit".into(),
+            home.path(),
+            probe,
+        )
+        .unwrap();
+
+        let recorded = RecordedRequests::default();
+        let app = Router::new()
+            .route("/api/v1/links", any(record_handler))
+            .route("/api/v1/devices", any(record_handler))
+            .route("/api/v1/hooks", any(record_handler))
+            .route("/api/v1/admin/transport/secrets", any(record_handler))
+            .route("/api/v1/admin/transport/secrets/:key", any(record_handler))
+            .route("/api/v1/members", any(record_handler))
+            .with_state(recorded.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        std::fs::write(
+            home.path().join("gateway.json"),
+            serde_json::to_vec(&json!({
+                "pid": std::process::id(),
+                "url": format!("http://{addr}"),
+                "localBusToken": "bus-tok-unit"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let home_path = home.path().to_path_buf();
+        let resolved_token = tokio::task::spawn_blocking(move || {
+            with_test_env_vars(
+                &[
+                    ("NEXUS_REST_TOKEN", None),
+                    ("NEXUS_NAME", None),
+                    ("NEXUS_AGENT_ID", None),
+                    ("NEXUS_CLIENT_KEY", None),
+                    ("NEXUS_SESSION_ID", None),
+                    ("NEXUS_AGENT", None),
+                    ("NEXUS_MCP_TOKEN", None),
+                    ("CLAUDECODE", None),
+                    ("CODEX_THREAD_ID", None),
+                    ("OPENCODE_SESSION_ID", None),
+                    ("ANTIGRAVITY_AGENT", None),
+                    ("GEMINI_CLI_SESSION_ID", None),
+                    ("HERMES_SESSION_ID", None),
+                ],
+                move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    rt.block_on(async move {
+                        let client = GatewayReadClient::discover_loopback(&home_path).unwrap();
+                        let tok = client
+                            .resolve_local_operator_token()
+                            .await
+                            .expect("eligible operator resolves token");
+                        assert!(tok.starts_with("nx_op_"));
+
+                        let _ = client.get_link_json("/api/v1/links").await.unwrap();
+                        let _ = client
+                            .post_link_json("/api/v1/links", &json!({}))
+                            .await
+                            .unwrap();
+                        let _ = client.delete_link_json("/api/v1/links").await.unwrap();
+                        let _ = client.get_local_admin_json("/api/v1/devices").await.unwrap();
+                        let _ = client
+                            .post_local_admin_json("/api/v1/devices", &json!({}))
+                            .await
+                            .unwrap();
+                        let _ = client
+                            .put_local_admin_json("/api/v1/devices", &json!({}))
+                            .await
+                            .unwrap();
+                        let _ = client.get_json("/api/v1/hooks").await.unwrap();
+                        let _ = client
+                            .post_json("/api/v1/admin/transport/secrets", &json!({}))
+                            .await
+                            .unwrap();
+                        let _ = client
+                            .delete_json("/api/v1/admin/transport/secrets/k1")
+                            .await
+                            .unwrap();
+                        let _ = client
+                            .remote_members(false, &GatewayLocalAuth::LocalOperator)
+                            .await
+                            .unwrap();
+                        tok
+                    })
+                },
+            )
+        })
+        .await
+        .unwrap();
+
+        let entries = recorded.entries.lock().unwrap();
+        assert_eq!(entries.len(), 10);
+        for (method, op_tok, _ipc_tok) in entries.iter() {
+            assert_eq!(
+                op_tok.as_deref(),
+                Some(resolved_token.as_str()),
+                "method {method} must attach x-nexus-operator-token"
+            );
+        }
+        assert_eq!(entries[9].2.as_deref(), Some("bus-tok-unit"));
+
+        server.abort();
+        ipc.shutdown().await;
     }
 }

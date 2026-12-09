@@ -147,8 +147,20 @@ export function authorizeOriginRemoteSessionCaller(
   if (!caller || !caller.name?.trim()) {
     return { ok: false, status: 401, code: "unauthorized", message: "not logged in" };
   }
-  // Never allow external/guest or remote-device callers to pivot across a peer link.
-  if (caller.devicePrincipal || caller.locality === Locality.External || caller.access === "guest") {
+  // Never allow external/guest or remote-device callers to pivot across a peer link,
+  // unless they present a verified owner passkey session (role='owner').
+  const isOwnerPasskey = Boolean(
+    caller.ownerSession &&
+      caller.access === "owner" &&
+      !caller.devicePrincipal &&
+      caller.tier === Tier.Admin &&
+      caller.kind === Kind.Human,
+  );
+  if (
+    caller.devicePrincipal ||
+    caller.access === "guest" ||
+    (caller.locality === Locality.External && !isOwnerPasskey)
+  ) {
     return {
       ok: false,
       status: 403,

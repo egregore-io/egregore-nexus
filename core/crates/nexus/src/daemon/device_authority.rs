@@ -50,6 +50,76 @@ pub(crate) fn is_verified_owner_peer_caller(caller: &Caller) -> bool {
             .is_some_and(|p| nexus_store::peer_caller::parse_peer_identity(p).is_some())
 }
 
+/// Returns true only when `caller` carries the exact Gateway-delegated verified owner-passkey
+/// shape (`access == "owner"`, `Tier::Admin`, `Kind::Human`, non-local `Locality`, `dvs_*`
+/// session, `owner:*` principal, no `client_key` or `agent_id` or `device_authority`).
+pub(crate) fn is_verified_gateway_owner_ipc_caller(caller: &DaemonIpcCaller) -> bool {
+    caller.device_authority.is_none()
+        && caller.access.as_deref() == Some("owner")
+        && caller.tier == Tier::Admin
+        && caller.kind == Kind::Human
+        && caller.locality != Locality::Local
+        && caller.client_key.is_none()
+        && caller.agent_id.is_none()
+        && caller
+            .session_id
+            .as_deref()
+            .is_some_and(|s| s.starts_with("dvs_") && s.len() > 4)
+        && caller
+            .runtime_id
+            .as_deref()
+            .is_none_or(|r| Some(r) == caller.session_id.as_deref())
+        && caller
+            .principal_id
+            .as_deref()
+            .is_some_and(|p| p.starts_with("owner:") && p.len() > 6)
+}
+
+/// Returns true only when domain `caller` carries the verified Gateway-delegated owner-passkey
+/// attribution shape (`access == "owner"`, `Tier::Admin`, non-local `Locality`, `dvs_*`, `owner:*`).
+pub(crate) fn is_verified_gateway_owner_caller(caller: &Caller) -> bool {
+    caller.tier == Tier::Admin
+        && caller.locality != Locality::Local
+        && caller.agent_id.is_none()
+        && caller.access.as_deref() == Some("owner")
+        && caller.session.0.starts_with("dvs_")
+        && caller.session.0.len() > 4
+        && caller
+            .principal_id
+            .as_deref()
+            .is_some_and(|p| p.starts_with("owner:") && p.len() > 6)
+}
+
+/// Convert a structurally verified Gateway-delegated owner-passkey IPC caller into a [`Caller`].
+pub(crate) fn gateway_owner_caller_from_ipc(evidence: &DaemonIpcCaller) -> Option<Caller> {
+    if !is_verified_gateway_owner_ipc_caller(evidence) {
+        return None;
+    }
+    let session = evidence.session_id.clone()?;
+    let name = evidence
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(crate::local_operator::display_name);
+    let project = if evidence.project.trim().is_empty() {
+        "default".to_string()
+    } else {
+        evidence.project.clone()
+    };
+    Some(Caller {
+        agent_id: None,
+        session: SessionId(session),
+        name,
+        project,
+        tier: Tier::Admin,
+        locality: evidence.locality,
+        access: Some("owner".into()),
+        principal_id: evidence.principal_id.clone(),
+    })
+}
+
 /// Validate structural remote-device caller attribution forwarded by the boot-token-authenticated
 /// local Gateway. Outside device policy, key epochs, scopes, operate TTLs, and resource grants are
 /// enforced strictly at the Gateway boundary.

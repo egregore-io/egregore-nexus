@@ -46,10 +46,26 @@ async function fixture(authMode: "local" | "remote" = "remote") {
   return { db, deps, bearer, human, setClock: (time: number) => { clock = time; } };
 }
 
-it("unsigned local operator resolution stays lazy and never opens a database", async () => {
+it("unsigned local requests fail closed lazily without opening a database; verified daemon token resolves local operator lazily", async () => {
   let reads = 0;
-  const result = await resolveGatewayCaller(headers(), { authMode: "local", db: async () => { reads++; throw new Error("must stay lazy"); } }, strict);
-  expect(result).toMatchObject({ caller: { credentialFacet: "local" } });
+  const unauth = await resolveGatewayCaller(headers(), {
+    authMode: "local",
+    verifyLocalOperatorToken: async (token) => token === "nx_op_valid",
+    db: async () => { reads++; throw new Error("must stay lazy"); },
+  }, strict);
+  expect("rejection" in unauth && unauth.rejection.status).toBe(401);
+  expect(reads).toBe(0);
+
+  const authed = await resolveGatewayCaller(
+    new Request("http://127.0.0.1/", { headers: { "x-nexus-operator-token": "nx_op_valid" } }),
+    {
+      authMode: "local",
+      verifyLocalOperatorToken: async (token) => token === "nx_op_valid",
+      db: async () => { reads++; throw new Error("must stay lazy"); },
+    },
+    strict,
+  );
+  expect(authed).toMatchObject({ caller: { credentialFacet: "local" } });
   expect(reads).toBe(0);
 });
 
@@ -92,8 +108,8 @@ it("rereads removed human sessions without interpreting them as local operator",
   expect(await resolveGatewayCaller(request, f.deps, strict)).toMatchObject({ caller: { credentialFacet: "human" } });
   await f.db.execute("DELETE FROM human_session");
   expect(await resolveGatewayCaller(request, f.deps, strict)).toHaveProperty("rejection");
-  // Existing non-strict REST reads deliberately retain their prior local fallback.
-  expect(await resolveGatewayCaller(request, f.deps, { rejectInvalidExplicit: false, requireIdentity: false })).toMatchObject({ caller: { credentialFacet: "local" } });
+  // Even non-strict reads fail closed without an ambient local operator fallback.
+  expect(await resolveGatewayCaller(request, f.deps, { rejectInvalidExplicit: false, requireIdentity: false })).toEqual({ caller: undefined });
 });
 
 it.each(["local", "remote"] as const)(

@@ -130,6 +130,8 @@ export interface AguiWsDeps {
    *  Present only for non-tunneled upgrades; a direct-loopback local operator socket then acts
    *  as the identity proven when it opened. */
   socketLocality?: import("../auth/requestIdentity").SocketLocalityContext;
+  /** Verifier for daemon-minted `nx_op_...` operator tokens; ws.mjs already passes it to auth. */
+  verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
   nexusHome?: string;
   now?: () => number;
   resolveDevicePrincipal?: (

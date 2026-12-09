@@ -5,7 +5,8 @@
 
 pub mod ambient;
 pub mod commands;
-pub(crate) mod gateway_read_client;
+#[doc(hidden)]
+pub mod gateway_read_client;
 pub mod qr;
 pub mod read_client;
 pub mod render;

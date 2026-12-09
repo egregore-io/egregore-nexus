@@ -125,6 +125,15 @@ export type ResolvedDaemonReplyTarget =
       messageId?: string;
     };
 
+const daemonOperatorTokenCache = new Map<string, { daemonBootId: string; token: string }>();
+
+function safeTokenEqual(expectedToken: string, actualToken: string): boolean {
+  const expected = Buffer.from(expectedToken, "utf8");
+  const actual = Buffer.from(actualToken, "utf8");
+  if (expected.length === 0 || expected.length !== actual.length) return false;
+  return timingSafeEqual(expected, actual);
+}
+
 /** Verify a local HTTP request's daemon IPC boot token in constant time. */
 export async function verifyDaemonIpcToken(
   presentedToken: string,
@@ -135,10 +144,52 @@ export async function verifyDaemonIpcToken(
   try {
     const nexusHome = options.nexusHome ?? resolveNexusHome();
     const endpoint = await readEndpoint(nexusHome, options.signal);
-    const expected = Buffer.from(endpoint.token, "utf8");
-    const actual = Buffer.from(clean, "utf8");
-    if (expected.length === 0 || expected.length !== actual.length) return false;
-    return timingSafeEqual(expected, actual);
+    return safeTokenEqual(endpoint.token, clean);
+  } catch {
+    return false;
+  }
+}
+
+/** Verify a loopback CLI/admin `nx_op_...` token against the daemon's authoritative `local.operator.token`. */
+export async function verifyDaemonOperatorToken(
+  presentedToken: string,
+  options: DaemonIpcCallOptions = {},
+): Promise<boolean> {
+  const clean = presentedToken.trim();
+  if (!clean) return false;
+  const nexusHome = options.nexusHome ?? resolveNexusHome();
+  try {
+    const endpoint = await readEndpoint(nexusHome, options.signal);
+    const cached = daemonOperatorTokenCache.get(nexusHome);
+    if (
+      cached &&
+      cached.daemonBootId === endpoint.daemonBootId &&
+      safeTokenEqual(cached.token, clean)
+    ) {
+      return true;
+    }
+    const res = await callDaemonQuery<{ token?: unknown; daemonBootId?: unknown }>(
+      "local.operator.token",
+      {},
+      {
+        name: "operator",
+        project: "default",
+        sessionId: "local-operator",
+        runtimeId: "local-operator",
+        kind: "human",
+        locality: "local",
+        tier: "admin",
+      },
+      options,
+    );
+    const liveToken = typeof res?.token === "string" ? res.token.trim() : "";
+    if (!liveToken) return false;
+    const liveBootId =
+      typeof res?.daemonBootId === "string" && res.daemonBootId.trim()
+        ? res.daemonBootId.trim()
+        : endpoint.daemonBootId;
+    daemonOperatorTokenCache.set(nexusHome, { daemonBootId: liveBootId, token: liveToken });
+    return safeTokenEqual(liveToken, clean);
   } catch {
     return false;
   }

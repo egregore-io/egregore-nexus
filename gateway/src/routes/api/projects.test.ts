@@ -5,6 +5,7 @@ import { initSchema } from "@server/conversation/store";
 import { registerHuman } from "@server/identity/human";
 import type { CommandIntentSender } from "@server/api/http";
 import { makeProjectsHandler } from "./projects";
+import { asLocalOperatorHandler, testLocalOperatorDeps } from "../../test/localOperator";
 
 async function makeDb() {
   const db = createClient({ url: ":memory:" });
@@ -60,14 +61,20 @@ describe("GET /api/projects", () => {
     }
   });
 
-  it("returns 200 in local mode without authentication", async () => {
+  // T-1108 Part B removed the ambient loopback operator: local mode serves the local operator
+  // (Lens, the CLI) by its daemon token, not any unauthenticated loopback caller.
+  it("returns 200 to the local operator in local mode", async () => {
     const db = await makeDb();
     try {
-      const handler = makeProjectsHandler({
-        authMode: "local-operator",
-        db: async () => db,
-        projectsDb: async () => db,
-      });
+      const handler = asLocalOperatorHandler(
+        (request: Request) =>
+          makeProjectsHandler({
+            authMode: "local-operator",
+            db: async () => db,
+            projectsDb: async () => db,
+            verifyLocalOperatorToken: testLocalOperatorDeps.verifyLocalOperatorToken,
+          })(request),
+      );
       const res = await handler(new Request("http://127.0.0.1:4100/api/projects"));
       expect(res.status).toBe(200);
       await expect(res.json()).resolves.toEqual({ projects: [] });

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BaseEvent } from "@ag-ui/client";
+import { asLocalOperatorHandler } from "../../test/localOperator";
 
 const mocks = vi.hoisted(() => ({
   agentAccessGrantsByAgentId: vi.fn(async () => []),
@@ -82,7 +83,7 @@ describe("/api/agui/observe?session reconnect cursor", () => {
     mocks.materializedCursorForStreamAfter.mockResolvedValueOnce({ finalizedAt: 50, rowid: 5 });
 
     const { observeScoped } = await import("./agui.observe");
-    const response = await observeScoped(
+    const response = await asLocalOperatorHandler(observeScoped)(
       new Request("http://localhost/api/agui/observe?session=ben&afterId=42"),
     );
 
@@ -108,7 +109,7 @@ describe("/api/agui/observe?session reconnect cursor", () => {
     mocks.loadAgentSessionSnapshot.mockResolvedValueOnce(snapshot(history));
 
     const { observeScoped } = await import("./agui.observe");
-    const response = await observeScoped(
+    const response = await asLocalOperatorHandler(observeScoped)(
       new Request("http://localhost/api/agui/observe?session=ben"),
     );
 
@@ -134,7 +135,7 @@ describe("/api/agui/observe?session reconnect cursor", () => {
     mocks.loadAgentSessionSnapshot.mockResolvedValueOnce(snapshot([]));
 
     const { observeScoped } = await import("./agui.observe");
-    const response = await observeScoped(
+    const response = await asLocalOperatorHandler(observeScoped)(
       new Request("http://localhost/api/agui/observe?session=ben&historyTurns=0"),
     );
 
@@ -162,7 +163,7 @@ describe("/api/agui/observe?session reconnect cursor", () => {
     mocks.streamStoreFileExists.mockResolvedValueOnce(true);
 
     const { observeScoped } = await import("./agui.observe");
-    const response = observeScoped(
+    const response = asLocalOperatorHandler(observeScoped)(
       new Request("http://localhost/api/agui/observe?session=ben"),
     );
 
@@ -188,7 +189,7 @@ describe("/api/agui/observe?session reconnect cursor", () => {
     mocks.loadAgentSessionSnapshot.mockResolvedValueOnce(snapshot([]));
 
     const { observeScoped } = await import("./agui.observe");
-    expect((await observeScoped(
+    expect((await asLocalOperatorHandler(observeScoped)(
       new Request("http://localhost/api/agui/observe?session=ben"),
     )).status).toBe(200);
     expect(mocks.agentAccessGrantsByAgentId).not.toHaveBeenCalled();

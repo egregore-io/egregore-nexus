@@ -3,9 +3,15 @@ import type { Client } from "@libsql/client";
 import { z } from "zod";
 
 import type { ApiRequest, GatewayCallerIdentity } from "../api/http";
-import { bearerFromAuthorization, hasForwardedProxyHeaders } from "../auth/requestIdentity";
+import {
+  isDirectLoopbackRequest,
+  bearerFromAuthorization,
+  hasForwardedProxyHeaders,
+} from "../auth/requestIdentity";
+import { isLocalOperatorCaller } from "../auth/webAuthMode";
 import { parseCookies } from "../http/cookies";
 import { loadOrCreateNodeSigningIdentity, type NodeSigningIdentity } from "../peer/nodeIdentity";
+import type { PeerLinkManager } from "../peer/manager";
 import { gatewayPeerLinkManager } from "../peer/registry";
 import { broadcastOwnerCredentialsToOwnerPeers } from "../peer/sessionProxy";
 import { gatewayTunnelClient } from "../remote/registry";
@@ -18,28 +24,39 @@ import {
   DEVICE_KINDS,
   type WebAuthnAssertionInput,
 } from "./crypto";
+import { isOwnerPasskeyCaller } from "./auth";
 import { sharedDeviceSessionHub, type DeviceSessionHub } from "./sessionHub";
 import {
   approveDeviceEnrollment,
   claimDeviceEnrollment,
-  DEFAULT_REMOTE_RELAY_URL,
+  DEFAULT_REVOKE_SCOPE,
   DeviceStoreError,
+  FIRST_PASSKEY_DEFAULT,
   getDeviceEnrollmentStatus,
+  getOwnerEnrollmentSummary,
   issueDeviceAuthChallenge,
   issueDeviceEnrollment,
+  issueOwnerRegistrationChallenge,
   listDeviceEnrollments,
   listOwnerDevices,
   logoutDeviceSession,
   readRemoteAccessPolicy,
   refuseDeviceEnrollment,
+  registerOwnerPasskey,
   REMOTE_ACCESS_CARRIER_MODES,
+  REQUIRE_SIGNUP_BEFORE_PAIRING,
   resolveDefaultRemoteRelayUrl,
+  revokeAllOwnerPasskeys,
   revokeDevice,
   updateDeviceGrants,
   updateRemoteAccessPolicy,
   verifyDeviceAuthChallenge,
   type RemoteAccessPolicyState,
 } from "./store";
+
+function isOperatorOrOwnerCaller(caller: GatewayCallerIdentity | undefined): boolean {
+  return isLocalOperatorCaller(caller) || isOwnerPasskeyCaller(caller);
+}
 
 export const DEVICE_SESSION_COOKIE = "nexus_device_session";
 
@@ -52,6 +69,8 @@ const createEnrollmentSchema = z
 const approveEnrollmentSchema = z
   .object({
     confirmationCode: z.string().min(1),
+    role: z.enum(["device", "owner"]).optional(),
+    ownerName: z.string().max(80).optional(),
   })
   .strict();
 
@@ -83,6 +102,14 @@ const updateGrantsSchema = z
 const revokeDeviceSchema = z
   .object({
     reason: z.string().max(240).optional(),
+    scope: z.enum(["everywhere", "local"]).optional(),
+  })
+  .strict();
+
+const revokeOwnerSchema = z
+  .object({
+    reason: z.string().max(240).optional(),
+    scope: z.enum(["everywhere", "local"]).optional(),
   })
   .strict();
 
@@ -92,6 +119,7 @@ const updateRemoteAccessSchema = z
     carrierMode: z.enum(REMOTE_ACCESS_CARRIER_MODES).optional(),
     publicUrl: z.string().nullable().optional(),
     relayUrl: z.string().nullable().optional(),
+    relayConsentAccepted: z.boolean().optional(),
   })
   .strict();
 
@@ -119,17 +147,45 @@ const claimEnrollmentSchema = z
 
 const challengeSchema = z
   .object({
-    deviceId: z.string().min(1),
+    deviceId: z.string().min(1).optional(),
+    role: z.enum(["device", "owner"]).optional(),
   })
-  .strict();
+  .strict()
+  .refine((v) => Boolean(v.deviceId) || v.role === "owner", {
+    message: "deviceId or role='owner' is required",
+  });
 
 const verifySchema = z
   .object({
-    deviceId: z.string().min(1),
+    deviceId: z.string().min(1).optional(),
+    credentialId: z.string().min(1).max(512).optional(),
     challengeId: z.string().min(1),
     keyEpoch: z.number().int().min(1),
     signatureB64: z.string().min(1).optional(),
     assertion: assertionSchema.optional(),
+  })
+  .strict()
+  .refine((v) => Boolean(v.deviceId) || Boolean(v.credentialId), {
+    message: "deviceId or credentialId is required",
+  });
+
+const ownerChallengeSchema = z
+  .object({
+    ownerName: z.string().max(80).optional(),
+    label: z.string().max(80).optional(),
+  })
+  .strict();
+
+const ownerRegisterSchema = z
+  .object({
+    challengeId: z.string().min(1),
+    ownerName: z.string().min(1).max(80),
+    label: z.string().min(1).max(80).optional(),
+    deviceKind: z.enum(DEVICE_KINDS).optional(),
+    authKind: z.enum(DEVICE_AUTH_KINDS).optional(),
+    publicKeySpkiB64: z.string().min(1),
+    credentialId: z.string().min(1).max(512),
+    proofAssertion: assertionSchema,
   })
   .strict();
 
@@ -152,10 +208,9 @@ export interface DeviceRoutesDeps {
   deviceSessionHub?: DeviceSessionHub;
   syncDeviceAuthority?: DeviceAuthoritySync;
   tunnelClient?: () => TunnelClient | undefined;
+  peerLinks?: () => PeerLinkManager | undefined;
   isLocalAdmin: (request: Request, caller: GatewayCallerIdentity | undefined) => boolean;
 }
-
-export { DEFAULT_REMOTE_RELAY_URL };
 
 export function isDeviceAuthPublicRoute(method: string, path: string): boolean {
   const clean = path.replace(/\/+$/, "") || "/";
@@ -217,7 +272,7 @@ export async function handleDeviceRoutes(
       );
     }
     try {
-      return await dispatchLocalDeviceAdmin(path, method, apiReq.body, caller, deps);
+      return await dispatchLocalDeviceAdmin(request, path, method, apiReq.body, caller, deps);
     } catch (error) {
       return deviceErrorResponse(error);
     }
@@ -244,7 +299,7 @@ export async function handleDeviceRoutes(
 
   if (isDeviceAuthRoute(path)) {
     try {
-      return await dispatchRemoteDeviceAuth(request, path, method, apiReq.body, deps);
+      return await dispatchRemoteDeviceAuth(request, path, method, apiReq.body, caller, deps);
     } catch (error) {
       return deviceErrorResponse(error);
     }
@@ -285,12 +340,24 @@ async function dispatchRemoteAccessSettings(
   }
 
   if (method === "PUT") {
+    if (!isOperatorOrOwnerCaller(caller)) {
+      return json(
+        {
+          error: {
+            code: "forbidden",
+            message: "remote access policy mutations require local operator or owner passkey authority",
+          },
+        },
+        403,
+      );
+    }
     const body = parseZod(rawBody ?? {}, updateRemoteAccessSchema);
     const updated = await updateRemoteAccessPolicy(db, {
       enabled: body.enabled,
       carrierMode: body.carrierMode,
       publicUrl: body.publicUrl,
       relayUrl: body.relayUrl,
+      relayConsentAccepted: body.relayConsentAccepted,
       actorId,
       now,
       sync: deps.syncDeviceAuthority,
@@ -323,6 +390,7 @@ async function dispatchRemoteAccessSettings(
 }
 
 async function dispatchLocalDeviceAdmin(
+  request: Request,
   path: string,
   method: string,
   rawBody: unknown,
@@ -338,10 +406,11 @@ async function dispatchLocalDeviceAdmin(
   const defaultRelayUrl = resolveDefaultRemoteRelayUrl();
 
   if (path === "/api/v1/devices" && method === "GET") {
-    const [devices, enrollments, remoteAccess] = await Promise.all([
+    const [devices, enrollments, remoteAccess, ownerSummary] = await Promise.all([
       listOwnerDevices(db),
       listDeviceEnrollments(db),
       readRemoteAccessPolicy(db),
+      getOwnerEnrollmentSummary(db),
     ]);
     const tunnelStatus = resolveTunnelStatusSnapshot(remoteAccess, tunnelClient);
     const effectivePublicUrl = resolveEffectivePublicUrl(remoteAccess, tunnelStatus, signing.nodeId);
@@ -351,6 +420,10 @@ async function dispatchLocalDeviceAdmin(
       keyEpoch: signing.keyEpoch,
       signingFingerprint: signing.fingerprint,
       publicKeySpkiB64: signing.publicKeySpkiB64,
+      ownerEnrolled: ownerSummary.ownerEnrolled,
+      ownerName: ownerSummary.ownerName,
+      firstPasskeyDefault: FIRST_PASSKEY_DEFAULT,
+      requireSignupBeforePairing: REQUIRE_SIGNUP_BEFORE_PAIRING,
       remoteAccess: {
         ...remoteAccess,
         defaultRelayUrl,
@@ -361,6 +434,135 @@ async function dispatchLocalDeviceAdmin(
       devices,
       enrollments,
     });
+  }
+
+  if (path === "/api/v1/devices/owner/challenge" && method === "POST") {
+    if (!isOperatorOrOwnerCaller(caller)) {
+      return json(
+        {
+          error: {
+            code: "forbidden",
+            message: "owner passkey setup requires local operator or owner passkey authority",
+          },
+        },
+        403,
+      );
+    }
+    parseZod(rawBody ?? {}, ownerChallengeSchema);
+    const policy = await readRemoteAccessPolicy(db);
+    const tunnelStatus = resolveTunnelStatusSnapshot(policy, tunnelClient);
+    const effectivePublicUrl = resolveEffectivePublicUrl(policy, tunnelStatus, signing.nodeId);
+    const chg = await issueOwnerRegistrationChallenge(db, {
+      nodeId: signing.nodeId,
+      keyEpoch: signing.keyEpoch,
+      now,
+    });
+    const rpId =
+      resolveEffectiveWebAuthnRpId(policy, effectivePublicUrl) ??
+      resolveWebAuthnRpId(request.url, policy, defaultRelayUrl);
+    return json({ ...chg, rpId }, 200);
+  }
+
+  if (path === "/api/v1/devices/owner/register" && method === "POST") {
+    if (!isOperatorOrOwnerCaller(caller)) {
+      return json(
+        {
+          error: {
+            code: "forbidden",
+            message: "owner passkey registration requires local operator or owner passkey authority",
+          },
+        },
+        403,
+      );
+    }
+    const body = parseZod(rawBody ?? {}, ownerRegisterSchema);
+    const policy = await readRemoteAccessPolicy(db);
+    const tunnelStatus = resolveTunnelStatusSnapshot(policy, tunnelClient);
+    const effectivePublicUrl = resolveEffectivePublicUrl(policy, tunnelStatus, signing.nodeId);
+    const allowedOrigins = resolveAllowedWebAuthnOrigins(
+      request,
+      policy,
+      deps,
+      effectivePublicUrl,
+      signing.nodeId,
+    );
+    const allowedRpIds = resolveAllowedWebAuthnRpIds(allowedOrigins, policy);
+    const result = await registerOwnerPasskey(db, {
+      challengeId: body.challengeId,
+      ownerName: body.ownerName,
+      label: body.label ?? `${body.ownerName.trim()}'s passkey`,
+      deviceKind: body.deviceKind,
+      authKind: body.authKind,
+      publicKeySpkiB64: body.publicKeySpkiB64,
+      credentialId: body.credentialId,
+      keyEpoch: signing.keyEpoch,
+      proofAssertion: body.proofAssertion as WebAuthnAssertionInput,
+      allowedOrigins,
+      allowedRpIds,
+      actorId,
+      now,
+    });
+    const peerManager = (deps.peerLinks ?? gatewayPeerLinkManager)();
+    if (peerManager) {
+      void broadcastOwnerCredentialsToOwnerPeers(peerManager, db, { deviceSessionHub: hub }).catch(
+        () => undefined,
+      );
+    }
+    const isHttps = new URL(request.url).protocol === "https:" || isForwardedHttps(request.headers);
+    const cookie = `${DEVICE_SESSION_COOKIE}=${result.token}; HttpOnly; SameSite=Lax; Path=/${isHttps ? "; Secure" : ""}`;
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        device: result.device,
+        sessionId: result.sessionId,
+        token: result.token,
+        expiresAt: result.expiresAt,
+        role: "owner",
+        ownerName: result.device.ownerName,
+      }),
+      {
+        status: 201,
+        headers: {
+          "content-type": "application/json",
+          "set-cookie": cookie,
+        },
+      },
+    );
+  }
+
+  if (path === "/api/v1/devices/owner/revoke" && method === "POST") {
+    if (!isOperatorOrOwnerCaller(caller)) {
+      return json(
+        {
+          error: {
+            code: "forbidden",
+            message: "owner passkey revocation requires local operator or owner passkey authority",
+          },
+        },
+        403,
+      );
+    }
+    const body = parseZod(rawBody ?? {}, revokeOwnerSchema);
+    const scope = body.scope ?? DEFAULT_REVOKE_SCOPE;
+    const result = await revokeAllOwnerPasskeys(db, {
+      reason: body.reason,
+      actorId,
+      now,
+      onLocalCommit: (committed) => {
+        for (const deviceId of committed.revokedDeviceIds) {
+          hub.closeDevice(deviceId, "device_revoked");
+        }
+      },
+    });
+    if (scope === "everywhere") {
+      const peerManager = (deps.peerLinks ?? gatewayPeerLinkManager)();
+      if (peerManager) {
+        void broadcastOwnerCredentialsToOwnerPeers(peerManager, db, { deviceSessionHub: hub }).catch(
+          () => undefined,
+        );
+      }
+    }
+    return json({ ok: true, scope, ...result });
   }
 
   if (path === "/api/v1/devices/enrollments" && method === "POST") {
@@ -403,15 +605,28 @@ async function dispatchLocalDeviceAdmin(
   if (approveMatch && method === "POST") {
     const enrollmentId = decodeSegment(approveMatch[1]!);
     const body = parseZod(rawBody ?? {}, approveEnrollmentSchema);
+    if (body.role === "owner" && !isOperatorOrOwnerCaller(caller)) {
+      return json(
+        {
+          error: {
+            code: "forbidden",
+            message: "approving an owner passkey requires local operator or owner passkey authority",
+          },
+        },
+        403,
+      );
+    }
     const result = await approveDeviceEnrollment(db, {
       enrollmentId,
       confirmationCode: body.confirmationCode,
       keyEpoch: signing.keyEpoch,
+      role: body.role,
+      ownerName: body.ownerName,
       actorId,
       now,
       sync: deps.syncDeviceAuthority,
     });
-    const peerManager = gatewayPeerLinkManager();
+    const peerManager = (deps.peerLinks ?? gatewayPeerLinkManager)();
     if (peerManager) {
       void broadcastOwnerCredentialsToOwnerPeers(peerManager, db, { deviceSessionHub: hub }).catch(
         () => undefined,
@@ -458,7 +673,7 @@ async function dispatchLocalDeviceAdmin(
         });
       },
     });
-    const peerManager = gatewayPeerLinkManager();
+    const peerManager = (deps.peerLinks ?? gatewayPeerLinkManager)();
     if (peerManager) {
       void broadcastOwnerCredentialsToOwnerPeers(peerManager, db, { deviceSessionHub: hub }).catch(
         () => undefined,
@@ -471,6 +686,7 @@ async function dispatchLocalDeviceAdmin(
   if (revokeMatch && method === "POST") {
     const deviceId = decodeSegment(revokeMatch[1]!);
     const body = parseZod(rawBody ?? {}, revokeDeviceSchema);
+    const scope = body.scope ?? DEFAULT_REVOKE_SCOPE;
     const result = await revokeDevice(db, {
       deviceId,
       reason: body.reason,
@@ -481,13 +697,15 @@ async function dispatchLocalDeviceAdmin(
         hub.closeDevice(deviceId, "device_revoked");
       },
     });
-    const peerManager = gatewayPeerLinkManager();
-    if (peerManager) {
-      void broadcastOwnerCredentialsToOwnerPeers(peerManager, db, { deviceSessionHub: hub }).catch(
-        () => undefined,
-      );
+    if (scope === "everywhere") {
+      const peerManager = (deps.peerLinks ?? gatewayPeerLinkManager)();
+      if (peerManager) {
+        void broadcastOwnerCredentialsToOwnerPeers(peerManager, db, { deviceSessionHub: hub }).catch(
+          () => undefined,
+        );
+      }
     }
-    return json({ ok: true, ...result });
+    return json({ ok: true, scope, ...result });
   }
 
   return json({ error: { code: "not_found", message: `no route for ${method} ${path}` } }, 404);
@@ -498,6 +716,7 @@ async function dispatchRemoteDeviceAuth(
   path: string,
   method: string,
   rawBody: unknown,
+  caller: GatewayCallerIdentity | undefined,
   deps: DeviceRoutesDeps,
 ): Promise<Response> {
   const db = await deps.db();
@@ -512,11 +731,26 @@ async function dispatchRemoteDeviceAuth(
   const webAuthnRpId = enabled ? resolveEffectiveWebAuthnRpId(policy, effectivePublicUrl) : null;
 
   if (path === "/api/v1/device-auth/info" && method === "GET") {
+    const ownerSummary = await getOwnerEnrollmentSummary(db);
+    const directLoopback = isDirectLoopbackRequest(request);
+    const principalType = caller
+      ? isOwnerPasskeyCaller(caller) || isLocalOperatorCaller(caller)
+        ? "owner"
+        : caller.devicePrincipal
+          ? "device"
+          : "human"
+      : null;
     return json({
       nodeId: signing.nodeId,
       keyEpoch: signing.keyEpoch,
       remoteAccessEnabled: enabled,
       webAuthnRpId,
+      ownerEnrolled: ownerSummary.ownerEnrolled,
+      ownerName: ownerSummary.ownerName,
+      firstPasskeyDefault: FIRST_PASSKEY_DEFAULT,
+      requireSignupBeforePairing: REQUIRE_SIGNUP_BEFORE_PAIRING,
+      directLoopback,
+      principalType,
     });
   }
 
@@ -578,6 +812,7 @@ async function dispatchRemoteDeviceAuth(
     const body = parseZod(rawBody ?? {}, challengeSchema);
     const result = await issueDeviceAuthChallenge(db, {
       deviceId: body.deviceId,
+      role: body.role,
       nodeId: signing.nodeId,
       keyEpoch: signing.keyEpoch,
       now,
@@ -589,6 +824,7 @@ async function dispatchRemoteDeviceAuth(
     const body = parseZod(rawBody ?? {}, verifySchema);
     const result = await verifyDeviceAuthChallenge(db, {
       deviceId: body.deviceId,
+      credentialId: body.credentialId,
       challengeId: body.challengeId,
       nodeId: signing.nodeId,
       expectedNodeKeyEpoch: signing.keyEpoch,
@@ -743,7 +979,15 @@ export function resolveAllowedWebAuthnOrigins(
   }
   if (!hasForwardedProxyHeaders(request.headers)) {
     try {
-      origins.add(new URL(request.url).origin);
+      const reqUrl = new URL(request.url);
+      origins.add(reqUrl.origin);
+      const unbracketed = reqUrl.hostname.startsWith("[") && reqUrl.hostname.endsWith("]")
+        ? reqUrl.hostname.slice(1, -1)
+        : reqUrl.hostname;
+      if (isIP(unbracketed) === 4 && unbracketed.startsWith("127.") || unbracketed === "::1" || unbracketed === "localhost") {
+        origins.add(`https://${reqUrl.host}`);
+        origins.add(`http://${reqUrl.host}`);
+      }
     } catch {
       // Ignore invalid request URL.
     }
@@ -760,7 +1004,7 @@ function isRegistrableDomainHost(host: string): boolean {
 
 export function resolveSharedPasskeyDomain(
   policy: Pick<RemoteAccessPolicyState, "carrierMode" | "relayUrl">,
-  defaultRelayUrl: string = resolveDefaultRemoteRelayUrl(),
+  defaultRelayUrl: string | null = resolveDefaultRemoteRelayUrl(),
 ): string | null {
   if (policy.carrierMode !== "relay") return null;
   const rawRelay = policy.relayUrl?.trim() || defaultRelayUrl;
@@ -778,7 +1022,7 @@ export function resolveSharedPasskeyDomain(
 export function resolveWebAuthnRpId(
   origin: string,
   policy: Pick<RemoteAccessPolicyState, "carrierMode" | "relayUrl">,
-  defaultRelayUrl: string = resolveDefaultRemoteRelayUrl(),
+  defaultRelayUrl: string | null = resolveDefaultRemoteRelayUrl(),
 ): string | null {
   let host: string;
   try {
