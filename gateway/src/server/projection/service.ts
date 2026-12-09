@@ -468,12 +468,10 @@ export class GatewayProjectionService {
           return;
         }
         const typedFrame = frame as ProjectionFrame;
-        // Bypass HotCacheConsumerRunner for all Class A live signals so high-frequency status
-        // churn never writes to hotcache SQLite (Section 10 #4).
-        if (typedFrame.t === "projection" && isClassAProjectionKind(typedFrame.event?.kind)) {
-          this.enqueueFrame(typedFrame);
-          return;
-        }
+        // All sequence-numbered frames on subscribeProjections share one monotonic cursor and must
+        // flow strictly FIFO through hotCache when active; bypassing hotCache for Class A numbered
+        // frames lets them overtake earlier Class B frames and trigger false sequence gaps.
+        // Only un-numbered raw.live signals via subscribeRawLive bypass hotCache completely.
         if (this.hotCache && !this.hotCache.isClosed) {
           const eventId =
             typedFrame.t === "projection" || typedFrame.t === "durable.event" || typedFrame.t === "raw.durable"
