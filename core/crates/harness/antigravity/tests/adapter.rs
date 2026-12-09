@@ -630,3 +630,193 @@ async fn model_configuration_stays_unverified_in_the_antigravity_factory() {
         "native_model_configuration_unverified"
     );
 }
+
+#[tokio::test]
+async fn t1168_agy_acp_version_steers_via_prompt_without_cancel_and_never_interrupt_and_send() {
+    use nexus_agent::NativeSteerOutcome;
+    use nexus_contracts::SteerCapability;
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Real agy 1.5.14 fixture (>= 1.5.0) must advertise NativeSteer, NEVER InterruptAndSend.
+    let adapter_15 = AntigravityAdapter::with_command(fake_command(vec![
+        (
+            "FAKE_ACP_RAW_INITIALIZE".into(),
+            AGY_1_5_14_INITIALIZE.into(),
+        ),
+        (
+            "FAKE_ACP_RAW_RESUME".into(),
+            AGY_1_5_14_SESSION_RESUME.into(),
+        ),
+    ]));
+    adapter_15
+        .resume(AGY_1_5_14_SESSION_ID)
+        .await
+        .expect("resume via agy 1.5.14 fixture");
+    assert_eq!(
+        adapter_15.steer_capability(),
+        SteerCapability::NativeSteer,
+        "agy acp >= 1.5.0 must advertise NativeSteer (non-destructive mid-turn prompt steer), never InterruptAndSend"
+    );
+    assert_eq!(
+        adapter_15.observe_turn().steer_capability,
+        SteerCapability::NativeSteer,
+    );
+    adapter_15.kill().await;
+
+    // 2. Older agy 1.4.9 (< 1.5.0, no _meta.steering) must report None (queue-only), NEVER InterruptAndSend.
+    let mut init_14: serde_json::Value = serde_json::from_str(AGY_1_5_14_INITIALIZE).unwrap();
+    init_14["agentInfo"]["version"] = json!("1.4.9");
+    let adapter_14 = AntigravityAdapter::with_command(fake_command(vec![
+        ("FAKE_ACP_RAW_INITIALIZE".into(), init_14.to_string()),
+        (
+            "FAKE_ACP_RAW_RESUME".into(),
+            AGY_1_5_14_SESSION_RESUME.into(),
+        ),
+    ]));
+    adapter_14
+        .resume(AGY_1_5_14_SESSION_ID)
+        .await
+        .expect("resume via agy 1.4.9 fixture");
+    assert_eq!(
+        adapter_14.steer_capability(),
+        SteerCapability::None,
+        "agy acp < 1.5.0 must report None (queue-only), never destructive InterruptAndSend"
+    );
+    adapter_14.kill().await;
+
+    // 3. Mid-turn steer_active_turn on agy >= 1.5.0 must send a second session/prompt WITHOUT
+    // sending session/cancel, and Turn 1 must finish cleanly (end_turn), not cancelled.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "t1168-agy-steer-{}-{}",
+        std::process::id(),
+        nexus_common::now()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let log_path = tmp_dir.join("agy-steer-frames.jsonl");
+    let turn1_entered = tmp_dir.join("turn1.entered");
+    let script_path = tmp_dir.join("fake-agy-steer.py");
+    std::fs::write(
+        &script_path,
+        r#"#!/usr/bin/env python3
+import json, os, sys, threading
+
+log_path = os.environ["STEER_LOG"]
+entered_path = os.environ["TURN1_ENTERED"]
+init_result = json.loads(os.environ["INIT_RESULT"])
+resume_result = json.loads(os.environ["RESUME_RESULT"])
+lock = threading.Lock()
+turn1_id = None
+
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(msg) + "\n")
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": init_result})
+    elif method == "session/resume":
+        send({"jsonrpc": "2.0", "id": req_id, "result": resume_result})
+    elif method == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        if turn1_id is None:
+            turn1_id = req_id
+            with open(entered_path, "w", encoding="utf-8") as f:
+                f.write("entered")
+        else:
+            # Mid-turn steer arrived on agy >= 1.5.0: emit steer text and finish both cleanly!
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "steered-without-cancel"}
+                    }
+                }
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            send({"jsonrpc": "2.0", "id": turn1_id, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).unwrap();
+
+    let adapter_live = Arc::new(AntigravityAdapter::with_command(HarnessCommand {
+        program: script_path.to_string_lossy().into_owned(),
+        args: vec![],
+        env: vec![
+            ("STEER_LOG".into(), log_path.to_string_lossy().into_owned()),
+            (
+                "TURN1_ENTERED".into(),
+                turn1_entered.to_string_lossy().into_owned(),
+            ),
+            ("INIT_RESULT".into(), AGY_1_5_14_INITIALIZE.into()),
+            ("RESUME_RESULT".into(), AGY_1_5_14_SESSION_RESUME.into()),
+        ],
+        cwd: Some(tmp_dir.to_string_lossy().into_owned()),
+        ..Default::default()
+    }));
+    adapter_live
+        .resume(AGY_1_5_14_SESSION_ID)
+        .await
+        .expect("resume live fake agy 1.5.14");
+
+    let t1_adapter = adapter_live.clone();
+    let t1 = tokio::spawn(async move { t1_adapter.inject("first busy turn".into()).await });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !turn1_entered.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Turn 1 to reach fake agy"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let steer_res = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        adapter_live.steer_active_turn("follow-up steer".into()),
+    )
+    .await
+    .expect("mid-turn steer timed out")
+    .expect("mid-turn steer on agy 1.5.14 must succeed via prompt without cancel");
+    assert_eq!(steer_res, NativeSteerOutcome::Injected);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), t1)
+        .await
+        .expect("Turn 1 join timed out")
+        .unwrap()
+        .expect("Turn 1 must finish cleanly without cancellation");
+
+    let frames: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let methods: Vec<&str> = frames
+        .iter()
+        .filter_map(|v| v.get("method").and_then(|m| m.as_str()))
+        .collect();
+    assert!(
+        !methods.contains(&"session/cancel"),
+        "mid-turn steer on agy >= 1.5.0 must NEVER send session/cancel; methods={methods:?}"
+    );
+    assert_eq!(
+        methods.iter().filter(|&&m| m == "session/prompt").count(),
+        2,
+        "expected Turn 1 prompt + mid-turn steer prompt; methods={methods:?}"
+    );
+    adapter_live.kill().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

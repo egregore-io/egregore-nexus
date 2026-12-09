@@ -126,6 +126,47 @@ for raw in sys.stdin:
             })
             sys.stdin.close()
             sys.exit(0)
+        if mode == "burst_chunks":
+            for i in range(20):
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": f"w{i} "}
+                        }
+                    }
+                })
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"stopReason": "end_turn"}
+            })
+            continue
+        if mode == "delayed_cancel_settle":
+            if gate_prefix:
+                with open(f"{gate_prefix}.prompt1.entered", "w", encoding="utf-8") as f:
+                    f.write("entered")
+            for raw_next in sys.stdin:
+                ln = raw_next.strip()
+                if not ln:
+                    continue
+                m2 = json.loads(ln)
+                log_frame(m2)
+                if m2.get("method") == "session/cancel":
+                    time.sleep(0.18)
+                    if gate_prefix:
+                        with open(f"{gate_prefix}.cancel.settled", "w", encoding="utf-8") as f:
+                            f.write("settled")
+                    send({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"stopReason": "cancelled"}
+                    })
+                    break
+            continue
         send({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -2066,6 +2107,107 @@ async fn r3_outer_timeout_cancelling_flush_pending_projections_aborts_and_retain
         shared_sink.snapshot().is_empty(),
         "outer cancellation of flush_pending_projections must abort unfinished emitters instead of detaching them; got {:?}",
         summarize_events(&shared_sink.snapshot())
+    );
+    adapter.kill().await;
+}
+
+#[tokio::test]
+async fn t1168_acp_cancel_waits_for_prompt_settlement_before_returning() {
+    let tmp = TempDir::new("t1168-cancel-settle");
+    let log = tmp.path().join("frames.jsonl");
+    let gate_prefix = tmp.path().join("gate");
+    let adapter = DirectEngineAdapter::new(
+        py_acp_command(tmp.path(), "delayed_cancel_settle", &log, Some(&gate_prefix)),
+        AcpEngine::new(),
+    );
+    adapter.open_session().await.unwrap();
+    let sink = Arc::new(RecordingSink::default());
+    let agent = Agent::new(AdapterRegistry::default(), Arc::new(StubIdentity), sink.clone());
+    let sid = SessionId("s_t1168_cancel_settle".into());
+    agent.bind_session(sid.clone(), "a", "p", adapter.clone(), false);
+
+    let PromptAcceptanceOutcome::Submitted(receipt) = agent
+        .submit_prompt_for_acceptance(
+            &sid,
+            "long-turn".into(),
+            sink.clone(),
+            user_input_event(&sid, "long-turn", "cm_c1"),
+            TestFence::new(),
+        )
+        .await
+    else {
+        panic!("expected Submitted");
+    };
+    assert_eq!(receipt.wait().await, PromptTransportReceipt::AcceptedWritten);
+
+    let entered = PathBuf::from(format!("{}.prompt1.entered", gate_prefix.display()));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !entered.exists() {
+        assert!(tokio::time::Instant::now() < deadline, "prompt1 never entered");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let start = tokio::time::Instant::now();
+    agent.interrupt_active_turn(&sid).await.unwrap();
+    let elapsed = start.elapsed();
+    let settled = PathBuf::from(format!("{}.cancel.settled", gate_prefix.display()));
+    assert!(
+        settled.exists() && elapsed >= Duration::from_millis(120),
+        "cancel_active_turn must wait for active session/prompt to settle StopReason::Cancelled before returning (settled={}, elapsed={elapsed:?})",
+        settled.exists()
+    );
+    adapter.kill().await;
+}
+
+#[tokio::test]
+async fn t1168_acp_streaming_coalesces_burst_text_deltas() {
+    let tmp = TempDir::new("t1168-burst-coalesce");
+    let log = tmp.path().join("frames.jsonl");
+    let adapter = DirectEngineAdapter::new(
+        py_acp_command(tmp.path(), "burst_chunks", &log, None),
+        AcpEngine::new(),
+    );
+    adapter.open_session().await.unwrap();
+    let sink = Arc::new(RecordingSink::default());
+    let agent = Agent::new(AdapterRegistry::default(), Arc::new(StubIdentity), sink.clone());
+    let sid = SessionId("s_t1168_burst".into());
+    agent.bind_session(sid.clone(), "a", "p", adapter.clone(), false);
+
+    let PromptAcceptanceOutcome::Submitted(receipt) = agent
+        .submit_prompt_for_acceptance(
+            &sid,
+            "burst".into(),
+            sink.clone(),
+            user_input_event(&sid, "burst", "cm_b1"),
+            TestFence::new(),
+        )
+        .await
+    else {
+        panic!("expected Submitted");
+    };
+    assert_eq!(receipt.wait().await, PromptTransportReceipt::AcceptedWritten);
+    agent.wait_for_turn_completion(&sid).await.unwrap();
+    agent.flush_pending_projections(Duration::from_secs(2)).await;
+
+    let events = sink.snapshot();
+    let text_chunks: Vec<&str> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            WsEvent::AgentUpdate {
+                kind: AgentUpdateKind::Text,
+                data,
+                ..
+            } => data.get("text").and_then(|v| v.as_str()),
+            _ => None,
+        })
+        .collect();
+    let combined: String = text_chunks.iter().copied().collect();
+    let expected: String = (0..20).map(|i| format!("w{i} ")).collect();
+    assert_eq!(combined, expected, "all 20 burst words must arrive intact in order");
+    assert!(
+        text_chunks.len() < 10,
+        "20 rapid burst text deltas must coalesce into fewer emitted frames, got {} frames: {text_chunks:?}",
+        text_chunks.len()
     );
     adapter.kill().await;
 }
