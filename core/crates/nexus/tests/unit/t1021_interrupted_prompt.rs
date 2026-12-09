@@ -4264,3 +4264,98 @@ async fn t1029_r3_atomic_try_retain_operator_queued_closes_post_deadline_stop_ra
         .iter()
         .any(|p| p.id == ret_id && p.retained_after_queue_admission));
 }
+
+#[tokio::test]
+async fn t1038_t963_red_busy_operator_held_out_of_native_queue_and_cancelled_on_stop() {
+    let rig = make_t1021_rig(T1021OnEnter::Queue, true).await;
+    let session_id = "s_red_t1038_t963";
+    let (state, operator, worker) = setup_t1029_worker_state(&rig, session_id).await;
+    let repo = CommandIntents::new(&state.store);
+
+    // 1. Open an active native Claude turn.
+    let now_ms = u64::try_from(nexus_common::now()).unwrap_or(1);
+    rig.completion.observe_hooks(
+        &[ClaudeHookRecord {
+            end_offset: 100,
+            hook_at_ms: Some(now_ms),
+            session_id: Some("native_t1021".into()),
+            prompt_id: Some("prompt_red_1".into()),
+            kind: Some("UserPromptSubmit".into()),
+            valid: true,
+            prompt: Some("active turn 1".into()),
+            agent_id: None,
+            agent_type: None,
+            agent_transcript_path: None,
+            model: None,
+            task: None,
+            model_switch: None,
+            background_tasks: None,
+        }],
+        Some(100),
+        true,
+    );
+    assert!(rig.completion.has_open_turn());
+
+    // 2. Enqueue operator prompt A while busy: T-1038 requires holding A in command_intents
+    //    (pending) rather than pushing A into Claude's native queue where Escape lets Claude run it.
+    let prompt_a = "ALPHA_SHOULD_NOT_RUN";
+    repo.insert_pending(t1029_prompt_intent(
+        "cmd_red_a",
+        "cm_red_a",
+        &operator,
+        session_id,
+        prompt_a,
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let row_before_stop = repo.get("cmd_red_a").await.unwrap().unwrap();
+    assert_eq!(
+        row_before_stop.status, "pending",
+        "T-1038: operator prompt A must stay pending in command_intents while Claude is busy"
+    );
+    assert!(
+        rig.fake.snapshot(|s| s.pasted_log.is_empty()),
+        "T-1038: operator prompt A must not be pasted into Claude's native queue while busy"
+    );
+
+    // 3. Fire harness.interrupt via daemon routing: Stop must cancel pre-Stop pending A as interrupted.
+    let caller = nexus_contracts::Caller {
+        agent_id: operator.agent_id.clone(),
+        session: operator.session_id.clone(),
+        name: "operator".into(),
+        project: "default".into(),
+        tier: nexus_contracts::Tier::Admin,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+    };
+    let resp = crate::daemon::routing::route_request(
+        &state,
+        Some(caller),
+        nexus_contracts::Request {
+            jsonrpc: "2.0".into(),
+            id: Some(nexus_contracts::RequestId::Num(1)),
+            method: "harness.interrupt".into(),
+            params: Some(serde_json::json!({
+                "name": "claude-t1029",
+                "agentId": "a_t1029",
+                "sessionId": session_id,
+            })),
+        },
+    )
+    .await;
+    assert!(resp.error.is_none(), "harness.interrupt must succeed: {resp:?}");
+
+    let row_after_stop = repo.get("cmd_red_a").await.unwrap().unwrap();
+    assert_eq!(
+        row_after_stop.status, "cancelled",
+        "T-1038/T-1021: Stop must cancel pre-Stop pending operator prompt A"
+    );
+    assert!(
+        rig.fake.snapshot(|s| s.submitted_log.is_empty()),
+        "T-1038: cancelled prompt A must never run"
+    );
+    worker.abort();
+}

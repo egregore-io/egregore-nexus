@@ -900,3 +900,22 @@ fn t1165_2a_unwrap_pasted_content_and_transcript_queue_state() {
     );
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn t1038_red_claude_v2_1_334_ctrl_x_ctrl_s_queued_chrome_recognized() {
+    let screen = "\
+────────────────────────────────────────
+❯ ALPHA_SHOULD_NOT_RUN
+  ⎿  Queued · ctrl+x ctrl+s to send now
+────────────────────────────────────────
+❯
+────────────────────────────────────────
+  Press up to edit queued messages
+";
+    let entries = nexus_harness_claude::native::input_recovery::native_queue_entries(screen);
+    assert_eq!(
+        entries,
+        vec!["ALPHA_SHOULD_NOT_RUN".to_string()],
+        "Claude v2.1.334 ctrl+x ctrl+s queued chrome must be recognized by native_queue_entries"
+    );
+}
