@@ -558,13 +558,14 @@ fn classify_adopted_hook(value: &Value, root: &str) -> Boundary {
             Boundary::Resume
         }
         Some("SessionStart") if value["payload"]["source"].as_str() == Some("compact") => {
-            Boundary::Activity
+            Boundary::CompactEnd
         }
+        Some("PreCompact") => Boundary::CompactStart,
+        Some("PostCompact") => Boundary::CompactEnd,
         Some("SubagentStop") => Boundary::SubagentStop,
         Some(
             "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionRequest"
-            | "Notification" | "SubagentStart" | "PreCompact" | "PostCompact"
-            | "PostModelSwitch",
+            | "Notification" | "SubagentStart" | "PostModelSwitch",
         ) => Boundary::Activity,
         _ => Boundary::Uncertain,
     }
@@ -2600,6 +2601,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
         let mut saw_session_start = false;
         let mut saw_subagent_stop = false;
         let mut saw_stop_interrupt = false;
+        let mut saw_compact_end = false;
         let mut subagent_actions: Vec<SubagentHookAction> = Vec::new();
         let mut inputs = self.accepted_inputs.lock().unwrap();
         for record in records {
@@ -2827,6 +2829,9 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         && self.resume_root.is_some();
                     saw_session_start = true;
                 }
+                Some("PostCompact") if state.open.is_none() => {
+                    saw_compact_end = true;
+                }
                 Some(
                     "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionRequest",
                 ) => {
@@ -2920,7 +2925,13 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
         if saw_session_start {
             self.kick_setup_monitor();
         }
-        if (resumed || saw_subagent_stop || saw_stop_interrupt) && complete {
+        if (resumed
+            || saw_session_start
+            || saw_subagent_stop
+            || saw_stop_interrupt
+            || saw_compact_end)
+            && complete
+        {
             let source = self.hook_log.lock().unwrap().clone();
             if let (Some(path), Some(len)) = (source, file_len) {
                 self.capture_adopted_idle(&path, Some(len));
