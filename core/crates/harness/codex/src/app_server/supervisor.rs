@@ -1483,6 +1483,7 @@ impl CodexAppServer {
                 if libc::setsid() == -1 {
                     libc::setpgid(0, 0);
                 }
+                nexus_common::isolate_child_session_keyring_for_pre_exec()?;
                 Ok(())
             });
         }

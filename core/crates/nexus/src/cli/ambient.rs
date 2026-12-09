@@ -24,6 +24,11 @@ const AGENT_SHELL_MARKERS: &[&str] = &[
     "CLAUDE_CODE_ENTRYPOINT",
     "ANTIGRAVITY_AGENT",
     "ANTIGRAVITY_CONVERSATION_ID",
+    "OPENCODE_SESSION_ID",
+    "OPENCODE_SERVER_URL",
+    "GEMINI_CLI_SESSION_ID",
+    "HERMES_SESSION_ID",
+    "HERMES_AGENT",
 ];
 
 #[cfg(test)]
@@ -45,6 +50,11 @@ const IDENTITY_ENV_KEYS: &[&str] = &[
     "CLAUDE_CODE_ENTRYPOINT",
     "ANTIGRAVITY_AGENT",
     "ANTIGRAVITY_CONVERSATION_ID",
+    "OPENCODE_SESSION_ID",
+    "OPENCODE_SERVER_URL",
+    "GEMINI_CLI_SESSION_ID",
+    "HERMES_SESSION_ID",
+    "HERMES_AGENT",
 ];
 
 /// Read an ambient identity from the environment, if present.
@@ -77,6 +87,13 @@ pub fn identity_from_env_result() -> Result<Option<RegisterRequest>, ContractErr
                 message: format!(
                     "agent shell marker {marker} is set without NEXUS_NAME/NEXUS_AGENT_ID and NEXUS_CLIENT_KEY; refusing implicit local-operator fallback"
                 ),
+            });
+        }
+        if let Err(denial) = crate::operator_provenance::check_current_process_operator_eligibility()
+        {
+            return Err(ContractError {
+                code: codes::UNAUTHORIZED,
+                message: denial.message(),
             });
         }
         return Ok(None);
