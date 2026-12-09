@@ -4607,3 +4607,277 @@ async fn t543_claude_declares_native_composer_queue_without_bus_interrupt_author
     );
     assert!(!transport.accepts_prompt_while_busy(&session));
 }
+
+async fn setup_t1165_2a_bridge(
+    session_id: &str,
+) -> (
+    tempfile::TempDir,
+    Arc<nexus_store::Store>,
+    SessionId,
+    nexus_harness_claude::native::bridge::ClaudeNativeBridgePaths,
+    std::path::PathBuf,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId(session_id.into());
+    let paths =
+        nexus_harness_claude::native::bridge::ClaudeNativeBridgePaths::new(tmp.path(), &session);
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+    std::fs::write(&paths.hook_log_path, "").unwrap();
+    let transcript_path = paths.bridge_dir.join("transcript.jsonl");
+    std::fs::write(&transcript_path, "").unwrap();
+    nexus_harness_claude::storage::ClaudeRuntimeStateRepo::new(&store)
+        .upsert_launch(nexus_harness_claude::storage::ClaudeRuntimeLaunch {
+            runtime_id: session.clone(),
+            bridge_dir: paths.bridge_dir.clone(),
+            claude_session_id: Some("native".into()),
+            launch_cwd: tmp.path().to_path_buf(),
+            transcript_path: Some(transcript_path.clone()),
+            bridge_pid: None,
+            hook_pids_json: None,
+        })
+        .await
+        .unwrap();
+    (tmp, store, session, paths, transcript_path)
+}
+
+#[tokio::test]
+async fn t1165_2a_transcript_queue_operation_confirms_native_queued_without_screen_queue_row() {
+    use nexus_contracts::OperatorPromptAdmission;
+    use nexus_harness_claude::native::forwarder::forward_once_with_observations;
+    use std::io::Write;
+
+    let native = native_rig(OnEnter::ClearOnly, &[]).await;
+    let (_tmp, store, session, paths, transcript_path) =
+        setup_t1165_2a_bridge("s_t1165_2a_queued").await;
+
+    // Initial forward pass binds the live transcript source to `native.completion`.
+    forward_once_with_observations(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(DiscardClaudeDisplay),
+        None,
+        Some(native.completion.clone()),
+    )
+    .await
+    .unwrap();
+
+    // Mark Claude busy on an active turn so `admit_operator_prompt` takes the native queue path.
+    let busy_hook = native_hook("UserPromptSubmit", "earlier turn", 1);
+    native.completion.observe_hooks(&[busy_hook], Some(1), true);
+    assert!(native.completion.has_open_turn());
+
+    let prompt = "T1165_2A_LONG_PASTED_PROMPT\nwith a second line";
+    let observer = Arc::new(CountAcceptance::default());
+    let fake = native.rig.fake.clone();
+    let completion_bg = native.completion.clone();
+    let store_bg = store.clone();
+    let session_bg = session.clone();
+    let paths_bg = paths.clone();
+    let transcript_bg = transcript_path.clone();
+    let prompt_owned = prompt.to_string();
+
+    let writer_task = tokio::spawn(async move {
+        wait_for("enter written", || fake.snapshot(|s| s.enters) >= 1).await;
+        let line = serde_json::json!({
+            "type": "queue-operation",
+            "operation": "enqueue",
+            "timestamp": "2026-12-09T04:50:00.000Z",
+            "sessionId": "native",
+            "content": format!("<pasted_content id=\"bc14\">\n{prompt_owned}\n</pasted_content id=\"bc14\">"),
+        });
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_bg)
+            .unwrap();
+        writeln!(f, "{line}").unwrap();
+        f.flush().unwrap();
+        forward_once_with_observations(
+            store_bg,
+            session_bg,
+            paths_bg,
+            Arc::new(DiscardClaudeDisplay),
+            None,
+            Some(completion_bg),
+        )
+        .await
+        .unwrap();
+    });
+
+    let admission = tokio::time::timeout(
+        Duration::from_secs(6),
+        native
+            .harness
+            .admit_operator_prompt(prompt, observer.clone()),
+    )
+    .await
+    .expect("transcript queue-operation should confirm NativeQueued promptly")
+    .expect("admit_operator_prompt should succeed from transcript queue-operation even without a screen queue row");
+    writer_task.await.unwrap();
+    assert_eq!(admission, OperatorPromptAdmission::NativeQueued);
+    assert_eq!(observer.count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn t1165_2a_transcript_queue_operation_drives_send_now_ready_without_screen_queue_row() {
+    use nexus_harness_claude::native::forwarder::forward_once_with_observations;
+    use std::io::Write;
+
+    let native = native_rig(OnEnter::ClearOnly, &[]).await;
+    let (_tmp, store, session, paths, transcript_path) =
+        setup_t1165_2a_bridge("s_t1165_2a_send_now").await;
+
+    let append_and_forward = |record: serde_json::Value| {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        writeln!(f, "{record}").unwrap();
+        f.flush().unwrap();
+        forward_once_with_observations(
+            store.clone(),
+            session.clone(),
+            paths.clone(),
+            Arc::new(DiscardClaudeDisplay),
+            None,
+            Some(native.completion.clone()),
+        )
+    };
+
+    // Initial pass binds transcript source.
+    forward_once_with_observations(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(DiscardClaudeDisplay),
+        None,
+        Some(native.completion.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        claude_send_queued_now_ready(&native.rig.screen, native.completion.as_ref()),
+        Ok(false)
+    );
+
+    // Internal <task-notification> enqueues must NOT look like user queued prompts.
+    append_and_forward(serde_json::json!({
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "sessionId": "native",
+        "content": "<task-notification>\n<task-id>abc</task-id>\n</task-notification>",
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        claude_send_queued_now_ready(&native.rig.screen, native.completion.as_ref()),
+        Ok(false),
+        "task-notification enqueue must not enable send-now"
+    );
+
+    // Real user enqueue enables send-now even when the screen shows no queue row.
+    append_and_forward(serde_json::json!({
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "sessionId": "native",
+        "content": "queued follow-up prompt",
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        claude_send_queued_now_ready(&native.rig.screen, native.completion.as_ref()),
+        Ok(true),
+        "transcript enqueue must enable send-now without screen scraping"
+    );
+
+    // Matching remove clears the queue entry.
+    append_and_forward(serde_json::json!({
+        "type": "queue-operation",
+        "operation": "remove",
+        "sessionId": "native",
+        "content": "queued follow-up prompt",
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        claude_send_queued_now_ready(&native.rig.screen, native.completion.as_ref()),
+        Ok(false),
+        "matching remove must clear transcript queue"
+    );
+
+    // Enqueue + dequeue cycle.
+    append_and_forward(serde_json::json!({
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "sessionId": "native",
+        "content": "second queued prompt",
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        claude_send_queued_now_ready(&native.rig.screen, native.completion.as_ref()),
+        Ok(true)
+    );
+    append_and_forward(serde_json::json!({
+        "type": "queue-operation",
+        "operation": "dequeue",
+        "sessionId": "native",
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        claude_send_queued_now_ready(&native.rig.screen, native.completion.as_ref()),
+        Ok(false)
+    );
+
+    // Enqueue + popAll cycle.
+    append_and_forward(serde_json::json!({
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "sessionId": "native",
+        "content": "third queued prompt",
+    }))
+    .await
+    .unwrap();
+    append_and_forward(serde_json::json!({
+        "type": "queue-operation",
+        "operation": "popAll",
+        "sessionId": "native",
+        "content": "third queued prompt",
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        claude_send_queued_now_ready(&native.rig.screen, native.completion.as_ref()),
+        Ok(false)
+    );
+
+    // Reconcile when a matching `user` row arrives without a prior remove/dequeue.
+    append_and_forward(serde_json::json!({
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "sessionId": "native",
+        "content": "reconciled prompt",
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        claude_send_queued_now_ready(&native.rig.screen, native.completion.as_ref()),
+        Ok(true)
+    );
+    append_and_forward(serde_json::json!({
+        "type": "user",
+        "sessionId": "native",
+        "timestamp": "2026-12-09T04:50:10.000Z",
+        "message": { "role": "user", "content": "reconciled prompt" },
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        claude_send_queued_now_ready(&native.rig.screen, native.completion.as_ref()),
+        Ok(false),
+        "matching user row must reconcile stale transcript queue entry"
+    );
+}
