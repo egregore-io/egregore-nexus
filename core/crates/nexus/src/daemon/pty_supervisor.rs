@@ -6264,7 +6264,7 @@ fn resolve_mux_host_binary(nexus_exe: &str) -> Option<PathBuf> {
     None
 }
 
-fn merge_agent_memory_env(
+pub(crate) fn merge_agent_memory_env(
     resolved: &nexus_common::ResolvedAgentMemory,
     nexus_env: Vec<(String, String)>,
 ) -> Vec<(String, String)> {
@@ -10889,13 +10889,14 @@ pub fn opencode_plugin_env_with_mcp_hub(
     env
 }
 
-fn nexus_runtime_env(
+pub(crate) fn nexus_runtime_env_with_home(
     session: &SessionId,
     agent_id: &str,
     name: Option<&str>,
     project: &str,
     client_key: &str,
     agent: &str,
+    explicit_nexus_home: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut env = vec![
         ("NEXUS_SESSION_ID".to_string(), session.0.clone()),
@@ -10911,11 +10912,17 @@ fn nexus_runtime_env(
     if let Some(name) = name {
         env.push(("NEXUS_NAME".to_string(), name.to_string()));
     }
-    // The tmux launcher first scrubs every inherited `NEXUS_*` variable so stale operator
-    // identity cannot leak into a harness. Restore only daemon IPC discovery and the operator's
-    // explicit Tokio runtime bound; child processes never receive direct durable-store
-    // coordinates.
-    for key in ["NEXUS_HOME", "NEXUS_NO_AUTOSTART", "TOKIO_WORKER_THREADS"] {
+    if let Some(home) = explicit_nexus_home {
+        env.push(("NEXUS_HOME".to_string(), home.to_string()));
+    } else if let Ok(value) = std::env::var("NEXUS_HOME") {
+        if !value.is_empty() {
+            env.push(("NEXUS_HOME".to_string(), value));
+        }
+    }
+    // Launchers first scrub every inherited `NEXUS_*` variable so stale operator identity
+    // cannot leak into a harness. Restore only daemon IPC discovery and the operator's explicit
+    // Tokio runtime bound; child processes never receive direct durable-store coordinates.
+    for key in ["NEXUS_NO_AUTOSTART", "TOKIO_WORKER_THREADS"] {
         if let Ok(value) = std::env::var(key) {
             if !value.is_empty() {
                 env.push((key.to_string(), value));
@@ -10923,6 +10930,17 @@ fn nexus_runtime_env(
         }
     }
     env
+}
+
+fn nexus_runtime_env(
+    session: &SessionId,
+    agent_id: &str,
+    name: Option<&str>,
+    project: &str,
+    client_key: &str,
+    agent: &str,
+) -> Vec<(String, String)> {
+    nexus_runtime_env_with_home(session, agent_id, name, project, client_key, agent, None)
 }
 
 const INHERITED_NEXUS_IDENTITY_ENV_KEYS: &[&str] = &[
@@ -10941,7 +10959,10 @@ const INHERITED_NEXUS_IDENTITY_ENV_KEYS: &[&str] = &[
     NEXUS_MCP_SUPPRESSED_SERVERS_ENV,
 ];
 
-fn with_nexus_cli_path(mut env: Vec<(String, String)>, nexus_exe: &str) -> Vec<(String, String)> {
+pub(crate) fn with_nexus_cli_path(
+    mut env: Vec<(String, String)>,
+    nexus_exe: &str,
+) -> Vec<(String, String)> {
     // Codex shell snapshots can intentionally replace PATH with a conservative login-shell value.
     // Keep the executable as an explicit launch capability so the bus skill never depends on PATH.
     env.push(("NEXUS_CLI".to_string(), nexus_exe.to_string()));

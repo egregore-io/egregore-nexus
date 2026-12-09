@@ -841,7 +841,8 @@ impl Agent {
             .await
             .map_err(|e| (None, e))?;
         let resolved_memory = self.resolve_agent_memory(&env, None);
-        let env = Self::merge_resolved_memory_env(&resolved_memory, env);
+        let mut env = Self::merge_resolved_memory_env(&resolved_memory, env);
+        ensure_session_id_env(&mut env, &session);
         let ctx = LaunchCtx {
             cwd,
             resume_configured_model: resume_model,
@@ -1581,6 +1582,11 @@ fn env_value(env: &[(String, String)], key: &str) -> Option<String> {
     env.iter()
         .find_map(|(k, v)| (k == key).then(|| v.clone()))
         .filter(|v| !v.is_empty())
+}
+
+pub(crate) fn ensure_session_id_env(env: &mut Vec<(String, String)>, session: &SessionId) {
+    env.retain(|(k, _)| k != "NEXUS_SESSION_ID");
+    env.push(("NEXUS_SESSION_ID".to_string(), session.0.clone()));
 }
 
 /// Discriminates the two injection paths so `relay_turn` knows whether to emit a `user_input`
@@ -2756,12 +2762,8 @@ impl AgentTurnExecutionPort for Agent {
 
         // Mint the adapter (factory always exists for a known harness).
         let resolved_memory = self.resolve_agent_memory(&[], Some(req.kind.as_str()));
-        let env: Vec<(String, String)> = resolved_memory
-            .env
-            .iter()
-            .filter(|(k, v)| nexus_common::validate_launch_env_entry(k, v).is_ok())
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let mut env = Self::merge_resolved_memory_env(&resolved_memory, Vec::new());
+        ensure_session_id_env(&mut env, &session);
         let adapter = self
             .registry
             .get(

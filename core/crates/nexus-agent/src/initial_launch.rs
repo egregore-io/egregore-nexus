@@ -473,7 +473,8 @@ impl Agent {
                 self.native_authentication
             };
             let resolved_memory = self.resolve_agent_memory(&env, None);
-            let env = Self::merge_resolved_memory_env(&resolved_memory, env);
+            let mut env = Self::merge_resolved_memory_env(&resolved_memory, env);
+            crate::service::ensure_session_id_env(&mut env, &session);
             let ctx = LaunchCtx {
                 cwd,
                 native_authentication: policy,

@@ -297,6 +297,7 @@ async fn launch_ctx_and_codex_opts_inject_agy_defaults_and_agent_overrides() {
 
     // Headless ACP launch ctx for agy gets normalized GOMEMLIMIT=1572864000B (1500MiB) and GOGC=50
     let (_resolved_cwd, agy_env) = state.agent_launch_ctx(
+        &SessionId("s_agy_default".into()),
         "a_agy_default",
         Some("agy-agent"),
         "default",
@@ -304,6 +305,7 @@ async fn launch_ctx_and_codex_opts_inject_agy_defaults_and_agent_overrides() {
         "nexus_ck_1",
         Some(cwd.to_string_lossy().into_owned()),
     );
+    assert!(agy_env.contains(&("NEXUS_SESSION_ID".to_string(), "s_agy_default".to_string())));
     assert!(agy_env.contains(&("GOMEMLIMIT".to_string(), "1572864000B".to_string())));
     assert!(agy_env.contains(&("GOGC".to_string(), "50".to_string())));
 
@@ -342,6 +344,7 @@ async fn launch_ctx_and_codex_opts_inject_agy_defaults_and_agent_overrides() {
 
     // Headless ACP launch ctx picks up per-agent override + inherited agy GOGC; mode=none omits both
     let (_resolved_cwd, custom_env) = state.agent_launch_ctx(
+        &SessionId("s_agy_custom".into()),
         "a_agy_custom",
         Some("custom"),
         "default",
@@ -359,6 +362,7 @@ async fn launch_ctx_and_codex_opts_inject_agy_defaults_and_agent_overrides() {
     assert!(custom_env.contains(&("GOGC".to_string(), "50".to_string())));
 
     let (_resolved_cwd_none, none_env) = state.agent_launch_ctx(
+        &SessionId("s_agy_none".into()),
         "a_agy_none",
         Some("none-agent"),
         "default",
@@ -730,6 +734,7 @@ async fn per_agent_ipc_endpoints_manage_inherit_custom_none_with_harness_aware_e
         );
 
         let (_cwd, headless_env) = state.agent_launch_ctx(
+            &SessionId(format!("s_go_headless_{expected_bytes}")),
             "a_agy_agent",
             Some("agy-agent"),
             "default",

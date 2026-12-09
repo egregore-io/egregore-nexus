@@ -1070,6 +1070,7 @@ impl AppState {
                     .or(fresh_row.agent_id.as_deref())
                     .unwrap_or(fresh_name);
                 let (cwd, mut env) = self.agent_launch_ctx(
+                    sid,
                     akey,
                     Some(fresh_name),
                     &fresh_row.project,
