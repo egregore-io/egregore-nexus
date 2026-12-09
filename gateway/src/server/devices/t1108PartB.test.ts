@@ -1,0 +1,1449 @@
+// @vitest-environment node
+import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign } from "node:crypto";
+import { request as httpRequest, type IncomingMessage } from "node:http";
+import * as httpsModule from "node:https";
+import { request as httpsRequest } from "node:https";
+import net, { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+import { createClient, type Client } from "@libsql/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import WebSocket from "ws";
+
+import { attachAguiWsUpgrade, routeRequest } from "@server/agui/ws.mjs";
+import { createHeadlessGatewayServer, type HeadlessGatewayDispatchers } from "@server/gateway/headless";
+import { makeGetLoginHandler } from "@server/httpApi/login";
+import { loadOrCreateNodeSigningIdentity } from "@server/peer/nodeIdentity";
+import { PeerLinkManager } from "@server/peer/manager";
+import { PEER_WS_PATH } from "@server/peer/protocol";
+import { createPeerRelayMember } from "@server/peer/store";
+import {
+  authorizeOriginRemoteSessionCaller,
+  registerPeerSessionHandlers,
+  syncOwnerCredentialsWithPeer,
+} from "@server/peer/sessionProxy";
+import { TunnelClient } from "@server/remote/tunnelClient";
+import { REMOTE_TUNNEL_WS_PATH } from "@server/remote/tunnelProtocol";
+import { TunnelRelay } from "@server/remote/tunnelRelay";
+import { GatewayChangeBus } from "@server/store/changeBus";
+import { migrateGatewayStore } from "@server/store/migrations";
+import { makeDispatch } from "../../routes/api/v1/$";
+import {
+  canonicalDeviceAuthPayload,
+  canonicalEnrollmentProofPayload,
+  sha256Buffer,
+} from "./crypto";
+import { DeviceSessionHub } from "./sessionHub";
+import {
+  listOwnerDevices,
+  readRemoteAccessPolicy,
+  updateRemoteAccessPolicy,
+} from "./store";
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  while (cleanups.length > 0) {
+    await Promise.resolve().then(() => cleanups.pop()!()).catch(() => undefined);
+  }
+  while (tempDirs.length > 0) {
+    await rm(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+async function createTempDb(prefix: string): Promise<{ dir: string; db: Client }> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
+  cleanups.push(() => db.close());
+  await migrateGatewayStore(db);
+  return { dir, db };
+}
+
+function generateEs256Passkey(credentialId = `cred_${randomBytes(12).toString("base64url")}`) {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const spkiB64 = (publicKey.export({ format: "der", type: "spki" }) as Buffer).toString("base64");
+  const fingerprint = sha256Buffer(Buffer.from(spkiB64, "base64")).toString("hex");
+  return {
+    credentialId,
+    authKind: "webauthn_es256" as const,
+    spkiB64,
+    fingerprint,
+    buildAssertion(opts: {
+      challengeB64: string;
+      origin: string;
+      rpId?: string;
+      type?: "webauthn.get" | "webauthn.create";
+      flags?: number;
+      signCount?: number;
+    }) {
+      const rpId = opts.rpId ?? new URL(opts.origin).hostname;
+      const authData = Buffer.alloc(37);
+      sha256Buffer(rpId).copy(authData, 0);
+      authData[32] = opts.flags ?? 0x05;
+      authData.writeUInt32BE(opts.signCount ?? 1, 33);
+      const clientDataJSON = Buffer.from(
+        JSON.stringify({
+          type: opts.type ?? "webauthn.get",
+          challenge: opts.challengeB64,
+          origin: opts.origin,
+          crossOrigin: false,
+        }),
+        "utf8",
+      );
+      const signedData = Buffer.concat([authData, sha256Buffer(clientDataJSON)]);
+      const signature = cryptoSign("sha256", signedData, privateKey);
+      return {
+        authenticatorDataB64: authData.toString("base64url"),
+        clientDataJSONB64: clientDataJSON.toString("base64url"),
+        signatureB64: signature.toString("base64url"),
+        type: opts.type ?? "webauthn.get",
+      };
+    },
+  };
+}
+
+function httpOverRelay(options: {
+  port: number;
+  hostHeader: string;
+  method?: string;
+  path: string;
+  headers?: Record<string, string>;
+  body?: string;
+}): Promise<{ status: number; headers: IncomingMessage["headers"]; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: "127.0.0.1",
+        port: options.port,
+        method: options.method ?? "GET",
+        path: options.path,
+        headers: {
+          ...options.headers,
+          host: options.hostHeader,
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+        res.on("error", reject);
+      },
+    );
+    req.on("error", reject);
+    if (options.body !== undefined) req.write(options.body);
+    req.end();
+  });
+}
+
+function encodeTerminalFrame(kind: number, payload: Buffer): Buffer {
+  const header = Buffer.alloc(5);
+  header.writeUInt8(kind, 0);
+  header.writeUInt32BE(payload.length, 1);
+  return Buffer.concat([header, payload]);
+}
+
+async function createFakeDaemonSocket(dir: string, tokenHolder: { token: string; bootId: string }) {
+  const nexusHome = join(dir, "nexus-home");
+  await mkdir(nexusHome, { recursive: true });
+  const ipcSockPath = join(nexusHome, "daemon-ipc.sock");
+  let queryCalls = 0;
+
+  const server = createNetServer((conn) => {
+    let buf = Buffer.alloc(0);
+    conn.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const newline = buf.indexOf("\n");
+      if (newline < 0) return;
+      const line = buf.subarray(0, newline).toString("utf8");
+      buf = buf.subarray(newline + 1);
+      const req = JSON.parse(line) as { method?: string };
+      if (req.method === "local.operator.token") {
+        queryCalls += 1;
+        conn.write(
+          `${JSON.stringify({
+            ok: true,
+            result: {
+              token: tokenHolder.token,
+              daemonBootId: tokenHolder.bootId,
+              name: "operator",
+              project: "default",
+            },
+          })}\n`,
+        );
+      } else {
+        conn.write(`${JSON.stringify({ ok: false, error: { code: "unknown_method", message: "unknown" } })}\n`);
+      }
+      conn.end();
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(ipcSockPath, resolve));
+  cleanups.push(
+    () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      }),
+  );
+  await writeFile(
+    join(nexusHome, "daemon.json"),
+    JSON.stringify({
+      version: 1,
+      pid: process.pid,
+      daemonBootId: tokenHolder.bootId,
+      ipcSocket: ipcSockPath,
+      startedAt: Date.now(),
+    }),
+  );
+  return { nexusHome, getQueryCalls: () => queryCalls };
+}
+
+async function startFakeTerminalEndpoint(manifestDir: string, sessionId: string) {
+  await mkdir(manifestDir, { recursive: true });
+  const sockPath = join(manifestDir, `term-${sessionId}.sock`);
+  const token = `tok_${sessionId}`;
+  const openSockets = new Set<Socket>();
+
+  const netServer = createNetServer((conn) => {
+    openSockets.add(conn);
+    conn.on("close", () => openSockets.delete(conn));
+    let buf = Buffer.alloc(0);
+    let authed = false;
+    conn.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 5) {
+        const kind = buf.readUInt8(0);
+        const len = buf.readUInt32BE(1);
+        if (buf.length < 5 + len) break;
+        const payload = buf.subarray(5, 5 + len);
+        buf = buf.subarray(5 + len);
+        if (!authed && kind === 0x01 && payload.toString("utf8") === token) {
+          authed = true;
+          conn.write(encodeTerminalFrame(0x10, Buffer.from(sessionId, "utf8")));
+          conn.write(encodeTerminalFrame(0x11, Buffer.from("pty-ready\r\n", "utf8")));
+        }
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => netServer.listen(sockPath, resolve));
+  await writeFile(
+    join(manifestDir, `${sessionId.replace(/[/:.]/g, "-")}.json`),
+    JSON.stringify({ session_id: sessionId, path: sockPath, token }),
+  );
+  cleanups.push(async () => {
+    for (const s of openSockets) s.destroy();
+    await new Promise<void>((resolve) => netServer.close(() => resolve()));
+  });
+}
+
+describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero default relay", () => {
+  it("(a) fails closed on unauthenticated loopback, removes POST /api/v1/auth/operator-token, and verifies x-nexus-operator-token via daemon IPC", async () => {
+    const { dir, db } = await createTempDb("nexus-t1108-a-");
+    const tokenHolder = { token: "nx_op_valid_boot1", bootId: "boot_1" };
+    const daemon = await createFakeDaemonSocket(dir, tokenHolder);
+
+    const ipcMod = (await import("@server/daemon/ipc")) as Record<string, unknown>;
+    expect(typeof ipcMod.verifyDaemonOperatorToken).toBe("function");
+    const verifyDaemonOperatorToken = ipcMod.verifyDaemonOperatorToken as (
+      token: string,
+      opts?: { nexusHome?: string },
+    ) => Promise<boolean>;
+
+    // First call queries daemon IPC and caches (bootId, token).
+    expect(await verifyDaemonOperatorToken("nx_op_valid_boot1", { nexusHome: daemon.nexusHome })).toBe(true);
+    expect(daemon.getQueryCalls()).toBe(1);
+    // Repeated match hits cache without another IPC round-trip.
+    expect(await verifyDaemonOperatorToken("nx_op_valid_boot1", { nexusHome: daemon.nexusHome })).toBe(true);
+    expect(daemon.getQueryCalls()).toBe(1);
+    // Mismatch triggers one refresh, still rejects wrong token.
+    expect(await verifyDaemonOperatorToken("nx_op_wrong", { nexusHome: daemon.nexusHome })).toBe(false);
+    expect(daemon.getQueryCalls()).toBe(2);
+
+    const dispatch = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => db,
+      authMode: "local-operator",
+      remoteAddress: "127.0.0.1",
+      requireLocalSocket: true,
+      verifyLocalOperatorToken: (tok: string) =>
+        verifyDaemonOperatorToken(tok, { nexusHome: daemon.nexusHome }),
+    } as Parameters<typeof makeDispatch>[0]);
+
+    // Unauthenticated loopback must be 401.
+    const unauthWhoami = await dispatch(new Request("http://127.0.0.1/api/v1/whoami"));
+    expect(unauthWhoami.status).toBe(401);
+
+    // POST /api/v1/auth/operator-token is deleted (404).
+    const removedRes = await dispatch(
+      new Request("http://127.0.0.1/api/v1/auth/operator-token", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": "nx_op_valid_boot1",
+        },
+        body: JSON.stringify({ name: "earl", scopes: ["admin:*"] }),
+      }),
+    );
+    expect(removedRes.status).toBe(404);
+
+    // Valid x-nexus-operator-token succeeds on whoami and POST /api/v1/auth/tokens.
+    const authedWhoami = await dispatch(
+      new Request("http://127.0.0.1/api/v1/whoami", {
+        headers: { "x-nexus-operator-token": "nx_op_valid_boot1" },
+      }),
+    );
+    expect(authedWhoami.status).toBe(200);
+
+    const issueScopedRes = await dispatch(
+      new Request("http://127.0.0.1/api/v1/auth/tokens", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": "nx_op_valid_boot1",
+        },
+        body: JSON.stringify({ name: "lens-client", scopes: ["agent:read", "message:read"] }),
+      }),
+    );
+    expect(issueScopedRes.status).toBe(201);
+    const issued = (await issueScopedRes.json()) as { accessToken?: string };
+    expect(issued.accessToken?.startsWith("nx_at_")).toBe(true);
+
+    // Invalid operator token fails 401; spoofed x-forwarded-for rejects even with valid token.
+    const badTokRes = await dispatch(
+      new Request("http://127.0.0.1/api/v1/whoami", {
+        headers: { "x-nexus-operator-token": "nx_op_invalid" },
+      }),
+    );
+    expect(badTokRes.status).toBe(401);
+
+    const forwardedRes = await dispatch(
+      new Request("http://127.0.0.1/api/v1/whoami", {
+        headers: {
+          "x-nexus-operator-token": "nx_op_valid_boot1",
+          "x-forwarded-for": "203.0.113.9",
+        },
+      }),
+    );
+    expect([401, 403]).toContain(forwardedRes.status);
+  });
+
+  it("(b) supports local-only owner sign-up & discoverable sign-in with zero outbound network calls + multi-passkey + QR owner approval", async () => {
+    const { dir, db } = await createTempDb("nexus-t1108-b-");
+    const signing = loadOrCreateNodeSigningIdentity({
+      nexusHome: dir,
+      readMachineId: () => `t1108-b-${dir}`,
+    });
+    const opToken = "nx_op_test_owner";
+    const hub = new DeviceSessionHub();
+    const dispatch = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => db,
+      authMode: "local-operator",
+      nodeSigningIdentity: () => signing,
+      deviceSessionHub: hub,
+      remoteAddress: "127.0.0.1",
+      requireLocalSocket: true,
+      verifyLocalOperatorToken: async (tok: string) => tok === opToken,
+    } as Parameters<typeof makeDispatch>[0]);
+    const getLogin = makeGetLoginHandler({
+      authMode: "local-operator",
+      canonicalDb: () => db,
+      remoteAddress: "127.0.0.1",
+      verifyLocalOperatorToken: async (tok: string) => tok === opToken,
+    } as Parameters<typeof makeGetLoginHandler>[0]);
+
+    // Pre-enrollment info exposes ownerEnrolled=false, ownerName=null, webAuthnRpId, remoteAccessEnabled, directLoopback, principalType.
+    const infoBefore = await dispatch(new Request("http://127.0.0.1/api/v1/device-auth/info"));
+    expect(infoBefore.status).toBe(200);
+    expect(await infoBefore.json()).toMatchObject({
+      ownerEnrolled: false,
+      ownerName: null,
+      remoteAccessEnabled: false,
+    });
+    const loginBefore = await getLogin(new Request("http://127.0.0.1/api/login"));
+    expect(loginBefore.status).toBe(200);
+    expect(await loginBefore.json()).toMatchObject({
+      ownerEnrolled: false,
+      ownerName: null,
+      directLoopback: true,
+    });
+
+    // Spy on ALL outbound network paths during owner sign-up + discoverable sign-in.
+    const outboundCalls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      outboundCalls.push(`fetch:${target}`);
+      throw new Error(`unexpected outbound fetch: ${target}`);
+    });
+    const origSocketConnect = net.Socket.prototype.connect;
+    vi.spyOn(net.Socket.prototype, "connect").mockImplementation(function (
+      this: Socket,
+      ...args: unknown[]
+    ) {
+      const first = args[0] as { host?: string; path?: string } | number | string | undefined;
+      const host =
+        typeof first === "object" && first && !first.path
+          ? first.host
+          : typeof args[1] === "string"
+            ? args[1]
+            : undefined;
+      if (host && host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
+        outboundCalls.push(`net.connect:${host}`);
+        throw new Error(`unexpected outbound net.connect: ${host}`);
+      }
+      return (origSocketConnect as (...a: unknown[]) => Socket).apply(this, args);
+    });
+    vi.spyOn(httpsModule, "request").mockImplementation((() => {
+      outboundCalls.push("https.request");
+      throw new Error("unexpected outbound https.request");
+    }) as typeof httpsRequest);
+
+    // Enable remote access locally first (so WebAuthn rpId is valid for localhost/remote testing) — default direct mode.
+    const enableRes = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": opToken,
+        },
+        body: JSON.stringify({ enabled: true }),
+      }),
+    );
+    expect(enableRes.status).toBe(200);
+
+    // 1. Register first owner passkey via POST /api/v1/devices/owner/challenge + register.
+    const passkey1 = generateEs256Passkey("cred_owner_primary");
+    const regChgRes = await dispatch(
+      new Request("http://127.0.0.1/api/v1/devices/owner/challenge", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": opToken,
+        },
+        body: JSON.stringify({ ownerName: "Earl", label: "MacBook Touch ID" }),
+      }),
+    );
+    expect(regChgRes.status).toBe(200);
+    const regChg = (await regChgRes.json()) as {
+      challengeId: string;
+      challengeB64: string;
+      rpId: string;
+    };
+    const origin = "https://127.0.0.1";
+    const regRes1 = await dispatch(
+      new Request("http://127.0.0.1/api/v1/devices/owner/register", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": opToken,
+          origin,
+        },
+        body: JSON.stringify({
+          challengeId: regChg.challengeId,
+          ownerName: "Earl",
+          label: "MacBook Touch ID",
+          deviceKind: "browser",
+          authKind: "webauthn_es256",
+          publicKeySpkiB64: passkey1.spkiB64,
+          credentialId: passkey1.credentialId,
+          proofAssertion: passkey1.buildAssertion({
+            challengeB64: regChg.challengeB64,
+            origin,
+            rpId: "127.0.0.1",
+            type: "webauthn.create",
+          }),
+        }),
+      }),
+    );
+    expect(regRes1.status).toBe(201);
+    const registered1 = (await regRes1.json()) as {
+      device: { deviceId: string; role: string; ownerName: string };
+      session?: { token: string };
+    };
+    expect(registered1.device).toMatchObject({ role: "owner", ownerName: "Earl" });
+
+    // Multi-passkey support: register a second owner passkey for the same owner.
+    const passkey2 = generateEs256Passkey("cred_owner_yubikey");
+    const regChg2 = (await (
+      await dispatch(
+        new Request("http://127.0.0.1/api/v1/devices/owner/challenge", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-nexus-operator-token": opToken,
+          },
+          body: JSON.stringify({ ownerName: "Earl", label: "YubiKey" }),
+        }),
+      )
+    ).json()) as { challengeId: string; challengeB64: string };
+    const regRes2 = await dispatch(
+      new Request("http://127.0.0.1/api/v1/devices/owner/register", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": opToken,
+          origin,
+        },
+        body: JSON.stringify({
+          challengeId: regChg2.challengeId,
+          ownerName: "Earl",
+          label: "YubiKey",
+          deviceKind: "browser",
+          authKind: "webauthn_es256",
+          publicKeySpkiB64: passkey2.spkiB64,
+          credentialId: passkey2.credentialId,
+          proofAssertion: passkey2.buildAssertion({
+            challengeB64: regChg2.challengeB64,
+            origin,
+            rpId: "127.0.0.1",
+            type: "webauthn.create",
+          }),
+        }),
+      }),
+    );
+    expect(regRes2.status).toBe(201);
+
+    // 2. Discoverable sign-in with { role: "owner" } (NO deviceId supplied) resolves passkey1 by credentialId!
+    const authChgRes = await dispatch(
+      new Request("http://127.0.0.1/api/v1/device-auth/challenge", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ role: "owner" }),
+      }),
+    );
+    expect(authChgRes.status).toBe(200);
+    const authChg = (await authChgRes.json()) as { challengeId: string; challengeB64: string };
+
+    const verifyRes = await dispatch(
+      new Request("http://127.0.0.1/api/v1/device-auth/verify", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin,
+        },
+        body: JSON.stringify({
+          challengeId: authChg.challengeId,
+          credentialId: passkey1.credentialId,
+          keyEpoch: signing.keyEpoch,
+          assertion: passkey1.buildAssertion({
+            challengeB64: authChg.challengeB64,
+            origin,
+            rpId: "127.0.0.1",
+            type: "webauthn.get",
+          }),
+        }),
+      }),
+    );
+    expect(verifyRes.status).toBe(200);
+    const verified = (await verifyRes.json()) as { token: string; role: string; ownerName: string };
+    expect(verified).toMatchObject({ role: "owner", ownerName: "Earl" });
+
+    // Confirm ZERO outbound calls occurred throughout the entire sign-up + sign-in lifecycle.
+    expect(outboundCalls).toEqual([]);
+
+    // Confirm whoami reports owner role, Human/Admin, principalType/access, and info reports ownerEnrolled=true.
+    const whoamiRes = await dispatch(
+      new Request("http://127.0.0.1/api/v1/whoami", {
+        headers: { authorization: `Bearer ${verified.token}` },
+      }),
+    );
+    expect(whoamiRes.status).toBe(200);
+    expect(await whoamiRes.json()).toMatchObject({
+      role: "owner",
+      access: "owner",
+      kind: "human",
+      tier: "admin",
+      name: "Earl",
+      principalId: `owner:${registered1.device.deviceId}`,
+    });
+
+    const infoAfter = await dispatch(new Request("http://127.0.0.1/api/v1/device-auth/info"));
+    expect(await infoAfter.json()).toMatchObject({
+      ownerEnrolled: true,
+      ownerName: "Earl",
+      remoteAccessEnabled: true,
+    });
+
+    // Grant downgrade on role='owner' must be refused.
+    const downgradeRes = await dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${registered1.device.deviceId}/grants`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": opToken,
+        },
+        body: JSON.stringify({ scopes: ["read"] }),
+      }),
+    );
+    expect(downgradeRes.status).toBeGreaterThanOrEqual(400);
+
+    // 3. QR pairing approval with { role: "owner", ownerName } creates a role='owner' row too.
+    const enrollRes = await dispatch(
+      new Request("http://127.0.0.1/api/v1/devices/enrollments", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": opToken,
+        },
+        body: JSON.stringify({}),
+      }),
+    );
+    const issuedQr = (await enrollRes.json()) as {
+      enrollmentId: string;
+      pairingCode: string;
+      confirmationCode: string;
+    };
+    const phoneKey = generateEs256Passkey("cred_phone_qr_owner");
+    const proofPayload = canonicalEnrollmentProofPayload({
+      nodeId: signing.nodeId,
+      enrollmentId: issuedQr.enrollmentId,
+      pairingCode: issuedQr.pairingCode,
+      publicKeyFingerprint: phoneKey.fingerprint,
+    });
+    const claimRes = await dispatch(
+      new Request("http://127.0.0.1/api/v1/device-auth/enroll/claim", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin },
+        body: JSON.stringify({
+          pairingCode: issuedQr.pairingCode,
+          label: "Earl iPhone QR",
+          deviceKind: "phone",
+          authKind: "webauthn_es256",
+          publicKeySpkiB64: phoneKey.spkiB64,
+          credentialId: phoneKey.credentialId,
+          proofAssertion: phoneKey.buildAssertion({
+            challengeB64: proofPayload.toString("base64url"),
+            origin,
+            rpId: "127.0.0.1",
+            type: "webauthn.create",
+          }),
+        }),
+      }),
+    );
+    expect(claimRes.status).toBe(202);
+    const approveQrRes = await dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/enrollments/${issuedQr.enrollmentId}/approve`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": opToken,
+        },
+        body: JSON.stringify({
+          confirmationCode: issuedQr.confirmationCode,
+          role: "owner",
+          ownerName: "Earl",
+        }),
+      }),
+    );
+    expect(approveQrRes.status).toBe(200);
+    const allDevices = await listOwnerDevices(db);
+    const phoneRow = allDevices.find((d) => d.label === "Earl iPhone QR");
+    expect(phoneRow).toMatchObject({ role: "owner", ownerName: "Earl", status: "active" });
+  });
+
+  it("(c) replicates role=owner P2P across owner nodes and kills live WS/SSE/Terminal streams on everywhere revocation", async () => {
+    const setupNode = async (name: string) => {
+      const dir = await mkdtemp(join(tmpdir(), `nexus-t1108-c-${name}-`));
+      tempDirs.push(dir);
+      const db = createClient({ url: pathToFileURL(join(dir, "gw.sqlite")).href });
+      await migrateGatewayStore(db);
+      cleanups.push(() => db.close());
+      await db.batch(
+        [
+          `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
+           VALUES ('a_agent', 'alpha', 'earl', 'agent', 'agent', '{"ownerSessionId":"local-operator"}', 100)`,
+          `INSERT INTO runtime_descriptors
+             (runtime_id, agent_id, session_id, harness, mode, status, updated_at)
+           VALUES ('r_agent', 'a_agent', 's_alpha', 'codex', 'headless', 'online', 100)`,
+        ],
+        "write",
+      );
+      const signing = loadOrCreateNodeSigningIdentity({
+        nexusHome: dir,
+        readMachineId: () => `machine-${name}-${dir}`,
+      });
+      const bus = new GatewayChangeBus();
+      const hub = new DeviceSessionHub();
+      const manager = new PeerLinkManager({
+        db: () => db,
+        localNodeName: name,
+        nexusHome: dir,
+        machineIdReader: () => `machine-${name}-${dir}`,
+        changeBus: bus,
+        allowTalkMode: true,
+        pingIntervalMs: 5_000,
+        rosterDebounceMs: 15,
+      });
+      await manager.start();
+      const manifestDir = join(dir, "terminal-endpoints");
+      await startFakeTerminalEndpoint(manifestDir, "s_alpha");
+      const opToken = `nx_op_${name}`;
+
+      let wsServerRef: Awaited<ReturnType<typeof attachAguiWsUpgrade>> | undefined;
+      const server = await createHeadlessGatewayServer(
+        {
+          aguiObserve: async () =>
+            new Response('event: ready\ndata: {"type":"RUN_STARTED"}\n\n', {
+              status: 200,
+              headers: { "content-type": "text/event-stream" },
+            }),
+          apiV1: makeDispatch({
+            db: async () => db,
+            canonicalDb: () => db,
+            authMode: "local-operator",
+            nodeSigningIdentity: () => signing,
+            deviceSessionHub: hub,
+            peerLinkManager: () => manager,
+            remoteAddress: "127.0.0.1",
+            requireLocalSocket: true,
+            verifyLocalOperatorToken: async (tok: string) => tok === opToken,
+          } as Parameters<typeof makeDispatch>[0]),
+          networkMcp: async () => new Response("not found", { status: 404 }),
+          webuiApi: async () => new Response("not found", { status: 404 }),
+        },
+        {
+          async startHooks() { return undefined; },
+          async startProjection() {},
+          async stopProjection() {},
+          async stopHooks() {},
+        },
+      );
+      wsServerRef = await attachAguiWsUpgrade(server, {
+        db: async () => db,
+        deviceDb: async () => db,
+        canonicalDb: async () => db,
+        authMode: "local-operator",
+        deviceSessionHub: hub,
+        peerLinkManager: () => manager,
+        nexusHome: dir,
+        manifestDir,
+        fetchHandler: (req: Request) =>
+          makeDispatch({
+            db: async () => db,
+            canonicalDb: () => db,
+            authMode: "local-operator",
+            nodeSigningIdentity: () => signing,
+            deviceSessionHub: hub,
+            remoteAddress: "127.0.0.1",
+            requireLocalSocket: true,
+            verifyLocalOperatorToken: async (tok: string) => tok === opToken,
+          } as Parameters<typeof makeDispatch>[0])(req),
+      });
+      // Also route peer WS upgrades onto PeerLinkManager
+      server.prependListener("upgrade", (req, socket, head) => {
+        if (new URL(req.url ?? "/", "http://127.0.0.1").pathname === PEER_WS_PATH) {
+          void manager.handleUpgrade(req, socket, head);
+        }
+      });
+      registerPeerSessionHandlers(manager, {
+        db: async () => db,
+        deviceSessionHub: hub,
+        fetchHandler: async () => new Response("not found", { status: 404 }),
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const port = (server.address() as AddressInfo).port;
+      cleanups.push(async () => {
+        await wsServerRef?.shutdown();
+        await manager.stop();
+        await server.shutdown();
+      });
+      return { dir, db, signing, manager, hub, port, opToken };
+    };
+
+    const nodeA = await setupNode("desk");
+    const nodeB = await setupNode("box");
+
+    // Link nodeA <-> nodeB as owner peers using pairing secret or direct DB link seed.
+    const now = Date.now();
+    await nodeA.db.execute({
+      sql: `INSERT INTO peer_links (node_name, peer_url, link_mode, status, shared_secret_hash, created_at, updated_at)
+            VALUES ('box', ?, 'owner', 'active', ?, ?, ?)`,
+      args: [`http://127.0.0.1:${nodeB.port}`, createHash("sha256").update("shared-owner-secret").digest("hex"), now, now],
+    });
+    await nodeB.db.execute({
+      sql: `INSERT INTO peer_links (node_name, peer_url, link_mode, status, shared_secret_hash, created_at, updated_at)
+            VALUES ('desk', ?, 'owner', 'active', ?, ?, ?)`,
+      args: [`http://127.0.0.1:${nodeA.port}`, createHash("sha256").update("shared-owner-secret").digest("hex"), now, now],
+    });
+
+    await updateRemoteAccessPolicy(nodeA.db, { enabled: true, actorId: "op", now });
+    await updateRemoteAccessPolicy(nodeB.db, { enabled: true, actorId: "op", now });
+
+    // Wait for owner peer link connection
+    await nodeA.manager.syncConfiguredLinks?.();
+    await vi.waitFor(
+      () => expect(nodeA.manager.currentLinkMode("box")).toBe("owner"),
+      { timeout: 5_000 },
+    );
+
+    // Register owner passkey on Node A via HTTP
+    const passkey = generateEs256Passkey("cred_replicated_owner");
+    const chgA = (await (
+      await fetch(`http://127.0.0.1:${nodeA.port}/api/v1/devices/owner/challenge`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": nodeA.opToken,
+        },
+        body: JSON.stringify({ ownerName: "Earl", label: "Synced Owner Key" }),
+      })
+    ).json()) as { challengeId: string; challengeB64: string };
+    const regA = await fetch(`http://127.0.0.1:${nodeA.port}/api/v1/devices/owner/register`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-nexus-operator-token": nodeA.opToken,
+        origin: "https://127.0.0.1",
+      },
+      body: JSON.stringify({
+        challengeId: chgA.challengeId,
+        ownerName: "Earl",
+        label: "Synced Owner Key",
+        deviceKind: "browser",
+        authKind: "webauthn_es256",
+        publicKeySpkiB64: passkey.spkiB64,
+        credentialId: passkey.credentialId,
+        proofAssertion: passkey.buildAssertion({
+          challengeB64: chgA.challengeB64,
+          origin: "https://127.0.0.1",
+          rpId: "127.0.0.1",
+          type: "webauthn.create",
+        }),
+      }),
+    });
+    expect(regA.status).toBe(201);
+    const { device: ownerDev } = (await regA.json()) as { device: { deviceId: string } };
+
+    // Explicitly verify P2P sync delivers role='owner' & ownerName='Earl' to Node B.
+    await syncOwnerCredentialsWithPeer(
+      nodeA.manager,
+      "box",
+      { name: "earl", node: "desk", kind: "human", tier: "admin" },
+      nodeA.db,
+      { deviceSessionHub: nodeA.hub },
+    );
+    const boxDevices = await listOwnerDevices(nodeB.db);
+    expect(boxDevices.find((d) => d.deviceId === ownerDev.deviceId)).toMatchObject({
+      role: "owner",
+      ownerName: "Earl",
+      status: "active",
+    });
+
+    // Sign in with that replicated owner passkey directly against Node B!
+    const chgB = (await (
+      await fetch(`http://127.0.0.1:${nodeB.port}/api/v1/device-auth/challenge`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ role: "owner" }),
+      })
+    ).json()) as { challengeId: string; challengeB64: string };
+    const verifyB = await fetch(`http://127.0.0.1:${nodeB.port}/api/v1/device-auth/verify`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://127.0.0.1",
+      },
+      body: JSON.stringify({
+        challengeId: chgB.challengeId,
+        credentialId: passkey.credentialId,
+        keyEpoch: nodeB.signing.keyEpoch,
+        assertion: passkey.buildAssertion({
+          challengeB64: chgB.challengeB64,
+          origin: "https://127.0.0.1",
+          rpId: "127.0.0.1",
+          type: "webauthn.get",
+        }),
+      }),
+    });
+    expect(verifyB.status).toBe(200);
+    const { token: boxOwnerToken } = (await verifyB.json()) as { token: string };
+
+    // Open AG-UI WS, SSE /events, AND Terminal WS against Node B using boxOwnerToken.
+    const aguiWs = new WebSocket(`ws://127.0.0.1:${nodeB.port}/api/agui/ws`, {
+      headers: { authorization: `Bearer ${boxOwnerToken}` },
+    });
+    const termWs = new WebSocket(`ws://127.0.0.1:${nodeB.port}/api/v1/agent-sessions/s_alpha/terminal`, {
+      headers: { authorization: `Bearer ${boxOwnerToken}` },
+    });
+    await Promise.all([
+      new Promise<void>((res, rej) => { aguiWs.once("open", res); aguiWs.once("error", rej); }),
+      new Promise<void>((res, rej) => { termWs.once("open", res); termWs.once("error", rej); }),
+    ]);
+
+    let sseClosed = false;
+    const sseReq = httpRequest(
+      {
+        hostname: "127.0.0.1",
+        port: nodeB.port,
+        method: "GET",
+        path: "/api/v1/agent-sessions/s_alpha/events",
+        headers: { authorization: `Bearer ${boxOwnerToken}` },
+      },
+      (res) => {
+        expect(res.statusCode).toBe(200);
+        res.on("end", () => { sseClosed = true; });
+        res.on("close", () => { sseClosed = true; });
+      },
+    );
+    sseReq.end();
+
+    const aguiClosed = new Promise<number>((res) => aguiWs.once("close", (code) => res(code)));
+    const termClosed = new Promise<number>((res) => termWs.once("close", (code) => res(code)));
+
+    // Revoke on Node A (default scope: "everywhere") -> broadcasts revocation to Node B -> kills ALL streams!
+    const revokeRes = await fetch(
+      `http://127.0.0.1:${nodeA.port}/api/v1/devices/${ownerDev.deviceId}/revoke`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": nodeA.opToken,
+        },
+        body: JSON.stringify({ reason: "compromised_laptop" }),
+      },
+    );
+    expect(revokeRes.status).toBe(200);
+
+    await vi.waitFor(async () => {
+      const devicesB = await listOwnerDevices(nodeB.db);
+      expect(devicesB.find((d) => d.deviceId === ownerDev.deviceId)?.status).toBe("revoked");
+    }, { timeout: 5_000 });
+    expect(await aguiClosed).toBe(4403);
+    expect(await termClosed).toBe(4403);
+    await vi.waitFor(() => expect(sseClosed).toBe(true), { timeout: 3_000 });
+  });
+
+  it("(d) allows outside owner passkey through tunnelClient, Terminal WS, switch-mode, lifecycle, devices/*, peer/links, sessionProxy while role=device stays 403", async () => {
+    const { db: relayDb } = await createTempDb("nexus-t1108-d-relay-");
+    const { dir: nodeDir, db: nodeDb } = await createTempDb("nexus-t1108-d-node-");
+    await nodeDb.batch(
+      [
+        `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
+         VALUES ('a_trisha', 'trisha', 'earl', 'agent', 'agent', '{"ownerSessionId":"local-operator"}', 100)`,
+        `INSERT INTO runtime_descriptors
+           (runtime_id, agent_id, session_id, harness, mode, status, updated_at)
+         VALUES ('r_trisha', 'a_trisha', 's_trisha', 'codex', 'headless', 'online', 100)`,
+      ],
+      "write",
+    );
+    const signing = loadOrCreateNodeSigningIdentity({
+      nexusHome: nodeDir,
+      readMachineId: () => `t1108-d-${nodeDir}`,
+    });
+    const manifestDir = join(nodeDir, "terminal-endpoints");
+    await startFakeTerminalEndpoint(manifestDir, "s_trisha");
+
+    const relayPublicUrl = "https://relay.example.test";
+    const tunnelRelay = new TunnelRelay({
+      db: () => relayDb,
+      enabled: true,
+      publicUrl: relayPublicUrl,
+      relayBaseHost: "relay.example.test",
+      heartbeatIntervalMs: 5_000,
+      idleTimeoutMs: 30_000,
+    });
+    await tunnelRelay.start();
+
+    const relayServer = await createHeadlessGatewayServer(
+      {
+        aguiObserve: async () => new Response("not found", { status: 404 }),
+        apiV1: async () => new Response("not found", { status: 404 }),
+        networkMcp: async () => new Response("not found", { status: 404 }),
+        webuiApi: async () => new Response("not found", { status: 404 }),
+      },
+      {
+        async startHooks() { return undefined; },
+        async startProjection() {},
+        async stopProjection() {},
+        async stopHooks() {},
+        startTunnelRelay: async () => tunnelRelay,
+        stopTunnelRelay: async (r) => r?.stop(),
+      },
+    );
+    cleanups.push(() => relayServer.shutdown());
+    await new Promise<void>((resolve) => relayServer.listen(0, "127.0.0.1", resolve));
+    const relayPort = (relayServer.address() as AddressInfo).port;
+    const subdomainHost = `${signing.nodeId}.relay.example.test`;
+    const opToken = "nx_op_d_node";
+    const hub = new DeviceSessionHub();
+    let tunnelClient!: TunnelClient;
+
+    const apiDispatch = makeDispatch({
+      db: async () => nodeDb,
+      canonicalDb: () => nodeDb,
+      authMode: "local-operator",
+      nodeSigningIdentity: () => signing,
+      deviceSessionHub: hub,
+      tunnelClient: () => tunnelClient,
+      remoteAddress: "127.0.0.1",
+      requireLocalSocket: true,
+      verifyLocalOperatorToken: async (tok: string) => tok === opToken,
+      daemonQuery: async (method: string) => {
+        if (method === "agent.lifecycle" || method === "session.switchMode") {
+          return { ok: true, method };
+        }
+        return { ok: true };
+      },
+    } as Parameters<typeof makeDispatch>[0]);
+
+    const nodeServer = await createHeadlessGatewayServer(
+      {
+        aguiObserve: async () => new Response("ok", { status: 200 }),
+        apiV1: apiDispatch,
+        networkMcp: async () => new Response("not found", { status: 404 }),
+        webuiApi: async () => Response.json({ ok: true }, { status: 200 }),
+      },
+      {
+        async startHooks() { return undefined; },
+        async startProjection() {},
+        async stopProjection() {},
+        async stopHooks() {},
+      },
+    );
+    cleanups.push(() => nodeServer.shutdown());
+    const wsRef = await attachAguiWsUpgrade(nodeServer, {
+      db: async () => nodeDb,
+      deviceDb: async () => nodeDb,
+      canonicalDb: async () => nodeDb,
+      authMode: "local-operator",
+      deviceSessionHub: hub,
+      nexusHome: nodeDir,
+      manifestDir,
+      fetchHandler: apiDispatch,
+    });
+    cleanups.push(() => wsRef.shutdown());
+
+    tunnelClient = new TunnelClient({
+      db: () => nodeDb,
+      nodeSigningIdentity: () => signing,
+      fetchHandler: (req) => apiDispatch(req),
+      wsUpgradeHandler: (req, socket, head, override) => wsRef.handleTunneledUpgrade(req, socket, head, override),
+      resolveControlWsUrl: () => `ws://127.0.0.1:${relayPort}${REMOTE_TUNNEL_WS_PATH}`,
+    });
+    tunnelClient.start();
+    cleanups.push(() => tunnelClient.stop());
+
+    await apiDispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json", "x-nexus-operator-token": opToken },
+        body: JSON.stringify({
+          enabled: true,
+          carrierMode: "relay",
+          relayUrl: relayPublicUrl,
+          relayConsentAccepted: true,
+        }),
+      }),
+    );
+    await vi.waitFor(() => expect(tunnelClient.getStatus().state).toBe("connected"), { timeout: 5_000 });
+
+    const origin = `https://${subdomainHost}`;
+
+    // Enroll one role='owner' passkey and one role='device' passkey.
+    const ownerPasskey = generateEs256Passkey("cred_outside_owner");
+    const ownerChg = (await (
+      await apiDispatch(
+        new Request("http://127.0.0.1/api/v1/devices/owner/challenge", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-nexus-operator-token": opToken },
+          body: JSON.stringify({ ownerName: "Earl", label: "Owner Remote" }),
+        }),
+      )
+    ).json()) as { challengeId: string; challengeB64: string };
+    await apiDispatch(
+      new Request("http://127.0.0.1/api/v1/devices/owner/register", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-nexus-operator-token": opToken, origin },
+        body: JSON.stringify({
+          challengeId: ownerChg.challengeId,
+          ownerName: "Earl",
+          label: "Owner Remote",
+          deviceKind: "browser",
+          authKind: "webauthn_es256",
+          publicKeySpkiB64: ownerPasskey.spkiB64,
+          credentialId: ownerPasskey.credentialId,
+          proofAssertion: ownerPasskey.buildAssertion({
+            challengeB64: ownerChg.challengeB64,
+            origin,
+            rpId: subdomainHost,
+            type: "webauthn.create",
+          }),
+        }),
+      }),
+    );
+    const loginChg = (await (
+      await httpOverRelay({
+        port: relayPort,
+        hostHeader: subdomainHost,
+        method: "POST",
+        path: "/api/v1/device-auth/challenge",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ role: "owner" }),
+      })
+    )).body;
+    const parsedLoginChg = JSON.parse(loginChg) as { challengeId: string; challengeB64: string };
+    const ownerVerify = await httpOverRelay({
+      port: relayPort,
+      hostHeader: subdomainHost,
+      method: "POST",
+      path: "/api/v1/device-auth/verify",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify({
+        challengeId: parsedLoginChg.challengeId,
+        credentialId: ownerPasskey.credentialId,
+        keyEpoch: signing.keyEpoch,
+        assertion: ownerPasskey.buildAssertion({
+          challengeB64: parsedLoginChg.challengeB64,
+          origin,
+          rpId: subdomainHost,
+          type: "webauthn.get",
+        }),
+      }),
+    });
+    expect(ownerVerify.status).toBe(200);
+    const ownerToken = (JSON.parse(ownerVerify.body) as { token: string }).token;
+
+    // Enroll a role='device' passkey too.
+    const devKey = generateEs256Passkey("cred_limited_device");
+    const qr = (await (
+      await apiDispatch(
+        new Request("http://127.0.0.1/api/v1/devices/enrollments", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-nexus-operator-token": opToken },
+          body: JSON.stringify({}),
+        }),
+      )
+    ).json()) as { enrollmentId: string; pairingCode: string; confirmationCode: string };
+    const proof = canonicalEnrollmentProofPayload({
+      nodeId: signing.nodeId,
+      enrollmentId: qr.enrollmentId,
+      pairingCode: qr.pairingCode,
+      publicKeyFingerprint: devKey.fingerprint,
+    });
+    await httpOverRelay({
+      port: relayPort,
+      hostHeader: subdomainHost,
+      method: "POST",
+      path: "/api/v1/device-auth/enroll/claim",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify({
+        pairingCode: qr.pairingCode,
+        label: "Shared Tablet",
+        deviceKind: "phone",
+        authKind: "webauthn_es256",
+        publicKeySpkiB64: devKey.spkiB64,
+        credentialId: devKey.credentialId,
+        proofAssertion: devKey.buildAssertion({
+          challengeB64: proof.toString("base64url"),
+          origin,
+          rpId: subdomainHost,
+          type: "webauthn.create",
+        }),
+      }),
+    });
+    const approvedDev = (await (
+      await apiDispatch(
+        new Request(`http://127.0.0.1/api/v1/devices/enrollments/${qr.enrollmentId}/approve`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-nexus-operator-token": opToken },
+          body: JSON.stringify({ confirmationCode: qr.confirmationCode }),
+        }),
+      )
+    ).json()) as { device: { deviceId: string } };
+    const devChg = JSON.parse(
+      (
+        await httpOverRelay({
+          port: relayPort,
+          hostHeader: subdomainHost,
+          method: "POST",
+          path: "/api/v1/device-auth/challenge",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ deviceId: approvedDev.device.deviceId }),
+        })
+      ).body,
+    ) as { challengeId: string; challengeB64: string };
+    const devToken = (
+      JSON.parse(
+        (
+          await httpOverRelay({
+            port: relayPort,
+            hostHeader: subdomainHost,
+            method: "POST",
+            path: "/api/v1/device-auth/verify",
+            headers: { "content-type": "application/json", origin },
+            body: JSON.stringify({
+              deviceId: approvedDev.device.deviceId,
+              challengeId: devChg.challengeId,
+              keyEpoch: signing.keyEpoch,
+              assertion: devKey.buildAssertion({
+                challengeB64: devChg.challengeB64,
+                origin,
+                rpId: subdomainHost,
+                type: "webauthn.get",
+              }),
+            }),
+          })
+        ).body,
+      ) as { token: string }
+    ).token;
+
+    // Owner routes SUCCEED with ownerToken and FAIL 403 with devToken!
+    const ownerChecks: Array<{ method: string; path: string; body?: string }> = [
+      { method: "GET", path: "/api/v1/devices" },
+      { method: "GET", path: "/api/v1/peer/links" },
+      { method: "POST", path: "/api/v1/sessions/s_trisha/switch-mode", body: JSON.stringify({ mode: "headless" }) },
+      { method: "POST", path: "/api/v1/agents/a_trisha/lifecycle", body: JSON.stringify({ action: "restart" }) },
+    ];
+    for (const check of ownerChecks) {
+      const ownerRes = await httpOverRelay({
+        port: relayPort,
+        hostHeader: subdomainHost,
+        method: check.method,
+        path: check.path,
+        headers: {
+          authorization: `Bearer ${ownerToken}`,
+          origin,
+          ...(check.body ? { "content-type": "application/json" } : {}),
+        },
+        body: check.body,
+      });
+      expect(ownerRes.status).not.toBe(401);
+      expect(ownerRes.status).not.toBe(403);
+
+      const deviceRes = await httpOverRelay({
+        port: relayPort,
+        hostHeader: subdomainHost,
+        method: check.method,
+        path: check.path,
+        headers: {
+          authorization: `Bearer ${devToken}`,
+          origin,
+          ...(check.body ? { "content-type": "application/json" } : {}),
+        },
+        body: check.body,
+      });
+      expect(deviceRes.status).toBe(403);
+    }
+
+    // Tunnel/peer internal endpoints stay blocked even for owner!
+    for (const blocked of [REMOTE_TUNNEL_WS_PATH, "/api/v1/peer/ws", "/api/v1/peer/relay"]) {
+      const blockedWs = await new Promise<number>((resolve) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${relayPort}${blocked}`, {
+          headers: { host: subdomainHost, authorization: `Bearer ${ownerToken}` },
+        });
+        ws.once("unexpected-response", (_r, res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        });
+        ws.once("error", () => undefined);
+      });
+      expect(blockedWs).toBe(403);
+    }
+
+    // Terminal WS over tunnel: SUCCEEDS for ownerToken, 403 for devToken!
+    const devTermStatus = await new Promise<number>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${relayPort}/api/v1/agent-sessions/s_trisha/terminal`, {
+        headers: { host: subdomainHost, authorization: `Bearer ${devToken}` },
+      });
+      ws.once("unexpected-response", (_r, res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      });
+      ws.once("error", () => undefined);
+    });
+    expect(devTermStatus).toBe(403);
+
+    const ownerTermWs = new WebSocket(
+      `ws://127.0.0.1:${relayPort}/api/v1/agent-sessions/s_trisha/terminal`,
+      { headers: { host: subdomainHost, authorization: `Bearer ${ownerToken}` } },
+    );
+    const helloMsg = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      ownerTermWs.once("error", reject);
+      ownerTermWs.on("message", (d) => {
+        const parsed = JSON.parse(String(d)) as Record<string, unknown>;
+        if (parsed.t === "hello") resolve(parsed);
+      });
+    });
+    expect(helloMsg).toMatchObject({ t: "hello", sessionId: "s_trisha" });
+    ownerTermWs.close();
+
+    // sessionProxy authorizeOriginRemoteSessionCaller allows owner passkey caller.
+    const whoamiRes = await apiDispatch(
+      new Request("http://127.0.0.1/api/v1/whoami", {
+        headers: { authorization: `Bearer ${ownerToken}` },
+      }),
+    );
+    expect(whoamiRes.status).toBe(200);
+    const ownerCheck = await import("./auth").then(async (authMod) => {
+      const resolved = await authMod.resolveDeviceCallerFromToken(nodeDb, ownerToken);
+      if (resolved.kind !== "caller") throw new Error("expected caller");
+      return authorizeOriginRemoteSessionCaller(resolved.caller, "desk", "session.terminal");
+    });
+    expect(ownerCheck.ok).toBe(true);
+  });
+
+  it("(e) enforces zero default relay, explicit relay consent, zero relay node timestamps, and aggregate /api/v1/relay/status counters", async () => {
+    const { db } = await createTempDb("nexus-t1108-e-");
+    const opToken = "nx_op_relay_check";
+    const tunnelRelay = new TunnelRelay({
+      db: () => db,
+      enabled: true,
+      publicUrl: "https://relay.example.test",
+      relayBaseHost: "relay.example.test",
+    });
+    await tunnelRelay.start();
+    cleanups.push(() => tunnelRelay.stop());
+
+    const dispatch = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => db,
+      authMode: "local-operator",
+      remoteAddress: "127.0.0.1",
+      requireLocalSocket: true,
+      verifyLocalOperatorToken: async (tok: string) => tok === opToken,
+    } as Parameters<typeof makeDispatch>[0]);
+
+    // Default policy has relayUrl=null, defaultRelayUrl=null, zero egregorelabs.io.
+    const initialPolicy = await readRemoteAccessPolicy(db);
+    expect(initialPolicy.relayUrl).toBeNull();
+
+    const getRes = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        headers: { "x-nexus-operator-token": opToken },
+      }),
+    );
+    expect(getRes.status).toBe(200);
+    expect(await getRes.json()).toMatchObject({
+      relayUrl: null,
+      defaultRelayUrl: null,
+    });
+
+    // Enabling without carrierMode does NOT auto-select any relay.
+    const enableDirect = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json", "x-nexus-operator-token": opToken },
+        body: JSON.stringify({ enabled: true }),
+      }),
+    );
+    expect(enableDirect.status).toBe(200);
+    expect(await enableDirect.json()).toMatchObject({
+      enabled: true,
+      carrierMode: "direct",
+      relayUrl: null,
+      defaultRelayUrl: null,
+    });
+
+    // Setting carrierMode="relay" without relayConsentAccepted=true is rejected (400).
+    const noConsent = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json", "x-nexus-operator-token": opToken },
+        body: JSON.stringify({
+          enabled: true,
+          carrierMode: "relay",
+          relayUrl: "https://relay.example.test",
+        }),
+      }),
+    );
+    expect(noConsent.status).toBe(400);
+
+    // With relayConsentAccepted=true, succeeds and persists relayConsentAt & relayConsentHost.
+    const withConsent = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json", "x-nexus-operator-token": opToken },
+        body: JSON.stringify({
+          enabled: true,
+          carrierMode: "relay",
+          relayUrl: "https://relay.example.test",
+          relayConsentAccepted: true,
+        }),
+      }),
+    );
+    expect(withConsent.status).toBe(200);
+    const consentBody = (await withConsent.json()) as {
+      relayConsentAt?: number | null;
+      relayConsentHost?: string | null;
+    };
+    expect(typeof consentBody.relayConsentAt).toBe("number");
+    expect(consentBody.relayConsentHost).toBe("relay.example.test");
+
+    // TunnelRelay pins node with first_seen_at=0, last_seen_at=0 (no timestamps stored!).
+    const signing = loadOrCreateNodeSigningIdentity({
+      nexusHome: tempDirs[0]!,
+      readMachineId: () => "t1108-e-node",
+    });
+    const relayServer = await createHeadlessGatewayServer(
+      {
+        aguiObserve: async () => new Response("not found", { status: 404 }),
+        apiV1: async () => new Response("not found", { status: 404 }),
+        networkMcp: async () => new Response("not found", { status: 404 }),
+        webuiApi: async () => new Response("not found", { status: 404 }),
+      },
+      {
+        async startHooks() { return undefined; },
+        async startProjection() {},
+        async stopProjection() {},
+        async stopHooks() {},
+        startTunnelRelay: async () => tunnelRelay,
+        stopTunnelRelay: async (r) => r?.stop(),
+      },
+    );
+    cleanups.push(() => relayServer.shutdown());
+    await new Promise<void>((resolve) => relayServer.listen(0, "127.0.0.1", resolve));
+    const port = (relayServer.address() as AddressInfo).port;
+
+    const clientDb = (await createTempDb("nexus-t1108-e-client-")).db;
+    await updateRemoteAccessPolicy(clientDb, {
+      enabled: true,
+      carrierMode: "relay",
+      relayUrl: "https://relay.example.test",
+      relayConsentAccepted: true,
+      actorId: "op",
+    } as Parameters<typeof updateRemoteAccessPolicy>[1]);
+    const tc = new TunnelClient({
+      db: () => clientDb,
+      nodeSigningIdentity: () => signing,
+      fetchHandler: async () => new Response("ok", { status: 200 }),
+      resolveControlWsUrl: () => `ws://127.0.0.1:${port}${REMOTE_TUNNEL_WS_PATH}`,
+    });
+    tc.start();
+    cleanups.push(() => tc.stop());
+    await vi.waitFor(() => expect(tc.getStatus().state).toBe("connected"), { timeout: 4_000 });
+
+    const nodeRow = await db.execute({
+      sql: "SELECT first_seen_at, last_seen_at FROM remote_tunnel_nodes WHERE node_id = ? LIMIT 1",
+      args: [signing.nodeId],
+    });
+    expect(Number(nodeRow.rows[0]?.first_seen_at)).toBe(0);
+    expect(Number(nodeRow.rows[0]?.last_seen_at)).toBe(0);
+
+    // Hit relay GET /api/v1/relay/status and check aggregate-only counters exist.
+    const statusRes = await dispatch(
+      new Request("http://127.0.0.1/api/v1/relay/status", {
+        headers: { "x-nexus-operator-token": opToken },
+      }),
+    );
+    expect(statusRes.status).toBe(200);
+    const relayStats = (await statusRes.json()) as Record<string, unknown>;
+    expect(typeof relayStats.requestsPerMinute).toBe("number");
+    expect(typeof relayStats.activeTunnels).toBe("number");
+    expect(typeof relayStats.bytesIn).toBe("number");
+    expect(typeof relayStats.bytesOut).toBe("number");
+    expect(typeof relayStats.refusedCount).toBe("number");
+    expect(typeof relayStats.failedCount).toBe("number");
+  });
+});
