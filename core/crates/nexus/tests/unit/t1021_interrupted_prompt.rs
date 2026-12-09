@@ -4548,7 +4548,10 @@ async fn t1038_t963_red_busy_operator_held_out_of_native_queue_and_cancelled_on_
         },
     )
     .await;
-    assert!(resp.error.is_none(), "harness.interrupt must succeed: {resp:?}");
+    assert!(
+        resp.error.is_none(),
+        "harness.interrupt must succeed: {resp:?}"
+    );
 
     let row_after_stop = repo.get("cmd_red_a").await.unwrap().unwrap();
     assert_eq!(
@@ -5797,7 +5800,8 @@ async fn t963_t1021_t1038_busy_operator_held_and_cancelled_while_bus_queued_resu
     assert_eq!(row_a.status, "pending");
     assert_eq!(row_a.claimed_at, None);
     assert_eq!(
-        rig.fake.snapshot(|s| (s.pastes, s.enters, s.escapes, s.send_now)),
+        rig.fake
+            .snapshot(|s| (s.pastes, s.enters, s.escapes, s.send_now)),
         (1, 1, 0, 0),
         "only bus_msg may be pasted/entered while Busy; operator A stays in command_intents"
     );
@@ -5882,7 +5886,10 @@ async fn t963_t1021_t1038_busy_operator_held_and_cancelled_while_bus_queued_resu
     }
     assert_eq!(rig.fake.snapshot(|s| s.send_now), 1);
     assert_eq!(bus_obs.accepted_count.load(Ordering::SeqCst), 1);
-    assert_eq!(rig.fake.snapshot(|s| s.submitted_log.clone()), vec![bus_msg]);
+    assert_eq!(
+        rig.fake.snapshot(|s| s.submitted_log.clone()),
+        vec![bus_msg]
+    );
     assert!(
         rig.completion.has_open_turn(),
         "bus_msg's resumed turn must be active after T-963 continuation"
@@ -5931,4 +5938,92 @@ async fn t963_t1021_t1038_busy_operator_held_and_cancelled_while_bus_queued_resu
     );
     assert!(rig.screen.saved_drafts().is_empty());
     worker.abort();
+}
+
+/// Earl 2026-12-09 21:22:25 (Nexus 7.3/7.5, live redirect path): a redirect into busy headed
+/// Claude sends its own Esc, so Claude writes a structured interrupted record for the turn it was
+/// running. When that record is observed after the redirect's own Enter but before its native
+/// receipt, the interruption of the *named earlier* turn must not be pinned on the redirect: the
+/// redirect was reported -32011 "delivery outcome unknown" although Claude received it 14 ms later,
+/// and Lens showed it unsent plus a second, uncorrelated bubble.
+#[tokio::test]
+async fn redirect_is_not_marked_interrupted_by_the_earlier_turn_its_own_esc_interrupted() {
+    use nexus_harness_claude::native::turn_observation::{
+        ClaudeNativeTurnRecord, ClaudeNativeTurnRecordKind,
+    };
+    let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+    let transport = PtyTransport::default();
+    let session = SessionId::from("s_redirect");
+    transport.bind(session.clone(), rig.harness.clone());
+    let text = "NO the box is linked as a peer, not as owner";
+    let (_store, _ws, _rx, events) =
+        setup_operator_prompt_store("cmd_redirect", "cm_redirect", "s_redirect", text).await;
+
+    // Native facts in Earl's order, driven when the redirect's Enter lands.
+    let completion = rig.completion.clone();
+    let fake = rig.fake.clone();
+    let native = tokio::spawn(async move {
+        // Claude writes its interrupted row when it handles the redirect's Esc, before the paste
+        // (Earl's transcript: interrupted row 21:22:25.217, redirect row .344).
+        for _ in 0..2000 {
+            if fake.snapshot(|s| s.escapes) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let at_ms = u64::try_from(nexus_common::now()).unwrap_or(1);
+        // The daemon only observes that row later, after the redirect's own Enter.
+        for _ in 0..2000 {
+            if fake.snapshot(|s| s.enters) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // 1. Claude's interrupted record for the turn the redirect's Esc ended. That turn is not a
+        //    Nexus-tracked prompt (a terminal or task-notification turn, or already replied).
+        let interrupted = ClaudeNativeTurnRecord {
+            native_session_id: "native_t1021".into(),
+            record_id: "uuid_interrupted_prev".into(),
+            parent_record_id: Some("uuid_partial_assistant".into()),
+            at_ms,
+            kind: ClaudeNativeTurnRecordKind::Interrupted {
+                prompt_id: "p_running_before_redirect".into(),
+                message_id: "msg_partial".into(),
+            },
+        };
+        {
+            let mut state = completion.activity.lock().unwrap();
+            completion.observe_turn_records_and_notify(
+                &mut state,
+                &[],
+                &[(interrupted, 1)],
+                Some("native_t1021"),
+                None,
+            );
+        }
+        // 2. Claude's own receipt for the redirect, a moment later.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        submit_claude_transcript(&completion, "native_t1021", "p_redirect", text, 500).await;
+    });
+
+    let accepted_event = WsEvent::AgentUpdate {
+        session_id: session.clone(),
+        kind: AgentUpdateKind::UserInput,
+        data: serde_json::json!({"text": text, "clientMessageId": "cm_redirect"}),
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        transport.steer_observed(&session, text.to_string(), events.clone(), accepted_event),
+    )
+    .await
+    .expect("redirect timeout");
+    native.await.unwrap();
+    assert!(
+        result.is_ok(),
+        "a redirect Claude received must not be reported as an unknown outcome: {result:?}"
+    );
+    assert_eq!(
+        rig.fake.snapshot(|s| s.submitted_log.clone()),
+        vec![text.to_string()]
+    );
 }
