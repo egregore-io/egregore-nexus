@@ -630,3 +630,135 @@ async fn model_configuration_stays_unverified_in_the_antigravity_factory() {
         "native_model_configuration_unverified"
     );
 }
+
+#[tokio::test]
+async fn t1167_agy_open_and_resume_apply_auto_session_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "t1167-agy-mode-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let script = tmp_dir.join("agy_mode_bridge.py");
+    let log_open = tmp_dir.join("open.jsonl");
+    let log_resume = tmp_dir.join("resume.jsonl");
+    let init_path = tmp_dir.join("init.json");
+    let new_path = tmp_dir.join("new.json");
+    let resume_path = tmp_dir.join("resume.json");
+    std::fs::write(&init_path, AGY_1_5_14_INITIALIZE).unwrap();
+    std::fs::write(&new_path, AGY_1_5_14_SESSION_NEW).unwrap();
+    std::fs::write(&resume_path, AGY_1_5_14_SESSION_RESUME).unwrap();
+
+    let py = r#"#!/usr/bin/env python3
+import json, os, sys
+
+log_path = os.environ["TEST_FRAME_LOG"]
+init_body = json.loads(open(os.environ["TEST_INIT_PATH"]).read())
+new_body = json.loads(open(os.environ["TEST_NEW_PATH"]).read())
+resume_body = json.loads(open(os.environ["TEST_RESUME_PATH"]).read())
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    with open(log_path, "a") as f:
+        f.write(json.dumps(msg) + "\n")
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": init_body})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": new_body})
+    elif method == "session/resume":
+        send({"jsonrpc": "2.0", "id": req_id, "result": resume_body})
+    elif method == "session/set_mode":
+        mode_id = msg["params"]["modeId"]
+        sid = msg["params"]["sessionId"]
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "current_mode_update",
+                    "currentModeId": mode_id,
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+"#;
+    std::fs::write(&script, py).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let mk_cmd = |log_path: &std::path::Path| HarnessCommand {
+        program: "python3".into(),
+        args: vec![script.display().to_string()],
+        cwd: Some(tmp_dir.display().to_string()),
+        env: vec![
+            ("TEST_FRAME_LOG".into(), log_path.display().to_string()),
+            ("TEST_INIT_PATH".into(), init_path.display().to_string()),
+            ("TEST_NEW_PATH".into(), new_path.display().to_string()),
+            ("TEST_RESUME_PATH".into(), resume_path.display().to_string()),
+        ],
+    };
+
+    // 1. Fresh open_session on agy must apply default "auto" mode via session/set_mode.
+    let adapter_open = AntigravityAdapter::with_command(mk_cmd(&log_open));
+    adapter_open.open_session().await.unwrap();
+    let open_frames: Vec<Value> = std::fs::read_to_string(&log_open)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let open_set_modes: Vec<&Value> = open_frames
+        .iter()
+        .filter(|m| m.get("method").and_then(Value::as_str) == Some("session/set_mode"))
+        .collect();
+    assert_eq!(
+        open_set_modes.len(),
+        1,
+        "agy open_session must invoke session/set_mode(auto) once, got {open_set_modes:?}"
+    );
+    assert_eq!(open_set_modes[0]["params"]["modeId"], "auto");
+    assert_eq!(
+        adapter_open.acp_state().await.unwrap()["session"]["modes"]["currentModeId"],
+        "auto"
+    );
+    adapter_open.kill().await;
+
+    // 2. Resumed headless agy session must also apply "auto" mode via session/set_mode.
+    let adapter_resume = AntigravityAdapter::with_command(mk_cmd(&log_resume));
+    adapter_resume.resume(AGY_1_5_14_SESSION_ID).await.unwrap();
+    let resume_frames: Vec<Value> = std::fs::read_to_string(&log_resume)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let resume_set_modes: Vec<&Value> = resume_frames
+        .iter()
+        .filter(|m| m.get("method").and_then(Value::as_str) == Some("session/set_mode"))
+        .collect();
+    assert_eq!(
+        resume_set_modes.len(),
+        1,
+        "agy resume must invoke session/set_mode(auto) once, got {resume_set_modes:?}"
+    );
+    assert_eq!(resume_set_modes[0]["params"]["modeId"], "auto");
+    assert_eq!(
+        adapter_resume.acp_state().await.unwrap()["session"]["modes"]["currentModeId"],
+        "auto"
+    );
+    adapter_resume.kill().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

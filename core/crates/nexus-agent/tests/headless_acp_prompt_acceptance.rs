@@ -470,6 +470,11 @@ impl Adapter for DirectEngineAdapter {
     fn is_turn_busy(&self) -> bool {
         self.engine.is_turn_busy()
     }
+    fn try_lock_turn_for_teardown(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        self.engine
+            .try_lock_turn_owned()
+            .map(|guard| Box::new(guard) as Box<dyn std::any::Any + Send + Sync>)
+    }
     async fn wait_for_turn_idle(&self) {
         self.engine.wait_for_turn_idle().await
     }
@@ -2067,5 +2072,38 @@ async fn r3_outer_timeout_cancelling_flush_pending_projections_aborts_and_retain
         "outer cancellation of flush_pending_projections must abort unfinished emitters instead of detaching them; got {:?}",
         summarize_events(&shared_sink.snapshot())
     );
+    adapter.kill().await;
+}
+
+#[tokio::test]
+async fn t1167_freshly_opened_acp_engine_is_idle_for_mode_switch_without_prior_prompt() {
+    let tmp = TempDir::new("t1167-fresh-acp-idle");
+    let log = tmp.path().join("frames.jsonl");
+    let adapter = DirectEngineAdapter::new(
+        py_acp_command(tmp.path(), "normal", &log, None),
+        AcpEngine::new(),
+    );
+    adapter.open_session().await.unwrap();
+
+    let sink = Arc::new(RecordingSink::default());
+    let agent = Agent::new(
+        AdapterRegistry::default(),
+        Arc::new(StubIdentity),
+        sink.clone(),
+    );
+    let sid = SessionId("s_t1167_fresh_idle".into());
+    agent.bind_session(sid.clone(), "a", "p", adapter.clone(), false);
+
+    // A freshly opened/resumed ACP session has observe_turn() == Unknown (no prior prompt)
+    // yet zero active or unresolved prompt requests — mode-switch teardown MUST accept it as idle!
+    assert_eq!(
+        adapter.observe_turn().state,
+        nexus_contracts::TurnState::Unknown
+    );
+    let guard = agent.try_acquire_idle_teardown_guard(&sid).expect(
+        "freshly opened/resumed ACP session with zero active or unresolved requests must be idle for mode switch",
+    );
+    drop(guard);
+
     adapter.kill().await;
 }
