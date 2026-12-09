@@ -6,6 +6,7 @@ import { createClient, type Client } from "@libsql/client";
 import { migrateGatewayStore } from "@server/store/migrations";
 import { makeDispatch } from "./$";
 import type { CommandIntentSender } from "@server/api/http";
+import { asLocalOperator, testLocalOperatorDeps } from "../../../test/localOperator";
 
 const databases: Client[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
@@ -21,11 +22,15 @@ async function fixture() {
        VALUES ('box', 'a_remote', 'remote', 's_remote', 's_remote', 'claude', 'headless', 'online', 1, 1, 1)`,
   ], "write");
   const enqueue = vi.fn(async () => ({ commandId: "cmd_lc", status: "pending", createdAt: 1, revision: 1, seq: 0 }));
-  const dispatch = makeDispatch({
+  const rawDispatch = makeDispatch({
+    ...testLocalOperatorDeps,
     authMode: "local", db: async () => db, canonicalDb: () => db,
     commands: { submit: vi.fn(), enqueue } as unknown as CommandIntentSender,
   });
-  return { db, enqueue, dispatch };
+  // T-1108 Part B: the local operator (Lens, the CLI) presents its daemon token; there is no
+  // ambient loopback operator. Requests with their own explicit credential pass through untouched.
+  const dispatch = asLocalOperator(rawDispatch);
+  return { db, enqueue, dispatch, rawDispatch };
 }
 
 const post = (agentId: string, sessionId: string, headers: Record<string, string> = {}) =>
@@ -52,8 +57,10 @@ describe("T-795 lifecycle route boundary", () => {
     expect(f.enqueue).not.toHaveBeenCalled();
   });
 
-  it("still accepts the plain local operator with no credentials", async () => {
+  it("accepts the local operator by its daemon token, and nothing without a credential", async () => {
     const f = await fixture();
+    expect((await f.rawDispatch(post("a_local", "s_local"))).status).toBe(401);
+    expect(f.enqueue).not.toHaveBeenCalled();
     expect((await f.dispatch(post("a_local", "s_local"))).status).toBe(202);
     expect(f.enqueue).toHaveBeenCalledTimes(1);
   });
