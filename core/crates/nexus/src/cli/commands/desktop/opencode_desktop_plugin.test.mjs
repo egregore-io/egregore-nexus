@@ -349,3 +349,85 @@ process.stdout.write(JSON.stringify({ type: "batch", batchId: "b_next", text: "s
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("T-1124 #1b: session.deleted for active session clears activeSessionId and re-discovers via list()", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "oc-plugin-test-1b-"));
+  const repliesFile = path.join(tmp, "replies.jsonl");
+  const fakeBin = makeFakeBridgeScript(
+    tmp,
+    `
+import fs from "node:fs";
+import readline from "node:readline";
+const repliesPath = ${JSON.stringify(repliesFile)};
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => fs.appendFileSync(repliesPath, line + "\\n"));
+setTimeout(() => {
+  process.stdout.write(JSON.stringify({ type: "batch", batchId: "b_after_del", text: "hi" }) + "\\n");
+}, 120);
+`,
+  );
+
+  const cfgPath = path.join(tmp, "nexus-desktop.json");
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      name: "desk-oc-1b",
+      project: "default",
+      clientKey: "mcp:desk-oc-1b",
+      nexusBin: fakeBin,
+    }),
+  );
+
+  const prevCfg = process.env.NEXUS_DESKTOP_CONFIG;
+  const prevUrl = process.env.NEXUS_OPENCODE_BRIDGE_URL;
+  process.env.NEXUS_DESKTOP_CONFIG = cfgPath;
+  delete process.env.NEXUS_OPENCODE_BRIDGE_URL;
+
+  const events = makeEventStream();
+  let listCalls = 0;
+  const promptedSessions = [];
+  const ctx = {
+    location: { directory: tmp },
+    event: { subscribe: () => events.subscribe() },
+    session: {
+      list: async () => {
+        listCalls += 1;
+        return listCalls === 1
+          ? { data: [{ id: "ses_old", time: { updated: 100 } }] }
+          : { data: [{ id: "ses_new", time: { updated: 200 } }] };
+      },
+      prompt: async ({ sessionID }) => {
+        promptedSessions.push(sessionID);
+      },
+    },
+  };
+
+  try {
+    const plugin = await loadFreshPlugin();
+    await plugin.setup(ctx);
+    events.push({ type: "session.deleted", data: { info: { id: "ses_old" } } });
+
+    const replies = await waitFor(() => {
+      if (!fs.existsSync(repliesFile)) return null;
+      const lines = fs
+        .readFileSync(repliesFile, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l));
+      return lines.length >= 1 ? lines : null;
+    });
+
+    assert.deepEqual(promptedSessions, ["ses_new"]);
+    assert.equal(replies[0].type, "ack");
+    assert.equal(replies[0].batchId, "b_after_del");
+  } finally {
+    events.push({ type: "location.shutdown" });
+    events.close();
+    if (prevCfg === undefined) delete process.env.NEXUS_DESKTOP_CONFIG;
+    else process.env.NEXUS_DESKTOP_CONFIG = prevCfg;
+    if (prevUrl !== undefined) process.env.NEXUS_OPENCODE_BRIDGE_URL = prevUrl;
+    await new Promise((r) => setTimeout(r, 100));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

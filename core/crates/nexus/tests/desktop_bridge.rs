@@ -14,9 +14,10 @@ use tokio::sync::watch;
 
 use nexus::cli::commands::desktop::{
     desktop_identity, read_codex_thread_binding, run_codex_bridge_with_injector,
-    run_stdio_bridge_io, run_watch_bridge_io, write_codex_thread_binding, BridgeLoopConfig,
-    CodexThreadBinding,
+    run_stdio_bridge_io, run_watch_bridge_io, run_watch_bridge_io_with_acker,
+    write_codex_thread_binding, BridgeLoopConfig, CodexThreadBinding,
 };
+use nexus::cli::commands::listen::{ack_subscription_batch, split_ack};
 use nexus::cli::commands::mcp::{
     mcp_identity, run_mcp_io, should_auto_register_mcp, McpArgs,
 };
@@ -676,6 +677,84 @@ async fn watch_fallback_auto_registers_delivers_dm_and_acks() {
         .expect("watch fallback exit timeout")
         .unwrap()
         .expect("watch fallback ok");
+    wait_for_acked(&state, &msg_id).await;
+    worker.abort();
+}
+
+#[tokio::test]
+async fn watch_fallback_retries_transient_ack_error_without_re_emitting_output() {
+    let state = test_state().await;
+    let worker = command_worker::spawn(state.clone());
+
+    let peer = register_peer(&state, "trisha", "ck_trisha_watch_retry").await;
+    let identity = desktop_identity("desk-watch-retry", "default", None, None);
+    let bridge_client = external_store_client(&state, &identity);
+
+    let (watch_write, watch_read) = tokio::io::duplex(64 * 1024);
+    let mut reader = BufReader::new(watch_read);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let ack_attempts = Arc::new(Mutex::new(0u32));
+    let ack_attempts_clone = ack_attempts.clone();
+
+    let watch_task = tokio::spawn(async move {
+        run_watch_bridge_io_with_acker(
+            bridge_client,
+            identity,
+            watch_write,
+            fast_bridge_config(),
+            true,
+            true,
+            shutdown_rx,
+            move |c, durable| {
+                let c = c.clone();
+                let durable = durable.clone();
+                let counter = ack_attempts_clone.clone();
+                async move {
+                    let attempt = {
+                        let mut guard = counter.lock().unwrap();
+                        *guard += 1;
+                        *guard
+                    };
+                    if attempt == 1 {
+                        return Err(nexus_contracts::ContractError {
+                            code: nexus_contracts::codes::INTERNAL_ERROR,
+                            message: "simulated transient ack failure".into(),
+                        });
+                    }
+                    split_ack(&c, &durable.batch).await?;
+                    ack_subscription_batch(&c, &durable).await?;
+                    Ok(())
+                }
+            },
+        )
+        .await
+    });
+
+    let msg_id = send_dm_once_registered(
+        &peer,
+        "desk-watch-retry",
+        "transient ack retry must not duplicate stdout",
+    )
+    .await;
+
+    let first_line = read_json_line(&mut reader).await;
+    assert!(first_line["text"]
+        .as_str()
+        .unwrap()
+        .contains("transient ack retry must not duplicate stdout"));
+
+    tokio::time::timeout(Duration::from_secs(10), watch_task)
+        .await
+        .expect("watch fallback retry exit timeout")
+        .unwrap()
+        .expect("watch fallback retry ok");
+
+    // Writer is dropped once `watch_task` exits; next read must be EOF (no duplicate line written).
+    let mut extra = String::new();
+    let n = reader.read_line(&mut extra).await.unwrap();
+    assert_eq!(n, 0, "expected single emitted line, got duplicate: {extra:?}");
+    assert_eq!(*ack_attempts.lock().unwrap(), 2, "expected 1 transient failure + 1 successful ack");
     wait_for_acked(&state, &msg_id).await;
     worker.abort();
 }
