@@ -132,7 +132,7 @@ describe("Gateway projection service", () => {
     await service.close();
     expect(acks).toEqual([1, 2, 3, 4, 5, 6]);
     expect((await db.execute("SELECT seq FROM projection_events ORDER BY seq")).rows.map(row => row.seq)).toEqual([]);
-    expect((await db.execute("SELECT seq FROM projection_dead_letters ORDER BY seq")).rows.map(row => row.seq)).toEqual([4]);
+    expect((await db.execute("SELECT seq FROM projection_quarantine ORDER BY seq")).rows.map(row => row.seq)).toEqual([4]);
     expect((await db.execute("SELECT name FROM identities")).rows[0]?.name).toBe("6");
   });
 
