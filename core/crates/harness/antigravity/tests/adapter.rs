@@ -725,6 +725,8 @@ for raw in sys.stdin:
         send({"jsonrpc": "2.0", "id": req_id, "result": init_result})
     elif method == "session/resume":
         send({"jsonrpc": "2.0", "id": req_id, "result": resume_result})
+    elif method == "session/set_mode":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
     elif method == "session/prompt":
         sid = msg["params"]["sessionId"]
         if turn1_id is None:
