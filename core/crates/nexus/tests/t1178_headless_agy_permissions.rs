@@ -1,6 +1,5 @@
 //! T-1178 Item 3: Headed/headless permission & MCP env parity for the same `agy` agent.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use nexus::daemon::hook_decisions::{HeadlessAcpDecisionPort, HookDecisionBroker};

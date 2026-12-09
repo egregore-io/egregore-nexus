@@ -2581,23 +2581,30 @@ async fn t1178_headed_to_headless_switch_cleans_stale_managed_plugin_and_preserv
         "a_t1178_plugin_cleanup",
         "cleaner",
         agent_cwd.to_str().unwrap(),
-        "pty",
-        "headed",
-        "mux",
+        "acp",
+        "headless",
+        "acp",
         Some(key),
     )
     .await;
+    AgentRuntimes::new(&store).stop(&sid.0).await.unwrap();
     Sessions::new(&store)
         .set_presence(&sid, Presence::Offline)
         .await
         .unwrap();
 
-    // Seed an unrelated user plugin in the same `.agents/plugins/` directory.
-    let user_plugin_dir = agent_cwd.join(".agents").join("plugins").join("user-custom");
+    // Seed an unrelated user plugin in BOTH the private session dir (where headed agy installs
+    // its managed plugin) and the workspace dir.
+    let private_cwd = nexus_home
+        .join("agents")
+        .join("a_t1178_plugin_cleanup")
+        .join("sessions")
+        .join("s_t1178_plugin_cleanup");
+    let user_plugin_dir = private_cwd.join(".agents").join("plugins").join("user-custom");
     std::fs::create_dir_all(&user_plugin_dir).unwrap();
     std::fs::write(user_plugin_dir.join("plugin.json"), r#"{"name":"user-custom"}"#).unwrap();
 
-    // Start headed agy -> creates Nexus's managed `.agents/plugins/nx-<8hex>/`.
+    // Start headed agy -> creates Nexus's managed `.agents/plugins/nx-<8hex>/` in private_cwd.
     let start_headed = invoke_switch(
         &state,
         Some(operator()),
@@ -2609,12 +2616,16 @@ async fn t1178_headed_to_headless_switch_cleans_stale_managed_plugin_and_preserv
 
     let managed_name =
         nexus_harness_antigravity::native::bridge::plugin_name_for_session(Some(&sid));
-    let managed_dir = agent_cwd.join(".agents").join("plugins").join(&managed_name);
+    let managed_dir = private_cwd.join(".agents").join("plugins").join(&managed_name);
     assert!(
         managed_dir.join("mcp_config.json").exists(),
         "headed agy launch must create managed plugin {}",
         managed_dir.display()
     );
+    // Also seed a stale managed plugin copy in agent_cwd to verify both locations are cleaned.
+    let cwd_managed_dir = agent_cwd.join(".agents").join("plugins").join(&managed_name);
+    std::fs::create_dir_all(&cwd_managed_dir).unwrap();
+    std::fs::write(cwd_managed_dir.join("mcp_config.json"), "{}").unwrap();
 
     // Emit SessionStart so headed reaches VerifiedIdle, then switch headed -> headless.
     {
@@ -2650,9 +2661,10 @@ async fn t1178_headed_to_headless_switch_cleans_stale_managed_plugin_and_preserv
     assert!(to_headless.error.is_none(), "{:?}", to_headless.error);
 
     assert!(
-        !managed_dir.exists(),
-        "headed->headless switch MUST remove stale managed headed plugin {} so headless agy acp has only one working nexus-bus MCP",
-        managed_dir.display()
+        !managed_dir.exists() && !cwd_managed_dir.exists(),
+        "headed->headless switch MUST remove stale managed headed plugins {} and {} so headless agy acp has only one working nexus-bus MCP",
+        managed_dir.display(),
+        cwd_managed_dir.display()
     );
     assert!(
         user_plugin_dir.join("plugin.json").exists(),

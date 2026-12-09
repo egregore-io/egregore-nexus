@@ -519,6 +519,9 @@ impl Adapter for DirectEngineAdapter {
     fn is_idle_for_teardown(&self) -> bool {
         self.engine.is_idle_for_teardown()
     }
+    fn observe_turn(&self) -> nexus_contracts::TurnObservation {
+        self.engine.observe_turn()
+    }
     async fn wait_for_turn_idle(&self) {
         self.engine.wait_for_turn_idle().await
     }
@@ -2601,6 +2604,9 @@ for raw in sys.stdin:
         fn steer_capability(&self) -> nexus_contracts::SteerCapability {
             nexus_contracts::SteerCapability::NativeSteer
         }
+        fn relay_mid_turn_user_input(&self, event: StreamEvent) -> bool {
+            self.0.engine.relay_mid_turn_user_input(event)
+        }
         async fn steer_active_turn(
             &self,
             prompt: String,
@@ -2692,7 +2698,7 @@ for raw in sys.stdin:
                 let item_id = data.get("itemId").and_then(|v| v.as_str()).map(String::from);
                 if text.contains("Right — nexus-bus MCP itself") {
                     pre_idx = Some(idx);
-                    pre_item_id = item_id;
+                    pre_item_id = item_id.clone();
                 }
                 if text.contains("should have worked out of the box") {
                     post_idx = Some(idx);

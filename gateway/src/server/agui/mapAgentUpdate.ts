@@ -120,6 +120,8 @@ export interface AguiBracket {
   openToolIds: Set<string>;
   toolStates: Map<string, ToolCallBracketState>;
   userInputEchoes: Map<string, string | null>;
+  /** Message IDs already closed in this run (prevents duplicate AG-UI messageIds on reopen). */
+  closedMessageIds: Set<string>;
   /** Monotonic counter for legacy rows missing a producer-stamped id. */
   seq: number;
 }
@@ -134,6 +136,7 @@ export function newBracket(): AguiBracket {
     openToolIds: new Set(),
     toolStates: new Map(),
     userInputEchoes: new Map(),
+    closedMessageIds: new Set(),
     seq: 0,
   };
 }
@@ -263,9 +266,16 @@ function toolContent(v: unknown): string | undefined {
 
 /** Close whatever message channel is open, appending its END event. */
 function endOpenChannel(b: AguiBracket, out: BaseEvent[]): void {
-  if (b.openChannel === "text" && b.messageId) out.push(textEnd(b.messageId));
-  else if (b.openChannel === "reasoning" && b.messageId)
+  if (b.openChannel === "text" && b.messageId) {
+    out.push(textEnd(b.messageId));
+    b.closedMessageIds.add(b.messageId);
+  } else if (b.openChannel === "reasoning" && b.messageId) {
     out.push(reasoningEnd(b.messageId));
+    b.closedMessageIds.add(b.messageId);
+  }
+  if (b.messageItemId) {
+    b.closedMessageIds.add(b.messageItemId);
+  }
   b.openChannel = null;
   b.messageId = null;
   b.messageItemId = null;
@@ -310,6 +320,7 @@ export function acpToAguiEvents(
       ]),
     ),
     userInputEchoes: new Map(bracket.userInputEchoes),
+    closedMessageIds: new Set(bracket.closedMessageIds),
     seq: bracket.seq,
   };
   const out: BaseEvent[] = [];
@@ -334,7 +345,10 @@ export function acpToAguiEvents(
       if (b.openChannel === channel && b.messageItemId !== itemId) endOpenChannel(b, out);
       if (b.openChannel === channel && itemId === null && b.messageBlockId !== (blockId ?? null)) endOpenChannel(b, out);
       if (b.openChannel !== channel) {
-        const messageId = itemId ?? missingIdGuard(ev.sessionId, "msg", ++b.seq, blockId);
+        let messageId = itemId ?? missingIdGuard(ev.sessionId, "msg", ++b.seq, blockId);
+        if (b.closedMessageIds.has(messageId)) {
+          messageId = `${messageId}#${++b.seq}`;
+        }
         b.openChannel = channel;
         b.messageId = messageId;
         b.messageItemId = itemId;

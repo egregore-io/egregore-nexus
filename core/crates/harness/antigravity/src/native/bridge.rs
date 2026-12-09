@@ -2934,10 +2934,14 @@ fn remove_stale_legacy_plugin_dir(
         return Ok(());
     }
     let legacy_dir = cwd.join(".agents").join("plugins").join(&legacy_name);
-    match std::fs::symlink_metadata(&legacy_dir) {
+    remove_plugin_dir_if_regular(&legacy_dir)
+}
+
+fn remove_plugin_dir_if_regular(dir: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
             if !meta.file_type().is_symlink() && meta.file_type().is_dir() {
-                match std::fs::remove_dir_all(&legacy_dir) {
+                match std::fs::remove_dir_all(dir) {
                     Ok(()) => Ok(()),
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
                     Err(err) => Err(err),
@@ -2949,6 +2953,36 @@ fn remove_stale_legacy_plugin_dir(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
+}
+
+/// Remove Nexus-managed headed Antigravity plugin directories (`nx-<8hex>`, `nexus-bridge`, and
+/// `nexus-bridge-<session_id>`) from `<cwd>/.agents/plugins/` without touching unrelated user
+/// plugins or following symlinks.
+///
+/// Called when switching or resuming an Antigravity runtime in headless ACP mode (`T-1178`) so
+/// `agy acp` loads only its ACP `mcpServers` `"nexus-bus"` entry and never loads a stale headed
+/// `nx-<8hex>_nexus-bus` plugin alongside it.
+pub fn remove_managed_plugins_for_session(
+    cwd: &Path,
+    session_id: Option<&SessionId>,
+) -> std::io::Result<()> {
+    let plugins_dir = cwd.join(".agents").join("plugins");
+    if let Ok(meta) = std::fs::symlink_metadata(&plugins_dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Ok(());
+        }
+    } else {
+        return Ok(());
+    }
+    let active_name = plugin_name_for_session(session_id);
+    remove_plugin_dir_if_regular(&plugins_dir.join(&active_name))?;
+    remove_plugin_dir_if_regular(&plugins_dir.join(PLUGIN_NAME))?;
+    if let Some(legacy_name) = legacy_plugin_name_for_session(session_id) {
+        if legacy_name != active_name && legacy_name != PLUGIN_NAME {
+            remove_plugin_dir_if_regular(&plugins_dir.join(&legacy_name))?;
+        }
+    }
+    Ok(())
 }
 
 /// Write the bridge-local identity manifest (`0o600`, no symlinks) enforced by `hook.sh`.

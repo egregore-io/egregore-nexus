@@ -1164,13 +1164,28 @@ impl TurnActivity {
                     .fetch_add(1, std::sync::atomic::Ordering::Release);
             }
             {
-                let mut tracker = self.block_ids.lock().unwrap();
-                for event in &mut events {
-                    tracker.stamp(event);
+                let live = self.live.lock().unwrap();
+                {
+                    let mut tracker = self.block_ids.lock().unwrap();
+                    for event in &mut events {
+                        tracker.stamp(event);
+                    }
+                }
+                if !live.strict_suppressed {
+                    if let Some(tx) = live.sender.as_ref() {
+                        for event in &events {
+                            let _ = tx.send(event.clone());
+                        }
+                    }
                 }
             }
             for event in events {
-                let idx = self.push_event(event);
+                let idx = {
+                    let mut buf = self.buffer.lock().unwrap();
+                    buf.push(event);
+                    buf.len() - 1
+                };
+                self.touch();
                 debug!(
                     target: "nexus_agent::acp",
                     event_index = idx,
@@ -1205,6 +1220,30 @@ impl TurnActivity {
         };
         self.touch();
         idx
+    }
+
+    /// Atomically reset streaming block IDs and push an accepted mid-turn `UserInput` event into
+    /// the active live relay channel (if any). Holds `live -> block_ids` (same strict leaf order
+    /// as `ingest`) so pre-steer chunks flush before `event` in the Projection Task's coalescer
+    /// and all post-steer chunks receive a fresh `itemId`.
+    fn push_live_user_input(&self, event: StreamEvent) -> bool {
+        let relayed = {
+            let live = self.live.lock().unwrap();
+            self.block_ids.lock().unwrap().reset();
+            if !live.strict_suppressed {
+                if let Some(tx) = live.sender.as_ref() {
+                    tx.send(event).is_ok()
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if relayed {
+            self.touch();
+        }
+        relayed
     }
 
     /// Mark stream activity (any `session/update` arrived) and wake a waiting `inject`.
@@ -1349,6 +1388,36 @@ impl PromptEvidence {
         self.revision += 1;
     }
 
+    /// Mark an already-submitted, write-admitted prompt as natively open so observers immediately
+    /// show the working indicator before the first streamed token arrives. Only applies when this
+    /// exact request is still current with no unresolved older request on the same binding.
+    fn mark_native_open(&mut self, owner: &str, id: &serde_json::Value) {
+        if self.owner != owner
+            || self.state == TurnState::Unavailable
+            || self.older_unresolved
+            || self.current_request.as_ref() != Some(id)
+        {
+            return;
+        }
+        if self.state != TurnState::NativeOpen {
+            self.state = TurnState::NativeOpen;
+            self.revision += 1;
+        }
+    }
+
+    /// Clear `NativeOpen` back to `Unknown` if the local turn supervisor exits (e.g. timeout,
+    /// quiescence, or unacknowledged cancel) without a wire `PromptResponse` having transitioned
+    /// this request out of `NativeOpen`.
+    fn clear_native_open(&mut self, owner: &str, id: &serde_json::Value) {
+        if self.owner == owner
+            && self.state == TurnState::NativeOpen
+            && self.current_request.as_ref() == Some(id)
+        {
+            self.state = TurnState::Unknown;
+            self.revision += 1;
+        }
+    }
+
     fn response(&mut self, id: &serde_json::Value, resolved: bool, completed: bool) {
         if self.state == TurnState::Unavailable || self.current_request.as_ref() != Some(id) {
             return;
@@ -1367,6 +1436,8 @@ impl PromptEvidence {
             } else {
                 TurnState::VerifiedIdle
             };
+        } else if resolved && self.state == TurnState::NativeOpen {
+            self.state = TurnState::Unknown;
         }
         self.revision += 1;
     }
@@ -2030,6 +2101,13 @@ impl AcpEngine {
     /// Read protocol evidence only; absence of a locally active call never proves native idle.
     pub fn observe_turn(&self) -> TurnObservation {
         self.evidence.lock().unwrap().snapshot()
+    }
+
+    /// Forward an accepted mid-turn `UserInput` event into the active turn's live relay channel,
+    /// atomically resetting `AcpBlockIdTracker` so pre-steer text flushes first and post-steer
+    /// text receives a fresh `itemId`.
+    pub fn relay_mid_turn_user_input(&self, event: StreamEvent) -> bool {
+        self.updates.push_live_user_input(event)
     }
 
     /// Positive idle check for mode-switch teardown (invoked while `turn_lock` is already held).
@@ -3959,10 +4037,11 @@ impl AcpEngine {
                 .cancel_generation
                 .load(std::sync::atomic::Ordering::Acquire);
             let (relay_token, relay_rx) = live_relay.install_owned();
+            let prompt_req_id = prompt_turn.id();
             if evidence.owner == evidence_owner && evidence.state != TurnState::Unavailable {
-                evidence.submitted(prompt_turn.id());
+                evidence.submitted(prompt_req_id.clone());
             }
-            let req_id = serde_json::to_value(prompt_turn.id()).expect("SDK request id serializes");
+            let req_id = serde_json::to_value(&prompt_req_id).expect("SDK request id serializes");
             metadata.register_prompt(&model_owner, req_id.clone(), &acp_session);
             let pending_metadata =
                 PendingMetadataRequest::new(self.model_metadata.clone(), model_owner, req_id);
@@ -3995,6 +4074,7 @@ impl AcpEngine {
             };
             let steers_guard = ActiveTurnSteersGuard::arm(Arc::clone(&self.active_turn_steers));
             let updates = Arc::clone(&self.updates);
+            let evidence_ref = Arc::clone(&self.evidence);
             let cancel_gen_ref = Arc::clone(&self.cancel_generation);
             let cancel_notify = Arc::clone(&self.cancel_notify);
             let harness = self.harness.clone();
@@ -4012,6 +4092,10 @@ impl AcpEngine {
                 // Phase 1: Write admission wait (strictly after stdin.write_all + \n + flush).
                 match write_admitted_rx.await {
                     Ok(Ok(())) => {
+                        evidence_ref
+                            .lock()
+                            .unwrap()
+                            .mark_native_open(&evidence_owner, &prompt_req_id);
                         if let Some(recorder) = lifecycle_recorder.as_ref() {
                             recorder.record(
                                 acp_session.as_ref(),
@@ -4254,6 +4338,13 @@ impl AcpEngine {
                         }
                     }
                 }
+
+                // If the turn exited without a wire PromptResponse (e.g. quiescence, timeout,
+                // or unacknowledged cancel), do not leave observation stuck in NativeOpen.
+                evidence_ref
+                    .lock()
+                    .unwrap()
+                    .clear_native_open(&evidence_owner, &prompt_req_id);
 
                 // Clear ONLY our exact relay_token -> closes relay_rx for Projection Task!
                 drop(relay_guard);

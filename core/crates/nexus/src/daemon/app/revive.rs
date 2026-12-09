@@ -672,6 +672,15 @@ impl AppState {
             .await
             .map_err(|error| error.to_contract_error())?;
 
+        // When switching headed -> headless, remove the Nexus-managed headed `.agents/plugins/nx-<hash>/`
+        // directory from all candidate agy launch dirs (private session dir, sidecar launch_cwd,
+        // and row.cwd) so headless `agy acp` loads only its ACP `mcpServers` `"nexus-bus"` server
+        // and never loads a stale headed `nx-<hash>_nexus-bus` plugin or headed hooks (T-1178).
+        if req.headless {
+            self.cleanup_antigravity_managed_plugins(&fresh_row, None)
+                .await;
+        }
+
         // When returning from headless -> headed, advance any pre-existing Antigravity sidecar
         // hook/transcript cursors to current EOF so turns already streamed over ACP while headless
         // are never replayed by the headed native forwarder.

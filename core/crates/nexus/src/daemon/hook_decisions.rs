@@ -3720,20 +3720,171 @@ fn nexus_bus_mcp_auto_allow_option_id(request: &PermissionRequestRecord) -> Opti
         .map(|opt| opt.option_id.clone())
 }
 
-/// [`HookDecisionPort`] for daemon-owned headless ACP runtimes (T-663 / T-771).
+fn agy_permission_allow_option_id(
+    state_dir: Option<&Path>,
+    request: &PermissionRequestRecord,
+) -> Option<String> {
+    if request.mode != nexus_harness_core::HarnessMode::HeadlessAcp {
+        return None;
+    }
+    if request.harness != "agy" || request.tool_call_id.starts_with("interaction_") {
+        return None;
+    }
+    let allow_once = request
+        .options
+        .iter()
+        .find(|opt| opt.kind == PermissionOptionKindSpec::AllowOnce)
+        .map(|opt| opt.option_id.clone())?;
+    let map = request.raw_input.as_ref()?.as_object()?;
+
+    let mut allow_rules: Vec<String> = Vec::new();
+    let mut deny_rules: Vec<String> = Vec::new();
+    let mut collect_from_settings = |path: &Path| {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            return;
+        };
+        if let Some(perms) = val.get("permissions").and_then(Value::as_object) {
+            if let Some(arr) = perms.get("allow").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        allow_rules.push(s.to_string());
+                    }
+                }
+            }
+            if let Some(arr) = perms.get("deny").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        deny_rules.push(s.to_string());
+                    }
+                }
+            }
+        }
+    };
+
+    if let Some(dir) = state_dir {
+        let bridge_settings =
+            nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths::new(
+                dir,
+                &nexus_contracts::SessionId(request.runtime_id.clone()),
+            )
+            .settings_path;
+        collect_from_settings(&bridge_settings);
+    }
+    if let Some(user_settings) =
+        nexus_harness_antigravity::native::bridge::default_user_settings_path()
+    {
+        collect_from_settings(&user_settings);
+    }
+    if allow_rules.is_empty() {
+        return None;
+    }
+
+    let matches_mcp_rule = |rule: &str, server: &str, tool: &str| -> bool {
+        let Some(inner) = rule
+            .strip_prefix("mcp(")
+            .and_then(|s| s.strip_suffix(')'))
+            .map(str::trim)
+        else {
+            return false;
+        };
+        let Some((rule_server, rule_tool)) = inner.split_once('/') else {
+            return false;
+        };
+        let server_matches = rule_server == server
+            || (server == nexus_common::MCP_HUB_ENTRY_NAME
+                && rule_server.starts_with("nx-")
+                && rule_server.ends_with("_nexus-bus"));
+        if !server_matches {
+            return false;
+        }
+        rule_tool == "*" || rule_tool == tool
+    };
+
+    let is_simple_single_command = |cmd: &str| -> bool {
+        let trimmed = cmd.trim();
+        !trimmed.is_empty()
+            && !trimmed.contains('\n')
+            && !trimmed.contains('\r')
+            && !trimmed.contains(';')
+            && !trimmed.contains('|')
+            && !trimmed.contains('&')
+            && !trimmed.contains('`')
+            && !trimmed.contains("$(")
+            && !trimmed.contains('>')
+            && !trimmed.contains('<')
+    };
+
+    let matches_command_rule = |rule: &str, cmd: &str| -> bool {
+        let Some(prefix) = rule
+            .strip_prefix("command(")
+            .and_then(|s| s.strip_suffix(')'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if !is_simple_single_command(cmd) {
+            return false;
+        }
+        let trimmed = cmd.trim();
+        trimmed == prefix
+            || trimmed
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    };
+
+    if let (Some(server), Some(tool)) = (
+        raw_input_string_field(map, &["ServerName", "serverName", "server_name"]),
+        raw_input_string_field(map, &["ToolName", "toolName", "tool_name"]),
+    ) {
+        if deny_rules.iter().any(|r| matches_mcp_rule(r, server, tool)) {
+            return None;
+        }
+        if allow_rules.iter().any(|r| matches_mcp_rule(r, server, tool)) {
+            return Some(allow_once);
+        }
+        return None;
+    }
+
+    if let Some(cmd) =
+        raw_input_string_field(map, &["CommandLine", "commandLine", "command", "cmd"])
+    {
+        if deny_rules.iter().any(|r| matches_command_rule(r, cmd)) {
+            return None;
+        }
+        if allow_rules.iter().any(|r| matches_command_rule(r, cmd)) {
+            return Some(allow_once);
+        }
+    }
+
+    None
+}
+
+/// [`HookDecisionPort`] for daemon-owned headless ACP runtimes (T-663 / T-771 / T-1178).
 ///
-/// Auto-allows only Nexus's own static `nexus-bus` MCP bus tools via an explicit `AllowOnce`
-/// option; every other request (shell commands, file edits, non-bus MCP Hub tools,
-/// `interaction_*` questions, missing/unknown `raw_input`) delegates directly to
-/// [`AgentDecisionPort`] -> [`HookDecisionBroker`].
+/// Auto-allows Nexus's own static `nexus-bus` MCP bus tools and (for `agy`) explicit
+/// `permissions.allow` rules from the agent's headed bridge/user `settings.json` (with
+/// `permissions.deny` always taking fail-closed precedence and shell-chained commands never
+/// auto-allowed). Every other request delegates directly to [`AgentDecisionPort`] ->
+/// [`HookDecisionBroker`].
 pub struct HeadlessAcpDecisionPort {
     inner: AgentDecisionPort,
+    state_dir: Option<PathBuf>,
 }
 
 impl HeadlessAcpDecisionPort {
     pub fn new(broker: Arc<HookDecisionBroker>, agent_id: impl Into<String>) -> Self {
+        let state_dir = broker
+            .records_path
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
         Self {
             inner: AgentDecisionPort::new(broker, agent_id),
+            state_dir,
         }
     }
 }
@@ -3750,6 +3901,13 @@ impl HookDecisionPort for HeadlessAcpDecisionPort {
                 answered_by: "policy:nexus-bus-mcp".to_string(),
             });
         }
+        if let Some(option_id) = agy_permission_allow_option_id(self.state_dir.as_deref(), &request)
+        {
+            return Ok(PermissionDecisionOutcome::Selected {
+                option_id,
+                answered_by: "policy:agy-settings".to_string(),
+            });
+        }
         self.inner.request_permission(request).await
     }
 
@@ -3762,6 +3920,13 @@ impl HookDecisionPort for HeadlessAcpDecisionPort {
             return Ok(PermissionDecisionOutcome::Selected {
                 option_id,
                 answered_by: "policy:nexus-bus-mcp".to_string(),
+            });
+        }
+        if let Some(option_id) = agy_permission_allow_option_id(self.state_dir.as_deref(), &request)
+        {
+            return Ok(PermissionDecisionOutcome::Selected {
+                option_id,
+                answered_by: "policy:agy-settings".to_string(),
             });
         }
         self.inner
