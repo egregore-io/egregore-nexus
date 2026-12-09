@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use crate::native::bridge::ClaudeNativeBridgePaths;
 use crate::native::codec::{
     text_event_with_item_id, tool_event, tool_observation, turn_boundary_event,
-    unresolved_text_pairing_event, user_input_event, user_input_event_with_occurrence,
+    unresolved_text_pairing_event, user_input_event, user_input_event_with_lineage,
     ClaudeNativeEvent,
 };
 use crate::native::compaction::{
@@ -39,8 +39,9 @@ use crate::native::model_reporting::{
 };
 use crate::native::transcript::{
     parse_hook_record, parse_transcript_value, transcript_queue_operation,
-    transcript_user_input_row, AssistantText, ClaudeHookRecord, ClaudeToolUpdate, CompactionPhase,
-    TranscriptQueueOperation, TranscriptRecord, TranscriptUserInputRow,
+    transcript_root_user_branch_row, transcript_user_input_row, AssistantText, ClaudeHookRecord,
+    ClaudeToolUpdate, CompactionPhase, RootUserBranchRow, TranscriptQueueOperation,
+    TranscriptRecord, TranscriptUserInputRow,
 };
 use crate::storage::{
     ClaudeChildCursor, ClaudeChildStreamsRepo, ClaudeRuntimeInitialCursors, ClaudeRuntimeLaunch,
@@ -192,6 +193,436 @@ fn clear_tool_phase_dedupe(session: &SessionId) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear(session);
+}
+
+const MAX_USER_BRANCH_SESSIONS: usize = 256;
+const MAX_USER_BRANCH_ENTRIES_PER_SESSION: usize = 512;
+const USER_BRANCH_SEED_TAIL_BYTES: u64 = 64 * 1024;
+
+#[derive(Debug, Clone)]
+struct ActiveBranchSibling {
+    prompt_id: Option<String>,
+    text: String,
+}
+
+#[derive(Debug, Clone)]
+struct EmittedUserBranch {
+    client_message_id: Option<String>,
+    prompt_id: Option<String>,
+    text: String,
+    had_response: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HookUserInputDecision {
+    SkipSuperseded,
+    SkipIdenticalResubmit,
+    Emit {
+        parent_uuid: Option<String>,
+        supersedes: Option<String>,
+    },
+}
+
+struct SessionUserBranchState {
+    transcript_path: PathBuf,
+    seeded: bool,
+    by_prompt_id: HashMap<String, RootUserBranchRow>,
+    prompt_id_order: VecDeque<String>,
+    latest_by_parent: HashMap<String, ActiveBranchSibling>,
+    parent_order: VecDeque<String>,
+    latest_by_text: HashMap<String, String>,
+    text_order: VecDeque<String>,
+    emitted_by_parent: HashMap<String, EmittedUserBranch>,
+    emitted_order: VecDeque<String>,
+    last_emitted_parent: Option<String>,
+}
+
+impl SessionUserBranchState {
+    fn new(transcript_path: PathBuf) -> Self {
+        Self {
+            transcript_path,
+            seeded: false,
+            by_prompt_id: HashMap::new(),
+            prompt_id_order: VecDeque::new(),
+            latest_by_parent: HashMap::new(),
+            parent_order: VecDeque::new(),
+            latest_by_text: HashMap::new(),
+            text_order: VecDeque::new(),
+            emitted_by_parent: HashMap::new(),
+            emitted_order: VecDeque::new(),
+            last_emitted_parent: None,
+        }
+    }
+
+    fn reset(&mut self, transcript_path: PathBuf) {
+        *self = Self::new(transcript_path);
+    }
+
+    fn insert_bounded<V>(
+        map: &mut HashMap<String, V>,
+        order: &mut VecDeque<String>,
+        key: String,
+        value: V,
+    ) {
+        if !map.contains_key(&key) {
+            order.push_back(key.clone());
+        }
+        map.insert(key, value);
+        while map.len() > MAX_USER_BRANCH_ENTRIES_PER_SESSION {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+    }
+
+    fn observe_root_row(&mut self, row: RootUserBranchRow) {
+        if let Some(pid) = row.prompt_id.clone() {
+            Self::insert_bounded(&mut self.by_prompt_id, &mut self.prompt_id_order, pid, row.clone());
+        }
+        Self::insert_bounded(
+            &mut self.latest_by_parent,
+            &mut self.parent_order,
+            row.parent_uuid.clone(),
+            ActiveBranchSibling {
+                prompt_id: row.prompt_id.clone(),
+                text: row.text.clone(),
+            },
+        );
+        Self::insert_bounded(
+            &mut self.latest_by_text,
+            &mut self.text_order,
+            row.text,
+            row.parent_uuid,
+        );
+    }
+
+    fn seed_prior_records(&mut self, values: &[Value]) {
+        self.seeded = true;
+        for value in values {
+            if let Some(row) = transcript_root_user_branch_row(value) {
+                let pu = row.parent_uuid.clone();
+                let pid = row.prompt_id.clone();
+                let text = row.text.clone();
+                self.observe_root_row(row);
+                Self::insert_bounded(
+                    &mut self.emitted_by_parent,
+                    &mut self.emitted_order,
+                    pu.clone(),
+                    EmittedUserBranch {
+                        client_message_id: None,
+                        prompt_id: pid,
+                        text,
+                        had_response: false,
+                    },
+                );
+                self.last_emitted_parent = Some(pu);
+            } else if let Some(parsed) = parse_transcript_value(value) {
+                if !parsed.assistant_text.is_empty() || !parsed.tool_updates.is_empty() {
+                    self.note_response();
+                }
+            }
+        }
+    }
+
+    fn note_response(&mut self) {
+        if let Some(pu) = self.last_emitted_parent.as_deref() {
+            if let Some(emitted) = self.emitted_by_parent.get_mut(pu) {
+                emitted.had_response = true;
+            }
+        }
+    }
+
+    fn resolve_parent_uuid(&self, prompt_text: &str, prompt_id: Option<&str>) -> Option<String> {
+        if let Some(pid) = prompt_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(row) = self.by_prompt_id.get(pid) {
+                if hook_prompt_matches_transcript_input(prompt_text, &row.text) {
+                    return Some(row.parent_uuid.clone());
+                }
+            }
+            // Mid-turn queued prompts reuse the active turn's `prompt_id` while carrying different
+            // text; never alias them to the root turn's `parentUuid`.
+            if self.by_prompt_id.contains_key(pid) {
+                return None;
+            }
+        }
+        self.latest_by_text.get(prompt_text).cloned()
+    }
+
+    fn is_superseded_in_transcript(
+        &self,
+        parent_uuid: &str,
+        prompt_text: &str,
+        prompt_id: Option<&str>,
+    ) -> bool {
+        let Some(latest) = self.latest_by_parent.get(parent_uuid) else {
+            return false;
+        };
+        let pid = prompt_id.map(str::trim).filter(|s| !s.is_empty());
+        if let (Some(latest_pid), Some(cur_pid)) = (latest.prompt_id.as_deref(), pid) {
+            return latest_pid != cur_pid;
+        }
+        !hook_prompt_matches_transcript_input(prompt_text, &latest.text)
+    }
+
+    fn decide_hook_emission(
+        &mut self,
+        prompt_text: &str,
+        prompt_id: Option<&str>,
+        occurrence: Option<u64>,
+    ) -> HookUserInputDecision {
+        let Some(pu) = self.resolve_parent_uuid(prompt_text, prompt_id) else {
+            return HookUserInputDecision::Emit {
+                parent_uuid: None,
+                supersedes: None,
+            };
+        };
+        if self.is_superseded_in_transcript(&pu, prompt_text, prompt_id) {
+            return HookUserInputDecision::SkipSuperseded;
+        }
+        let clean_pid = prompt_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let cid = clean_pid.as_deref().map(|id| match occurrence {
+            Some(offset) => format!("claude_user:{id}:{offset}"),
+            None => format!("claude_user:{id}"),
+        });
+        if let Some(prev) = self.emitted_by_parent.get_mut(&pu) {
+            let distinct_prompt = match (prev.prompt_id.as_deref(), clean_pid.as_deref()) {
+                (Some(a), Some(b)) => a != b,
+                _ => true,
+            };
+            if distinct_prompt && !prev.had_response && prev.text == prompt_text {
+                prev.prompt_id = clean_pid;
+                self.last_emitted_parent = Some(pu);
+                return HookUserInputDecision::SkipIdenticalResubmit;
+            }
+            if distinct_prompt {
+                let supersedes = prev.client_message_id.clone();
+                prev.client_message_id = cid;
+                prev.prompt_id = clean_pid;
+                prev.text = prompt_text.to_owned();
+                prev.had_response = false;
+                self.last_emitted_parent = Some(pu.clone());
+                return HookUserInputDecision::Emit {
+                    parent_uuid: Some(pu),
+                    supersedes,
+                };
+            }
+        }
+        Self::insert_bounded(
+            &mut self.emitted_by_parent,
+            &mut self.emitted_order,
+            pu.clone(),
+            EmittedUserBranch {
+                client_message_id: cid,
+                prompt_id: clean_pid,
+                text: prompt_text.to_owned(),
+                had_response: false,
+            },
+        );
+        self.last_emitted_parent = Some(pu.clone());
+        HookUserInputDecision::Emit {
+            parent_uuid: Some(pu),
+            supersedes: None,
+        }
+    }
+
+    fn record_absorbed(&mut self, prompt_text: &str, prompt_id: Option<&str>) {
+        let Some(pu) = self.resolve_parent_uuid(prompt_text, prompt_id) else {
+            return;
+        };
+        if self.is_superseded_in_transcript(&pu, prompt_text, prompt_id) {
+            return;
+        }
+        let clean_pid = prompt_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Self::insert_bounded(
+            &mut self.emitted_by_parent,
+            &mut self.emitted_order,
+            pu.clone(),
+            EmittedUserBranch {
+                client_message_id: None,
+                prompt_id: clean_pid,
+                text: prompt_text.to_owned(),
+                had_response: false,
+            },
+        );
+        self.last_emitted_parent = Some(pu);
+    }
+}
+
+#[derive(Default)]
+struct UserBranchRegistry {
+    sessions: HashMap<SessionId, SessionUserBranchState>,
+    order: VecDeque<SessionId>,
+}
+
+impl UserBranchRegistry {
+    fn clear(&mut self, session: &SessionId) {
+        self.sessions.remove(session);
+        self.order.retain(|candidate| candidate != session);
+    }
+
+    fn entry_mut(&mut self, session: &SessionId, transcript_path: &Path) -> &mut SessionUserBranchState {
+        if !self.sessions.contains_key(session) {
+            self.sessions.insert(
+                session.clone(),
+                SessionUserBranchState::new(transcript_path.to_path_buf()),
+            );
+            self.order.push_back(session.clone());
+            while self.sessions.len() > MAX_USER_BRANCH_SESSIONS {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.sessions.remove(&oldest);
+            }
+        }
+        let entry = self
+            .sessions
+            .get_mut(session)
+            .expect("session user branch entry inserted above");
+        if entry.transcript_path != transcript_path {
+            entry.reset(transcript_path.to_path_buf());
+        }
+        entry
+    }
+}
+
+fn user_branch_registry() -> &'static Mutex<UserBranchRegistry> {
+    static REGISTRY: OnceLock<Mutex<UserBranchRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(UserBranchRegistry::default()))
+}
+
+fn clear_user_branch_state(session: &SessionId) {
+    user_branch_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear(session);
+}
+
+fn needs_user_branch_seed(session: &SessionId, transcript_path: &Path) -> bool {
+    let reg = user_branch_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match reg.sessions.get(session) {
+        Some(entry) if entry.transcript_path == transcript_path => !entry.seeded,
+        _ => true,
+    }
+}
+
+fn read_transcript_tail_before(path: &Path, end_offset: u64) -> Vec<Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    if end_offset == 0 {
+        return Vec::new();
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    let limit = len.min(end_offset);
+    if limit == 0 {
+        return Vec::new();
+    }
+    let start = limit.saturating_sub(USER_BRANCH_SEED_TAIL_BYTES);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if file.take(limit - start).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let slice = if start > 0 {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(nl) => &buf[nl + 1..],
+            None => return Vec::new(),
+        }
+    } else {
+        &buf[..]
+    };
+    let (values, _, _) = parse_json_stream_bounded(slice, start, 1024);
+    values.into_iter().map(|(v, _)| v).collect()
+}
+
+fn observe_user_branch_transcript(
+    session: &SessionId,
+    transcript_path: &Path,
+    seed_values: Option<&[Value]>,
+    current_values: &[Value],
+) {
+    let mut reg = user_branch_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = reg.entry_mut(session, transcript_path);
+    if !entry.seeded {
+        if let Some(seed) = seed_values {
+            entry.seed_prior_records(seed);
+        } else {
+            entry.seeded = true;
+        }
+    }
+    for value in current_values {
+        if let Some(row) = transcript_root_user_branch_row(value) {
+            entry.observe_root_row(row);
+        }
+    }
+}
+
+fn is_user_branch_superseded_in_transcript(
+    session: &SessionId,
+    transcript_path: &Path,
+    prompt_text: &str,
+    prompt_id: Option<&str>,
+) -> bool {
+    let mut reg = user_branch_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = reg.entry_mut(session, transcript_path);
+    let Some(pu) = entry.resolve_parent_uuid(prompt_text, prompt_id) else {
+        return false;
+    };
+    entry.is_superseded_in_transcript(&pu, prompt_text, prompt_id)
+}
+
+fn decide_user_branch_hook(
+    session: &SessionId,
+    transcript_path: &Path,
+    prompt_text: &str,
+    prompt_id: Option<&str>,
+    occurrence: Option<u64>,
+) -> HookUserInputDecision {
+    user_branch_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry_mut(session, transcript_path)
+        .decide_hook_emission(prompt_text, prompt_id, occurrence)
+}
+
+fn record_absorbed_user_branch(
+    session: &SessionId,
+    transcript_path: &Path,
+    prompt_text: &str,
+    prompt_id: Option<&str>,
+) {
+    user_branch_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry_mut(session, transcript_path)
+        .record_absorbed(prompt_text, prompt_id);
+}
+
+fn note_user_branch_response(session: &SessionId) {
+    let mut reg = user_branch_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = reg.sessions.get_mut(session) {
+        entry.note_response();
+    }
 }
 
 fn filter_admitted_tool_updates(
@@ -821,6 +1252,7 @@ async fn forward_pass(
         producer_ids.clear_runtime(&session.0).await?;
         clear_message_reorder_state(&session, &paths.message_delta_log_path);
         clear_tool_phase_dedupe(&session);
+        clear_user_branch_state(&session);
         clear_transcript_stat_cache(&session);
         clear_deferred_hooks_file(&paths.bridge_dir);
         if let Some(sink) = tool_observations.as_deref() {
@@ -930,6 +1362,7 @@ async fn forward_pass(
     let transcript_file_len = transcript_read.file_len;
     if transcript_reset {
         clear_tool_phase_dedupe(&session);
+        clear_user_branch_state(&session);
         clear_transcript_stat_cache(&session);
         clear_deferred_hooks_file(&paths.bridge_dir);
         if let Some(sink) = tool_observations.as_deref() {
@@ -954,6 +1387,28 @@ async fn forward_pass(
     }
     let (transcript_values, transcript_end_offsets): (Vec<Value>, Vec<u64>) =
         transcript_values_with_offsets.into_iter().unzip();
+    let seed_before_offset = if transcript_reset || transcript_rebound {
+        0
+    } else {
+        u64::try_from(transcript_start_cursor.max(0)).unwrap_or(0)
+    };
+    let seed_values = if seed_before_offset > 0 && needs_user_branch_seed(&session, &transcript_path)
+    {
+        let tpath_for_seed = transcript_path.clone();
+        tokio::task::spawn_blocking(move || {
+            read_transcript_tail_before(&tpath_for_seed, seed_before_offset)
+        })
+        .await
+        .ok()
+    } else {
+        None
+    };
+    observe_user_branch_transcript(
+        &session,
+        &transcript_path,
+        seed_values.as_deref(),
+        &transcript_values,
+    );
     // Replay any deferred hook byte range from `hooks.jsonl` ahead of fresh hooks so an unread
     // older transcript backlog (>256 records / >256 KiB) drains before a new `UserPromptSubmit`
     // hook accepts and captures its watermark. Persisting only an O(1) byte-range pointer into
@@ -1094,6 +1549,7 @@ async fn forward_pass(
     if emit_prompt_before_display {
         emit_hook_prefix(
             &session,
+            &transcript_path,
             events.as_ref(),
             &combined_values[..combined_split],
             &combined_records[..combined_split],
@@ -1114,6 +1570,9 @@ async fn forward_pass(
         &mut stats,
     )
     .await;
+    if message_text.as_deref().is_some_and(|t| !t.is_empty()) {
+        note_user_branch_response(&session);
+    }
     for id in completed_message_ids {
         producer_ids.admit_streamed(&session.0, &id).await?;
     }
@@ -2184,6 +2643,7 @@ async fn emit_transcript_records(
                 if end > emitted_hook_end {
                     emit_hook_prefix(
                         session,
+                        transcript_path,
                         events,
                         &hook_prefix_values[emitted_hook_end..end],
                         &hook_prefix_records[emitted_hook_end..end],
@@ -2239,6 +2699,7 @@ async fn emit_transcript_records(
     if emitted_hook_end < hook_prefix_values.len() && !defer_trailing_hooks {
         emit_hook_prefix(
             session,
+            transcript_path,
             events,
             &hook_prefix_values[emitted_hook_end..],
             &hook_prefix_records[emitted_hook_end..],
@@ -2314,6 +2775,7 @@ async fn emit_transcript_record_slice(
                 || Some(text.as_str()) == streamed_text
         };
         if !text.is_empty() && !suppressed {
+            note_user_branch_response(session);
             emit_claude_event(
                 session,
                 events,
@@ -2326,6 +2788,9 @@ async fn emit_transcript_record_slice(
         for (record, end_offset) in group {
             let admitted_updates =
                 filter_admitted_tool_updates(session, transcript_path, &record.tool_updates);
+            if !admitted_updates.is_empty() {
+                note_user_branch_response(session);
+            }
             publish_tool_observations(session, tool_observations, &admitted_updates);
             emit_tool_updates(session, events, &admitted_updates, stats).await;
             if let Some(marker) = record.compaction.as_ref() {
@@ -2373,6 +2838,7 @@ async fn emit_transcript_record_slice(
 
 async fn emit_hook_prefix(
     session: &SessionId,
+    transcript_path: &Path,
     events: &dyn EventSink,
     values: &[Value],
     records: &[ClaudeHookRecord],
@@ -2384,24 +2850,56 @@ async fn emit_hook_prefix(
             continue;
         };
         if let Some(prompt) = &record.user_prompt {
+            if is_user_branch_superseded_in_transcript(
+                session,
+                transcript_path,
+                &prompt.text,
+                prompt.prompt_id.as_deref(),
+            ) {
+                emit_record_lifecycle(session, events, &record, stats).await;
+                continue;
+            }
             if let Some(hooks) = hooks {
                 if hooks.accept_input(provenance).await {
+                    record_absorbed_user_branch(
+                        session,
+                        transcript_path,
+                        &prompt.text,
+                        prompt.prompt_id.as_deref(),
+                    );
                     stats.user_input_events += 1;
                     emit_record_lifecycle(session, events, &record, stats).await;
                     continue;
                 }
             }
-            emit_claude_event(
+            match decide_user_branch_hook(
                 session,
-                events,
-                user_input_event_with_occurrence(
-                    &prompt.text,
-                    prompt.prompt_id.as_deref(),
-                    Some(provenance.end_offset),
-                ),
-            )
-            .await;
-            stats.user_input_events += 1;
+                transcript_path,
+                &prompt.text,
+                prompt.prompt_id.as_deref(),
+                Some(provenance.end_offset),
+            ) {
+                HookUserInputDecision::SkipSuperseded
+                | HookUserInputDecision::SkipIdenticalResubmit => {}
+                HookUserInputDecision::Emit {
+                    parent_uuid,
+                    supersedes,
+                } => {
+                    emit_claude_event(
+                        session,
+                        events,
+                        user_input_event_with_lineage(
+                            &prompt.text,
+                            prompt.prompt_id.as_deref(),
+                            Some(provenance.end_offset),
+                            parent_uuid.as_deref(),
+                            supersedes.as_deref(),
+                        ),
+                    )
+                    .await;
+                    stats.user_input_events += 1;
+                }
+            }
         }
         emit_record_lifecycle(session, events, &record, stats).await;
     }
@@ -2435,6 +2933,7 @@ async fn emit_record_lifecycle(
     stats: &mut ClaudeForwarderStats,
 ) {
     if let Some(boundary) = &record.boundary {
+        note_user_branch_response(session);
         emit_claude_event(session, events, turn_boundary_event(boundary)).await;
         stats.turn_end_events += 1;
     }

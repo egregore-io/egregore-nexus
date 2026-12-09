@@ -120,6 +120,7 @@ export interface AguiBracket {
   openToolIds: Set<string>;
   toolStates: Map<string, ToolCallBracketState>;
   userInputEchoes: Map<string, string | null>;
+  userInputsByParentUuid: Map<string, { messageId: string; text: string }>;
   /** Monotonic counter for legacy rows missing a producer-stamped id. */
   seq: number;
 }
@@ -134,6 +135,7 @@ export function newBracket(): AguiBracket {
     openToolIds: new Set(),
     toolStates: new Map(),
     userInputEchoes: new Map(),
+    userInputsByParentUuid: new Map(),
     seq: 0,
   };
 }
@@ -310,6 +312,7 @@ export function acpToAguiEvents(
       ]),
     ),
     userInputEchoes: new Map(bracket.userInputEchoes),
+    userInputsByParentUuid: new Map(bracket.userInputsByParentUuid),
     seq: bracket.seq,
   };
   const out: BaseEvent[] = [];
@@ -488,6 +491,14 @@ export function acpToAguiEvents(
       const rawClientMessageId = str(data.clientMessageId) ?? str(data.client_message_id);
       const explicitMessageId =
         rawClientMessageId && rawClientMessageId.trim().length > 0 ? rawClientMessageId.trim() : null;
+      const rawParentUuid = str(data.parentUuid);
+      const parentUuid = rawParentUuid && rawParentUuid.trim().length > 0 ? rawParentUuid.trim() : null;
+      if (parentUuid) {
+        const priorForParent = b.userInputsByParentUuid.get(parentUuid);
+        if (priorForParent && priorForParent.text === text) {
+          break;
+        }
+      }
       const scopedMessageId = explicitMessageId ?? (blockId === undefined ? null
         : missingIdGuard(ev.sessionId, "user", 0, blockId));
       const seenMessageId = b.userInputEchoes.get(text);
@@ -503,6 +514,9 @@ export function acpToAguiEvents(
       const messageId =
         scopedMessageId ?? missingIdGuard(ev.sessionId, "user", ++b.seq);
       b.userInputEchoes.set(text, messageId);
+      if (parentUuid) {
+        b.userInputsByParentUuid.set(parentUuid, { messageId, text });
+      }
       const metadata = userInputMetadata(data);
       out.push(
         { ...(userStart(messageId) as Record<string, unknown>), ...metadata } as unknown as BaseEvent,

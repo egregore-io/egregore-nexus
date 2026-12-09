@@ -472,4 +472,73 @@ mod hermes_tool_output_contract {
         assert_eq!(assistant_content["blocks"][1]["itemId"], "acp_msg_1");
         assert_eq!(assistant_content["blocks"][1]["text"], "answer A answer B");
     }
+
+    #[tokio::test]
+    async fn t1174_materializer_replaces_superseded_claude_user_input_sibling_in_place() {
+        let store = Store::open(":memory:").await.unwrap();
+        store.migrate().await.unwrap();
+        let session = SessionId("s_mat_t1174_rewind".into());
+        let streams = StreamEvents::new(&store);
+        let events = vec![
+            (
+                AgentUpdateKind::UserInput,
+                json!({
+                    "text": "that is bullshit",
+                    "promptId": "9930b634-0139-4f7d-97e2-d20d415ed71a",
+                    "clientMessageId": "claude_user:9930b634:100",
+                    "parentUuid": "eda1b5db-b290-4327-97e7-999e7d43bab2",
+                }),
+            ),
+            (
+                AgentUpdateKind::UserInput,
+                json!({
+                    "text": "that is bullshit, lens should autot rust anything under there",
+                    "promptId": "de5e0625-059a-4043-ac81-f35a5f2bcf12",
+                    "clientMessageId": "claude_user:de5e0625:200",
+                    "parentUuid": "eda1b5db-b290-4327-97e7-999e7d43bab2",
+                    "supersedesClientMessageId": "claude_user:9930b634:100",
+                }),
+            ),
+            (
+                AgentUpdateKind::Text,
+                json!({ "text": "active reply", "itemId": "msg_1" }),
+            ),
+            (AgentUpdateKind::TurnEnd, json!({})),
+        ];
+        for (kind, data) in events {
+            let kind_str = serde_json::to_value(kind)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string();
+            let id = streams
+                .append(&session, &kind_str, &data.to_string())
+                .await
+                .unwrap();
+            materialize_agent_update(&store, &session, id, kind, &data)
+                .await
+                .unwrap();
+        }
+        let messages = nexus_store::repos::AgentSessionMessages::new(&store)
+            .messages_for_session(&session, 10)
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 2);
+        let user_content: Value = serde_json::from_str(&messages[0].content_json).unwrap();
+        let blocks = user_content["blocks"].as_array().unwrap();
+        assert_eq!(
+            blocks.len(),
+            1,
+            "superseded user_input sibling must be replaced in place: {blocks:?}"
+        );
+        assert_eq!(
+            blocks[0]["text"],
+            "that is bullshit, lens should autot rust anything under there"
+        );
+        assert_eq!(blocks[0]["clientMessageId"], "claude_user:de5e0625:200");
+        assert_eq!(
+            blocks[0]["parentUuid"],
+            "eda1b5db-b290-4327-97e7-999e7d43bab2"
+        );
+    }
 }

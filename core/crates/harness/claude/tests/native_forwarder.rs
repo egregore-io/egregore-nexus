@@ -2420,3 +2420,432 @@ async fn forwarder_bounds_tool_phase_dedupe_cache() {
         }),
     );
 }
+
+fn user_input_events(events: &[WsEvent]) -> Vec<serde_json::Value> {
+    events
+        .iter()
+        .filter_map(|ev| match ev {
+            WsEvent::AgentUpdate {
+                kind: AgentUpdateKind::UserInput,
+                data,
+                ..
+            } => Some(data.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// T-1174: replaying Trisha's exact L24197-L24223 rewind/resubmit AND all 6 other known Trisha
+/// sibling-user rewind cases must emit ONLY the active branch's user bubble (1 per pair), while
+/// preserving distinct consecutive turns with different `parentUuid` (even with identical text)
+/// and leaving the Claude JSONL file completely untouched.
+#[tokio::test]
+async fn t1174_replay_trisha_l24197_l24223_and_all_six_other_rewind_cases_emit_one_active_user_bubble()
+{
+    let cases: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
+        // (parent_uuid, uuid_a, pid_a, text_a, uuid_b, pid_b, text_b)
+        (
+            "1e0ef0e9-32df-4b57-8109-ce80c2a0229f",
+            "2aec7abd-b676-4125-8bf8-9cb93fc14e69",
+            "6ca24d9c-1070-4aa8-bb9f-7fa8d9f5fa78",
+            "was my lens supposed to open? cause it didnt",
+            "68e8b915-8b25-4825-8934-b06c59dd6c34",
+            "27745644-b266-4d03-b311-2827733aa1f3",
+            "was my lens supposed to open? cause it didnt",
+        ),
+        (
+            "6d044191-2cf5-41e8-86da-47cf30c6687e",
+            "fae62f56-3caa-46d3-bb6b-b08544fe1e1b",
+            "40341784-41ad-4ad2-8b2b-ce2a9802def5",
+            "is there a way to hot fix this?",
+            "66a0be59-555b-44e8-ac4d-2654ad4ca633",
+            "77edbe46-29c3-43a7-a6f1-3cd6a80ead2b",
+            "is there a way to hot fix this? without rebuilding binaries?",
+        ),
+        (
+            "5519974b-2312-4dea-99a3-ffafc85ed3b7",
+            "543d9531-9341-4537-ae87-71b0ed590f35",
+            "3352cf82-7b26-456d-a220-fe5c866f3b16",
+            "just now I noticed a redraw of the chat, someone check i tout around 5 mins ago",
+            "d2aaedc3-e609-466a-a12c-9f1b687a01d5",
+            "efbb1c2b-7426-4fea-8918-579bee4bafaf",
+            "to now",
+        ),
+        (
+            "a0001d33-0b73-4966-9e56-c5f118b53151",
+            "054f3c66-40ec-4843-b02c-c9d13c930db4",
+            "569c424f-5872-43de-ad41-4ac130a45bc4",
+            "can you check if the 692 is further compressible?",
+            "7539bb4c-4b9b-4179-a1cb-1b5587da80e0",
+            "90ecfaa8-596f-459e-82b7-5d8b882b5640",
+            "pact should have its own way to compress it",
+        ),
+        (
+            "751546ae-0eaf-4198-927b-ab34ddf8a6b3",
+            "720890b8-fd11-4555-95d7-0eadfe874d12",
+            "2cdccbe7-816e-453b-91a8-65f2a0ff6120",
+            "i needed to reollback but right now gateway is fucked",
+            "9cad02f3-a197-4784-b9bd-770a64603274",
+            "de8b5884-88d9-4710-99c5-8d89adc7b5b7",
+            "I rolled back, this session isnt connected to nexus, we need to fix it",
+        ),
+        (
+            "557a781e-dd8e-45d9-8b87-696df7b4abd1",
+            "95280e33-15a0-4c70-8ad7-540607f6331b",
+            "de53c71f-4da6-40b5-a1ce-2b523ab36c0b",
+            "no i want a cli tool",
+            "91ea78f4-7a88-4d17-a244-c46d60ef05d0",
+            "aa686b11-9d75-4b8e-be85-bb1a8a2bf851",
+            "<nexus-batch>  <nexus id=\"m_3b3156ffd4ce47d795a7ea99991749e3\">bus dm</nexus></nexus-batch>",
+        ),
+        (
+            "eda1b5db-b290-4327-97e7-999e7d43bab2",
+            "321cee31-31cc-4abc-8cf6-f0ea41bdd748",
+            "9930b634-0139-4f7d-97e2-d20d415ed71a",
+            "that is bullshit",
+            "82dc656e-c3fb-44cd-a7a9-189226857af2",
+            "de5e0625-059a-4043-ac81-f35a5f2bcf12",
+            "that is bullshit, lens should autot rust anything under there",
+        ),
+    ];
+
+    for (idx, &(parent_uuid, uuid_a, pid_a, text_a, uuid_b, pid_b, text_b)) in
+        cases.iter().enumerate()
+    {
+        let (store, session, paths, sink) = setup(&format!("t1174-case-{idx}")).await;
+        let transcript = paths.bridge_dir.join("transcript.jsonl");
+        let transcript_body = [
+            json!({
+                "type": "user",
+                "sessionId": "claude-real",
+                "parentUuid": parent_uuid,
+                "uuid": uuid_a,
+                "promptId": pid_a,
+                "isSidechain": false,
+                "message": { "role": "user", "content": text_a },
+            }),
+            json!({
+                "type": "last-prompt",
+                "lastPrompt": text_a,
+                "leafUuid": uuid_a,
+                "sessionId": "claude-real",
+            }),
+            json!({
+                "type": "user",
+                "sessionId": "claude-real",
+                "parentUuid": parent_uuid,
+                "uuid": uuid_b,
+                "promptId": pid_b,
+                "isSidechain": false,
+                "message": { "role": "user", "content": text_b },
+            }),
+            json!({
+                "type": "last-prompt",
+                "leafUuid": "00000000-0000-0000-0000-000000000000",
+                "explicit": true,
+                "sessionId": "claude-real",
+            }),
+            json!({
+                "type": "assistant",
+                "sessionId": "claude-real",
+                "parentUuid": uuid_b,
+                "uuid": format!("asst-{idx}"),
+                "message": {
+                    "id": format!("msg-{idx}"),
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": "active branch reply" }],
+                },
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        std::fs::write(&transcript, &transcript_body).unwrap();
+
+        let hooks_body = [
+            json!({
+                "event": "UserPromptSubmit",
+                "at": 1796795606152_u64,
+                "payload": {
+                    "session_id": "claude-real",
+                    "prompt_id": pid_a,
+                    "prompt": text_a,
+                    "transcript_path": transcript,
+                },
+            }),
+            json!({
+                "event": "UserPromptSubmit",
+                "at": 1796795613686_u64,
+                "payload": {
+                    "session_id": "claude-real",
+                    "prompt_id": pid_b,
+                    "prompt": text_b,
+                    "transcript_path": transcript,
+                },
+            }),
+            json!({
+                "event": "Stop",
+                "at": 1796795620000_u64,
+                "payload": {
+                    "session_id": "claude-real",
+                    "prompt_id": pid_b,
+                    "transcript_path": transcript,
+                },
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        std::fs::write(&paths.hook_log_path, &hooks_body).unwrap();
+
+        let stats = forward_once(store, session, paths, Arc::new(sink.clone()))
+            .await
+            .unwrap();
+        let inputs = user_input_events(&sink.events.lock().unwrap());
+        assert_eq!(
+            stats.user_input_events, 1,
+            "case {idx} must emit exactly 1 active-branch user_input (got {inputs:?})"
+        );
+        assert_eq!(inputs.len(), 1, "case {idx}: {inputs:?}");
+        assert_eq!(inputs[0]["text"], text_b, "case {idx} must keep active sibling B");
+        assert_eq!(inputs[0]["promptId"], pid_b, "case {idx} promptId");
+        assert_eq!(inputs[0]["parentUuid"], parent_uuid, "case {idx} parentUuid");
+        // Nothing is ever deleted or modified in the JSONL file.
+        assert_eq!(
+            std::fs::read_to_string(&transcript).unwrap(),
+            transcript_body,
+            "case {idx} must not modify transcript JSONL"
+        );
+    }
+}
+
+/// T-1174: live split-pass rewind/resubmit (Pass 1 emits orphaned sibling A, Pass 2 sees sibling B
+/// with the same `parentUuid`):
+/// - Identical text (L24197 -> L24210) suppresses duplicate emission completely.
+/// - Edited text (L22254 -> L22267) stamps `parentUuid` + `supersedesClientMessageId` pointing at A
+///   so downstream materializer & Gateway history replace A instead of showing two bubbles.
+/// - Distinct turn with a different `parentUuid` (even with identical text!) still emits normally.
+#[tokio::test]
+async fn t1174_live_split_pass_identical_rewind_suppresses_and_edited_rewind_stamps_supersedes() {
+    let (store, session, paths, sink) = setup("t1174-live-split").await;
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+
+    // Pass 1: L24197 arrives live before Claude rewinds it 7.5s later.
+    std::fs::write(
+        &transcript,
+        format!(
+            "{}\n",
+            json!({
+                "type": "user",
+                "sessionId": "claude-real",
+                "parentUuid": "1e0ef0e9-32df-4b57-8109-ce80c2a0229f",
+                "uuid": "2aec7abd-b676-4125-8bf8-9cb93fc14e69",
+                "promptId": "6ca24d9c-1070-4aa8-bb9f-7fa8d9f5fa78",
+                "isSidechain": false,
+                "message": { "role": "user", "content": "was my lens supposed to open? cause it didnt" },
+            })
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &paths.hook_log_path,
+        format!(
+            "{}\n",
+            json!({
+                "event": "UserPromptSubmit",
+                "at": 1796795606152_u64,
+                "payload": {
+                    "session_id": "claude-real",
+                    "prompt_id": "6ca24d9c-1070-4aa8-bb9f-7fa8d9f5fa78",
+                    "prompt": "was my lens supposed to open? cause it didnt",
+                    "transcript_path": transcript,
+                },
+            })
+        ),
+    )
+    .unwrap();
+    let pass1 = forward_once(store.clone(), session.clone(), paths.clone(), Arc::new(sink.clone()))
+        .await
+        .unwrap();
+    assert_eq!(pass1.user_input_events, 1);
+
+    // Pass 2 (7.5s later): L24210 arrives with identical text & same parentUuid -> MUST suppress.
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "user",
+                "sessionId": "claude-real",
+                "parentUuid": "1e0ef0e9-32df-4b57-8109-ce80c2a0229f",
+                "uuid": "68e8b915-8b25-4825-8934-b06c59dd6c34",
+                "promptId": "27745644-b266-4d03-b311-2827733aa1f3",
+                "isSidechain": false,
+                "message": { "role": "user", "content": "was my lens supposed to open? cause it didnt" },
+            })
+        )
+        .unwrap();
+        let mut h = std::fs::OpenOptions::new().append(true).open(&paths.hook_log_path).unwrap();
+        writeln!(
+            h,
+            "{}",
+            json!({
+                "event": "UserPromptSubmit",
+                "at": 1796795613686_u64,
+                "payload": {
+                    "session_id": "claude-real",
+                    "prompt_id": "27745644-b266-4d03-b311-2827733aa1f3",
+                    "prompt": "was my lens supposed to open? cause it didnt",
+                    "transcript_path": transcript,
+                },
+            })
+        )
+        .unwrap();
+    }
+    let pass2 = forward_once(store.clone(), session.clone(), paths.clone(), Arc::new(sink.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        pass2.user_input_events, 0,
+        "identical-text rewind on same parentUuid must not emit a duplicate user_input"
+    );
+
+    // Pass 3: Edited rewind case (L22254 emitted live, then L22267 replaces it in Pass 4).
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "user",
+                "sessionId": "claude-real",
+                "parentUuid": "eda1b5db-b290-4327-97e7-999e7d43bab2",
+                "uuid": "321cee31-31cc-4abc-8cf6-f0ea41bdd748",
+                "promptId": "9930b634-0139-4f7d-97e2-d20d415ed71a",
+                "isSidechain": false,
+                "message": { "role": "user", "content": "that is bullshit" },
+            })
+        )
+        .unwrap();
+        let mut h = std::fs::OpenOptions::new().append(true).open(&paths.hook_log_path).unwrap();
+        writeln!(
+            h,
+            "{}",
+            json!({
+                "event": "UserPromptSubmit",
+                "at": 1796792575636_u64,
+                "payload": {
+                    "session_id": "claude-real",
+                    "prompt_id": "9930b634-0139-4f7d-97e2-d20d415ed71a",
+                    "prompt": "that is bullshit",
+                    "transcript_path": transcript,
+                },
+            })
+        )
+        .unwrap();
+    }
+    let pass3 = forward_once(store.clone(), session.clone(), paths.clone(), Arc::new(sink.clone()))
+        .await
+        .unwrap();
+    assert_eq!(pass3.user_input_events, 1);
+    let pass3_cid = user_input_events(&sink.events.lock().unwrap())
+        .last()
+        .unwrap()["clientMessageId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Pass 4: Edited sibling on the same parentUuid stamps supersedesClientMessageId = pass3_cid.
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "user",
+                "sessionId": "claude-real",
+                "parentUuid": "eda1b5db-b290-4327-97e7-999e7d43bab2",
+                "uuid": "82dc656e-c3fb-44cd-a7a9-189226857af2",
+                "promptId": "de5e0625-059a-4043-ac81-f35a5f2bcf12",
+                "isSidechain": false,
+                "message": { "role": "user", "content": "that is bullshit, lens should autot rust anything under there" },
+            })
+        )
+        .unwrap();
+        let mut h = std::fs::OpenOptions::new().append(true).open(&paths.hook_log_path).unwrap();
+        writeln!(
+            h,
+            "{}",
+            json!({
+                "event": "UserPromptSubmit",
+                "at": 1796792587408_u64,
+                "payload": {
+                    "session_id": "claude-real",
+                    "prompt_id": "de5e0625-059a-4043-ac81-f35a5f2bcf12",
+                    "prompt": "that is bullshit, lens should autot rust anything under there",
+                    "transcript_path": transcript,
+                },
+            })
+        )
+        .unwrap();
+    }
+    let pass4 = forward_once(store.clone(), session.clone(), paths.clone(), Arc::new(sink.clone()))
+        .await
+        .unwrap();
+    assert_eq!(pass4.user_input_events, 1);
+    let inputs = user_input_events(&sink.events.lock().unwrap());
+    let replacement = inputs.last().unwrap();
+    assert_eq!(
+        replacement["text"],
+        "that is bullshit, lens should autot rust anything under there"
+    );
+    assert_eq!(replacement["parentUuid"], "eda1b5db-b290-4327-97e7-999e7d43bab2");
+    assert_eq!(replacement["supersedesClientMessageId"], pass3_cid);
+
+    // Pass 5: A genuinely new turn with a DIFFERENT parentUuid (even with identical text!) emits.
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "user",
+                "sessionId": "claude-real",
+                "parentUuid": "different-parent-turn-2",
+                "uuid": "turn-2-uuid",
+                "promptId": "turn-2-pid",
+                "isSidechain": false,
+                "message": { "role": "user", "content": "was my lens supposed to open? cause it didnt" },
+            })
+        )
+        .unwrap();
+        let mut h = std::fs::OpenOptions::new().append(true).open(&paths.hook_log_path).unwrap();
+        writeln!(
+            h,
+            "{}",
+            json!({
+                "event": "UserPromptSubmit",
+                "at": 1796795700000_u64,
+                "payload": {
+                    "session_id": "claude-real",
+                    "prompt_id": "turn-2-pid",
+                    "prompt": "was my lens supposed to open? cause it didnt",
+                    "transcript_path": transcript,
+                },
+            })
+        )
+        .unwrap();
+    }
+    let pass5 = forward_once(store, session, paths, Arc::new(sink.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        pass5.user_input_events, 1,
+        "a genuine new turn with a distinct parentUuid must always emit even with identical text"
+    );
+}

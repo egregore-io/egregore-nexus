@@ -189,6 +189,31 @@ pub fn user_input_event_with_occurrence(
     }
 }
 
+/// A user prompt submitted into the native Claude session with optional active-branch lineage
+/// (`parentUuid` and `supersedesClientMessageId`) so downstream materializers and history readers
+/// keep only the active branch when Claude rewinds/resubmits a pre-token turn (T-1174).
+pub fn user_input_event_with_lineage(
+    text: impl Into<String>,
+    prompt_id: Option<&str>,
+    occurrence: Option<u64>,
+    parent_uuid: Option<&str>,
+    supersedes_client_message_id: Option<&str>,
+) -> ClaudeNativeEvent {
+    let mut ev = user_input_event_with_occurrence(text, prompt_id, occurrence);
+    if let Some(obj) = ev.data.as_object_mut() {
+        if let Some(pu) = parent_uuid.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("parentUuid".to_string(), json!(pu));
+        }
+        if let Some(prev) = supersedes_client_message_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("supersedesClientMessageId".to_string(), json!(prev));
+        }
+    }
+    ev
+}
+
 /// A Claude tool-use/tool-result update.
 ///
 /// Tool inputs and result contents are deliberately bounded and normalized via
