@@ -1821,4 +1821,120 @@ describe("T-957 R2 Security Regression Tests (H1-H4)", () => {
     });
     expect(logoutAllowedRes.status).toBe(200);
   });
+
+  it("H4b: enforces Origin and Sec-Fetch-Site CSWSH guard on tunneled WS upgrades while allowing pure Bearer clients", async () => {
+    const harness = await startTwoServerTunnelHarness();
+    await harness.nodeDispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          carrierMode: "relay",
+          relayUrl: harness.relayPublicUrl,
+        }),
+      }),
+    );
+    await vi.waitFor(
+      () => expect(harness.tunnelClient().getStatus().state).toBe("connected"),
+      { timeout: 3_000 },
+    );
+
+    const device = await enrollAndVerifyDeviceOverHarness(harness, {
+      scopes: ["read", "message"],
+      agentIds: ["a_trisha"],
+    });
+
+    const probeAguiWsOverRelay = (headers: Record<string, string>) =>
+      new Promise<{ outcome: "rejected_403" | "opened_and_replied" | "other"; detail: string }>((resolve) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${harness.relayPort}/api/agui/ws`, {
+          headers: {
+            host: harness.subdomainHost,
+            ...headers,
+          },
+        });
+        let settled = false;
+        const finish = (
+          outcome: "rejected_403" | "opened_and_replied" | "other",
+          detail: string,
+        ) => {
+          if (settled) return;
+          settled = true;
+          resolve({ outcome, detail });
+        };
+        ws.once("unexpected-response", (_req, res) => {
+          res.resume();
+          if (res.statusCode === 403) {
+            finish("rejected_403", "http_403");
+          } else {
+            finish("other", `http_${res.statusCode ?? 0}`);
+          }
+        });
+        ws.once("open", () => {
+          ws.send("not-json");
+        });
+        ws.on("message", (data) => {
+          const text = String(data);
+          try {
+            ws.close();
+          } catch {
+            // Ignore close failure.
+          }
+          finish("opened_and_replied", text);
+        });
+        ws.once("close", (code, reasonBuf) => {
+          if (code === 4403) {
+            finish("rejected_403", `ws_4403:${reasonBuf.toString("utf8")}`);
+          } else {
+            finish("other", `ws_${code}:${reasonBuf.toString("utf8")}`);
+          }
+        });
+        ws.once("error", () => undefined);
+      });
+
+    // (a) Cookie + sibling-subdomain Origin + Sec-Fetch-Site: same-site -> rejected (403/4403).
+    const siblingRes = await probeAguiWsOverRelay({
+      cookie: device.cookiePair,
+      origin: "https://00000000-0000-4000-8000-000000000001.node.egregorelabs.io",
+      "sec-fetch-site": "same-site",
+    });
+    expect(siblingRes.outcome).toBe("rejected_403");
+
+    // (b) Cookie + cross-site Origin + Sec-Fetch-Site: cross-site -> rejected (403/4403).
+    const crossSiteRes = await probeAguiWsOverRelay({
+      cookie: device.cookiePair,
+      origin: "https://evil.example",
+      "sec-fetch-site": "cross-site",
+    });
+    expect(crossSiteRes.outcome).toBe("rejected_403");
+
+    // (c) Cookie with NO Origin header -> rejected (403/4403).
+    const missingOriginRes = await probeAguiWsOverRelay({
+      cookie: device.cookiePair,
+    });
+    expect(missingOriginRes.outcome).toBe("rejected_403");
+
+    // (d) Cookie + matching Origin === expectedPublicUrl + Sec-Fetch-Site: same-origin -> upgrades cleanly.
+    const sameOriginCookieRes = await probeAguiWsOverRelay({
+      cookie: device.cookiePair,
+      origin: harness.expectedPublicUrl,
+      "sec-fetch-site": "same-origin",
+    });
+    expect(sameOriginCookieRes.outcome).toBe("opened_and_replied");
+    expect(JSON.parse(sameOriginCookieRes.detail)).toMatchObject({ t: "input.err" });
+
+    // (e) Pure Authorization: Bearer nx_dev_... (no cookie) with NO Origin header -> upgrades cleanly,
+    //     while Bearer + mismatched Origin -> rejected (403/4403).
+    const bearerNoOriginRes = await probeAguiWsOverRelay({
+      authorization: `Bearer ${device.token}`,
+    });
+    expect(bearerNoOriginRes.outcome).toBe("opened_and_replied");
+    expect(JSON.parse(bearerNoOriginRes.detail)).toMatchObject({ t: "input.err" });
+
+    const bearerMismatchedOriginRes = await probeAguiWsOverRelay({
+      authorization: `Bearer ${device.token}`,
+      origin: "https://evil.example",
+    });
+    expect(bearerMismatchedOriginRes.outcome).toBe("rejected_403");
+  });
 });
