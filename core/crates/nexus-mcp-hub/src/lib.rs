@@ -17,6 +17,7 @@
 pub mod broker;
 pub mod browser_pool;
 pub mod builtin_bus;
+pub mod chrome_pool;
 pub mod dynamic;
 pub mod focus;
 pub mod grants;
@@ -71,6 +72,8 @@ pub struct HubConfig {
     pub admin_token: Option<String>,
     /// Optional shared Playwright browser pool registered lazily on hub bootstrap.
     pub playwright: Option<PlaywrightPoolConfig>,
+    /// Optional caller-fenced Chrome pool; opt-in until native qualification/cutover.
+    pub chrome_devtools: Option<chrome_pool::ChromePoolConfig>,
 }
 
 impl Default for HubConfig {
@@ -81,6 +84,7 @@ impl Default for HubConfig {
             state_dir: None,
             admin_token: None,
             playwright: None,
+            chrome_devtools: None,
         }
     }
 }
@@ -92,9 +96,9 @@ pub struct McpHub {
     broker_mode: BrokerMode,
     admin_token: String,
     tokens: TokenRegistry,
-    sessions: SessionTable,
+    sessions: Arc<SessionTable>,
     focus: FocusStore,
-    grants: GrantStore,
+    grants: Arc<GrantStore>,
     vault: Arc<dyn SecretVault>,
     providers: RwLock<BTreeMap<String, Arc<dyn McpProvider>>>,
     dynamic_providers: RwLock<BTreeMap<String, Arc<DynamicProvider>>>,
@@ -173,9 +177,9 @@ impl McpHub {
             broker_mode,
             admin_token: admin_token.into(),
             tokens,
-            sessions: SessionTable::new(),
+            sessions: Arc::new(SessionTable::new()),
             focus,
-            grants,
+            grants: Arc::new(grants),
             vault,
             providers: RwLock::new(BTreeMap::new()),
             dynamic_providers: RwLock::new(BTreeMap::new()),
@@ -244,6 +248,14 @@ impl McpHub {
             let pw = SharedPlaywrightProvider::new(pw_cfg.clone())?;
             hub.register_provider(Arc::new(pw))?;
         }
+        if let Some(ref chrome_cfg) = config.chrome_devtools {
+            let chrome = chrome_pool::SharedChromeProvider::new(
+                chrome_cfg.clone(),
+                hub.grants_arc(),
+                hub.sessions_arc(),
+            )?;
+            hub.register_provider(Arc::new(chrome))?;
+        }
         Ok(hub)
     }
 
@@ -270,11 +282,17 @@ impl McpHub {
             .read()
             .expect("providers lock poisoned")
             .keys()
-            .filter(|id| self.broker_mode == BrokerMode::Live || id.as_str() != BUILTIN_BUS_PROVIDER_ID)
+            .filter(|id| {
+                self.broker_mode == BrokerMode::Live || id.as_str() != BUILTIN_BUS_PROVIDER_ID
+            })
             .cloned()
             .collect();
         if self.broker_mode == BrokerMode::Live {
             names.insert("nexus-bus".to_string());
+        }
+        if names.contains("chrome_devtools") {
+            names.insert("chrome-devtools".to_string());
+            names.insert("chrome-devtools-mcp".to_string());
         }
         names.into_iter().collect()
     }
@@ -291,12 +309,22 @@ impl McpHub {
         &self.sessions
     }
 
+    /// Canonical transport-session ownership for providers that queue before effects.
+    pub fn sessions_arc(&self) -> Arc<SessionTable> {
+        Arc::clone(&self.sessions)
+    }
+
     pub fn focus(&self) -> &FocusStore {
         &self.focus
     }
 
     pub fn grants(&self) -> &GrantStore {
         &self.grants
+    }
+
+    /// Same authoritative grant store for providers that queue work before dispatch.
+    pub fn grants_arc(&self) -> Arc<GrantStore> {
+        Arc::clone(&self.grants)
     }
 
     pub fn vault(&self) -> &Arc<dyn SecretVault> {
@@ -527,8 +555,14 @@ impl McpHub {
             if !self.grants.is_provider_listable(caller, provider.id()) {
                 continue;
             }
-            let explicit_grant = self.grants.has_explicit_provider_allow(caller, provider.id());
-            if !explicit_grant && !self.focus.is_provider_enabled_in_list(caller, provider.id()) {
+            let explicit_grant = self
+                .grants
+                .has_explicit_provider_allow(caller, provider.id());
+            if !explicit_grant
+                && !self
+                    .focus
+                    .is_provider_enabled_in_list(caller, provider.id())
+            {
                 continue;
             }
             let Ok(tools) = provider.list_tools().await else {

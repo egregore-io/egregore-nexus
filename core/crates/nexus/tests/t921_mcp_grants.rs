@@ -231,6 +231,7 @@ async fn spawn_test_hub(
         state_dir: Some(state_dir.clone()),
         admin_token: Some(admin_token.clone()),
         playwright: None,
+        chrome_devtools: None,
     };
     let hub = McpHub::from_config_with_broker(&cfg, Arc::new(StubBrokerClient::new())).unwrap();
     let (demo, demo_calls) = MockProvider::new("demo", &["echo", "danger"]);

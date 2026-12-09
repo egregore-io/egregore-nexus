@@ -22,6 +22,7 @@ async fn default_run_starts_in_live_broker_mode_without_stub_flag() {
         state_dir: Some(dir.path().to_path_buf()),
         allow_stub_broker: false,
         no_playwright: true,
+        chrome_devtools: false,
         playwright_command: None,
         playwright_arg: Vec::new(),
     };
@@ -50,6 +51,7 @@ async fn allow_stub_broker_flag_selects_stub_broker_mode() {
         state_dir: Some(dir.path().to_path_buf()),
         allow_stub_broker: true,
         no_playwright: true,
+        chrome_devtools: false,
         playwright_command: None,
         playwright_arg: Vec::new(),
     };
@@ -75,6 +77,7 @@ async fn duplicate_start_same_bind_and_same_state_leave_live_credentials_byte_id
         state_dir: Some(dir_live.path().to_path_buf()),
         allow_stub_broker: true,
         no_playwright: false,
+        chrome_devtools: false,
         playwright_command: None,
         playwright_arg: Vec::new(),
     };
@@ -108,6 +111,7 @@ async fn duplicate_start_same_bind_and_same_state_leave_live_credentials_byte_id
         state_dir: Some(dir_live.path().to_path_buf()),
         allow_stub_broker: true,
         no_playwright: false,
+        chrome_devtools: false,
         playwright_command: None,
         playwright_arg: Vec::new(),
     };
@@ -124,6 +128,7 @@ async fn duplicate_start_same_bind_and_same_state_leave_live_credentials_byte_id
         state_dir: Some(dir_live.path().to_path_buf()),
         allow_stub_broker: true,
         no_playwright: false,
+        chrome_devtools: false,
         playwright_command: None,
         playwright_arg: Vec::new(),
     };
@@ -140,6 +145,7 @@ async fn duplicate_start_same_bind_and_same_state_leave_live_credentials_byte_id
         state_dir: Some(dir_other.path().to_path_buf()),
         allow_stub_broker: true,
         no_playwright: false,
+        chrome_devtools: false,
         playwright_command: None,
         playwright_arg: Vec::new(),
     };

@@ -1191,6 +1191,7 @@ mod tests {
             state_dir: Some(dir.path().to_path_buf()),
             admin_token: Some("adm_test".into()),
             playwright: None,
+            chrome_devtools: None,
         };
         assert!(
             crate::McpHub::from_config_with_broker(

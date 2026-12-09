@@ -201,8 +201,15 @@ fn t1109_mcp_hub_service_unit_uses_fixed_port_and_outlives_daemon() {
         bind: validate_service_bind(DEFAULT_HUB_BIND).unwrap(),
         path: "/usr/local/bin:/usr/bin".into(),
         no_playwright: false,
+        chrome_devtools: false,
     };
     spec.validate().unwrap();
+    assert!(!spec.args().iter().any(|arg| arg == "--chrome-devtools"));
+    let chrome_spec = McpHubServiceSpec {
+        chrome_devtools: true,
+        ..spec.clone()
+    };
+    assert!(chrome_spec.args().iter().any(|arg| arg == "--chrome-devtools"));
 
     let unit = systemd_unit(&spec);
     assert!(unit.contains("After=nexus-daemon.service"));
@@ -266,6 +273,7 @@ async fn t1109_agent_mcp_bus_calls_survive_daemon_restart_without_relaunch() {
         state_dir: Some(nexus_home.join("mcp-hub")),
         allow_stub_broker: false,
         no_playwright: true,
+        chrome_devtools: false,
         playwright_command: None,
         playwright_arg: Vec::new(),
     };
@@ -583,6 +591,7 @@ async fn t1109_mcp_hub_restart_on_same_fixed_port_preserves_tokens_and_proxy_rec
         state_dir: Some(nexus_home.join("mcp-hub")),
         allow_stub_broker: false,
         no_playwright: true,
+        chrome_devtools: false,
         playwright_command: None,
         playwright_arg: Vec::new(),
     };
