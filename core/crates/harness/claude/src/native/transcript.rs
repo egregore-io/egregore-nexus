@@ -375,7 +375,8 @@ pub fn parse_transcript_value(value: &Value) -> Option<TranscriptRecord> {
     let user_prompt = user_prompt(payload, event.as_deref());
     let assistant_text = assistant_text(payload);
     let tool_updates = tool_updates(payload, event.as_deref());
-    let boundary = boundary(payload, event.as_deref());
+    let boundary = boundary(payload, event.as_deref())
+        .or_else(|| interrupted_row_boundary(value, payload, event.as_deref()));
     let compaction = compaction(payload, event.as_deref());
     let sidechain = sidechain_mark(payload);
 
@@ -691,6 +692,25 @@ fn tool_result_content(value: &Value) -> Option<String> {
     }
 }
 
+/// Claude's own structured interrupted `user` row in its transcript (T-1050). Only an unwrapped
+/// transcript row qualifies: never a hook record or any wrapper carrying such a row as payload.
+fn interrupted_row_boundary(
+    value: &Value,
+    payload: &Value,
+    event: Option<&str>,
+) -> Option<TurnBoundary> {
+    if event.is_some() || !std::ptr::eq(value, payload) {
+        return None;
+    }
+    use super::turn_observation::{parse_native_turn_record, ClaudeNativeTurnRecordKind};
+    match parse_native_turn_record(value)?.kind {
+        ClaudeNativeTurnRecordKind::Interrupted { prompt_id, .. } => {
+            Some(TurnBoundary::Interrupted { prompt_id })
+        }
+        _ => None,
+    }
+}
+
 fn boundary(value: &Value, event: Option<&str>) -> Option<TurnBoundary> {
     match event {
         Some("Stop") => Some(TurnBoundary::Stop {
@@ -709,12 +729,6 @@ fn boundary(value: &Value, event: Option<&str>) -> Option<TurnBoundary> {
             ),
         }),
         _ => {
-            use super::turn_observation::{parse_native_turn_record, ClaudeNativeTurnRecordKind};
-            if let Some(record) = parse_native_turn_record(value) {
-                if let ClaudeNativeTurnRecordKind::Interrupted { prompt_id, .. } = record.kind {
-                    return Some(TurnBoundary::Interrupted { prompt_id });
-                }
-            }
             let reason = value
                 .pointer("/message/stop_reason")
                 .and_then(string_value)?;
