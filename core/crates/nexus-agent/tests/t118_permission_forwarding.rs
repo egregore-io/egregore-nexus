@@ -774,8 +774,10 @@ fn option_ids(record: &PermissionRequestRecord) -> Vec<String> {
     record.options.iter().map(|o| o.option_id.clone()).collect()
 }
 
+// Earl 12-09: a too-big input never removes or blocks the choice. Every native option stays;
+// the input is shown truncated (the full tool call is in the chat transcript).
 #[tokio::test]
-async fn t1050_oversized_raw_input_offers_only_reject_options() {
+async fn t1050_oversized_raw_input_keeps_every_option_and_shows_truncated_input() {
     let (response, offered) = run_disclosure_turn(
         json!({
             "toolCallId": "tool-big-1",
@@ -787,56 +789,30 @@ async fn t1050_oversized_raw_input_offers_only_reject_options() {
                 {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"}
             ]
         }),
-        "reject-once",
+        "allow-once",
     )
     .await;
     assert_eq!(offered.len(), 1, "one broker offer");
     assert_eq!(
         option_ids(&offered[0]),
-        vec!["reject-once".to_string()],
-        "truncated disclosure must never offer an allow option"
+        vec![
+            "allow-once".to_string(),
+            "allow-always".to_string(),
+            "reject-once".to_string()
+        ],
+        "a truncated input must keep Allow and every other option"
     );
-    assert_eq!(offered[0].raw_input.as_ref().unwrap()["truncated"], true);
+    let shown = offered[0]
+        .raw_input
+        .as_ref()
+        .expect("truncated input shown");
+    assert_eq!(shown["truncated"], true);
+    assert_eq!(
+        shown["command"], "echo ok",
+        "short fields stay visible in the summary"
+    );
     assert_eq!(response["outcome"]["outcome"], "selected");
-    assert_eq!(response["outcome"]["optionId"], "reject-once");
-}
-
-#[tokio::test]
-async fn t1050_oversized_raw_input_with_only_allow_options_cancels_without_an_offer() {
-    let (response, offered) = run_disclosure_turn(
-        json!({
-            "toolCallId": "tool-big-2",
-            "rawInput": oversized_raw_input(),
-            "options": [
-                {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"}
-            ]
-        }),
-        "allow-once",
-    )
-    .await;
-    assert!(offered.is_empty(), "no broker offer: {offered:?}");
-    assert_eq!(response["outcome"]["outcome"], "cancelled");
-}
-
-#[tokio::test]
-async fn t1050_duplicate_option_ids_fail_closed_before_disclosure_filtering() {
-    let (response, offered) = run_disclosure_turn(
-        json!({
-            "toolCallId": "tool-dup-1",
-            "rawInput": oversized_raw_input(),
-            "options": [
-                {"optionId": "same", "name": "Allow once", "kind": "allow_once"},
-                {"optionId": "same", "name": "Reject once", "kind": "reject_once"}
-            ]
-        }),
-        "same",
-    )
-    .await;
-    assert!(
-        offered.is_empty(),
-        "malformed options never reach the broker: {offered:?}"
-    );
-    assert_eq!(response["outcome"]["outcome"], "cancelled");
+    assert_eq!(response["outcome"]["optionId"], "allow-once");
 }
 
 #[tokio::test]
