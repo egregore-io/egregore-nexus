@@ -1085,6 +1085,27 @@ async fn complete_claimed_row(
     complete_claimed_row_with_fence(state, row, lane, None).await
 }
 
+async fn mark_claimed_prompt_interrupted(
+    repo: &CommandIntents<'_>,
+    row: &CommandIntentRow,
+    session_id: &str,
+) -> Result<bool, NexusError> {
+    let error_json = nexus_store::repos::command_intents::interrupted_prompt_error_json();
+    let result_json = nexus_store::repos::command_intents::interrupted_prompt_result_json(
+        session_id,
+        &row.request_json,
+        false,
+    );
+    repo.mark_prompt_interrupted(
+        &row.command_id,
+        row.attempts,
+        &result_json,
+        &error_json,
+        now(),
+    )
+    .await
+}
+
 async fn complete_claimed_row_with_fence(
     state: &AppState,
     row: CommandIntentRow,
@@ -1104,22 +1125,7 @@ async fn complete_claimed_row_with_fence(
                     .stop_fence()
                     .was_interrupted_since(session_id, claimed_epoch)
                 {
-                    let error_json =
-                        nexus_store::repos::command_intents::interrupted_prompt_error_json();
-                    let result_json =
-                        nexus_store::repos::command_intents::interrupted_prompt_result_json(
-                            session_id,
-                            &row.request_json,
-                            false,
-                        );
-                    repo.mark_prompt_interrupted(
-                        &row.command_id,
-                        row.attempts,
-                        &result_json,
-                        &error_json,
-                        now(),
-                    )
-                    .await?;
+                    mark_claimed_prompt_interrupted(&repo, &row, session_id).await?;
                     return Ok(ClaimedRowDisposition::ExitActor);
                 }
             }
@@ -1148,7 +1154,7 @@ async fn complete_claimed_row_with_fence(
         }
         let mut disposition = ClaimedRowDisposition::Continue;
         let (outcome, tracked_delivery) =
-            execute_prompt_attempt_boxed(state, row.clone(), started_at, stop_fence).await;
+            execute_prompt_attempt_boxed(state, row.clone(), started_at, stop_fence.clone()).await;
         let settled_delivery_track = matches!(
             outcome,
             PromptAttemptOutcome::Completed(_) | PromptAttemptOutcome::AcceptedByTransport(_)
@@ -1183,17 +1189,40 @@ async fn complete_claimed_row_with_fence(
                     busy_deferred_backoff(&row)
                 };
                 let not_before = std::time::Instant::now() + backoff;
-                match resolve_harness_prompt_target_session(state, &row).await {
-                    Ok(Some(session)) => state.hold_prompt_retry(session, not_before),
-                    Ok(None) => {}
-                    Err(error) => {
-                        tracing::warn!(
-                            command_id = %row.command_id,
-                            %error,
-                            setup_hold,
-                            "deferred prompt could not resolve its target session for backoff"
-                        );
+                let resolved_backoff_session =
+                    match resolve_harness_prompt_target_session(state, &row).await {
+                        Ok(session) => session,
+                        Err(error) => {
+                            tracing::warn!(
+                                command_id = %row.command_id,
+                                %error,
+                                setup_hold,
+                                "deferred prompt could not resolve its target session for backoff"
+                            );
+                            None
+                        }
+                    };
+                // Serialize against `route_interrupt`'s `write_lock()` + `SessionStopFence`:
+                // while this row was `claimed`, Stop skipped it in `command_intents` and bumped
+                // `SessionStopFence`. If Stop fired since this claim's fence epoch, settle as
+                // interrupted instead of returning the pre-Stop prompt to `pending`.
+                let defer_guard = state.store.write_lock().lock_owned().await;
+                if row.kind == command_kinds::harness::PROMPT {
+                    if let Some((ref session_id, claimed_epoch)) = stop_fence {
+                        if state
+                            .stop_fence()
+                            .was_interrupted_since(session_id, claimed_epoch)
+                        {
+                            // Release `write_lock()` before `mark_prompt_interrupted`, which
+                            // acquires it via `execute_identity_parameterized_write`.
+                            drop(defer_guard);
+                            mark_claimed_prompt_interrupted(&repo, &row, session_id).await?;
+                            return Ok(ClaimedRowDisposition::ExitActor);
+                        }
                     }
+                }
+                if let Some(session) = resolved_backoff_session {
+                    state.hold_prompt_retry(session, not_before);
                 }
                 if setup_hold {
                     state.kick_setup_monitor();

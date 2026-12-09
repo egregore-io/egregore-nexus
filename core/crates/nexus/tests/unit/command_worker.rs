@@ -6370,3 +6370,136 @@ async fn t963_stop_promotes_queued_input_only_for_the_existing_local_operator() 
         assert_eq!(*exec.stop_modes.lock().unwrap(), vec![expected]);
     }
 }
+
+struct StopDuringBusyDeferExec {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    prompt_calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl AgentTurnExecutionPort for StopDuringBusyDeferExec {
+    async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> PortResult<()> {
+        Ok(())
+    }
+    async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+        panic!("unused")
+    }
+    async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+        panic!("unused")
+    }
+    fn is_harness_alive(&self, _: &SessionId) -> Option<bool> {
+        Some(true)
+    }
+    async fn prompt(&self, _: &SessionId, _: String) -> PortResult<()> {
+        self.prompt_calls.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_one();
+        self.release.notified().await;
+        Err(ContractError {
+            code: codes::INTERNAL_ERROR,
+            message: nexus_pty::headed_pre_entry_deferred_error("transient focus miss"),
+        })
+    }
+    async fn interrupt_active_turn(&self, _: &SessionId) -> PortResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn t1038_stop_during_busy_deferred_prompt_settles_interrupted_instead_of_requeuing() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let exec = Arc::new(StopDuringBusyDeferExec {
+        entered: entered.clone(),
+        release: release.clone(),
+        prompt_calls: AtomicUsize::new(0),
+    });
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    let operator = state
+        .identity
+        .register(human_register("operator", "ck_busy_defer_stop"))
+        .await
+        .unwrap();
+    exact_test_agent(&state).await;
+    let session_id = "s_busy_defer_stop";
+    bind_exact_test_runtime(&state, session_id).await;
+
+    let repo = CommandIntents::new(&state.store);
+    let mut row = prompt_intent(
+        "cmd_busy_defer_stop",
+        &operator,
+        "operator",
+        "ck_busy_defer_stop",
+        "pre-stop prompt that defers",
+        1,
+    );
+    row.request_json = serde_json::json!({
+        "agentId": "a_exact",
+        "expectedSessionId": session_id,
+        "name": "exact target",
+        "text": "pre-stop prompt that defers",
+        "clientMessageId": "cm_busy_defer_stop",
+    })
+    .to_string();
+    repo.insert_pending(row).await.unwrap();
+
+    let worker_state = state.clone();
+    let worker = tokio::spawn(async move {
+        process_next_for_lane(&worker_state, WorkerLane::HarnessPrompt)
+            .await
+            .unwrap()
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("claimed prompt must enter prompt execution");
+
+    // While the prompt row is still `claimed` (so `cancel_pending_prompts_for_session_under_write_lock`
+    // skips it), an operator Stop runs and bumps `SessionStopFence`.
+    let stop_response = crate::daemon::routing::route_request(
+        &state,
+        Some(nexus_contracts::ports::Caller {
+            agent_id: None,
+            session: SessionId(crate::local_operator::LOCAL_OPERATOR_SESSION_ID.into()),
+            name: "Operator".into(),
+            project: "default".into(),
+            tier: Tier::Admin,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        }),
+        nexus_contracts::rpc::Request {
+            jsonrpc: "2.0".into(),
+            id: Some(nexus_contracts::rpc::RequestId::Num(1)),
+            method: "interrupt".into(),
+            params: Some(serde_json::json!({
+                "agentId": "a_exact",
+                "expectedSessionId": session_id,
+                "name": "exact target",
+                "clientMessageId": "cm_stop_busy_defer",
+            })),
+        },
+    )
+    .await;
+    assert!(stop_response.error.is_none(), "{stop_response:?}");
+
+    release.notify_one();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("worker must settle prompt")
+            .unwrap(),
+        "prompt row must have been claimed"
+    );
+
+    let settled = repo.get("cmd_busy_defer_stop").await.unwrap().unwrap();
+    assert_eq!(
+        settled.status, "cancelled",
+        "pre-Stop BusyDeferred prompt must settle as interrupted, never return to pending: {settled:?}"
+    );
+    let err: serde_json::Value =
+        serde_json::from_str(settled.error_json.as_deref().unwrap()).unwrap();
+    assert_eq!(err["code"], -32004);
+    assert_eq!(err["reason"], "interrupted");
+    assert_eq!(exec.prompt_calls.load(Ordering::SeqCst), 1);
+}
