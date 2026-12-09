@@ -62,6 +62,7 @@ interface MaterializedBlock {
   entries?: unknown;
   clientMessageId?: unknown;
   client_message_id?: unknown;
+  parentUuid?: unknown;
   outcome?: unknown;
   reason?: unknown;
   code?: unknown;
@@ -192,6 +193,8 @@ function eventsForBlock(row: MaterializedRow, block: MaterializedBlock): AgentUp
     if (harness) data.harness = harness;
     const runtimeId = asString(block.runtimeId) || asString(block.runtime_id);
     if (runtimeId) data.runtimeId = runtimeId;
+    const parentUuid = asString(block.parentUuid);
+    if (parentUuid) data.parentUuid = parentUuid;
     return [update(row.sessionId, "user_input", data)];
   }
 

@@ -761,6 +761,35 @@ pub struct TranscriptUserInputRow {
     pub timestamp: Option<nexus_common::input_receipt::RowTimestamp>,
 }
 
+/// Active-branch lineage of a root (non-sidechain) Claude transcript `type: "user"` prompt row.
+///
+/// When Claude cancels/rewinds a pre-token turn and resubmits (or edits) it, the append-only JSONL
+/// retains the orphaned `user` row alongside its replacement sibling carrying the exact same
+/// `parentUuid` (T-1174).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootUserBranchRow {
+    pub uuid: Option<String>,
+    pub parent_uuid: String,
+    pub prompt_id: Option<String>,
+    pub text: String,
+}
+
+/// Extract root user branch lineage from a Claude transcript JSONL record when it is a
+/// non-sidechain `type: "user"` prompt row carrying a non-empty `parentUuid`.
+pub fn transcript_root_user_branch_row(value: &Value) -> Option<RootUserBranchRow> {
+    if value.get("type").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    let input = transcript_user_input(value)?;
+    let parent_uuid = string_field(value, &["parentUuid", "parent_uuid"])?;
+    Some(RootUserBranchRow {
+        uuid: string_field(value, &["uuid"]),
+        parent_uuid,
+        prompt_id: string_field(value, &["promptId", "prompt_id"]),
+        text: input.text,
+    })
+}
+
 /// Parse a root (non-sidechain) transcript `user` or `queued_command` row with full native
 /// provenance metadata (`uuid`, raw RFC 3339 timestamp, and parsed [`RowTimestamp`]).
 pub fn transcript_user_input_row(value: &Value) -> Option<TranscriptUserInputRow> {

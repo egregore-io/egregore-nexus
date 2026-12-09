@@ -8,6 +8,7 @@ import { currentBearer, issueBearerToken, revokeBearerToken } from "../identity/
 import { canonicalAgentAccessGrantsByAgentId, canonicalAgentSessionTarget } from "../read/canonical";
 import { canObserveAgentSession } from "../httpApi/agui.observe";
 import { acquireRecordingRoot, readPrivateToken, recordingConfig, RecordingError, type RecordingConfig } from "./config";
+import { pruneSupersededUserInputs, type HistoryPageLike } from "./activeBranch";
 import { RecorderProcess } from "./worker";
 import type { RecordingRootOwner } from "./ownership";
 import { recordingRegistry as registry, type RecordingBinding, type HistoryQuery, type RecordingReader } from "./registry";
@@ -231,7 +232,7 @@ export class RecordingManager implements RecordingReader {
       assertResultBinding(result, binding);
       const value = result as Record<string, unknown>;
       if (!Array.isArray(value.records) || value.records.length > query.limit || typeof value.has_before !== "boolean" || typeof value.has_after !== "boolean") throw new RecordingError("recording_protocol_invalid");
-      return result;
+      return pruneSupersededUserInputs(value as unknown as HistoryPageLike);
     } finally { signal?.removeEventListener("abort", cancel); await worker.close(); this.readers.delete(worker); }
   }
 

@@ -3,6 +3,7 @@ import { access, lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { ProcessingDestination } from "../hooks/processingTypes";
 import { RecordingError, type RecordingConfig } from "./config";
+import { pruneSupersededUserInputs, trailingEntryNeedsSuccessorPeek, type HistoryPageLike } from "./activeBranch";
 import type { HistoryQuery, RecordingBinding, RecordingReader } from "./registry";
 import { RecorderProcess, type WorkerOptions } from "./worker";
 
@@ -213,9 +214,29 @@ export async function createDirectRecordingReader(config: RecordingConfig, desti
         const cancel = () => { void worker.terminate(); };
         signal?.addEventListener("abort", cancel, { once: true });
         try {
-          const result = checkedPage(await worker.request("history", { binding, ...(mode === "direct" ? { destination: target } : {}), query }), binding, query);
-          await worker.close(); available(signal);
-          return result;
+          const result = checkedPage(await worker.request("history", { binding, ...(mode === "direct" ? { destination: target } : {}), query }), binding, query) as HistoryPageLike;
+          await worker.close(); readers.delete(worker); available(signal);
+          let successor: unknown;
+          if (query.direction === "before" && result.has_after && result.after && trailingEntryNeedsSuccessorPeek(result)) {
+            const peekQuery: HistoryQuery = { cursor: result.after, direction: "after", limit: 1 };
+            let peekWorker: RecorderProcess | undefined;
+            const cancelPeek = () => { void peekWorker?.terminate(); };
+            try {
+              peekWorker = new RecorderProcess(owned, true, workerOptions);
+              readers.add(peekWorker);
+              signal?.addEventListener("abort", cancelPeek, { once: true });
+              const peek = checkedPage(await peekWorker.request("history", { binding, ...(mode === "direct" ? { destination: target } : {}), query: peekQuery }), binding, peekQuery) as HistoryPageLike;
+              await peekWorker.close(); available(signal);
+              successor = peek.records[0];
+            } catch {
+              await peekWorker?.terminate();
+              successor = undefined;
+            } finally {
+              signal?.removeEventListener("abort", cancelPeek);
+              if (peekWorker) readers.delete(peekWorker);
+            }
+          }
+          return pruneSupersededUserInputs(result, successor);
         } catch (error) {
           await worker.terminate(); throw failure(error, signal);
         } finally {

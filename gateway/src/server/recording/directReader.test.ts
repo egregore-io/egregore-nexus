@@ -39,6 +39,26 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   ],
   before:'opaque-b',after:'opaque-a'
  });
+ if(mode==='t1174_page_boundary'){
+  if(r.query.direction==='before'){
+   Object.assign(result,{
+    nativeVersion:{fileIdentity:'file',branchId:'main',revision:11},
+    records:[
+     {revision:9,ordinal:0,branch_id:'main',record:{schema:'nexus.recording.hook.v1',kind:'nexus.recording.hook.v1',record_id:'hook_9',payload:{version:1,binding:r.binding,generation:'g1',event:{protocol:'nexus.agent-hook/v1',invocationId:'inv_9',binding:{agentId:'agent',runtimeId:'session',sessionId:'session'},document:{kind:'user_input',data:{text:'earlier turn',promptId:'p0',clientMessageId:'claude_user:p0:90',parentUuid:'prior-parent'}}}}}},
+     {revision:10,ordinal:0,branch_id:'main',record:{schema:'nexus.recording.hook.v1',kind:'nexus.recording.hook.v1',record_id:'hook_10',payload:{version:1,binding:r.binding,generation:'g1',event:{protocol:'nexus.agent-hook/v1',invocationId:'inv_10',binding:{agentId:'agent',runtimeId:'session',sessionId:'session'},document:{kind:'user_input',data:{text:'that is bullshit',promptId:'p1',clientMessageId:'claude_user:p1:100',parentUuid:'eda1b5db-b290-4327-97e7-999e7d43bab2'}}}}}}
+    ],
+    before:'cur-9',after:'cur-10',has_before:false,has_after:true
+   });
+  }else{
+   Object.assign(result,{
+    nativeVersion:{fileIdentity:'file',branchId:'main',revision:11},
+    records:[
+     {revision:11,ordinal:0,branch_id:'main',record:{schema:'nexus.recording.hook.v1',kind:'nexus.recording.hook.v1',record_id:'hook_11',payload:{version:1,binding:r.binding,generation:'g1',event:{protocol:'nexus.agent-hook/v1',invocationId:'inv_11',binding:{agentId:'agent',runtimeId:'session',sessionId:'session'},document:{kind:'user_input',data:{text:'that is bullshit, lens should autot rust anything under there',promptId:'p2',clientMessageId:'claude_user:p2:200',parentUuid:'eda1b5db-b290-4327-97e7-999e7d43bab2',supersedesClientMessageId:'claude_user:p1:100'}}}}}}
+    ],
+    before:'cur-11',after:'cur-11',has_before:true,has_after:false
+   });
+  }
+ }
  process.stdout.write(JSON.stringify({version:1,request_id:r.request_id,ok:true,result})+'\n');
 });
 process.stdin.on('end',()=>{if(mode==='slow_close')setTimeout(()=>process.exit(0),150);else process.exit(0);});
@@ -302,5 +322,11 @@ describe("direct recording read facade", () => {
       "claude_user:p2:200",
       "claude_user:p3:300",
     ]);
+
+    // Also prune a trailing superseded user_input when its replacement sits immediately across a `before` page boundary.
+    const boundary = await fixture("t1174_page_boundary", { mode: "hook" });
+    const olderPage = await boundary.reader.history(binding, { cursor: "cur-11", direction: "before", limit: 2 }) as typeof page1;
+    expect(olderPage.records.map(r => r.revision)).toEqual([9]);
+    expect(olderPage.records.map(r => r.record.payload.event.document.data.text)).toEqual(["earlier turn"]);
   });
 });
