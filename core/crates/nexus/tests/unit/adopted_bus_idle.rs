@@ -215,6 +215,10 @@ fn t1166_adopted_claude_compaction_and_model_switch_hooks_preserve_idle_proof() 
         r#"{"event":"SessionStart","payload":{"session_id":"root","prompt_id":"pc1","hook_event_name":"SessionStart","source":"compact"}}"#,
         "\n",
     );
+    let post_compact = concat!(
+        r#"{"event":"PostCompact","payload":{"session_id":"root","prompt_id":"pc1","hook_event_name":"PostCompact"}}"#,
+        "\n",
+    );
     let model_switch = concat!(
         r#"{"event":"PostModelSwitch","payload":{"session_id":"root","hook_event_name":"PostModelSwitch","source":"picker"}}"#,
         "\n",
@@ -247,7 +251,7 @@ fn t1166_adopted_claude_compaction_and_model_switch_hooks_preserve_idle_proof() 
         "completed turn after PreCompact + SessionStart(compact) must prove adopted idle"
     );
 
-    // 2. Mid-turn auto-compaction that subsequently completed with matching Stop(p2).
+    // 2. Mid-turn auto-compaction (including legacy PostCompact) that completed with Stop(p2).
     fs::write(
         &path,
         [
@@ -255,6 +259,7 @@ fn t1166_adopted_claude_compaction_and_model_switch_hooks_preserve_idle_proof() 
             CLAUDE_STOP,
             &start2,
             pre_compact,
+            post_compact,
             session_compact,
             &stop2,
         ]
