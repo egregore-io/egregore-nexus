@@ -10,7 +10,7 @@ fn is_passive_test_program(program: &str) -> bool {
 impl AppState {
     async fn apply_optional_launch_config_for_row(
         &self,
-        row: &nexus_store::repos::SessionRow,
+        row: &nexus_store::types::SessionRow,
         launch_config: Option<&nexus_contracts::LaunchConfig>,
     ) -> Result<
         Option<crate::daemon::launch_config::LaunchConfigSnapshotGuard>,

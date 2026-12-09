@@ -225,7 +225,13 @@ pub fn materialize_managed_launch_skills(
     let desired: std::collections::BTreeSet<&str> =
         skills.iter().map(|s| s.name.as_str()).collect();
     for old in &previous {
-        if old == "nexus-bus" || old.contains('/') || old.contains('\\') || old.contains("..") {
+        if old.is_empty()
+            || old == "."
+            || old == "nexus-bus"
+            || old.contains('/')
+            || old.contains('\\')
+            || old.contains("..")
+        {
             continue;
         }
         if !desired.contains(old.as_str()) {

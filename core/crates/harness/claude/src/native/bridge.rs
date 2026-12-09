@@ -25,7 +25,11 @@ pub struct ClaudeNativeBridgePaths {
 impl ClaudeNativeBridgePaths {
     /// Construct paths under the Nexus state root for `runtime_id`.
     pub fn new(state_root: &Path, runtime_id: &SessionId) -> Self {
-        let bridge_dir = bridge_dir(state_root, runtime_id);
+        Self::from_bridge_dir(bridge_dir(state_root, runtime_id))
+    }
+
+    /// Construct bridge paths rooted at an explicit `bridge_dir`.
+    pub fn from_bridge_dir(bridge_dir: PathBuf) -> Self {
         Self {
             settings_path: bridge_dir.join("settings.json"),
             hook_log_path: hooks::hook_log_path(&bridge_dir),
