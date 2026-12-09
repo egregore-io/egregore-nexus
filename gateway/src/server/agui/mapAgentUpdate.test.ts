@@ -411,6 +411,32 @@ describe("acpToAguiEvents (agent.update → AG-UI BaseEvent[])", () => {
     });
   });
 
+  it("T-1174: suppresses duplicate live user_input when a rewind sibling shares parentUuid and text", () => {
+    const { events } = run([
+      upd("user_input", {
+        text: "was my lens supposed to open? cause it didnt",
+        clientMessageId: "claude_user:p1:100",
+        parentUuid: "1e0ef0e9-32df-4b57-8109-ce80c2a0229f",
+      }),
+      upd("user_input", {
+        text: "was my lens supposed to open? cause it didnt",
+        clientMessageId: "claude_user:p2:200",
+        parentUuid: "1e0ef0e9-32df-4b57-8109-ce80c2a0229f",
+      }),
+    ]);
+
+    expect(types(events)).toEqual([
+      EventType.TEXT_MESSAGE_START,
+      EventType.TEXT_MESSAGE_CONTENT,
+      EventType.TEXT_MESSAGE_END,
+    ]);
+    expect(events[0]).toMatchObject({
+      type: EventType.TEXT_MESSAGE_START,
+      messageId: "claude_user:p1:100",
+      role: "user",
+    });
+  });
+
   it("closeRun on an empty bracket emits nothing", () => {
     expect(closeRun(newBracket())).toEqual([]);
   });

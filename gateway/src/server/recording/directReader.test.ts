@@ -30,6 +30,15 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
  if(mode==='cursor')result.after='';
  if(mode==='native')result.nativeVersion={fileIdentity:'file',branchId:'foreign',revision:1};
  if(mode==='page')Object.assign(result,{nativeVersion:{fileIdentity:'file',branchId:'main',revision:7},records:[{revision:7,ordinal:2,branch_id:'main',record:{record_id:'direct',payload:{full:'🦀',value:null,output:''}}}],before:'opaque-b',after:'opaque-a'});
+ if(mode==='t1174_rewound_hook')Object.assign(result,{
+  nativeVersion:{fileIdentity:'file',branchId:'main',revision:12},
+  records:[
+   {revision:10,ordinal:0,branch_id:'main',record:{schema:'nexus.recording.hook.v1',kind:'nexus.recording.hook.v1',record_id:'hook_10',payload:{version:1,binding:r.binding,generation:'g1',event:{protocol:'nexus.agent-hook/v1',invocationId:'inv_10',binding:{agentId:'agent',runtimeId:'session',sessionId:'session'},document:{kind:'user_input',data:{text:'that is bullshit',promptId:'p1',clientMessageId:'claude_user:p1:100',parentUuid:'eda1b5db-b290-4327-97e7-999e7d43bab2'}}}}}},
+   {revision:11,ordinal:0,branch_id:'main',record:{schema:'nexus.recording.hook.v1',kind:'nexus.recording.hook.v1',record_id:'hook_11',payload:{version:1,binding:r.binding,generation:'g1',event:{protocol:'nexus.agent-hook/v1',invocationId:'inv_11',binding:{agentId:'agent',runtimeId:'session',sessionId:'session'},document:{kind:'user_input',data:{text:'that is bullshit, lens should autot rust anything under there',promptId:'p2',clientMessageId:'claude_user:p2:200',parentUuid:'eda1b5db-b290-4327-97e7-999e7d43bab2',supersedesClientMessageId:'claude_user:p1:100'}}}}}},
+   {revision:12,ordinal:0,branch_id:'main',record:{schema:'nexus.recording.hook.v1',kind:'nexus.recording.hook.v1',record_id:'hook_12',payload:{version:1,binding:r.binding,generation:'g1',event:{protocol:'nexus.agent-hook/v1',invocationId:'inv_12',binding:{agentId:'agent',runtimeId:'session',sessionId:'session'},document:{kind:'user_input',data:{text:'separate turn',promptId:'p3',clientMessageId:'claude_user:p3:300',parentUuid:'different-parent-uuid'}}}}}}
+  ],
+  before:'opaque-b',after:'opaque-a'
+ });
  process.stdout.write(JSON.stringify({version:1,request_id:r.request_id,ok:true,result})+'\n');
 });
 process.stdin.on('end',()=>{if(mode==='slow_close')setTimeout(()=>process.exit(0),150);else process.exit(0);});
@@ -274,5 +283,24 @@ describe("direct recording read facade", () => {
     const child = await fixture("page"); const source = { ...binding }; const selection = { ...query, cursor: "opaque-cursor" };
     const history = child.reader.history(source, selection); source.agentId = "changed"; selection.cursor = "changed";
     await history; expect(child.requests()[0]).toMatchObject({ binding, query: { ...query, cursor: "opaque-cursor" } });
+  });
+
+  it("T-1174: prunes superseded Claude user_input siblings from saved history across reader restarts", async () => {
+    const first = await fixture("t1174_rewound_hook", { mode: "hook" });
+    const page1 = await first.reader.history(binding, query) as { records: Array<{ revision: number; record: { payload: { event: { document: { data: { text: string; clientMessageId: string } } } } } }> };
+    expect(page1.records.map(r => r.revision)).toEqual([11, 12]);
+    expect(page1.records.map(r => r.record.payload.event.document.data.text)).toEqual([
+      "that is bullshit, lens should autot rust anything under there",
+      "separate turn",
+    ]);
+
+    // Simulate Gateway restart with a fresh direct reader instance: active-branch pruning is stateless and deterministic.
+    const restarted = await fixture("t1174_rewound_hook", { mode: "hook" });
+    const page2 = await restarted.reader.history(binding, query) as typeof page1;
+    expect(page2.records.map(r => r.revision)).toEqual([11, 12]);
+    expect(page2.records.map(r => r.record.payload.event.document.data.clientMessageId)).toEqual([
+      "claude_user:p2:200",
+      "claude_user:p3:300",
+    ]);
   });
 });
