@@ -1639,6 +1639,10 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
         devicePrincipal: {
           deviceId: "dev_1",
           sessionId: "dses_1",
+          keyEpoch: 1,
+          policyRevision: 1,
+          grantRevision: 1,
+          operateExpiresAt: null,
           scopes,
           resources: {
             agentIds,
@@ -1648,7 +1652,7 @@ describe("T-1160 Phase 2 Gateway-primary NowStore, resume ring, and durable_even
             projectIds: [],
           },
         },
-      }) as GatewayCallerIdentity;
+      }) as unknown as GatewayCallerIdentity;
 
     // 1. Direct canObserveSync checks (including sessionId -> agentId resolution and fail-closed on missing/no-read).
     const setCaller = makeDeviceCaller(new Set(["read"]));
