@@ -1,7 +1,7 @@
 //! Fail-closed local-operator provenance classifier for Daemon IPC and CLI ambient fallback.
 //!
 //! Verifies whether a calling OS process is running inside a managed Nexus agent cgroup scope
-//! (`nexus-mux-*`, `nexus-codex-*`, `nexus-opencode-*`, `nexus-hermes-*`, `nexus-agent-*`) or
+//! (any `nexus-<kind>-*.scope` Nexus creates: mux, pty, acp, codex, opencode, hermes, agent, …) or
 //! descends from a known AI harness (`claude`, `codex`, `opencode`, `agy`, `antigravity`, `gemini`,
 //! `hermes`, or `nexus mux-host`). Both checks fail closed before any `local-operator` authority
 //! is granted.
@@ -10,13 +10,19 @@ use std::collections::HashSet;
 
 const MAX_ANCESTOR_DEPTH: usize = 64;
 
-const MANAGED_AGENT_SCOPE_PREFIXES: &[&str] = &[
-    "nexus-mux-",
-    "nexus-codex-",
-    "nexus-opencode-",
-    "nexus-hermes-",
-    "nexus-agent-",
-];
+/// Every transient scope Nexus creates is `nexus-<kind>-<name>-<pid>-<n>.scope`
+/// (nexus-common/nexus-pty `systemd_scope`). Any of them hosts agent code or its descendants, and
+/// a descendant that detaches keeps the scope's cgroup, so the rule matches the whole family rather
+/// than a list of kinds (a fixed list missed `nexus-acp-*` and `nexus-pty-*`). Nexus services
+/// (`nexus-daemon.service`, `nexus-gateway.service`) are units, not scopes, and stay eligible.
+const MANAGED_AGENT_SCOPE_PREFIX: &str = "nexus-";
+const MANAGED_AGENT_SCOPE_SUFFIX: &str = ".scope";
+
+fn is_managed_agent_scope_segment(segment: &str) -> bool {
+    segment.len() > MANAGED_AGENT_SCOPE_PREFIX.len() + MANAGED_AGENT_SCOPE_SUFFIX.len()
+        && segment.starts_with(MANAGED_AGENT_SCOPE_PREFIX)
+        && segment.ends_with(MANAGED_AGENT_SCOPE_SUFFIX)
+}
 
 const DIRECT_HARNESS_NAMES: &[&str] = &[
     "claude",
@@ -352,10 +358,7 @@ pub fn classify_managed_scope_from_cgroup(cgroup_text: &str) -> Option<String> {
             if segment.is_empty() {
                 continue;
             }
-            if MANAGED_AGENT_SCOPE_PREFIXES
-                .iter()
-                .any(|prefix| segment.starts_with(prefix))
-            {
+            if is_managed_agent_scope_segment(segment) {
                 return Some(segment.to_string());
             }
         }
