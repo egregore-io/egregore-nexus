@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { createServer, type Server } from "node:http";
 import { connect as netConnect, type AddressInfo, type Socket } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -2064,6 +2065,63 @@ describe("Gateway peer byte-splice relay", () => {
     } finally {
       rawAcceptSocket?.destroy();
       process.off("uncaughtException", onUncaught);
+    }
+  });
+
+  it("RED-4: propagateClose on abnormal 1006 drop force-terminates a half-open peer socket that ignores close frames", async () => {
+    let serverDialerWs: WebSocket | undefined;
+    let serverAcceptWs: WebSocket | undefined;
+    let rawAcceptSocket: Socket | undefined;
+    let listener: WebSocket | undefined;
+    try {
+      const harness = await createRelayHarness({
+        limits: { idleTimeoutMs: 60_000, pingIntervalMs: 30_000 },
+        onUpgradeSocket: (ws, role) => {
+          if (role === "connect") serverDialerWs = ws;
+          if (role === "accept") serverAcceptWs = ws;
+        },
+      });
+      const { token } = await harness.relay.createMember("half-open-propagate-close");
+
+      listener = await connectOpen(harness.wsUrl, {
+        [RELAY_ROLE_HEADER]: "listen",
+        [RELAY_SLOT_HEADER]: SLOT_A,
+        authorization: `Bearer ${token}`,
+      });
+      const noticePromise = nextMessage(listener);
+      const dialer = await connectOpen(harness.wsUrl, {
+        [RELAY_ROLE_HEADER]: "connect",
+        [RELAY_SLOT_HEADER]: SLOT_A,
+      });
+      await waitUntil(() => serverDialerWs !== undefined, "pending dialer ws upgrade");
+
+      const notice = JSON.parse(String((await noticePromise).data)) as { session: string };
+      const acceptUpgrade = await sendRawUpgrade(harness.wsUrl, {
+        [RELAY_ROLE_HEADER]: "accept",
+        [RELAY_SESSION_HEADER]: notice.session,
+        authorization: `Bearer ${token}`,
+        "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+        "sec-websocket-version": "13",
+      });
+      rawAcceptSocket = acceptUpgrade.socket;
+      expect(acceptUpgrade.statusCode).toBe(101);
+      await waitUntil(
+        () => serverAcceptWs !== undefined && harness.relay.getStats().activeSessions === 1,
+        "spliced session active",
+      );
+
+      // Abnormally drop dialer (1006) while rawAcceptSocket simulates a half-open peer that never replies to WS Close.
+      dialer.terminate();
+      await waitUntil(
+        () => serverAcceptWs!.readyState === WebSocket.CLOSED,
+        "half-open accept socket force-terminated after abnormal 1006 drop",
+        2_500,
+      );
+      expect(serverAcceptWs!.readyState).toBe(WebSocket.CLOSED);
+      expect(harness.relay.getStats().activeSessions).toBe(0);
+    } finally {
+      rawAcceptSocket?.destroy();
+      listener?.close();
     }
   });
 });
