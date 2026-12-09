@@ -60,6 +60,7 @@ export const GATEWAY_CANONICAL_TABLES = [
   "device_sessions",
   "access_audit",
   "remote_access_policy",
+  "remote_tunnel_nodes",
 ] as const;
 
 export type GatewayCanonicalTable = (typeof GATEWAY_CANONICAL_TABLES)[number];

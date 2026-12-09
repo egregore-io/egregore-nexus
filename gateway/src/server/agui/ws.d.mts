@@ -112,6 +112,7 @@ export interface AguiWsDeps {
   hookDecisions?: import("../hookDecisionsClient.mjs").HookDecisionsClient | null;
   peerLinkManager?: import("../peer/manager").PeerLinkManager;
   peerRelay?: import("../peer/relay").PeerRelay;
+  tunnelRelay?: import("../remote/tunnelRelay").TunnelRelay;
   pushEvents?: import("./pushEventsBus.mjs").GatewayPushEvents;
   sessionModels?: import("./sessionModels").SessionModelSource;
   authorizeObserve?: (request: Request, target: { agentId?: string; sessionId?: string }) => Promise<boolean> | boolean;
@@ -161,7 +162,17 @@ export function handleWs(
 export function attachAguiWsUpgrade(
   server: unknown,
   options?: AguiWsDeps,
-): Promise<import("ws").WebSocketServer & { shutdown(): Promise<void> }>;
+): Promise<
+  import("ws").WebSocketServer & {
+    handleTunneledUpgrade(
+      req: import("node:http").IncomingMessage,
+      socket: import("node:stream").Duplex,
+      head: Buffer,
+      override?: { publicOrigin?: string; fromTunnel?: boolean },
+    ): void;
+    shutdown(): Promise<void>;
+  }
+>;
 
 export function toObserveRequest(request: Request, signal?: AbortSignal): Request;
 

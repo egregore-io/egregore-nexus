@@ -250,7 +250,11 @@ export function DevicesRemoteAccessSection() {
     setRaEnabled(overview.remoteAccess.enabled);
     setCarrierMode(overview.remoteAccess.carrierMode);
     setPublicUrl(overview.remoteAccess.publicUrl ?? "");
-    setRelayUrl(overview.remoteAccess.relayUrl ?? "");
+    const fallbackRelay =
+      overview.remoteAccess.carrierMode === "relay"
+        ? (overview.remoteAccess.defaultRelayUrl ?? "")
+        : "";
+    setRelayUrl(overview.remoteAccess.relayUrl ?? fallbackRelay);
     const drafts: Record<string, { agentIdsText: string; threadIdsText: string; operateActions: DeviceOperateAction[] }> = {};
     for (const dev of overview.devices) {
       const res = dev.resources ?? emptyResources();
@@ -420,8 +424,15 @@ export function DevicesRemoteAccessSection() {
               type="checkbox"
               checked={raEnabled}
               onChange={(e) => {
+                const checked = e.target.checked;
                 setRaSavedNotice(null);
-                setRaEnabled(e.target.checked);
+                setRaEnabled(checked);
+                if (checked && carrierMode === "none") {
+                  setCarrierMode("relay");
+                  if (!relayUrl.trim()) {
+                    setRelayUrl(overview?.remoteAccess.defaultRelayUrl ?? "https://node.egregorelabs.io");
+                  }
+                }
               }}
             />
             Allow remote owner devices to sign in to this node
@@ -444,7 +455,13 @@ export function DevicesRemoteAccessSection() {
               <select
                 id="ra-carrier-mode"
                 value={carrierMode}
-                onChange={(e) => setCarrierMode(e.target.value as CarrierMode)}
+                onChange={(e) => {
+                  const nextMode = e.target.value as CarrierMode;
+                  setCarrierMode(nextMode);
+                  if (nextMode === "relay" && !relayUrl.trim()) {
+                    setRelayUrl(overview?.remoteAccess.defaultRelayUrl ?? "https://node.egregorelabs.io");
+                  }
+                }}
                 className="rounded-2 border border-border-subtle bg-bg-tertiary px-3 py-[7px] text-[13px] text-text-normal outline-none focus:ring-2 focus:ring-[color:var(--lens-focus-halo)]"
               >
                 {CARRIER_MODES.map((m) => (
@@ -478,7 +495,7 @@ export function DevicesRemoteAccessSection() {
                 type="url"
                 value={relayUrl}
                 onChange={(e) => setRelayUrl(e.target.value)}
-                placeholder="https://relay.example.com"
+                placeholder={overview?.remoteAccess.defaultRelayUrl ?? "https://node.egregorelabs.io"}
                 className="rounded-2 border border-border-subtle bg-bg-tertiary px-3 py-[7px] text-[13px] text-text-normal placeholder:text-text-faint outline-none focus:ring-2 focus:ring-[color:var(--lens-focus-halo)]"
               />
             </div>

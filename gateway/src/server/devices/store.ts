@@ -191,8 +191,20 @@ export function validateRequestedDeviceScopes(raw: unknown): DeviceScope[] {
   return ALLOWED_DEVICE_SCOPES.filter((scope) => seen.has(scope));
 }
 
+export const DEFAULT_REMOTE_RELAY_URL = "https://node.egregorelabs.io";
 export const REMOTE_ACCESS_CARRIER_MODES = ["none", "direct", "proxy", "relay"] as const;
 export type RemoteAccessCarrierMode = (typeof REMOTE_ACCESS_CARRIER_MODES)[number];
+
+export function resolveDefaultRemoteRelayUrl(env: NodeJS.ProcessEnv = process.env): string {
+  const raw = env.NEXUS_REMOTE_RELAY_URL?.trim() || env.NEXUS_PEER_RELAY_URL?.trim();
+  if (raw) {
+    return (
+      validateOptionalEndpointUrl(raw, ["http:", "https:", "ws:", "wss:"], "relayUrl") ??
+      DEFAULT_REMOTE_RELAY_URL
+    );
+  }
+  return DEFAULT_REMOTE_RELAY_URL;
+}
 
 function validateOptionalEndpointUrl(
   raw: string | null | undefined,
@@ -352,10 +364,12 @@ export async function updateRemoteAccessPolicy(
         params.publicUrl !== undefined
           ? validateOptionalEndpointUrl(params.publicUrl, ["http:", "https:"], "publicUrl")
           : current.publicUrl;
-      const nextRelayUrl =
+      const explicitRelay =
         params.relayUrl !== undefined
           ? validateOptionalEndpointUrl(params.relayUrl, ["http:", "https:", "ws:", "wss:"], "relayUrl")
           : current.relayUrl;
+      const nextRelayUrl =
+        nextCarrier === "relay" && !explicitRelay ? resolveDefaultRemoteRelayUrl() : explicitRelay;
       const nextRevision = current.policyRevision + 1;
 
       if (syncCols) {
@@ -478,15 +492,17 @@ export async function updateRemoteAccessPolicy(
   let nextState: RemoteAccessPolicyState | undefined;
   try {
     const current = await readRemoteAccessPolicy(tx);
-    const nextCarrier = params.carrierMode ?? (current.carrierMode === "none" ? "direct" : current.carrierMode);
+    const nextCarrier = params.carrierMode ?? (current.carrierMode === "none" ? "relay" : current.carrierMode);
     const nextPublicUrl =
       params.publicUrl !== undefined
         ? validateOptionalEndpointUrl(params.publicUrl, ["http:", "https:"], "publicUrl")
         : current.publicUrl;
-    const nextRelayUrl =
+    const explicitRelay =
       params.relayUrl !== undefined
         ? validateOptionalEndpointUrl(params.relayUrl, ["http:", "https:", "ws:", "wss:"], "relayUrl")
         : current.relayUrl;
+    const nextRelayUrl =
+      nextCarrier === "relay" && !explicitRelay ? resolveDefaultRemoteRelayUrl() : explicitRelay;
     const nextRevision = current.policyRevision;
 
     if (syncCols) {

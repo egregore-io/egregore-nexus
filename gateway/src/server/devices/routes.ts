@@ -5,6 +5,9 @@ import type { ApiRequest, GatewayCallerIdentity } from "../api/http";
 import { bearerFromAuthorization, hasForwardedProxyHeaders } from "../auth/requestIdentity";
 import { parseCookies } from "../http/cookies";
 import { loadOrCreateNodeSigningIdentity, type NodeSigningIdentity } from "../peer/nodeIdentity";
+import { gatewayTunnelClient } from "../remote/registry";
+import type { TunnelClient, TunnelStatusSnapshot } from "../remote/tunnelClient";
+import { buildTunnelPublicUrl } from "../remote/tunnelProtocol";
 import type { DeviceAuthoritySync } from "./coreSync";
 import {
   ALLOWED_DEVICE_OPERATE_ACTIONS,
@@ -16,6 +19,7 @@ import { sharedDeviceSessionHub, type DeviceSessionHub } from "./sessionHub";
 import {
   approveDeviceEnrollment,
   claimDeviceEnrollment,
+  DEFAULT_REMOTE_RELAY_URL,
   DeviceStoreError,
   getDeviceEnrollmentStatus,
   issueDeviceAuthChallenge,
@@ -26,6 +30,7 @@ import {
   readRemoteAccessPolicy,
   refuseDeviceEnrollment,
   REMOTE_ACCESS_CARRIER_MODES,
+  resolveDefaultRemoteRelayUrl,
   revokeDevice,
   updateDeviceGrants,
   updateRemoteAccessPolicy,
@@ -143,8 +148,11 @@ export interface DeviceRoutesDeps {
   ) => readonly string[];
   deviceSessionHub?: DeviceSessionHub;
   syncDeviceAuthority?: DeviceAuthoritySync;
+  tunnelClient?: () => TunnelClient | undefined;
   isLocalAdmin: (request: Request, caller: GatewayCallerIdentity | undefined) => boolean;
 }
+
+export { DEFAULT_REMOTE_RELAY_URL };
 
 export function isDeviceAuthPublicRoute(method: string, path: string): boolean {
   const clean = path.replace(/\/+$/, "") || "/";
@@ -253,11 +261,18 @@ async function dispatchRemoteAccessSettings(
   const actorId = caller?.principalId ?? caller?.sessionId ?? caller?.name ?? "local-operator";
   const signing = (deps.nodeSigningIdentity ?? (() => loadOrCreateNodeSigningIdentity()))();
   const hub = deps.deviceSessionHub ?? sharedDeviceSessionHub;
+  const tunnelClient = (deps.tunnelClient ?? gatewayTunnelClient)();
+  const defaultRelayUrl = resolveDefaultRemoteRelayUrl();
 
   if (method === "GET") {
     const policy = await readRemoteAccessPolicy(db);
+    const tunnelStatus = resolveTunnelStatusSnapshot(policy, tunnelClient);
+    const effectivePublicUrl = resolveEffectivePublicUrl(policy, tunnelStatus, signing.nodeId);
     return json({
       ...policy,
+      defaultRelayUrl,
+      effectivePublicUrl,
+      tunnelStatus,
       nodeId: signing.nodeId,
       keyEpoch: signing.keyEpoch,
       signingFingerprint: signing.fingerprint,
@@ -278,10 +293,16 @@ async function dispatchRemoteAccessSettings(
         if (!committed.enabled) {
           hub.closeAllRemoteDevices("remote_access_disabled");
         }
+        tunnelClient?.syncPolicy(committed);
       },
     });
+    const tunnelStatus = resolveTunnelStatusSnapshot(updated, tunnelClient);
+    const effectivePublicUrl = resolveEffectivePublicUrl(updated, tunnelStatus, signing.nodeId);
     return json({
       ...updated,
+      defaultRelayUrl,
+      effectivePublicUrl,
+      tunnelStatus,
       nodeId: signing.nodeId,
       keyEpoch: signing.keyEpoch,
       signingFingerprint: signing.fingerprint,
@@ -306,6 +327,8 @@ async function dispatchLocalDeviceAdmin(
   const actorId = caller?.principalId ?? caller?.sessionId ?? caller?.name ?? "local-operator";
   const signing = (deps.nodeSigningIdentity ?? (() => loadOrCreateNodeSigningIdentity()))();
   const hub = deps.deviceSessionHub ?? sharedDeviceSessionHub;
+  const tunnelClient = (deps.tunnelClient ?? gatewayTunnelClient)();
+  const defaultRelayUrl = resolveDefaultRemoteRelayUrl();
 
   if (path === "/api/v1/devices" && method === "GET") {
     const [devices, enrollments, remoteAccess] = await Promise.all([
@@ -313,12 +336,19 @@ async function dispatchLocalDeviceAdmin(
       listDeviceEnrollments(db),
       readRemoteAccessPolicy(db),
     ]);
+    const tunnelStatus = resolveTunnelStatusSnapshot(remoteAccess, tunnelClient);
+    const effectivePublicUrl = resolveEffectivePublicUrl(remoteAccess, tunnelStatus, signing.nodeId);
     return json({
       nodeId: signing.nodeId,
       keyEpoch: signing.keyEpoch,
       signingFingerprint: signing.fingerprint,
       publicKeySpkiB64: signing.publicKeySpkiB64,
-      remoteAccess,
+      remoteAccess: {
+        ...remoteAccess,
+        defaultRelayUrl,
+        effectivePublicUrl,
+        tunnelStatus,
+      },
       devices,
       enrollments,
     });
@@ -332,6 +362,8 @@ async function dispatchLocalDeviceAdmin(
       now,
     });
     const policy = await readRemoteAccessPolicy(db);
+    const tunnelStatus = resolveTunnelStatusSnapshot(policy, tunnelClient);
+    const effectivePublicUrl = resolveEffectivePublicUrl(policy, tunnelStatus, signing.nodeId);
     const qrStatement = `nexus-enroll-qr-v1|${signing.nodeId}|${signing.keyEpoch}|${issued.enrollmentId}|${issued.expiresAt}`;
     return json(
       {
@@ -346,7 +378,7 @@ async function dispatchLocalDeviceAdmin(
           pairingCode: issued.pairingCode,
           confirmationCode: issued.confirmationCode,
           expiresAt: issued.expiresAt,
-          publicUrl: policy.publicUrl,
+          publicUrl: effectivePublicUrl,
           nodeSignature: signing.signNodeStatement(qrStatement),
         },
       },
@@ -465,7 +497,16 @@ async function dispatchRemoteDeviceAuth(
   }
 
   const now = (deps.now ?? Date.now)();
-  const allowedOrigins = resolveAllowedWebAuthnOrigins(request, policy, deps);
+  const tunnelClient = (deps.tunnelClient ?? gatewayTunnelClient)();
+  const tunnelStatus = resolveTunnelStatusSnapshot(policy, tunnelClient);
+  const effectivePublicUrl = resolveEffectivePublicUrl(policy, tunnelStatus, signing.nodeId);
+  const allowedOrigins = resolveAllowedWebAuthnOrigins(
+    request,
+    policy,
+    deps,
+    effectivePublicUrl,
+    signing.nodeId,
+  );
   const hub = deps.deviceSessionHub ?? sharedDeviceSessionHub;
 
   if (path === "/api/v1/device-auth/enroll/claim" && method === "POST") {
@@ -569,17 +610,65 @@ function isForwardedHttps(headers: Headers): boolean {
   return /(?:^|[;,])\s*proto\s*=\s*"?https"?(?:\s*[;,]|$)/i.test(forwarded);
 }
 
-function resolveAllowedWebAuthnOrigins(
+export function resolveTunnelStatusSnapshot(
+  policy: RemoteAccessPolicyState,
+  tunnelClient?: TunnelClient,
+): TunnelStatusSnapshot {
+  if (tunnelClient) {
+    return tunnelClient.getStatus();
+  }
+  return {
+    state: "disabled",
+    publicUrl: null,
+    relayUrl: policy.enabled && policy.carrierMode === "relay" ? policy.relayUrl : null,
+    lastError: null,
+    connectedAt: null,
+  };
+}
+
+export function resolveEffectivePublicUrl(
+  policy: RemoteAccessPolicyState,
+  tunnelStatus: TunnelStatusSnapshot,
+  nodeId?: string,
+): string | null {
+  if (!policy.enabled) return null;
+  if (policy.publicUrl) return policy.publicUrl;
+  if (policy.carrierMode === "relay") {
+    if (tunnelStatus.publicUrl) return tunnelStatus.publicUrl;
+    if (policy.relayUrl && nodeId) {
+      try {
+        return buildTunnelPublicUrl(policy.relayUrl, nodeId);
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+export function resolveAllowedWebAuthnOrigins(
   request: Request,
   policy: RemoteAccessPolicyState,
-  deps: DeviceRoutesDeps,
+  deps: Pick<DeviceRoutesDeps, "allowedWebAuthnOrigins">,
+  effectivePublicUrl?: string | null,
+  nodeId?: string,
 ): readonly string[] {
   if (deps.allowedWebAuthnOrigins) {
     return deps.allowedWebAuthnOrigins(request, policy);
   }
   const origins = new Set<string>();
+  let computedTunnelOrigin: string | null = null;
+  if (policy.enabled && policy.carrierMode === "relay" && policy.relayUrl && nodeId) {
+    try {
+      computedTunnelOrigin = buildTunnelPublicUrl(policy.relayUrl, nodeId);
+    } catch {
+      computedTunnelOrigin = null;
+    }
+  }
   for (const candidate of [
     policy.publicUrl,
+    effectivePublicUrl,
+    computedTunnelOrigin,
     process.env.NEXUS_WEB_PUBLIC_URL,
     process.env.NEXUS_PUBLIC_URL,
   ]) {

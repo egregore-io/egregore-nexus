@@ -178,6 +178,8 @@ import {
   type RemoteAccessPolicyState,
 } from "@server/devices/store";
 import type { NodeSigningIdentity } from "@server/peer/nodeIdentity";
+import { gatewayTunnelClient } from "@server/remote/registry";
+import type { TunnelClient } from "@server/remote/tunnelClient";
 
 /** Methods that may carry a JSON body. */
 const BODY_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
@@ -371,6 +373,8 @@ export interface DispatchDeps {
   deviceSessionHub?: DeviceSessionHub;
   /** Optional Core device-authority IPC sync client (defaulted in realDispatchDeps). */
   syncDeviceAuthority?: DeviceAuthoritySync;
+  /** Optional outbound remote tunnel client status/policy hook. */
+  tunnelClient?: () => TunnelClient | undefined;
 }
 
 // ── lazy real webconsole DB (mirrors the lazy read-DB pattern) ────────────────
@@ -447,6 +451,7 @@ const realDispatchDeps: DispatchDeps = {
   mcpHub: gatewayMcpHub,
   resolveReplyTarget: resolveDaemonReplyTarget,
   recording: gatewayRecordingReader,
+  tunnelClient: gatewayTunnelClient,
   requireLocalSocket: true,
 };
 
@@ -551,6 +556,7 @@ export function makeDispatch(deps: DispatchDeps) {
         allowedWebAuthnOrigins: deps.allowedWebAuthnOrigins,
         deviceSessionHub: deps.deviceSessionHub,
         syncDeviceAuthority: deps.syncDeviceAuthority,
+        tunnelClient: deps.tunnelClient,
         isLocalAdmin: (req, caller) => isLocalLinkAdminRequest(req, caller, deps),
       });
       if (deviceRoute) return deviceRoute;

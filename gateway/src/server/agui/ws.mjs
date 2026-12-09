@@ -27,6 +27,7 @@ import { sharedDeviceSessionHub } from "../devices/sessionHub";
 const AGUI_WS_PATH = "/api/agui/ws";
 const PEER_WS_PATH = "/api/v1/peer/ws";
 const PEER_RELAY_WS_PATH = "/api/v1/peer/relay";
+const REMOTE_TUNNEL_WS_PATH = "/api/v1/remote/tunnel";
 const SESSION_EVENTS_PATH = /^\/api\/v1\/agent-sessions\/[^/]+\/events$/;
 const ACP_WS_PATH = /^\/api\/v1\/agents\/[^/]+\/acp$/;
 const MAX_BUFFERED_AMOUNT = 1024 * 1024;
@@ -584,12 +585,33 @@ export async function attachAguiWsUpgrade(server, options = {}) {
   const handles = new Set();
   let stopped = false;
   let shutdown;
-  const upgrade = (req, socket, head) => {
+  const dispatchUpgrade = (req, socket, head, override = {}) => {
     if (stopped) { socket.destroy(); return; }
     let upgradePath = "";
     try { upgradePath = new URL(req.url ?? "/", "http://127.0.0.1").pathname; }
     catch { socket.destroy(); return; }
+    if (!override.fromTunnel && upgradePath === REMOTE_TUNNEL_WS_PATH) {
+      if (options.tunnelRelay) {
+        void options.tunnelRelay.handleUpgrade(req, socket, head).catch(() => socket.destroy());
+      } else {
+        try {
+          socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        } catch {
+          // Ignore write failure on already-closed socket.
+        }
+        socket.destroy();
+      }
+      return;
+    }
+    if (!override.fromTunnel && options.tunnelRelay?.matchesSubdomainRequest?.(req)) {
+      void options.tunnelRelay.handleSubdomainWsUpgrade(req, socket, head).catch(() => socket.destroy());
+      return;
+    }
     if (upgradePath === PEER_WS_PATH) {
+      if (override.fromTunnel) {
+        socket.destroy();
+        return;
+      }
       if (options.peerLinkManager) {
         void options.peerLinkManager.handleUpgrade(req, socket, head).catch(() => socket.destroy());
       } else {
@@ -598,6 +620,10 @@ export async function attachAguiWsUpgrade(server, options = {}) {
       return;
     }
     if (upgradePath === PEER_RELAY_WS_PATH) {
+      if (override.fromTunnel) {
+        socket.destroy();
+        return;
+      }
       if (options.peerRelay) {
         void options.peerRelay.handleUpgrade(req, socket, head).catch(() => socket.destroy());
       } else {
@@ -611,7 +637,7 @@ export async function attachAguiWsUpgrade(server, options = {}) {
       return;
     }
     let request;
-    try { request = bindWebSocketCsrf(nodeUpgradeRequestToFetch(req, publicOrigin)); }
+    try { request = bindWebSocketCsrf(nodeUpgradeRequestToFetch(req, override.publicOrigin ?? publicOrigin)); }
     catch { socket.destroy(); return; }
     const url = new URL(request.url);
     if (ACP_WS_PATH.test(url.pathname)) {
@@ -631,8 +657,12 @@ export async function attachAguiWsUpgrade(server, options = {}) {
       void handle.closed.finally(() => handles.delete(handle));
     });
   };
+  const upgrade = (req, socket, head) => dispatchUpgrade(req, socket, head);
   server.on("upgrade", upgrade);
   return Object.assign(wss, {
+    handleTunneledUpgrade(req, socket, head, override = {}) {
+      dispatchUpgrade(req, socket, head, { ...override, fromTunnel: true });
+    },
     shutdown() {
       return shutdown ??= (async () => {
         stopped = true;
