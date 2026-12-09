@@ -420,6 +420,7 @@ pub async fn launch(store: &StoreClient, read: &ReadClient, a: LaunchArgs, json:
         headless: matches!(mode, Mode::Headless),
         backend: Some(a.backend.clone()),
         auto_reply: a.auto_reply,
+        launch_config: None,
     };
     let session_id = match store
         .command::<_, SpawnResponse>(nexus_store::command_kinds::harness::LAUNCH, &spawn_req)
@@ -885,6 +886,7 @@ pub fn build_spawn_request(
         headless: matches!(mode, Mode::Headless),
         backend: None,
         auto_reply: None,
+        launch_config: None,
     }
 }
 

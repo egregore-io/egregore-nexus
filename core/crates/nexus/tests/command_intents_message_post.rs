@@ -1381,6 +1381,7 @@ async fn verified_notification_command_reclaim_reuses_the_routed_message_and_del
                 headless: true,
                 backend: None,
                 auto_reply: None,
+                launch_config: None,
             },
             "nexus",
             None,

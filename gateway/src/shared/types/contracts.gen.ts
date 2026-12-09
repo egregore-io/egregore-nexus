@@ -8,6 +8,9 @@ export type DaemonIpcCall = DaemonIpcCallWire;
 /** Validated harness identifier (open set). Serializes as a bare string. */
 export type HarnessId = string;
 
+/** One agent-local (non-Hub) MCP server specification injected at launch. */
+export type LaunchMcpServerSpec = any;
+
 /**
  * One independent evidence slot. Only observed evidence carries an observation. The status-tagged
  * wire union is mirrored in gen/postamble.ts because typeshare cannot emit internal tags.
@@ -1782,6 +1785,37 @@ export interface JoinThreadRequest {
 	name: string;
 }
 
+/** Effect of one resolved `T-921`/`T-913` MCP Hub grant rule. */
+export enum LaunchGrantEffect {
+	Allow = "allow",
+	Deny = "deny",
+}
+
+/** One resolved MCP Hub grant rule (`*`, `<provider>`, or `<provider>/<tool>`). */
+export interface LaunchHubGrant {
+	target: string;
+	effect: LaunchGrantEffect;
+}
+
+/** One resolved skill materialized launch-locally (`<skills_dir>/<name>/SKILL.md`). */
+export interface LaunchSkillSpec {
+	name: string;
+	content: string;
+}
+
+/** Bounded per-agent launch configuration handed from the Lens Nexus plugin (or CLI) to Nexus. */
+export interface LaunchConfig {
+	version: number;
+	/** Harness-scoped settings JSON object merged underneath Nexus-protected bridge keys. */
+	settings?: any;
+	/** Agent-local non-Hub MCP servers keyed by server name. */
+	mcpServers?: Record<string, LaunchMcpServerSpec>;
+	/** Resolved MCP Hub access rules (`T-921`/`T-913`) synced to `nexus-mcp-hub` before launch. */
+	hubGrants?: LaunchHubGrant[];
+	/** Resolved skills materialized launch-locally without polluting global config or shared repos. */
+	skills?: LaunchSkillSpec[];
+}
+
 /** `nexus thread leave <name>` (caller leaves). */
 export interface LeaveThreadRequest {
 	name: string;
@@ -2573,6 +2607,8 @@ export interface RestartRequest {
  */
 export interface ReviveRequest {
 	sessionId: SessionId;
+	/** Optional freshly resolved per-agent launch config (`T-1103`) handed over on explicit resume. */
+	launchConfig?: LaunchConfig;
 }
 
 /** `nexus admin route <notif> --to <name|thread>` — ad-hoc, one-shot forward (NOT a standing rule). */
@@ -2804,6 +2840,11 @@ export interface SpawnRequest {
 	backend?: string;
 	/** Optional per-agent automatic reply setting persisted at launch (`off` | `humans` | `all`). */
 	autoReply?: AutoReplyMode;
+	/**
+	 * Optional resolved per-agent launch configuration (`T-1103`) handed over by the Lens Nexus
+	 * plugin or CLI (settings, non-Hub MCP servers, Hub grants, and launch-local skills).
+	 */
+	launchConfig?: LaunchConfig;
 }
 
 /** Spawn result. */

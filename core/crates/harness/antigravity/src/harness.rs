@@ -140,13 +140,72 @@ impl AntigravityAdapter {
         // `agy` rejects unknown top-level `"mcp"` settings. ACP sessions receive the single hub
         // server directly in `session/new` / `session/load` (`mcpServers`); validate the hub
         // config here so malformed configs still fail closed before spawn.
-        let hub_error = if let Some(hub) = ctx.mcp_hub.as_ref() {
-            hub.validate()
-                .map_err(|err| format!("validate Antigravity ACP MCP Hub config: {err}"))
-                .err()
-        } else {
-            None
-        };
+        let hub_error = (|| -> Result<(), String> {
+            if let Some(hub) = ctx.mcp_hub.as_ref() {
+                hub.validate()
+                    .map_err(|err| format!("validate Antigravity ACP MCP Hub config: {err}"))?;
+            }
+            if let Some(cfg) = ctx.launch_config.as_ref() {
+                let suppressed: &[String] = ctx
+                    .mcp_hub
+                    .as_ref()
+                    .map(|h| h.suppressed_servers.as_slice())
+                    .unwrap_or(&[]);
+                cfg.validate(suppressed)?;
+                if let Some(cwd) = ctx.cwd.as_deref() {
+                    crate::native::bridge::materialize_headless_launch_skills(
+                        Path::new(cwd),
+                        &cfg.skills,
+                    )
+                    .map_err(|e| format!("materialize Antigravity launch skills: {e}"))?;
+                }
+                if let Some(caller_settings) = cfg.settings.as_ref() {
+                    let nexus_home = ctx
+                        .env
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == "NEXUS_HOME")
+                        .map(|(_, v)| v.trim())
+                        .filter(|v| !v.is_empty());
+                    let session_id = ctx
+                        .env
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == "NEXUS_SESSION_ID")
+                        .map(|(_, v)| v.trim())
+                        .filter(|v| !v.is_empty())
+                        .map(|v| nexus_contracts::SessionId(v.to_string()));
+                    if let (Some(home), Some(sid), Some(cwd)) =
+                        (nexus_home, session_id.as_ref(), ctx.cwd.as_deref())
+                    {
+                        let paths = crate::native::bridge::AntigravityNativeBridgePaths::new(
+                            Path::new(home),
+                            sid,
+                        );
+                        crate::native::bridge::write_headless_launch_settings(
+                            &paths,
+                            Path::new(cwd),
+                            &ctx.extra_workspace_dirs,
+                            Some(sid),
+                            ctx.mcp_hub.as_ref(),
+                            cfg,
+                        )
+                        .map_err(|e| format!("write Antigravity headless launch settings: {e}"))?;
+                    } else {
+                        // Still validate settings fail-closed even without a daemon session dir.
+                        let _ = crate::native::bridge::merge_agy_launch_settings(
+                            serde_json::json!({}),
+                            caller_settings,
+                            session_id.as_ref(),
+                            ctx.mcp_hub.as_ref(),
+                        )
+                        .map_err(|e| format!("validate Antigravity launch settings: {e}"))?;
+                    }
+                }
+            }
+            Ok(())
+        })()
+        .err();
         let stripped_env: Vec<String> = STRIPPED_AMBIENT_API_KEYS
             .iter()
             .filter(|&&key| !ctx.env.iter().any(|(explicit, _)| explicit == key))
@@ -221,15 +280,25 @@ impl AntigravityAdapter {
             .is_some_and(supports_prompt_steering_version)
     }
 
-    /// Apply the desired execution/approval mode (`initial_session_mode` or default `"auto"`)
-    /// after opening or resuming an `agy acp` session.
+    /// Apply the desired execution/approval mode (`initial_session_mode`, `launchConfig.settings.mode`,
+    /// or default `"auto"`) after opening or resuming an `agy acp` session.
     async fn apply_initial_session_mode(&self) {
+        let launch_cfg_mode = self
+            .ctx
+            .launch_config
+            .as_ref()
+            .and_then(|c| c.settings.as_ref())
+            .and_then(|s| s.get("mode"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty());
         let desired = self
             .ctx
             .initial_session_mode
             .as_deref()
             .map(str::trim)
             .filter(|m| !m.is_empty())
+            .or(launch_cfg_mode)
             .unwrap_or(crate::headed::DEFAULT_HEADED_MODE);
         let _ = self.engine.apply_session_mode(desired).await;
     }

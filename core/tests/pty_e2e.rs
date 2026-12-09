@@ -135,6 +135,7 @@ async fn live_claude_receives_a_dm_and_its_reply_reaches_the_store() {
             harness_args: Vec::new(),
             backend: None,
             auto_reply: None,
+            launch_config: None,
         },
     )
     .await;

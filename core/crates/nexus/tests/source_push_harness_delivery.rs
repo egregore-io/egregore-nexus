@@ -125,6 +125,7 @@ fn spawn_request(name: &str) -> SpawnRequest {
         headless: true,
         backend: None,
         auto_reply: None,
+        launch_config: None,
     }
 }
 

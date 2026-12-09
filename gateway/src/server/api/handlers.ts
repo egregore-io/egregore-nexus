@@ -1590,6 +1590,9 @@ export const getRuntimes: Handler = async ({ deps, req }) => {
 
 export const postAgent: Handler = async ({ deps, ...rest }) => {
   const body = parseBody({ deps, ...rest }, spawnSchema);
+  if (body.launchConfig !== undefined && rest.req.caller?.devicePrincipal) {
+    return fail(403, "launchConfig is restricted to owner operator launches");
+  }
   return ok(
     await requireCommands(deps).submit(
       COMMAND_KINDS.adminSpawn,

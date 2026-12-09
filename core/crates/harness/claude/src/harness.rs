@@ -139,6 +139,14 @@ impl ClaudeAdapter {
             if let Some(hub) = ctx.mcp_hub.as_ref() {
                 hub.validate()?;
             }
+            let suppressed: Vec<String> = ctx
+                .mcp_hub
+                .as_ref()
+                .map(|h| h.suppressed_servers.clone())
+                .unwrap_or_default();
+            if let Some(cfg) = ctx.launch_config.as_ref() {
+                cfg.validate(&suppressed)?;
+            }
             if ctx.cwd.is_some() {
                 add_launch_settings(&mut ctx)?;
             }
@@ -153,6 +161,71 @@ impl ClaudeAdapter {
                     .as_object_mut()
                     .ok_or("Claude launch settings must be an object")?;
                 crate::headed::apply_mcp_hub_settings(settings, &hub)?;
+            }
+            if let Some(cfg) = ctx.launch_config.clone() {
+                if let Some(caller_settings) = cfg.settings.as_ref() {
+                    let options = ensure_claude_options(&mut ctx)?;
+                    if matches!(options.get("settings"), Some(serde_json::Value::Null)) {
+                        options.remove("settings");
+                    }
+                    let existing_nexus = match options.remove("settings") {
+                        Some(serde_json::Value::Object(map)) => map,
+                        Some(_) => return Err("Claude launch settings must be an object".into()),
+                        None => serde_json::Map::new(),
+                    };
+                    let mut merged =
+                        crate::native::bridge::sanitize_caller_claude_settings(caller_settings);
+                    nexus_contracts::deep_merge_json_overlay(&mut merged, existing_nexus);
+                    options.insert("settings".into(), serde_json::Value::Object(merged));
+                }
+                let bridge_paths = ctx
+                    .env
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "NEXUS_HOME")
+                    .zip(
+                        ctx.env
+                            .iter()
+                            .rev()
+                            .find(|(k, _)| k == "NEXUS_SESSION_ID"),
+                    )
+                    .filter(|((_, home), (_, sid))| !home.trim().is_empty() && !sid.trim().is_empty())
+                    .map(|((_, home), (_, sid))| {
+                        crate::native::bridge::ClaudeNativeBridgePaths::new(
+                            Path::new(home),
+                            &nexus_contracts::SessionId(sid.clone()),
+                        )
+                    })
+                    .or_else(|| {
+                        ctx.cwd.as_deref().map(|cwd| {
+                            crate::native::bridge::ClaudeNativeBridgePaths::from_bridge_dir(
+                                Path::new(cwd).join(".nexus").join("claude-launch-bridge"),
+                            )
+                        })
+                    });
+                if let Some(paths) = bridge_paths {
+                    if let Some(plugin_dir) =
+                        crate::native::bridge::materialize_launch_skills_plugin(&paths, &cfg.skills)
+                            .map_err(|e| format!("materialize Claude launch skills: {e}"))?
+                    {
+                        let options = ensure_claude_options(&mut ctx)?;
+                        let plugins = options
+                            .entry("plugins")
+                            .or_insert_with(|| serde_json::json!([]))
+                            .as_array_mut()
+                            .ok_or("Claude launch options.plugins must be an array")?;
+                        let plugin_path = plugin_dir.to_string_lossy().into_owned();
+                        if !plugins
+                            .iter()
+                            .any(|p| p.get("path").and_then(|v| v.as_str()) == Some(plugin_path.as_str()))
+                        {
+                            plugins.push(serde_json::json!({
+                                "type": "local",
+                                "path": plugin_path,
+                            }));
+                        }
+                    }
+                }
             }
             Ok(())
         })()

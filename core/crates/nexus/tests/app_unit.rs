@@ -222,6 +222,7 @@ async fn launch_identity_without_name_stages_stable_id_only() {
         headless: true,
         backend: None,
         auto_reply: None,
+        launch_config: None,
     };
 
     let identity = state

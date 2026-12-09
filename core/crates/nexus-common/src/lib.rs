@@ -12,6 +12,7 @@ pub mod error;
 pub mod ids;
 pub mod input_receipt;
 pub mod keyring;
+pub mod launch_config;
 pub mod log;
 pub mod mcp_hub;
 pub mod node_identity;
@@ -49,6 +50,10 @@ pub use ids::{
 pub use keyring::isolate_child_session_keyring_for_pre_exec;
 #[cfg(target_os = "linux")]
 pub use keyring::join_anonymous_session_keyring;
+pub use launch_config::{
+    launch_config_snapshot_path, load_launch_config_snapshot, materialize_managed_launch_skills,
+    remove_launch_config_snapshot, save_launch_config_snapshot,
+};
 pub use log::init_tracing;
 pub use mcp_hub::{
     is_loopback_http_url, mcp_hub_allow_stub_from_env, mcp_hub_discovery_path,

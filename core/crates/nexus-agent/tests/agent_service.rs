@@ -415,6 +415,7 @@ async fn adapter_init_failure_surfaces_errored_status_and_retains_session() {
         headless: false,
         backend: None,
         auto_reply: None,
+        launch_config: None,
     };
     let err = agent
         .launch(req)

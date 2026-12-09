@@ -683,6 +683,7 @@ impl ReadClient {
             headless,
             backend,
             auto_reply: None,
+            launch_config: None,
         };
         Ok(AttachRevivePlan {
             session_id: row.session_id,

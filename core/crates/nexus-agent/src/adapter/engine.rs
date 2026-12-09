@@ -975,6 +975,9 @@ pub struct LaunchCtx {
     /// Optional initial ACP session/approval mode (e.g. `"auto"`, `"plan"`, `"accept-edits"`)
     /// carried across launches, resumes, and headed <-> headless mode switches.
     pub initial_session_mode: Option<String>,
+    /// Optional resolved per-agent launch configuration (`T-1103`) supplied by the Lens Nexus
+    /// plugin or CLI (settings, custom non-Hub MCP servers, Hub grants, and launch-local skills).
+    pub launch_config: Option<nexus_contracts::LaunchConfig>,
 }
 
 /// Per-turn streaming state, shared between the SDK notification handler and [`AcpEngine::inject`].
@@ -3297,6 +3300,7 @@ impl AcpEngine {
     /// over ACP.
     pub async fn new_session(&self, cwd: Option<&str>, ctx: &LaunchCtx) -> Result<(), NexusError> {
         let _config = self.config_lock.lock().await;
+        validate_launch_config_for_ctx(ctx).map_err(NexusError::Invalid)?;
         let req = build_new_session_request_for_capabilities(cwd, ctx, self.supports_mcp_http());
         {
             let mut guard = self.conn.lock().await;
@@ -3375,6 +3379,7 @@ impl AcpEngine {
         ctx: &LaunchCtx,
     ) -> Result<(), NexusError> {
         let _config = self.config_lock.lock().await;
+        validate_launch_config_for_ctx(ctx).map_err(NexusError::Invalid)?;
         let session_id = SessionId::new(resume_key);
         let request =
             build_load_session_request_for_capabilities(resume_key, cwd, ctx, self.supports_mcp_http());
@@ -3475,6 +3480,7 @@ impl AcpEngine {
         ctx: &LaunchCtx,
     ) -> Result<(), NexusError> {
         let _config = self.config_lock.lock().await;
+        validate_launch_config_for_ctx(ctx).map_err(NexusError::Invalid)?;
         let session_id = SessionId::new(resume_key);
         let request = build_resume_session_request_for_capabilities(
             resume_key,
@@ -4765,8 +4771,35 @@ pub fn build_resume_session_request_for_capabilities(
         .meta(ctx.session_meta.clone())
 }
 
+/// Validate `ctx.launch_config` fail-closed against active MCP Hub suppressed servers (`T-1103`).
+pub fn validate_launch_config_for_ctx(ctx: &LaunchCtx) -> Result<(), String> {
+    if let Some(launch_cfg) = ctx.launch_config.as_ref() {
+        let suppressed: &[String] = ctx
+            .mcp_hub
+            .as_ref()
+            .map(|h| h.suppressed_servers.as_slice())
+            .unwrap_or(&[]);
+        launch_cfg.validate(suppressed)?;
+    }
+    Ok(())
+}
+
+/// Checked variant of [`bus_mcp_servers_for_capabilities`] that fails closed if
+/// `ctx.launch_config` violates schema bounds or Hub suppression rules (`T-1103`).
+pub fn try_bus_mcp_servers_for_capabilities(
+    ctx: &LaunchCtx,
+    supports_http: bool,
+) -> Result<Vec<SchemaMcpServer>, String> {
+    validate_launch_config_for_ctx(ctx)?;
+    Ok(bus_mcp_servers_for_capabilities(ctx, supports_http))
+}
+
 /// Build the ACP `mcpServers` list for a session request given whether the harness advertised
 /// `agentCapabilities.mcpCapabilities.http`.
+///
+/// Callers in session open/load/resume validate `ctx.launch_config` fail-closed via
+/// [`validate_launch_config_for_ctx`] beforehand; direct callers that need checked errors should
+/// use [`try_bus_mcp_servers_for_capabilities`].
 pub fn bus_mcp_servers_for_capabilities(
     ctx: &LaunchCtx,
     supports_http: bool,
@@ -4804,9 +4837,7 @@ pub fn bus_mcp_servers_for_capabilities(
                 .env(env_vars);
             servers.push(SchemaMcpServer::Stdio(stdio));
         }
-        return servers;
-    }
-    if let (Some(name), Some(project)) = (&ctx.bus_name, &ctx.bus_project) {
+    } else if let (Some(name), Some(project)) = (&ctx.bus_name, &ctx.bus_project) {
         let nexus_exe =
             std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("nexus"));
 
@@ -4832,6 +4863,44 @@ pub fn bus_mcp_servers_for_capabilities(
 
         servers.push(SchemaMcpServer::Stdio(stdio));
     }
+
+    if let Some(launch_cfg) = ctx.launch_config.as_ref() {
+        let suppressed: &[String] = ctx
+            .mcp_hub
+            .as_ref()
+            .map(|h| h.suppressed_servers.as_slice())
+            .unwrap_or(&[]);
+        if launch_cfg.validate(suppressed).is_ok() {
+            for (name, spec) in &launch_cfg.mcp_servers {
+                match spec {
+                    nexus_contracts::LaunchMcpServerSpec::Stdio { command, args, env } => {
+                        let env_vars = env
+                            .iter()
+                            .map(|(k, v)| EnvVariable::new(k.clone(), v.clone()))
+                            .collect();
+                        let stdio = McpServerStdio::new(
+                            name.clone(),
+                            std::path::PathBuf::from(command),
+                        )
+                            .args(args.clone())
+                            .env(env_vars);
+                        servers.push(SchemaMcpServer::Stdio(stdio));
+                    }
+                    nexus_contracts::LaunchMcpServerSpec::Http { url, headers } => {
+                        if supports_http {
+                            let hdrs = headers
+                                .iter()
+                                .map(|(k, v)| HttpHeader::new(k.clone(), v.clone()))
+                                .collect();
+                            let http = McpServerHttp::new(name.clone(), url.clone()).headers(hdrs);
+                            servers.push(SchemaMcpServer::Http(http));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     servers
 }
 

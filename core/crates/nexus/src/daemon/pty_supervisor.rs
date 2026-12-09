@@ -32,7 +32,7 @@ use nexus_harness_antigravity::headed::{
     extract_and_strip_settings_args, has_settings_arg,
 };
 use nexus_harness_antigravity::native::bridge::{
-    default_transcript_path_for_conversation, write_launch_bridge_with_mcp_hub_and_custom_settings,
+    default_transcript_path_for_conversation,
     AntigravityNativeBridgePaths,
 };
 use nexus_harness_antigravity::storage::{AntigravityRuntimeLaunch, AntigravityRuntimeStateRepo};
@@ -40,7 +40,7 @@ use nexus_harness_antigravity::STRIPPED_AMBIENT_API_KEYS;
 use nexus_harness_claude::headed::headed_pty_args_with_mcp_hub;
 use nexus_harness_claude::native::input_recovery::SEND_QUEUED_NOW_KEY as CLAUDE_SEND_QUEUED_NOW;
 use nexus_harness_claude::native::bridge::{
-    write_launch_settings_with_mcp_hub_in_cwd, ClaudeNativeBridgePaths,
+    ClaudeNativeBridgePaths,
 };
 use nexus_harness_claude::storage::{ClaudeRuntimeLaunch, ClaudeRuntimeStateRepo};
 use nexus_harness_codex::{
@@ -7016,6 +7016,7 @@ impl PtySupervisor {
             // Each launch path supplies its Codex-native args (T-473).
             launch_args: Vec::new(),
             memory_limits: nexus_common::ScopeMemoryLimits::default(),
+            launch_config: None,
         }
     }
 
@@ -7220,6 +7221,25 @@ impl PtySupervisor {
                 args.extend(harness_args.iter().cloned());
             }
             append_claude_settings_arg(&mut args, &paths);
+            let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(
+                &default_nexus_state_dir(),
+                t.session,
+            )
+            .map_err(|e| PtyError::Io(format!("load claude launch config snapshot: {e}")))?;
+            let desired_skills = launch_cfg
+                .as_ref()
+                .map(|c| c.skills.as_slice())
+                .unwrap_or(&[]);
+            if let Some(plugin_dir) =
+                nexus_harness_claude::native::bridge::materialize_launch_skills_plugin(
+                    &paths,
+                    desired_skills,
+                )
+                .map_err(|e| PtyError::Io(format!("materialize claude launch skills: {e}")))?
+            {
+                args.push("--plugin-dir".into());
+                args.push(plugin_dir.to_string_lossy().into_owned());
+            }
             if let Some(store) = &self.runtime_store {
                 let model = nexus_harness_claude::headed::model_flag_from_tail(harness_args);
                 let effort = nexus_harness_claude::headed::effort_flag_from_tail(harness_args);
@@ -7268,9 +7288,28 @@ impl PtySupervisor {
             args = remaining_args;
         }
         if agent == "codex" {
+            let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(
+                &default_nexus_state_dir(),
+                t.session,
+            )
+            .map_err(|e| PtyError::Io(format!("load codex launch config snapshot: {e}")))?;
             if let Some(hub) = &mcp_hub {
-                args = nexus_harness_codex::headed_pty_args_with_mcp_hub(hub);
+                args = nexus_harness_codex::headed::headed_pty_args_with_launch_config(
+                    Some(hub),
+                    launch_cfg.as_ref(),
+                )
+                .map_err(PtyError::Io)?;
                 args.extend(harness_args.iter().cloned());
+            } else if let Some(cfg) = launch_cfg.as_ref() {
+                let extra = nexus_harness_codex::headed::codex_launch_config_overrides(None, Some(cfg))
+                    .map_err(PtyError::Io)?;
+                let mut merged = Vec::with_capacity(extra.len() * 2 + args.len());
+                for item in extra {
+                    merged.push("-c".into());
+                    merged.push(item);
+                }
+                merged.extend(args);
+                args = merged;
             }
         }
         let resolved_memory = self.resolved_agent_memory(agent, Some(t.agent_id));
@@ -7684,16 +7723,20 @@ impl PtySupervisor {
         let launch_label = name.unwrap_or(agent_id);
         nexus_harness_claude::skill::install_bus_skill(cwd);
         let paths = ClaudeNativeBridgePaths::new(state_dir, session);
-        write_launch_settings_with_mcp_hub_in_cwd(
+        let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(state_dir, session)
+            .map_err(|e| PtyError::Io(format!("load claude launch config snapshot: {e}")))?;
+        nexus_harness_claude::native::bridge::write_bridge_identity(&paths, launch_label, session)
+            .map_err(|e| PtyError::Io(format!("write claude bridge identity: {e}")))?;
+        nexus_harness_claude::native::bridge::write_launch_settings_with_launch_config(
             &paths,
+            mcp_hub,
             launch_label,
-            Some(session),
             project,
             nexus_exe,
             client_key,
             "claude",
             Some(Path::new(cwd)),
-            mcp_hub,
+            launch_cfg.as_ref(),
         )
         .map_err(|e| PtyError::Io(format!("write claude native bridge settings: {e}")))?;
         if let Some(store) = &self.runtime_store {
@@ -7862,7 +7905,9 @@ impl PtySupervisor {
     ) -> Result<AntigravityNativeBridgePaths, PtyError> {
         let launch_label = name.unwrap_or(agent_id);
         let paths = AntigravityNativeBridgePaths::new(state_dir, session);
-        write_launch_bridge_with_mcp_hub_and_custom_settings(
+        let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(state_dir, session)
+            .map_err(|e| PtyError::Io(format!("load antigravity launch config snapshot: {e}")))?;
+        nexus_harness_antigravity::native::bridge::write_launch_bridge_with_launch_config(
             &paths,
             Path::new(cwd),
             extra_trusted_dirs,
@@ -7874,6 +7919,7 @@ impl PtySupervisor {
             client_key,
             "agy",
             mcp_hub,
+            launch_cfg.as_ref(),
         )
         .map_err(|e| PtyError::Io(format!("write antigravity native bridge files: {e}")))?;
         if let Some(store) = &self.runtime_store {
@@ -10024,22 +10070,23 @@ impl PtySupervisor {
         mcp_hub: Option<McpHubLaunchConfig>,
     ) -> Result<(), PtyError> {
         let launch_label = name.unwrap_or(agent_id);
-        let (codex_exe, opts, env, shared_memory, viewer_memory) = self.prepare_codex_opts(
-            SpawnTarget {
-                session,
-                agent_id,
-                name,
-                project,
-                client_key,
-                cwd,
-                size,
-            },
-            nexus_exe,
-            codex_exe,
-            model,
-            state_dir,
-            mcp_hub,
-        )?;
+        let (codex_exe, opts, env, shared_memory, viewer_memory, launch_config) =
+            self.prepare_codex_opts(
+                SpawnTarget {
+                    session,
+                    agent_id,
+                    name,
+                    project,
+                    client_key,
+                    cwd,
+                    size,
+                },
+                nexus_exe,
+                codex_exe,
+                model,
+                state_dir,
+                mcp_hub,
+            )?;
 
         self.subagents.bind_agent(&session.0, agent_id);
         let mut bridge_options = self.codex_bridge_options(
@@ -10055,6 +10102,7 @@ impl PtySupervisor {
         bridge_options.launch_args = harness_args.to_vec();
         bridge_options.model_reporting = model_reporting;
         bridge_options.memory_limits = shared_memory.scope_limits();
+        bridge_options.launch_config = launch_config;
         let sock_path = self
             .codex_bridge
             .launch_with_options(session.clone(), opts, events, bridge_options)
@@ -10297,7 +10345,7 @@ impl PtySupervisor {
     ) -> Result<UnpublishedCodexAppServer, PtyError> {
         let default_codex =
             native_harness_program("codex", NativeProcessPlatform::current()).unwrap_or("codex");
-        let (codex_exe, mut opts, env, shared_memory, viewer_memory) =
+        let (codex_exe, mut opts, env, shared_memory, viewer_memory, launch_config) =
             self.prepare_codex_opts(t, nexus_exe, default_codex, None, state_dir, mcp_hub)?;
         if adopt_existing_mux {
             if let Some(dir) = adopt_server_dir {
@@ -10315,6 +10363,7 @@ impl PtySupervisor {
         // Revive has no launch args: the config of the resumed home alone decides policy.
         bo.model_reporting = model_reporting;
         bo.memory_limits = shared_memory.scope_limits();
+        bo.launch_config = launch_config;
         let bridge = if adopt_existing_mux {
             match self
                 .codex_bridge
@@ -10479,15 +10528,36 @@ impl PtySupervisor {
             Vec<(String, String)>,
             nexus_common::ResolvedAgentMemory,
             nexus_common::ResolvedAgentMemory,
+            Option<nexus_contracts::LaunchConfig>,
         ),
         PtyError,
     > {
         nexus_harness_codex::skill::install_skill_only(t.cwd);
+        let launch_config = nexus_common::load_launch_config_snapshot(Path::new(state_dir), t.session)
+            .map_err(|e| PtyError::Spawn(format!("load launch config snapshot: {e}")))?;
+        if let Some(cfg) = launch_config.as_ref() {
+            let suppressed = mcp_hub
+                .as_ref()
+                .map(|h| h.suppressed_servers.as_slice())
+                .unwrap_or(&[]);
+            cfg.validate(suppressed)
+                .map_err(|msg| PtyError::Spawn(format!("invalid Codex launchConfig: {msg}")))?;
+        }
+        let codex_skills_root = Path::new(t.cwd).join(".codex").join("skills");
+        let desired_skills = launch_config
+            .as_ref()
+            .map(|c| c.skills.as_slice())
+            .unwrap_or(&[]);
+        nexus_common::materialize_managed_launch_skills(&codex_skills_root, desired_skills)
+            .map_err(|e| PtyError::Io(format!("materialize Codex launch skills: {e}")))?;
         let codex_exe = resolve_codex_executable_in_context(codex_exe, Some(Path::new(t.cwd)), &[])
             .map_err(|e| PtyError::Spawn(format!("resolve native Codex executable: {e}")))?;
-        // Codex resolves the MCP bearer variable in its server process. Give a hub-backed
-        // runtime a dedicated process so other agents cannot inherit its scoped token.
-        let server_dir = if mcp_hub.is_some() {
+        // Codex resolves the MCP bearer variable and per-agent `-c` overrides in its server
+        // process. Give hub-backed or launchConfig-customized runtimes a dedicated process so
+        // other agents cannot inherit scoped tokens or custom settings.
+        let dedicated_server =
+            mcp_hub.is_some() || launch_config.as_ref().is_some_and(|c| !c.is_empty());
+        let server_dir = if dedicated_server {
             Path::new(state_dir).join("codex-sessions").join(&t.session.0)
         } else {
             nexus_harness_codex::CodexAppServer::shared_dir_for_state_dir(Path::new(state_dir))
@@ -10502,7 +10572,7 @@ impl PtySupervisor {
         b.create(&server_dir)
             .map_err(|e| PtyError::Io(format!("create Codex server dir {server_dir:?}: {e}")))?;
         let viewer_memory = self.resolved_agent_memory("codex", Some(t.agent_id));
-        let shared_memory = if mcp_hub.is_some() {
+        let shared_memory = if dedicated_server {
             viewer_memory.clone()
         } else {
             self.resolved_agent_memory("codex", None)
@@ -10537,7 +10607,14 @@ impl PtySupervisor {
             cwd: Some(PathBuf::from(t.cwd)),
             env: opts_env,
         };
-        Ok((codex_exe, opts, viewer_env, shared_memory, viewer_memory))
+        Ok((
+            codex_exe,
+            opts,
+            viewer_env,
+            shared_memory,
+            viewer_memory,
+            launch_config,
+        ))
     }
 
     #[cfg(feature = "test-support")]
@@ -10664,7 +10741,7 @@ impl PtySupervisor {
         ),
         PtyError,
     > {
-        let (_exe, opts, _viewer_env, shared_memory, viewer_memory) = self.prepare_codex_opts(
+        let (_exe, opts, _viewer_env, shared_memory, viewer_memory, _launch_config) = self.prepare_codex_opts(
             SpawnTarget {
                 session,
                 agent_id,
@@ -11007,6 +11084,24 @@ impl PtySupervisor {
         let nexus_exe = std::env::current_exe()
             .map_err(|e| PtyError::Spawn(format!("capture Nexus executable: {e}")))?;
         let nexus_exe_str = nexus_exe.to_string_lossy().into_owned();
+        let launch_config =
+            nexus_common::load_launch_config_snapshot(Path::new(state_dir), t.session)
+                .map_err(|e| PtyError::Spawn(format!("load launch config snapshot: {e}")))?;
+        let suppressed_servers: &[String] = mcp_hub
+            .as_ref()
+            .map(|h| h.suppressed_servers.as_slice())
+            .unwrap_or(&[]);
+        if let Some(cfg) = launch_config.as_ref() {
+            cfg.validate(suppressed_servers)
+                .map_err(|msg| PtyError::Spawn(format!("invalid OpenCode launchConfig: {msg}")))?;
+        }
+        let opencode_skills_root = Path::new(t.cwd).join(".opencode").join("skills");
+        let desired_skills = launch_config
+            .as_ref()
+            .map(|c| c.skills.as_slice())
+            .unwrap_or(&[]);
+        nexus_common::materialize_managed_launch_skills(&opencode_skills_root, desired_skills)
+            .map_err(|e| PtyError::Io(format!("materialize OpenCode launch skills: {e}")))?;
         let resolved_memory = self.resolved_agent_memory("opencode", Some(t.agent_id));
         let mut env = merge_agent_memory_env(
             &resolved_memory,
@@ -11024,6 +11119,16 @@ impl PtySupervisor {
                 mcp_hub.as_ref(),
             ),
         );
+        if let Some(cfg) = launch_config.as_ref() {
+            let content = nexus_agent::adapter::opencode::harness::merge_launch_config_into_opencode_json(
+                serde_json::json!({}),
+                cfg,
+                suppressed_servers,
+            )
+            .map_err(|msg| PtyError::Spawn(format!("merge OpenCode launchConfig: {msg}")))?;
+            env.retain(|(k, _)| k != "OPENCODE_CONFIG_CONTENT");
+            env.push(("OPENCODE_CONFIG_CONTENT".into(), content.to_string()));
+        }
         env.extend([
             (
                 "NEXUS_NATIVE_READY_OWNER".into(),

@@ -1390,6 +1390,14 @@ impl CodexAppServer {
         opts: SupervisorOpts,
         limits: &nexus_common::ScopeMemoryLimits,
     ) -> Result<CodexAppServer, CodexRpcError> {
+        Self::start_with_memory_limits_and_launch_config(opts, limits, None).await
+    }
+
+    pub async fn start_with_memory_limits_and_launch_config(
+        opts: SupervisorOpts,
+        limits: &nexus_common::ScopeMemoryLimits,
+        launch_config: Option<&nexus_contracts::LaunchConfig>,
+    ) -> Result<CodexAppServer, CodexRpcError> {
         validate_scope_memory_limits(limits)?;
         let shared_mode = is_shared_app_server_dir(&opts.session_dir);
         if shared_mode && opts.mcp_hub.is_some() {
@@ -1397,6 +1405,22 @@ impl CodexAppServer {
                 "a scoped MCP Hub token requires a dedicated Codex app-server".into(),
             ));
         }
+        if shared_mode && launch_config.is_some_and(|c| !c.is_empty()) {
+            return Err(CodexRpcError::Connect(
+                "a per-agent launchConfig requires a dedicated Codex app-server".into(),
+            ));
+        }
+        let caller_launch_overrides = if let Some(cfg) = launch_config {
+            let suppressed = opts
+                .mcp_hub
+                .as_ref()
+                .map(|h| h.suppressed_servers.as_slice())
+                .unwrap_or(&[]);
+            crate::headed::codex_caller_launch_config_overrides(suppressed, cfg)
+                .map_err(CodexRpcError::Connect)?
+        } else {
+            Vec::new()
+        };
         // 1. Prepare the machine-owned CODEX_HOME directory. An inherited Nexus session home is
         // legacy runtime state, not machine authority, so the resolver falls back to HOME/.codex.
         let codex_home = match opts.codex_home.clone() {
@@ -1440,7 +1464,8 @@ impl CodexAppServer {
         .map_err(|error| {
             CodexRpcError::Connect(format!("resolve native Codex executable: {error}"))
         })?;
-        let codex_args = build_codex_app_server_args(&opts, &listen_url);
+        let codex_args =
+            build_codex_app_server_args(&opts, &listen_url, &caller_launch_overrides);
 
         let stderr_path = opts.session_dir.join("app-server.stderr.log");
         let stderr_file = std::fs::File::create(&stderr_path).map_err(|error| {
@@ -2768,7 +2793,11 @@ fn codex_toml_key_segment(key: &str) -> String {
     }
 }
 
-fn build_codex_app_server_args(opts: &SupervisorOpts, listen_url: &str) -> Vec<String> {
+fn build_codex_app_server_args(
+    opts: &SupervisorOpts,
+    listen_url: &str,
+    caller_launch_overrides: &[String],
+) -> Vec<String> {
     let mut args = vec!["app-server".to_string()];
     if is_shared_app_server_dir(&opts.session_dir) {
         // Shared server carries ONLY machine-wide feature toggles — never per-agent model,
@@ -2780,6 +2809,10 @@ fn build_codex_app_server_args(opts: &SupervisorOpts, listen_url: &str) -> Vec<S
         args.push("--listen".to_string());
         args.push(listen_url.to_string());
         return args;
+    }
+    for override_arg in caller_launch_overrides {
+        args.push("-c".to_string());
+        args.push(override_arg.clone());
     }
     let developer_instructions = nexus_identity_developer_instructions(&opts.env);
     let legacy_bus_mcp = if opts.mcp_hub.is_some() {
@@ -2846,7 +2879,7 @@ pub fn build_app_server_spawn_command(
     wrap_scope: bool,
 ) -> Result<(String, Vec<String>), CodexRpcError> {
     validate_scope_memory_limits(limits)?;
-    let codex_args = build_codex_app_server_args(opts, listen_url);
+    let codex_args = build_codex_app_server_args(opts, listen_url, &[]);
     if wrap_scope {
         let session_label = if is_shared_app_server_dir(&opts.session_dir) {
             "app-server"

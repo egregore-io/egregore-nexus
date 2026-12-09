@@ -139,8 +139,17 @@ impl OpenCodeAdapter {
                 ),
             };
         command.env = ctx.env.clone();
+        let skills_error = if let (Some(cwd), Some(cfg)) = (ctx.cwd.as_deref(), ctx.launch_config.as_ref()) {
+            let skills_root = Path::new(cwd).join(".opencode").join("skills");
+            nexus_common::materialize_managed_launch_skills(&skills_root, &cfg.skills)
+                .map_err(|e| format!("materialize OpenCode launch skills: {e}"))
+                .err()
+        } else {
+            None
+        };
         let preparation_error = add_launch_config(&mut command, &ctx)
             .err()
+            .or(skills_error)
             .or(binary_resolution_error);
         let explicit_db = command
             .env
@@ -203,10 +212,86 @@ impl OpenCodeAdapter {
     }
 }
 
+fn opencode_custom_mcp_entry(spec: &nexus_contracts::LaunchMcpServerSpec) -> Value {
+    match spec {
+        nexus_contracts::LaunchMcpServerSpec::Stdio { command, args, env } => {
+            let mut cmd = vec![command.clone()];
+            cmd.extend(args.iter().cloned());
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), Value::String("local".into()));
+            obj.insert(
+                "command".into(),
+                Value::Array(cmd.into_iter().map(Value::String).collect()),
+            );
+            if !env.is_empty() {
+                let env_obj = env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                obj.insert("environment".into(), Value::Object(env_obj));
+            }
+            Value::Object(obj)
+        }
+        nexus_contracts::LaunchMcpServerSpec::Http { url, headers } => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), Value::String("remote".into()));
+            obj.insert("url".into(), Value::String(url.clone()));
+            if !headers.is_empty() {
+                let hdr_obj = headers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                obj.insert("headers".into(), Value::Object(hdr_obj));
+            }
+            Value::Object(obj)
+        }
+    }
+}
+
+/// Merge a validated per-agent [`nexus_contracts::LaunchConfig`] underneath a Nexus OpenCode
+/// config overlay (`OPENCODE_CONFIG_CONTENT`) so Nexus-owned `mcp.nexus-bus`, Hub suppression,
+/// and agent entries always take precedence while `~/.config/opencode/` stays untouched (`T-1103`).
+///
+/// Caller `settings.mcp` / `settings.mcpServers` keys are stripped so custom MCP servers can only
+/// enter through validated `launch_config.mcp_servers`.
+pub fn merge_launch_config_into_opencode_json(
+    nexus_overlay: Value,
+    launch_config: &nexus_contracts::LaunchConfig,
+    suppressed_hub_servers: &[String],
+) -> Result<Value, String> {
+    launch_config.validate(suppressed_hub_servers)?;
+    let mut base = launch_config.settings.clone().unwrap_or_default();
+    base.retain(|k, _| {
+        let norm = k.trim().to_ascii_lowercase().replace('-', "_");
+        norm != "mcp" && norm != "mcpservers" && norm != "mcp_servers"
+    });
+    if !launch_config.mcp_servers.is_empty() {
+        let mut mcp_obj = serde_json::Map::new();
+        for (name, spec) in &launch_config.mcp_servers {
+            mcp_obj.insert(name.clone(), opencode_custom_mcp_entry(spec));
+        }
+        base.insert("mcp".to_string(), Value::Object(mcp_obj));
+    }
+    if let Value::Object(nexus_obj) = nexus_overlay {
+        nexus_contracts::deep_merge_json_overlay(&mut base, nexus_obj);
+    }
+    Ok(Value::Object(base))
+}
+
 fn add_launch_config(command: &mut HarnessCommand, ctx: &LaunchCtx) -> Result<(), String> {
-    let Some(overlay) = opencode_mcp_config(ctx) else {
-        return Ok(());
+    let mut overlay = match opencode_mcp_config(ctx) {
+        Some(ov) => ov,
+        None if ctx.launch_config.is_some() => serde_json::json!({}),
+        None => return Ok(()),
     };
+    if let Some(launch_cfg) = ctx.launch_config.as_ref() {
+        let suppressed = ctx
+            .mcp_hub
+            .as_ref()
+            .map(|h| h.suppressed_servers.as_slice())
+            .unwrap_or(&[]);
+        overlay = merge_launch_config_into_opencode_json(overlay, launch_cfg, suppressed)?;
+    }
     let supplied = command
         .env
         .iter()
@@ -234,17 +319,30 @@ fn add_launch_config(command: &mut HarnessCommand, ctx: &LaunchCtx) -> Result<()
             .ok_or_else(|| format!("OPENCODE_CONFIG_CONTENT {key} must be an object"))?;
         for (name, value) in overlay_entries {
             if key == "agent" {
+                let Some(overlay_agent) = value.as_object() else {
+                    return Err(format!(
+                        "OPENCODE_CONFIG_CONTENT agent.{name} must be an object"
+                    ));
+                };
                 let agent = entries
                     .entry(name)
                     .or_insert_with(|| serde_json::json!({}))
                     .as_object_mut()
                     .ok_or("OPENCODE_CONFIG_CONTENT Nexus agent must be an object")?;
-                for (field, value) in value.as_object().unwrap() {
+                for (field, value) in overlay_agent {
                     agent.insert(field.clone(), value.clone());
                 }
             } else {
                 entries.insert(name.clone(), value.clone());
             }
+        }
+    }
+    if let Some(overlay_obj) = overlay.as_object() {
+        for (key, val) in overlay_obj {
+            if matches!(key.as_str(), "agent" | "mcp" | "$schema" | "default_agent") {
+                continue;
+            }
+            object.insert(key.clone(), val.clone());
         }
     }
     if let Some(schema) = overlay.get("$schema") {
