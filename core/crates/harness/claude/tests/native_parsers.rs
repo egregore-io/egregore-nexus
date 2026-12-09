@@ -689,3 +689,23 @@ fn t1165_titled_composer_top_border_masks_reply_dialog_markers_and_preserves_nat
     );
     assert!(is_queue_edit_hint(queued_titled_screen, 5, 6));
 }
+
+#[test]
+fn t1165_is_composer_top_border_accepts_rules_and_titles_only() {
+    use nexus_harness_claude::native::input_recovery::is_composer_top_border;
+
+    assert!(is_composer_top_border("────────"));
+    assert!(is_composer_top_border(
+        "────────────────────────────────────────────────────────── Egregore lens (2) ──"
+    ));
+    assert!(is_composer_top_border("────── my session ──"));
+
+    // Rejects overflow borders, malformed rules, boxed tables, prompt glyphs, and dialog headers.
+    assert!(!is_composer_top_border("─── ↑ 3 more ───"));
+    assert!(!is_composer_top_border("────────Egregore──"));
+    assert!(!is_composer_top_border("──────── Egregore"));
+    assert!(!is_composer_top_border("─── x ──"));
+    assert!(!is_composer_top_border("────── │ title │ ──"));
+    assert!(!is_composer_top_border("────── ❯ hi ──"));
+    assert!(!is_composer_top_border("────── Permission request ──"));
+}

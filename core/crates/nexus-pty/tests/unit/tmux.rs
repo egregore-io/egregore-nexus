@@ -175,7 +175,7 @@ fn t1030_dim_only_non_placeholder_and_agy_scrollback_classification() {
 
 #[test]
 fn t1165_claude_titled_top_border_full_width_owned_bus_paste_and_queue_hint() {
-    let top_border = format!("{} Egregore lens (2) ──", "─".repeat(58));
+    let top_border = format!("{} Egregore lens (2) ──", "─".repeat(59));
     assert_eq!(top_border.chars().count(), 80);
     let bottom_border = "─".repeat(80);
 

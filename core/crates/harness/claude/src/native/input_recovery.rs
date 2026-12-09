@@ -281,6 +281,39 @@ fn is_rule(line: &str) -> bool {
     line.chars().count() >= 8 && line.chars().all(|ch| ch == '─')
 }
 
+/// Top border row of Claude's live composer: either a pure horizontal rule (`────────...`) or
+/// Claude Code 2.1.334+'s named-session titled top border (`────────... <session title> ──`).
+/// Excludes overflow borders (`─── ↑ N more ───`), boxed frames, prompt glyphs, and titled
+/// dialog markers.
+pub fn is_composer_top_border(line: &str) -> bool {
+    let trimmed = line.trim();
+    if is_rule(trimmed) {
+        return true;
+    }
+    if is_overflow_top_border(trimmed)
+        || !trimmed.starts_with("───")
+        || !trimmed.ends_with("──")
+        || trimmed.chars().filter(|&ch| ch == '─').count() < 8
+    {
+        return false;
+    }
+    let inner = trimmed.trim_start_matches('─').trim_end_matches('─');
+    let starts_ws = inner.chars().next().is_some_and(char::is_whitespace);
+    let ends_ws = inner.chars().next_back().is_some_and(char::is_whitespace);
+    if !starts_ws || !ends_ws {
+        return false;
+    }
+    let title = inner.trim();
+    if title.is_empty()
+        || title
+            .chars()
+            .any(|ch| matches!(ch, '│' | '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' | '❯'))
+    {
+        return false;
+    }
+    dialog_marker(title).is_none()
+}
+
 /// A composer border row; Claude can paint its footer advice into the bottom border's tail.
 fn is_border(line: &str) -> bool {
     line.trim_start().starts_with("────────")
@@ -330,7 +363,7 @@ fn activity_block_start(lines: &[&str], below: usize) -> Option<usize> {
 fn composer_prompt_row(lines: &[&str]) -> Option<usize> {
     (1..lines.len())
         .rev()
-        .find(|&idx| lines[idx].starts_with('❯') && is_rule(lines[idx - 1]))
+        .find(|&idx| lines[idx].starts_with('❯') && is_composer_top_border(lines[idx - 1]))
 }
 
 /// Claude's native input queue, read only in the region directly above the live composer:
