@@ -75,12 +75,29 @@ pub struct AntigravityTurnBoundary {
     pub fully_idle: bool,
 }
 
+/// Structured subagent lifecycle event extracted from `agy`'s own `PostToolUse` hook records
+/// (`invoke_subagent` / `manage_subagents`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AntigravitySubagentToolEvent {
+    Invoked {
+        conversation_id: String,
+        who: String,
+        task: Option<String>,
+        model: Option<String>,
+    },
+    Killed {
+        conversation_ids: Vec<String>,
+    },
+    KilledAll,
+}
+
 /// Parsed hook record from `<bridge_dir>/hooks.jsonl`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AntigravityHookRecord {
     pub event: Option<String>,
     pub hook_at_ms: Option<u64>,
     pub conversation_id: Option<String>,
+    pub root_conversation_id: Option<String>,
     pub transcript_path: Option<String>,
     pub model_name: Option<String>,
     pub last_user_input: Option<String>,
@@ -93,6 +110,7 @@ pub struct AntigravityHookRecord {
     pub termination_reason: Option<String>,
     pub error: Option<String>,
     pub tool_update: Option<AntigravityToolUpdate>,
+    pub subagent_event: Option<AntigravitySubagentToolEvent>,
     pub truncated: bool,
     pub degraded: bool,
     pub degraded_reason: Option<String>,
@@ -179,6 +197,7 @@ pub fn parse_hook_record(value: &Value, end_offset: u64) -> AntigravityHookRecor
             event: None,
             hook_at_ms: None,
             conversation_id: None,
+            root_conversation_id: None,
             transcript_path: None,
             model_name: None,
             last_user_input: None,
@@ -190,6 +209,7 @@ pub fn parse_hook_record(value: &Value, end_offset: u64) -> AntigravityHookRecor
             termination_reason: None,
             error: None,
             tool_update: None,
+            subagent_event: None,
             truncated: false,
             degraded: false,
             degraded_reason: None,
@@ -236,6 +256,14 @@ pub fn parse_hook_record(value: &Value, end_offset: u64) -> AntigravityHookRecor
             None
         }
     };
+
+    let root_conversation_id = payload
+        .get("rootConversationId")
+        .or_else(|| payload.get("root_conversation_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && crate::native::bridge::validate_conversation_id(s))
+        .map(str::to_string);
 
     let transcript_path = payload
         .get("transcriptPath")
@@ -323,6 +351,7 @@ pub fn parse_hook_record(value: &Value, end_offset: u64) -> AntigravityHookRecor
         .map(str::to_string);
 
     let tool_update = parse_hook_tool_update(event.as_deref(), payload, error.as_deref());
+    let subagent_event = parse_subagent_tool_event(event.as_deref(), payload, error.as_deref());
 
     let valid = event.is_some() && !invalid_conversation_id;
 
@@ -330,6 +359,7 @@ pub fn parse_hook_record(value: &Value, end_offset: u64) -> AntigravityHookRecor
         event,
         hook_at_ms,
         conversation_id,
+        root_conversation_id,
         transcript_path,
         model_name,
         last_user_input,
@@ -341,6 +371,7 @@ pub fn parse_hook_record(value: &Value, end_offset: u64) -> AntigravityHookRecor
         termination_reason,
         error,
         tool_update,
+        subagent_event,
         truncated,
         degraded,
         degraded_reason,
@@ -395,6 +426,148 @@ fn parse_hook_tool_update(
         }
         _ => None,
     }
+}
+
+fn parse_subagent_tool_event(
+    event: Option<&str>,
+    payload: &serde_json::Map<String, Value>,
+    error: Option<&str>,
+) -> Option<AntigravitySubagentToolEvent> {
+    if event != Some("PostToolUse") {
+        return None;
+    }
+    if error.is_some_and(|e| !e.trim().is_empty()) {
+        return None;
+    }
+    let tool_call = payload.get("toolCall").and_then(Value::as_object)?;
+    let name = tool_call.get("name").and_then(Value::as_str)?.trim();
+    let args = tool_call.get("args").and_then(Value::as_object);
+    match name {
+        "invoke_subagent" => {
+            let conv_id = extract_conversation_id_from_result(payload.get("result")?)?;
+            let type_name = args
+                .and_then(|a| a.get("TypeName").or_else(|| a.get("typeName")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let role = args
+                .and_then(|a| a.get("Role").or_else(|| a.get("role")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let who = match (type_name, role) {
+                (Some(t), Some(r)) => format!("{t}: {r}"),
+                (None, Some(r)) => r.to_string(),
+                (Some(t), None) => t.to_string(),
+                (None, None) => "subagent".to_string(),
+            };
+            let model = args
+                .and_then(|a| a.get("Model").or_else(|| a.get("model")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("inherit"))
+                .map(str::to_string);
+            let task = args
+                .and_then(|a| a.get("Prompt").or_else(|| a.get("prompt")))
+                .and_then(Value::as_str)
+                .and_then(bound_hook_task);
+            Some(AntigravitySubagentToolEvent::Invoked {
+                conversation_id: conv_id,
+                who,
+                task,
+                model,
+            })
+        }
+        "manage_subagents" => {
+            let action = args
+                .and_then(|a| a.get("Action").or_else(|| a.get("action")))
+                .and_then(Value::as_str)
+                .map(str::trim)?;
+            match action {
+                "kill_all" => Some(AntigravitySubagentToolEvent::KilledAll),
+                "kill" => {
+                    let ids = args
+                        .and_then(|a| {
+                            a.get("ConversationIds")
+                                .or_else(|| a.get("conversationIds"))
+                        })
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| {
+                                    !s.is_empty()
+                                        && crate::native::bridge::validate_conversation_id(s)
+                                })
+                                .map(str::to_string)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    if ids.is_empty() {
+                        None
+                    } else {
+                        Some(AntigravitySubagentToolEvent::Killed {
+                            conversation_ids: ids,
+                        })
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_conversation_id_from_result(result: &Value) -> Option<String> {
+    if let Some(obj) = result.as_object() {
+        return obj
+            .get("conversationId")
+            .or_else(|| obj.get("conversation_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| crate::native::bridge::validate_conversation_id(s))
+            .map(str::to_string);
+    }
+    let text = result.as_str()?;
+    // Try parsing any embedded JSON object block first (e.g. `Created the following subagent:\n{...}`).
+    if let Some(start) = text.find('{') {
+        if let Some(end) = text.rfind('}') {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text[start..=end]) {
+                if let Some(id) = map
+                    .get("conversationId")
+                    .or_else(|| map.get("conversation_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| crate::native::bridge::validate_conversation_id(s))
+                {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+    // Fallback for truncated result strings that still contain `"conversationId": "<uuid>"`.
+    let key_idx = text
+        .find("\"conversationId\"")
+        .or_else(|| text.find("\"conversation_id\""))?;
+    let after_colon = text[key_idx..].split_once(':')?.1.trim_start();
+    let quoted = after_colon.strip_prefix('"')?;
+    let end_quote = quoted.find('"')?;
+    let candidate = quoted[..end_quote].trim();
+    crate::native::bridge::validate_conversation_id(candidate).then(|| candidate.to_string())
+}
+
+fn bound_hook_task(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() <= 160 {
+        return Some(collapsed);
+    }
+    let mut s: String = collapsed.chars().take(159).collect();
+    s.push('…');
+    Some(s)
 }
 
 /// Parsed record from Antigravity's `transcript_full.jsonl`.

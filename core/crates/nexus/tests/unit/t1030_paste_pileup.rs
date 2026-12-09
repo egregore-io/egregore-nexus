@@ -208,6 +208,7 @@ impl TerminalWriter for T1030FakeClaude {
                             model: None,
                             task: None,
                             model_switch: None,
+                            background_tasks: None,
                         };
                         completion.observe_hooks(&[hook], Some(offset), true);
                         let row = TranscriptUserInputRow {

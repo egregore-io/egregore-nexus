@@ -13,6 +13,14 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+/// One live background subagent reported by Claude Code's `background_tasks` hook array.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeBackgroundSubagent {
+    pub id: String,
+    pub agent_type: Option<String>,
+    pub description: Option<String>,
+}
+
 /// Exact hook provenance, separate from transcript-derived display boundaries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeHookRecord {
@@ -28,6 +36,9 @@ pub struct ClaudeHookRecord {
     pub agent_transcript_path: Option<String>,
     pub model: Option<String>,
     pub task: Option<String>,
+    /// Authoritative running `type == "subagent"` entries from Claude Code's `background_tasks`
+    /// array when present on `Stop` / `SubagentStop` hooks (`None` when the field is absent).
+    pub background_tasks: Option<Vec<ClaudeBackgroundSubagent>>,
     pub model_switch: Option<ClaudeModelSwitchObservation>,
 }
 
@@ -81,6 +92,47 @@ pub fn parse_hook_record(value: &Value, end_offset: u64) -> ClaudeHookRecord {
             )
         })
         .flatten();
+    let background_tasks = payload
+        .get("background_tasks")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    if obj.get("type").and_then(Value::as_str) != Some("subagent") {
+                        return None;
+                    }
+                    if obj.get("status").and_then(Value::as_str) != Some("running") {
+                        return None;
+                    }
+                    let id = obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?
+                        .to_string();
+                    let agent_type = obj
+                        .get("agent_type")
+                        .or_else(|| obj.get("agentType"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let description = obj
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    Some(ClaudeBackgroundSubagent {
+                        id,
+                        agent_type,
+                        description,
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
     valid &= kind.is_some() && session_id.is_some();
     if kind.as_deref() == Some("UserPromptSubmit") {
         valid &= prompt.is_some();
@@ -125,6 +177,7 @@ pub fn parse_hook_record(value: &Value, end_offset: u64) -> ClaudeHookRecord {
         agent_transcript_path,
         model,
         task,
+        background_tasks,
     }
 }
 

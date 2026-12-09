@@ -25,10 +25,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use nexus_agent::adapter::NativeModelReporting;
 use nexus_common::input_receipt::{matches_input_with_kind, InputReceiptKind};
-use nexus_contracts::events::ChildStream;
-use nexus_contracts::events::{AgentUpdateKind, WsEvent};
+use nexus_contracts::events::{AgentUpdateKind, ChildResolution, ChildStream, WsEvent};
 use nexus_contracts::ids::SessionId;
 use nexus_contracts::ports::EventSink;
+use nexus_contracts::{RuntimeSubagentKind, RuntimeSubagentSummary};
 use nexus_harness_core::HookRecordPort;
 use nexus_harness_opencode::hooks as opencode_hooks;
 use nexus_harness_opencode::model_selection::{ModelSelection, NativeCatalog, Selection};
@@ -40,6 +40,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Notify};
+use crate::daemon::subagents::{HarnessSubagentSink, RuntimeSubagentRegistry, SubagentSourceSink};
 use uuid::Uuid;
 
 /// Default bounded timeout for persisting one OpenCode plugin lifecycle hook record so a slow or
@@ -227,6 +228,22 @@ impl OpenCodePluginBridge {
         let _ = self.state.model_state_publisher.set(publisher);
     }
 
+    /// Attach a [`RuntimeSubagentRegistry`] so verified OpenCode plugin child sessions are counted
+    /// strictly from native `/child` lifecycle events (no screen parsing).
+    pub fn attach_subagent_registry(
+        &self,
+        agent_id: Option<String>,
+        registry: Arc<RuntimeSubagentRegistry>,
+    ) {
+        if let Some(aid) = agent_id.as_deref() {
+            registry.bind_agent(&self.state.session_id.0, aid);
+        }
+        let _ = self
+            .state
+            .subagents
+            .set((agent_id, HarnessSubagentSink::opencode(registry)));
+    }
+
     /// Override the bounded append timeout for [`HookRecordPort`] calls (used in hermetic tests).
     pub fn set_hook_record_timeout(&self, timeout: Duration) {
         let ms = timeout
@@ -363,6 +380,7 @@ impl OpenCodePluginBridge {
             hook_sequence: AtomicU64::new(0),
             hook_record_timeout_ms: AtomicU64::new(DEFAULT_HOOK_RECORD_APPEND_TIMEOUT_MS),
             model_state_publisher: OnceLock::new(),
+            subagents: OnceLock::new(),
         });
         let app = Router::new()
             .route("/turn/next", get(next_turn))
@@ -475,6 +493,9 @@ impl OpenCodePluginBridge {
         interrupts.queue.clear();
         interrupts.active.clear();
         drop(interrupts);
+        if let Some((_, sink)) = self.state.subagents.get() {
+            sink.clear_all(&self.state.session_id.0);
+        }
         if let Some(tx) = self.shutdown.lock().unwrap().take() {
             let _ = tx.send(());
         }
@@ -946,6 +967,7 @@ struct BridgeState {
     hook_sequence: AtomicU64,
     hook_record_timeout_ms: AtomicU64,
     model_state_publisher: OnceLock<Arc<dyn Fn(Value) + Send + Sync>>,
+    subagents: OnceLock<(Option<String>, HarnessSubagentSink)>,
 }
 
 fn build_acp_state(state: &BridgeState) -> Value {
@@ -1807,6 +1829,52 @@ async fn plugin_child_event(
     if let Value::Object(ref mut map) = data {
         if body.kind != AgentUpdateKind::ToolCall {
             ensure_opencode_plugin_event_id(body.kind, map);
+        }
+    }
+    if let Some((agent_id, sink)) = state.subagents.get() {
+        if body.child.resolution == ChildResolution::LineageVerified {
+            let child_key = body
+                .child
+                .locator
+                .strip_prefix("opencode:session/")
+                .unwrap_or(body.child.locator.as_str())
+                .trim();
+            if !child_key.is_empty() {
+                let subagent_id = format!("opencode-subagent-{child_key}");
+                match body.kind {
+                    AgentUpdateKind::TurnEnd => {
+                        sink.remove_live(&state.session_id.0, &subagent_id);
+                    }
+                    AgentUpdateKind::UserInput
+                    | AgentUpdateKind::Text
+                    | AgentUpdateKind::Thinking
+                    | AgentUpdateKind::ToolCall
+                    | AgentUpdateKind::Plan
+                    | AgentUpdateKind::Compaction => {
+                        let task = data
+                            .get("title")
+                            .or_else(|| data.get("tool"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        sink.upsert_live(
+                            &state.session_id.0,
+                            agent_id.as_deref(),
+                            RuntimeSubagentSummary {
+                                id: subagent_id,
+                                who: "opencode subagent".to_string(),
+                                kind: RuntimeSubagentKind::OpenCodeSubagent,
+                                task,
+                                started_at: nexus_common::now(),
+                                model: None,
+                                live: true,
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     state

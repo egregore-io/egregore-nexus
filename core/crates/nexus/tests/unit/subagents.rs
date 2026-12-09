@@ -15,7 +15,6 @@ use nexus_harness_antigravity::native::forwarder::AntigravityHookObservationSink
 use nexus_harness_antigravity::native::transcript::parse_hook_record as parse_agy_hook;
 use nexus_harness_claude::native::forwarder::ClaudeHookObservationSink;
 use nexus_harness_claude::native::transcript::parse_hook_record as parse_claude_hook;
-use nexus_harness_core::{LiveScreenSubagentRow, LiveScreenSubagentSnapshot};
 use serde_json::json;
 
 fn entry(id: &str, who: &str, kind: RuntimeSubagentKind, started_at: i64) -> RuntimeSubagentSummary {
@@ -61,8 +60,8 @@ fn registry_upsert_merge_dedupe_sort_and_clear() {
     registry.replace_source(
         "rt-1",
         Some("a_1"),
-        "screen",
-        vec![entry("scr-0", "Shell Runner", RuntimeSubagentKind::AgySubagent, 300)],
+        "source_b",
+        vec![entry("b-0", "Shell Runner", RuntimeSubagentKind::AgySubagent, 300)],
     );
     assert_eq!(registry.snapshot_for_runtime("rt-1", &[]).len(), 4);
 
@@ -170,7 +169,7 @@ fn claude_subagent_hooks_upsert_remove_rotate_and_clear_on_invalidate() {
 }
 
 #[test]
-fn antigravity_foreign_hooks_and_screen_reconciliation() {
+fn antigravity_foreign_hooks_track_and_retire_on_stop() {
     let registry = Arc::new(RuntimeSubagentRegistry::new());
     let completion = AntigravityTurnCompletion::new(Some("conv-root".into()), None);
     completion.attach_subagent_registry("rt-agy", Some("a_agy".into()), registry.clone());
@@ -197,47 +196,6 @@ fn antigravity_foreign_hooks_and_screen_reconciliation() {
     assert_eq!(live[0].kind, RuntimeSubagentKind::AgySubagent);
     assert_eq!(live[0].task.as_deref(), Some("Run cargo clippy check"));
     assert_eq!(live[0].model.as_deref(), Some("gemini-4-neon"));
-
-    // Screen reconciliation enriches generic `who` on the hook-tracked subagent and surfaces any
-    // additional screen-only row up to active_count.
-    registry.reconcile_screen_subagents(
-        "rt-agy",
-        Some("a_agy"),
-        &LiveScreenSubagentSnapshot {
-            kind: RuntimeSubagentKind::AgySubagent,
-            active_count: Some(2),
-            rows: vec![
-                LiveScreenSubagentRow {
-                    who: "self: Shell Runner".into(),
-                    model: Some("Gemini 4 Neon".into()),
-                },
-                LiveScreenSubagentRow {
-                    who: "self: File Reader".into(),
-                    model: None,
-                },
-            ],
-        },
-        1_795_947_901_000,
-    );
-    let reconciled = registry.snapshot_for_runtime("rt-agy", &[]);
-    assert_eq!(reconciled.len(), 2);
-    assert_eq!(reconciled[0].who, "self: Shell Runner");
-    assert_eq!(reconciled[1].who, "self: File Reader");
-
-    // When active_count drops to 0, screen-only row disappears while hook row awaits terminal Stop.
-    registry.reconcile_screen_subagents(
-        "rt-agy",
-        Some("a_agy"),
-        &LiveScreenSubagentSnapshot {
-            kind: RuntimeSubagentKind::AgySubagent,
-            active_count: Some(0),
-            rows: Vec::new(),
-        },
-        1_795_947_905_000,
-    );
-    let after_zero = registry.snapshot_for_runtime("rt-agy", &[]);
-    assert_eq!(after_zero.len(), 1);
-    assert_eq!(after_zero[0].id, "subagent-conv-child-1");
 
     // Non-terminal Stop (fullyIdle=false) keeps foreign subagent live; terminal Stop removes it.
     let non_terminal = parse_agy_hook(

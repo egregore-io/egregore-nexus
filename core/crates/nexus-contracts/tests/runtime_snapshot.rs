@@ -1,5 +1,6 @@
 use nexus_contracts::{
-    RuntimeSnapshotFrame, RuntimeSubscribeFrame, RuntimeUnavailableFrame, RuntimeUnsubscribeFrame,
+    RuntimeSnapshotFrame, RuntimeSubagentKind, RuntimeSubscribeFrame, RuntimeUnavailableFrame,
+    RuntimeUnsubscribeFrame,
 };
 use serde_json::{json, Value};
 
@@ -56,6 +57,28 @@ fn runtime_snapshot_rejects_wrong_tags_unsafe_sequence_and_unbounded_ids() {
         assert!(
             serde_json::from_value::<RuntimeSnapshotFrame>(bad).is_err(),
             "{field}"
+        );
+    }
+}
+
+#[test]
+fn runtime_subagent_kind_wire_tags_match_ts_contracts() {
+    let cases = [
+        (RuntimeSubagentKind::ClaudeSubagent, "claude_subagent"),
+        (RuntimeSubagentKind::CodexThread, "codex_thread"),
+        (RuntimeSubagentKind::CodexExec, "codex_exec"),
+        (RuntimeSubagentKind::AgySubagent, "agy_subagent"),
+        (RuntimeSubagentKind::OpenCodeSubagent, "opencode_subagent"),
+    ];
+    let ts = include_str!("../../../../gateway/src/shared/types/contracts.gen.ts");
+    for (variant, expected) in cases {
+        let encoded = serde_json::to_value(variant).unwrap();
+        assert_eq!(encoded, json!(expected), "serde wire tag for {variant:?}");
+        let decoded: RuntimeSubagentKind = serde_json::from_value(json!(expected)).unwrap();
+        assert_eq!(decoded, variant);
+        assert!(
+            ts.contains(&format!("\"{expected}\"")),
+            "contracts.gen.ts missing wire tag \"{expected}\""
         );
     }
 }
