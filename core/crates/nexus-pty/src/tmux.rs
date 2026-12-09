@@ -502,7 +502,13 @@ impl TuiSubmitStrategy {
             return ComposerInk::Ink;
         }
         let rendered = normalize_extracted_composer_draft(&non_dim_region);
-        if is_never_draft_hint_or_footer(self, &rendered)
+        let is_claude_queue_hint = self == Self::Claude
+            && nexus_harness_claude::native::input_recovery::is_queue_edit_hint(
+                full_pane,
+                full.prompt_idx,
+                full.end_idx,
+            );
+        if (is_never_draft_hint_or_footer(self, &rendered) || is_claude_queue_hint)
             && !composer_text_matches_written(&rendered, written)
         {
             return ComposerInk::Empty;

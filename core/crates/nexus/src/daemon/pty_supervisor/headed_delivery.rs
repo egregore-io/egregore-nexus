@@ -275,6 +275,11 @@ fn queued_entries(target: &DeliveryTarget<'_>, evidence: &DeliveryEvidence<'_>) 
     if !evidence.native_queue {
         return Vec::new();
     }
+    if target.strategy == TuiSubmitStrategy::Claude {
+        if let Some(entries) = target.owner.transcript_native_queue_entries() {
+            return entries;
+        }
+    }
     target
         .terminal
         .contents_for_input()
@@ -303,6 +308,23 @@ fn queue_grew(
         },
         |prefix| target.owner.has_unique_queue_prefix(written, prefix),
     )
+}
+
+/// Whether `submit_paste` has sufficient post-Enter evidence to settle immediately as
+/// `Delivered::Queued`: either the composer is empty and the native queue grew, or Claude's
+/// authoritative transcript `queue-operation` stream is bound, the composer no longer holds ink,
+/// and the transcript queue grew for `written`.
+fn can_settle_queued(
+    target: &DeliveryTarget<'_>,
+    evidence: &DeliveryEvidence<'_>,
+    ink: ComposerInk,
+    written: &str,
+    queued_before: &[String],
+) -> bool {
+    let transcript_queue_authoritative = target.strategy == TuiSubmitStrategy::Claude
+        && target.owner.transcript_native_queue_entries().is_some();
+    (ink == ComposerInk::Empty || (transcript_queue_authoritative && ink != ComposerInk::Ink))
+        && queue_grew(target, evidence, written, queued_before)
 }
 
 enum FencedWriteAction<T> {
@@ -1379,7 +1401,7 @@ async fn submit_paste(
         }
         let accepted = (evidence.accepted)();
         if enters > 0 && !accepted {
-            if ink == ComposerInk::Empty && queue_grew(target, evidence, written, queued_before) {
+            if can_settle_queued(target, evidence, ink, written, queued_before) {
                 if composer_state(target) == ComposerDraftState::Empty {
                     target.owner.retire_unsubmitted_paste_on_accepted(written);
                 }
@@ -1666,7 +1688,9 @@ async fn submit_paste(
                 let notified = notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if !(evidence.accepted)() {
+                if !(evidence.accepted)()
+                    && !can_settle_queued(target, evidence, ink, written, queued_before)
+                {
                     let _ = tokio::time::timeout(sleep_for, notified).await;
                 }
                 continue;
