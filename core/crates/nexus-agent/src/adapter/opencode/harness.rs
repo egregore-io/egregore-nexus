@@ -142,11 +142,24 @@ impl OpenCodeAdapter {
         let preparation_error = add_launch_config(&mut command, &ctx)
             .err()
             .or(binary_resolution_error);
-        if let Some(cwd) = &ctx.cwd {
-            if let Some(db_path) = launch_local_opencode_db(cwd, &ctx) {
-                command.env.retain(|(key, _)| key != "OPENCODE_DB");
-                command.env.push(("OPENCODE_DB".to_string(), db_path));
-            }
+        let explicit_db = command
+            .env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "NEXUS_OPENCODE_DB_PATH")
+            .map(|(_, value)| value.trim().to_string())
+            .filter(|path| !path.is_empty());
+        command
+            .env
+            .retain(|(key, _)| key != "NEXUS_OPENCODE_DB_PATH");
+        let resolved_db = explicit_db.or_else(|| {
+            ctx.cwd
+                .as_deref()
+                .and_then(|cwd| launch_local_opencode_db(cwd, &ctx))
+        });
+        if let Some(db_path) = resolved_db {
+            command.env.retain(|(key, _)| key != "OPENCODE_DB");
+            command.env.push(("OPENCODE_DB".to_string(), db_path));
         }
         let mut adapter = Self::with_command_and_context(command, ctx);
         adapter.preparation_error = preparation_error;
@@ -491,20 +504,37 @@ pub fn classify_opencode_provider_error_payload(
 /// the working session store scoped to the Nexus bus identity while leaving OpenCode's normal auth
 /// store available. Callers without bus identity keep the legacy cwd-local path for tests and
 /// operator-driven probes.
-fn launch_local_opencode_db(cwd: &str, ctx: &LaunchCtx) -> Option<String> {
+/// Compute the deterministic per-identity OpenCode ACP DB path under `cwd` without creating
+/// directories on disk.
+pub fn resolve_acp_opencode_db_path(
+    cwd: &str,
+    bus_project: Option<&str>,
+    bus_name: Option<&str>,
+) -> PathBuf {
     let cwd = Path::new(cwd);
     let root = std::fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
     let mut dir = root.join(".nexus").join("opencode");
-    if let (Some(project), Some(name)) = (&ctx.bus_project, &ctx.bus_name) {
+    if let (Some(project), Some(name)) = (bus_project, bus_name) {
         dir = dir
             .join("acp")
             .join(safe_path_component(project))
             .join(safe_path_component(name));
     }
-    if std::fs::create_dir_all(&dir).is_err() {
-        return None;
+    dir.join("opencode.db")
+}
+
+fn launch_local_opencode_db(cwd: &str, ctx: &LaunchCtx) -> Option<String> {
+    let db_path = resolve_acp_opencode_db_path(
+        cwd,
+        ctx.bus_project.as_deref(),
+        ctx.bus_name.as_deref(),
+    );
+    if let Some(dir) = db_path.parent() {
+        if std::fs::create_dir_all(dir).is_err() {
+            return None;
+        }
     }
-    Some(dir.join("opencode.db").to_string_lossy().into_owned())
+    Some(db_path.to_string_lossy().into_owned())
 }
 
 fn safe_path_component(value: &str) -> String {
@@ -667,6 +697,12 @@ impl Adapter for OpenCodeAdapter {
         self.engine.is_turn_busy()
     }
 
+    fn try_lock_turn_for_teardown(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        self.engine
+            .try_lock_turn_owned()
+            .map(|guard| Box::new(guard) as Box<dyn std::any::Any + Send + Sync>)
+    }
+
     async fn wait_for_turn_idle(&self) {
         self.engine.wait_for_turn_idle().await
     }
@@ -793,6 +829,37 @@ mod tests {
         assert_eq!(
             Path::new(oscar_db),
             expected_root.join("oscar").join("opencode.db")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opencode_adapter_honors_and_strips_explicit_mode_switch_db_path() {
+        let dir = temp_dir("opencode-db-mode-switch");
+        let cwd = dir.to_string_lossy().into_owned();
+        let headed_db = dir.join("headed-opencode.db");
+        let headed_db_str = headed_db.to_string_lossy().into_owned();
+
+        let adapter = OpenCodeAdapter::new(LaunchCtx {
+            cwd: Some(cwd),
+            bus_name: Some("dean".to_string()),
+            bus_project: Some("default".to_string()),
+            env: vec![
+                ("OPENCODE_DB".into(), "/tmp/stale-opencode.db".into()),
+                ("NEXUS_OPENCODE_DB_PATH".into(), headed_db_str.clone()),
+            ],
+            ..Default::default()
+        });
+
+        assert_eq!(only_env(adapter.command(), "OPENCODE_DB"), headed_db_str);
+        assert!(
+            !adapter
+                .command()
+                .env
+                .iter()
+                .any(|(k, _)| k == "NEXUS_OPENCODE_DB_PATH"),
+            "internal handoff env var must be stripped from child process env"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

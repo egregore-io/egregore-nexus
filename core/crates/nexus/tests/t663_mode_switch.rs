@@ -731,33 +731,35 @@ async fn t663_auth_payload_and_fail_closed_negative_controls() {
     .await;
     assert_eq!(bad_payload.error.unwrap().code, codes::INVALID_PARAMS);
 
-    // 3. Non-agy harness fails closed.
-    let claude_sid = SessionId("s_claude_nope".into());
+    // 3. Unsupported harness (e.g. hermes) fails closed.
+    let hermes_sid = SessionId("s_hermes_nope".into());
     state
         .register_and_wake(
-            &claude_sid,
-            "a_claude_nope",
-            Some("claire"),
+            &hermes_sid,
+            "a_hermes_nope",
+            Some("hermes-nope"),
             "Nexus",
-            hid("claude"),
+            hid("hermes"),
             None,
-            "ck_claude_nope",
+            "ck_hermes_nope",
             Some("/tmp".into()),
             "pty",
             None,
         )
         .await
         .unwrap();
-    let claude_err = invoke_switch(
+    let hermes_err = invoke_switch(
         &state,
         Some(operator()),
-        json!({ "sessionId": claude_sid.0, "headless": true }),
+        json!({ "sessionId": hermes_sid.0, "headless": true }),
     )
     .await
     .error
     .unwrap();
-    assert_eq!(claude_err.code, codes::INVALID_PARAMS);
-    assert!(claude_err.message.contains("only for agy"));
+    assert_eq!(hermes_err.code, codes::INVALID_PARAMS);
+    assert!(hermes_err
+        .message
+        .contains("agy, claude, codex, and opencode"));
 
     // 4. agy runtime without a durable native conversation id fails closed BEFORE teardown.
     let rootless_sid = register_split_agy_runtime(

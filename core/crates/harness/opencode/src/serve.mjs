@@ -170,7 +170,7 @@ async function main() {
   mkdirSync(dataRoot, { recursive: true });
   const resumeIsolated = process.env.NEXUS_OPENCODE_RESUME_ISOLATED === "1";
   const isolatedStore = !native.session || resumeIsolated;
-  const dbPath = join(dataRoot, "opencode.db");
+  const dbPath = process.env.NEXUS_OPENCODE_DB_PATH?.trim() || join(dataRoot, "opencode.db");
   const pidFile = join(dataRoot, "serve.pid");
   const baseEnv = { ...process.env };
   if (!isolatedStore) delete baseEnv.OPENCODE_DB;

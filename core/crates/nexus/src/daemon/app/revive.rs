@@ -57,13 +57,72 @@ impl AppState {
     }
 
     /// Operator ingress has already verified human-admin authority. Switch one registered
-    /// canonical Nexus agent runtime between headed (`pty`) and headless (`acp`) modes in place,
-    /// preserving its exact `agent_id`, canonical `session_id`, `name`, bus memberships, and
-    /// native conversation. Currently qualified for `agy` only; all other harnesses fail closed.
+    /// Switch a canonical Nexus agent runtime between headed (`pty` / `codex-appserver` /
+    /// `opencode-plugin`) and headless (`acp`) modes in place, preserving its exact `agent_id`,
+    /// canonical `session_id`, `name`, bus memberships, and native conversation. Supported for
+    /// `agy`, `claude`, `codex`, and `opencode`; all other harnesses fail closed.
     pub(crate) async fn switch_runtime_mode(
         &self,
         req: nexus_contracts::SwitchModeRequest,
     ) -> Result<nexus_contracts::SwitchModeResponse, ContractError> {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum SwitchableHarness {
+            Agy,
+            Claude,
+            Codex,
+            OpenCode,
+        }
+
+        impl SwitchableHarness {
+            fn from_kind(kind: &HarnessId) -> Option<Self> {
+                match kind.as_str() {
+                    "agy" => Some(Self::Agy),
+                    "claude" => Some(Self::Claude),
+                    "codex" => Some(Self::Codex),
+                    "opencode" => Some(Self::OpenCode),
+                    _ => None,
+                }
+            }
+
+            fn as_str(self) -> &'static str {
+                match self {
+                    Self::Agy => "agy",
+                    Self::Claude => "claude",
+                    Self::Codex => "codex",
+                    Self::OpenCode => "opencode",
+                }
+            }
+
+            fn headed_transport(self) -> &'static str {
+                match self {
+                    Self::Agy | Self::Claude => "pty",
+                    Self::Codex => "codex-appserver",
+                    Self::OpenCode => "opencode-plugin",
+                }
+            }
+
+            fn target_tuple(self, headless: bool) -> (&'static str, &'static str, &'static str) {
+                if headless {
+                    ("acp", "headless", "acp")
+                } else {
+                    (self.headed_transport(), "headed", "mux")
+                }
+            }
+
+            fn classify_transport(
+                self,
+                transport: Option<&str>,
+            ) -> Option<(bool, &'static str, &'static str, &'static str)> {
+                match transport {
+                    Some("acp") => Some((true, "acp", "headless", "acp")),
+                    Some(t) if t == self.headed_transport() => {
+                        Some((false, self.headed_transport(), "headed", "mux"))
+                    }
+                    _ => None,
+                }
+            }
+        }
+
         let session = &req.session_id;
         let invalid = |reason: &str| {
             NexusError::Invalid(format!("cannot switch mode for {session}: {reason}"))
@@ -101,12 +160,12 @@ impl AppState {
             return Err(invalid("agent identity is disabled"));
         }
         let initial_kind = harness_from_token(initial_row.agent.as_deref());
-        if initial_kind.as_str() != "agy" {
-            return Err(invalid(&format!(
-                "mode switching is currently supported only for agy (got {})",
+        let initial_harness = SwitchableHarness::from_kind(&initial_kind).ok_or_else(|| {
+            invalid(&format!(
+                "mode switching is supported only for agy, claude, codex, and opencode (got {})",
                 initial_kind.as_str()
-            )));
-        }
+            ))
+        })?;
 
         let key = crate::daemon::runtime_revive_gate::LifecycleKey::for_runtime(
             Some(initial_agent_id.as_str()),
@@ -123,13 +182,38 @@ impl AppState {
                 }
             })?;
 
+        #[allow(dead_code)]
         enum LiveTeardownGuard {
             None,
             Acp(nexus_agent::AcpIdleTeardownGuard),
             HeadedAgy(crate::daemon::pty_supervisor::HeadedAgyTeardownGuard),
+            HeadedClaude(crate::daemon::pty_supervisor::HeadedClaudeTeardownGuard),
+            HeadedCodex(nexus_harness_codex::app_server::transport::CodexIdleTeardownGuard),
+            HeadedOpenCode(crate::daemon::opencode_plugin_bridge::OpenCodeIdleTeardownGuard),
         }
 
-        let acquire_live_teardown_guard = |currently_headless: bool,
+        let is_runtime_live = |harness: SwitchableHarness, is_headless: bool| -> bool {
+            if is_headless {
+                self.agent_concrete
+                    .as_ref()
+                    .is_some_and(|agent| agent.is_live(session))
+            } else if harness == SwitchableHarness::Codex {
+                self.pty.as_ref().is_some_and(|pty| {
+                    let tr = pty.codex_transport();
+                    (tr.is_bound(session) && tr.owned_process_alive(session) != Some(false))
+                        || pty.bound_harness_alive(session) == Some(true)
+                })
+            } else {
+                self.agent.is_harness_alive(session) == Some(true)
+                    || self
+                        .pty
+                        .as_ref()
+                        .is_some_and(|pty| pty.bound_harness_alive(session) == Some(true))
+            }
+        };
+
+        let acquire_live_teardown_guard = |harness: SwitchableHarness,
+                                           currently_headless: bool,
                                            currently_live: bool|
          -> Result<LiveTeardownGuard, ContractError> {
             if !currently_live {
@@ -151,18 +235,29 @@ impl AppState {
                         "PTY supervisor is unavailable for live teardown admission",
                     ));
                 };
-                let guard = pty
-                    .try_acquire_headed_agy_teardown_guard(session)
-                    .map_err(|msg| conflict(&msg))?;
-                Ok(LiveTeardownGuard::HeadedAgy(guard))
+                match harness {
+                    SwitchableHarness::Agy => pty
+                        .try_acquire_headed_agy_teardown_guard(session)
+                        .map(LiveTeardownGuard::HeadedAgy)
+                        .map_err(|msg| conflict(&msg)),
+                    SwitchableHarness::Claude => pty
+                        .try_acquire_headed_claude_teardown_guard(session)
+                        .map(LiveTeardownGuard::HeadedClaude)
+                        .map_err(|msg| conflict(&msg)),
+                    SwitchableHarness::Codex => pty
+                        .try_acquire_headed_codex_teardown_guard(session)
+                        .map(LiveTeardownGuard::HeadedCodex)
+                        .map_err(|msg| conflict(&msg)),
+                    SwitchableHarness::OpenCode => pty
+                        .try_acquire_headed_opencode_teardown_guard(session)
+                        .map(LiveTeardownGuard::HeadedOpenCode)
+                        .map_err(|msg| conflict(&msg)),
+                }
             }
         };
 
-        let (target_transport, target_mode, target_backend) = if req.headless {
-            ("acp", "headless", "acp")
-        } else {
-            ("pty", "headed", "mux")
-        };
+        let (target_transport, target_mode, target_backend) =
+            initial_harness.target_tuple(req.headless);
 
         let initial_revocation_epoch = {
             let lease = self.acquire_revive_gate(&initial_row).await;
@@ -187,32 +282,25 @@ impl AppState {
                 return Err(invalid("agent identity is disabled"));
             }
             let pre_kind = harness_from_token(pre_row.agent.as_deref());
-            if pre_kind.as_str() != "agy" {
-                return Err(invalid(&format!(
-                    "mode switching is currently supported only for agy (got {})",
+            let pre_harness = SwitchableHarness::from_kind(&pre_kind).ok_or_else(|| {
+                invalid(&format!(
+                    "mode switching is supported only for agy, claude, codex, and opencode (got {})",
                     pre_kind.as_str()
-                )));
+                ))
+            })?;
+            if pre_harness != initial_harness {
+                return Err(conflict("runtime harness changed before mode switch"));
             }
-            let pre_headless = match pre_row.transport.as_deref() {
-                Some("acp") => true,
-                Some("pty") => false,
-                other => {
-                    return Err(invalid(&format!(
-                        "unsupported current transport {other:?} for mode switch"
-                    )));
-                }
-            };
-            let pre_live = if pre_headless {
-                self.agent_concrete
-                    .as_ref()
-                    .is_some_and(|agent| agent.is_live(session))
-            } else {
-                self.agent.is_harness_alive(session) == Some(true)
-                    || self
-                        .pty
-                        .as_ref()
-                        .is_some_and(|pty| pty.bound_harness_alive(session) == Some(true))
-            };
+            let (pre_headless, _, _, _) = pre_harness
+                .classify_transport(pre_row.transport.as_deref())
+                .ok_or_else(|| {
+                    invalid(&format!(
+                        "unsupported current transport {:?} for {} mode switch",
+                        pre_row.transport,
+                        pre_harness.as_str()
+                    ))
+                })?;
+            let pre_live = is_runtime_live(pre_harness, pre_headless);
             let pre_display_name = pre_row
                 .name
                 .clone()
@@ -227,7 +315,10 @@ impl AppState {
             let pre_native_key = self
                 .explicit_headed_resume_key(&pre_row, &pre_kind, pre_capsule.as_ref(), None)
                 .await?;
-            if !nexus_harness_antigravity::native::bridge::validate_conversation_id(&pre_native_key)
+            if pre_harness == SwitchableHarness::Agy
+                && !nexus_harness_antigravity::native::bridge::validate_conversation_id(
+                    &pre_native_key,
+                )
             {
                 return Err(invalid(&format!(
                     "invalid Antigravity conversation id {pre_native_key:?}"
@@ -248,7 +339,7 @@ impl AppState {
             // Fast-fail obvious busy/unknown/draft/subagent states before running the readiness
             // probe; authoritative teardown admission is re-acquired and held AFTER readiness.
             {
-                let _pre_guard = acquire_live_teardown_guard(pre_headless, pre_live)?;
+                let _pre_guard = acquire_live_teardown_guard(pre_harness, pre_headless, pre_live)?;
                 if self.agent.bus_delivery_held(session) {
                     return Err(conflict(
                         "a bus delivery or operator prompt is held; wait until the agent is idle",
@@ -317,35 +408,27 @@ impl AppState {
             return Err(invalid("agent identity is disabled"));
         }
         let kind = harness_from_token(fresh_row.agent.as_deref());
-        if kind.as_str() != "agy" {
-            return Err(invalid(&format!(
-                "mode switching is currently supported only for agy (got {})",
+        let harness = SwitchableHarness::from_kind(&kind).ok_or_else(|| {
+            invalid(&format!(
+                "mode switching is supported only for agy, claude, codex, and opencode (got {})",
                 kind.as_str()
-            )));
+            ))
+        })?;
+        if harness != initial_harness {
+            return Err(conflict("runtime harness changed before mode switch"));
         }
 
-        let (currently_headless, prev_transport, prev_mode, prev_backend) =
-            match fresh_row.transport.as_deref() {
-                Some("acp") => (true, "acp", "headless", "acp"),
-                Some("pty") => (false, "pty", "headed", "mux"),
-                other => {
-                    return Err(invalid(&format!(
-                        "unsupported current transport {other:?} for mode switch"
-                    )));
-                }
-            };
+        let (currently_headless, prev_transport, prev_mode, prev_backend) = harness
+            .classify_transport(fresh_row.transport.as_deref())
+            .ok_or_else(|| {
+                invalid(&format!(
+                    "unsupported current transport {:?} for {} mode switch",
+                    fresh_row.transport,
+                    harness.as_str()
+                ))
+            })?;
 
-        let currently_live = if currently_headless {
-            self.agent_concrete
-                .as_ref()
-                .is_some_and(|agent| agent.is_live(session))
-        } else {
-            self.agent.is_harness_alive(session) == Some(true)
-                || self
-                    .pty
-                    .as_ref()
-                    .is_some_and(|pty| pty.bound_harness_alive(session) == Some(true))
-        };
+        let currently_live = is_runtime_live(harness, currently_headless);
 
         let display_name = fresh_row
             .name
@@ -365,7 +448,9 @@ impl AppState {
         let native_key = self
             .explicit_headed_resume_key(&fresh_row, &kind, capsule.as_ref(), None)
             .await?;
-        if !nexus_harness_antigravity::native::bridge::validate_conversation_id(&native_key) {
+        if harness == SwitchableHarness::Agy
+            && !nexus_harness_antigravity::native::bridge::validate_conversation_id(&native_key)
+        {
             return Err(invalid(&format!(
                 "invalid Antigravity conversation id {native_key:?}"
             )));
@@ -441,7 +526,7 @@ impl AppState {
         // hold exact turn/input exclusion, re-verify positive VerifiedIdle + empty composer +
         // no bus hold + no live subagents + no operator revocation, and retain the guard through
         // `teardown_harness_row`.
-        let teardown_guard = acquire_live_teardown_guard(currently_headless, currently_live)?;
+        let teardown_guard = acquire_live_teardown_guard(harness, currently_headless, currently_live)?;
         if self.agent.bus_delivery_held(session) {
             return Err(conflict(
                 "a bus delivery or operator prompt is held; wait until the agent is idle",
@@ -465,10 +550,21 @@ impl AppState {
                 message: super::revive_headed::OPERATOR_STOPPED_REVIVE_MESSAGE.into(),
             });
         }
-        if let LiveTeardownGuard::HeadedAgy(ref guard) = teardown_guard {
-            guard
-                .verify_unchanged_before_teardown()
-                .map_err(|msg| conflict(&msg))?;
+        match &teardown_guard {
+            LiveTeardownGuard::HeadedAgy(guard) => {
+                guard
+                    .verify_unchanged_before_teardown()
+                    .map_err(|msg| conflict(&msg))?;
+            }
+            LiveTeardownGuard::HeadedClaude(guard) => {
+                guard
+                    .verify_unchanged_before_teardown()
+                    .map_err(|msg| conflict(&msg))?;
+            }
+            LiveTeardownGuard::None
+            | LiveTeardownGuard::Acp(_)
+            | LiveTeardownGuard::HeadedCodex(_)
+            | LiveTeardownGuard::HeadedOpenCode(_) => {}
         }
 
         // Tear down the current live runtime cleanly while holding `teardown_guard`, without
@@ -565,25 +661,68 @@ impl AppState {
             .await
             .map_err(|error| error.to_contract_error())?;
 
-        // When returning from headless -> headed, advance any pre-existing Antigravity sidecar
-        // hook/transcript cursors to current EOF so turns already streamed over ACP while headless
-        // are never replayed by the headed native forwarder.
+        // When returning from headless -> headed, advance any pre-existing sidecar hook/transcript
+        // cursors to current EOF so turns already streamed over ACP while headless are never
+        // replayed by the headed native forwarder, and preserve headless OpenCode DB paths.
         if !req.headless {
-            let state_dir = std::path::PathBuf::from(&self.nexus_home);
-            let paths =
-                nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths::new(
-                    &state_dir, session,
-                );
-            let brain_root = nexus_harness_antigravity::native::bridge::default_brain_root();
-            nexus_harness_antigravity::storage::AntigravityRuntimeStateRepo::new(&self.store)
-                .advance_cursors_to_eof_for_mode_switch(
-                    session,
-                    &paths,
-                    &native_key,
-                    brain_root.as_deref(),
-                )
-                .await
-                .map_err(|error| error.to_contract_error())?;
+            match harness {
+                SwitchableHarness::Agy => {
+                    let state_dir = std::path::PathBuf::from(&self.nexus_home);
+                    let paths =
+                        nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths::new(
+                            &state_dir, session,
+                        );
+                    let brain_root = nexus_harness_antigravity::native::bridge::default_brain_root();
+                    nexus_harness_antigravity::storage::AntigravityRuntimeStateRepo::new(&self.store)
+                        .advance_cursors_to_eof_for_mode_switch(
+                            session,
+                            &paths,
+                            &native_key,
+                            brain_root.as_deref(),
+                        )
+                        .await
+                        .map_err(|error| error.to_contract_error())?;
+                }
+                SwitchableHarness::Claude => {
+                    nexus_harness_claude::storage::ClaudeRuntimeStateRepo::new(&self.store)
+                        .advance_cursors_to_eof_for_mode_switch(session)
+                        .await
+                        .map_err(|error| error.to_contract_error())?;
+                }
+                SwitchableHarness::OpenCode => {
+                    let repo =
+                        nexus_harness_opencode::storage::OpenCodeRuntimeStateRepo::new(&self.store);
+                    if repo
+                        .find_by_runtime_id(session)
+                        .await
+                        .map_err(|error| error.to_contract_error())?
+                        .is_none()
+                    {
+                        if let Some(cwd) = fresh_row.cwd.as_deref() {
+                            let acp_db = nexus_agent::adapter::opencode::resolve_acp_opencode_db_path(
+                                cwd,
+                                Some(&fresh_row.project),
+                                Some(&display_name),
+                            );
+                            if acp_db.exists() {
+                                repo.upsert_launch(
+                                    nexus_harness_opencode::storage::OpenCodeRuntimeLaunch {
+                                        runtime_id: session.clone(),
+                                        opencode_db_path: acp_db,
+                                        opencode_session_id: Some(native_key.clone()),
+                                        launch_cwd: std::path::PathBuf::from(cwd),
+                                        plugin_bridge_pid: None,
+                                        viewer_backend: "mux".into(),
+                                    },
+                                )
+                                .await
+                                .map_err(|error| error.to_contract_error())?;
+                            }
+                        }
+                    }
+                }
+                SwitchableHarness::Codex => {}
+            }
         }
 
         use nexus_store::repos::TransportModeSwitchOutcome;
@@ -591,7 +730,7 @@ impl AppState {
             .switch_transport_mode(
                 &session.0,
                 &initial_agent_id,
-                "agy",
+                harness.as_str(),
                 target_transport,
                 target_mode,
                 target_backend,
@@ -617,7 +756,7 @@ impl AppState {
                     .switch_transport_mode(
                         &session.0,
                         &initial_agent_id,
-                        "agy",
+                        harness.as_str(),
                         prev_transport,
                         prev_mode,
                         prev_backend,
@@ -736,23 +875,13 @@ impl AppState {
                 // the runtime stays truthfully offline-resumable in its previous mode. Never
                 // silently discard rollback/projection errors.
                 let _rollback_lease = self.acquire_revive_gate(&initial_row).await;
-                let target_bound = if req.headless {
-                    self.agent_concrete
-                        .as_ref()
-                        .is_some_and(|agent| agent.is_live(session))
-                } else {
-                    self.agent.is_harness_alive(session) == Some(true)
-                        || self
-                            .pty
-                            .as_ref()
-                            .is_some_and(|pty| pty.bound_harness_alive(session) == Some(true))
-                };
+                let target_bound = is_runtime_live(harness, req.headless);
                 if !target_bound {
                     match AgentRuntimes::new(&self.store)
                         .switch_transport_mode(
                             &session.0,
                             &initial_agent_id,
-                            "agy",
+                            harness.as_str(),
                             prev_transport,
                             prev_mode,
                             prev_backend,

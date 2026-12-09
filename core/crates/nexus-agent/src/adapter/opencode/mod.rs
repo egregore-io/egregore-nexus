@@ -15,4 +15,5 @@ pub mod telemetry {
 pub use harness::classify_opencode_provider_error_payload;
 pub use harness::opencode_command;
 pub use harness::opencode_command_in_context;
+pub use harness::resolve_acp_opencode_db_path;
 pub use harness::OpenCodeAdapter;

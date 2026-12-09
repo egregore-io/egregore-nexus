@@ -421,6 +421,40 @@ impl OpenCodePluginBridge {
         self.input.clone()
     }
 
+    /// Acquire exclusive mode-switch teardown admission for a live headed OpenCode plugin bridge
+    /// after positively verifying `VerifiedIdle`, zero queued/active turns, and live ownership.
+    pub(crate) fn try_acquire_idle_teardown_guard(
+        &self,
+    ) -> Result<OpenCodeIdleTeardownGuard, String> {
+        let mut turns = self.state.turns.lock().unwrap();
+        if !self.state.alive.load(Ordering::SeqCst)
+            || !self.state.owner_valid.load(Ordering::SeqCst)
+        {
+            return Err("headed OpenCode plugin bridge is no longer alive".into());
+        }
+        if turns.teardown_held {
+            return Err("a mode switch teardown is already in progress for this OpenCode runtime".into());
+        }
+        if self.state.native_busy.load(Ordering::SeqCst)
+            || !turns.queue.is_empty()
+            || !turns.active.is_empty()
+        {
+            return Err(
+                "an active OpenCode turn is in flight; wait until the agent is idle".into(),
+            );
+        }
+        if !self.state.status_observed.load(Ordering::SeqCst) {
+            return Err(
+                "native OpenCode turn state is unknown; refusing mode switch without verified idle evidence"
+                    .into(),
+            );
+        }
+        turns.teardown_held = true;
+        Ok(OpenCodeIdleTeardownGuard {
+            state: self.state.clone(),
+        })
+    }
+
     /// Stop the loopback server. Best-effort; also wakes any long-polling plugin request.
     pub fn shutdown(&self) {
         {
@@ -709,6 +743,9 @@ impl OpenCodePluginInput {
             if !self.is_alive() {
                 return Err(plugin_bridge::ERR_BRIDGE_NOT_ALIVE.into());
             }
+            if turns.teardown_held {
+                return Err("opencode runtime is undergoing mode-switch teardown".into());
+            }
             let turn = QueuedTurn {
                 id: turn_id,
                 text: text.to_string(),
@@ -784,11 +821,23 @@ impl Drop for PendingTurn {
     }
 }
 
+/// Exclusive mode-switch teardown fence for an idle headed OpenCode plugin bridge.
+pub(crate) struct OpenCodeIdleTeardownGuard {
+    state: Arc<BridgeState>,
+}
+
+impl Drop for OpenCodeIdleTeardownGuard {
+    fn drop(&mut self) {
+        self.state.turns.lock().unwrap().teardown_held = false;
+    }
+}
+
 #[derive(Default)]
 struct Turns {
     queue: VecDeque<QueuedTurn>,
     active: HashMap<String, ActiveTurn>,
     models: ModelSelection,
+    teardown_held: bool,
 }
 
 impl Turns {

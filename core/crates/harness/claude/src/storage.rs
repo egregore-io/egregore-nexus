@@ -488,6 +488,39 @@ impl<'a> ClaudeRuntimeStateRepo<'a> {
         Ok(())
     }
 
+    /// Advance persisted Claude hook/transcript/delta cursors to current EOF when returning from
+    /// headless ACP back to headed PTY so turns already delivered while headless are never
+    /// replayed by the headed native forwarder.
+    pub async fn advance_cursors_to_eof_for_mode_switch(
+        &self,
+        runtime_id: &SessionId,
+    ) -> Result<bool, NexusError> {
+        self.ensure_schema().await?;
+        let Some(existing) = self.find_by_runtime_id(runtime_id).await? else {
+            return Ok(false);
+        };
+        let regular_len = |path: &Path| -> Option<i64> {
+            std::fs::symlink_metadata(path)
+                .ok()
+                .filter(|m| m.file_type().is_file())
+                .map(|m| i64::try_from(m.len()).unwrap_or(i64::MAX))
+        };
+        let hook_eof = existing
+            .bridge_dir
+            .as_deref()
+            .and_then(|dir| regular_len(&dir.join("hooks.jsonl")));
+        let delta_eof = existing
+            .bridge_dir
+            .as_deref()
+            .and_then(|dir| regular_len(&dir.join("message_deltas.jsonl")));
+        let transcript_eof = existing.transcript_path.as_deref().and_then(regular_len);
+        if hook_eof.is_some() || transcript_eof.is_some() || delta_eof.is_some() {
+            self.set_cursors(runtime_id, hook_eof, transcript_eof, delta_eof)
+                .await?;
+        }
+        Ok(true)
+    }
+
     /// Load the Claude sidecar state for one Nexus runtime id.
     pub async fn find_by_runtime_id(
         &self,
