@@ -2,7 +2,8 @@
 // tab bar (Agents / Channels / Devices) and stack navigation; at desktop widths the three-column
 // shell is unchanged.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   RouterProvider,
   createMemoryHistory,
@@ -14,6 +15,7 @@ import {
 import { registerAuthRevokedHandler } from "@app/deviceAuth";
 import { AppProviders } from "@app/providers";
 import { ConversationPane } from "@modules/pane/ConversationPane";
+import { qk } from "@shared/queryKeys";
 
 import { AppShell } from "./AppShell";
 
@@ -105,8 +107,9 @@ function stubPhone(matches: boolean) {
   })));
 }
 
-function stubFetch(whoami: object) {
+function stubFetch(whoami: object, permission = PERMISSION, clearAfterRespond = false) {
   const calls: Array<{ url: string; method: string; body?: string }> = [];
+  let answered = false;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     calls.push({ url, method: init?.method ?? "GET", body: typeof init?.body === "string" ? init.body : undefined });
@@ -114,8 +117,14 @@ function stubFetch(whoami: object) {
     if (url.startsWith("/api/v1/members")) return Response.json(MEMBERS);
     if (url.startsWith("/api/v1/threads")) return Response.json([{ name: "design", members: ["vega"], lastAt: 1 }]);
     if (url.startsWith("/api/v1/devices")) return Response.json(DEVICES);
-    if (url.startsWith("/api/v1/sessions/s_neon/acp-requests/req_1/respond")) return Response.json({ ok: true });
-    if (url.startsWith("/api/v1/sessions/s_neon/acp-requests")) return Response.json(PERMISSION);
+    if (url.startsWith("/api/v1/sessions/s_neon/acp-requests/req_1/respond")) {
+      answered = true;
+      return Response.json({ ok: true });
+    }
+    if (url.startsWith("/api/v1/sessions/s_neon/acp-requests")) {
+      return Response.json(answered && clearAfterRespond ? { items: [] } : permission);
+    }
+    if (url.startsWith("/api/v1/device-auth/logout")) return Response.json({ ok: true });
     if (/\/api\/v1\/sessions\/[^/]+\/acp-requests/.test(url)) return Response.json({ items: [] });
     if (url.startsWith("/api/v1/projects")) return Response.json([]);
     return Response.json([]);
@@ -123,9 +132,11 @@ function stubFetch(whoami: object) {
   return calls;
 }
 
-function renderShell(initialPath = "/") {
+function renderShell(initialPath = "/", queryClient?: QueryClient) {
   const rootRoute = createRootRoute({
-    component: () => (
+    component: () => queryClient ? (
+      <QueryClientProvider client={queryClient}><AppShell /></QueryClientProvider>
+    ) : (
       <AppProviders>
         <AppShell />
       </AppProviders>
@@ -147,7 +158,7 @@ function renderShell(initialPath = "/") {
   });
   const routeTree = rootRoute.addChildren([
     stub("/"), stub("/members"), stub("/admin"), stub("/pub"), stub("/search"),
-    stub("/c/$channel"), dm,
+    stub("/c/$channel"), stub("/login"), dm,
   ]);
   const router = createRouter({
     routeTree,
@@ -294,5 +305,82 @@ describe("AppShell phone layout", () => {
     fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Revoke" }));
     await waitFor(() => expect(onRevoked).toHaveBeenCalledWith("device_revoked"));
     unregister();
+  });
+
+  it("T-1204 review: phone Back does not push another list page onto history", async () => {
+    stubPhone(true);
+    stubFetch(OWNER_WHOAMI);
+    const router = renderShell();
+    const list = await screen.findByRole("list", { name: "Agents" });
+    fireEvent.click((await within(list).findByText("vega")).closest("a")!);
+    fireEvent.click(await screen.findByRole("button", { name: "Back" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+    await act(async () => { router.history.back(); });
+    expect(router.state.location.pathname).toBe("/");
+  });
+
+  it("T-1204 review: plain Allow does not choose a permanent option when Allow once is available", async () => {
+    stubPhone(true);
+    const request = PERMISSION.items[0]!;
+    const calls = stubFetch(OWNER_WHOAMI, {
+      ...PERMISSION,
+      items: [{ ...request, params: { ...request.params, options: [
+        { optionId: "always", kind: "allow_always", name: "Always allow" },
+        { optionId: "once", kind: "allow_once", name: "Allow once" },
+      ] } }],
+    });
+    renderShell();
+    const needs = await screen.findByRole("list", { name: "Needs you" });
+    fireEvent.click(within(needs).getByRole("button", { name: "Allow", exact: true }));
+    await waitFor(() => expect(calls.some((call) => call.url.includes("/respond"))).toBe(true));
+    const post = calls.find((call) => call.url.includes("/respond"))!;
+    expect(JSON.parse(post.body!).outcome).toEqual({ outcome: "selected", optionId: "once" });
+  });
+
+  it("T-1204 review: answering the last request does not leave the Agents view empty", async () => {
+    stubPhone(true);
+    stubFetch(OWNER_WHOAMI, PERMISSION, true);
+    renderShell();
+    fireEvent.click(await screen.findByRole("button", { name: "Needs you 1" }));
+    fireEvent.click(screen.getByRole("button", { name: "Allow", exact: true }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Needs you 1" })).toBeNull());
+    expect(within(screen.getByRole("list", { name: "Agents" })).queryByText("vega")).not.toBeNull();
+  });
+
+  it("T-1204 review: a scoped device can sign out on the phone without querying the owner device list", async () => {
+    stubPhone(true);
+    const calls = stubFetch(DEVICE_WHOAMI);
+    const router = renderShell();
+    fireEvent.click(await screen.findByRole("link", { name: /Devices/ }));
+    await screen.findByText(/Device management needs the owner passkey/i);
+    const signOut = screen.queryByRole("button", { name: "Sign out" });
+    expect(signOut).not.toBeNull();
+    fireEvent.click(signOut!);
+    await waitFor(() => expect(router.state.location.pathname).toBe("/login"));
+    expect(calls.some((call) => call.method === "POST" && call.url === "/api/v1/device-auth/logout")).toBe(true);
+    expect(calls.some((call) => call.url === "/api/v1/devices")).toBe(false);
+  });
+
+  it("T-1204 review: unresolved authorization does not render a previously cached owner device list", async () => {
+    stubPhone(true);
+    const calls = stubFetch(OWNER_WHOAMI);
+    const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+    const base = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+    let resolveIdentity!: (value: Response) => void;
+    const identity = new Promise<Response>((resolve) => { resolveIdentity = resolve; });
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).startsWith("/api/v1/whoami") ? identity : base(input, init),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(qk.devices(), DEVICES);
+    renderShell("/admin", client);
+    try {
+      await screen.findByRole("heading", { name: "Devices" });
+      expect(calls.some((call) => call.url === "/api/v1/devices")).toBe(false);
+      expect(screen.queryByText("Office laptop")).toBeNull();
+    } finally {
+      await act(async () => { resolveIdentity(Response.json(DEVICE_WHOAMI)); });
+      client.clear();
+    }
   });
 });
