@@ -3979,3 +3979,99 @@ async fn session_queue_is_refused_on_bootstrap_channel() {
         .unwrap()
         .unwrap();
 }
+
+// --- T-1234: agent.acp.channel.open is served before the ordinary request path, so it must apply
+// the same session-handle process binding. A handle copied into an unrelated process (plus the
+// IPC token, which any same-user process can read) must not open a control channel.
+
+struct HandleTreeProbe {
+    parents: std::collections::HashMap<u32, u32>,
+}
+
+impl nexus::operator_provenance::ProcessProvenanceProbe for HandleTreeProbe {
+    fn current_euid(&self) -> Option<u32> {
+        Some(1000)
+    }
+    fn inspect_process(
+        &self,
+        pid: u32,
+    ) -> Result<nexus::operator_provenance::ProcessSnapshot, String> {
+        let ppid = *self
+            .parents
+            .get(&pid)
+            .ok_or_else(|| format!("no such process {pid}"))?;
+        Ok(nexus::operator_provenance::ProcessSnapshot {
+            pid,
+            ppid: Some(ppid),
+            comm: Some("bash".into()),
+            cmdline: Vec::new(),
+            cgroup_text: None,
+        })
+    }
+}
+
+async fn exchange_from(
+    state: AppState,
+    request: DaemonIpcRequest,
+    peer_pid: u32,
+) -> DaemonIpcResponse {
+    let (mut client, server) = tokio::io::duplex(1024);
+    let probe: Arc<dyn nexus::operator_provenance::ProcessProvenanceProbe> =
+        Arc::new(HandleTreeProbe {
+            parents: [(1, 0), (4000, 1), (4050, 4000), (9000, 1)].into(),
+        });
+    let task = tokio::spawn(daemon_ipc::serve_connection_with_provenance(
+        server,
+        state,
+        "boot".into(),
+        nexus::operator_provenance::PeerProvenance::UnixSocket {
+            pid: Some(peer_pid),
+            uid: Some(1000),
+        },
+        probe,
+    ));
+    daemon_ipc::write_request_frame(&mut client, &request)
+        .await
+        .unwrap();
+    let response = daemon_ipc::read_response_frame(&mut client).await.unwrap();
+    drop(client);
+    task.await.unwrap().unwrap();
+    response
+}
+
+async fn bound_fixture() -> (AppState, Arc<Native>) {
+    let (state, native) = fixture().await;
+    AgentRuntimes::new(&state.store)
+        .set_process_ids(
+            "channel-runtime",
+            nexus_common::RuntimeProcessIds {
+                os_pid: 4000,
+                os_pgid: 4000,
+            },
+        )
+        .await
+        .unwrap();
+    (state, native)
+}
+
+#[tokio::test]
+async fn channel_open_refuses_a_bound_handle_from_outside_the_launched_tree() {
+    let (state, native) = bound_fixture().await;
+    let response = exchange_from(state, request(), 9000).await;
+    let error = response
+        .error
+        .expect("a copied handle must not open an ACP channel");
+    assert!(
+        error.message.contains("session handle refused"),
+        "{}",
+        error.message
+    );
+    assert_eq!(native.attaches.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn channel_open_accepts_a_bound_handle_from_inside_the_launched_tree() {
+    let (state, native) = bound_fixture().await;
+    let _ = exchange_from(state, request(), 4050).await;
+    assert_eq!(native.attaches.load(Ordering::SeqCst), 1);
+}
