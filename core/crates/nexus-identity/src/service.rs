@@ -21,7 +21,7 @@ use nexus_contracts::admin::AssignRoleResponse;
 use nexus_contracts::admin::{
     AdminAssignRequest, AdminAssignResponse, AdminRenameRequest, AdminRenameResponse,
 };
-use nexus_contracts::enums::{Kind, Locality, Presence};
+use nexus_contracts::enums::{Kind, Locality, Presence, Tier};
 use nexus_contracts::events::WsEvent;
 use nexus_contracts::ids::{AgentId, SessionId};
 use nexus_contracts::ports::{Caller, EventSink, IdentityPort, PortResult};
@@ -39,9 +39,9 @@ use nexus_store::repos::sessions::{
     CapturedStagedSession, SelectedStagedSessionCleanup, SelectedStagedSessionStamp,
 };
 use nexus_store::repos::{
-    AgentAccessGrants, AgentCredentials, AgentRef, AgentRuntimes, Agents, DeveloperEvents,
-    IdentitySessions, NewAgent, NewAgentRuntime, NewDeveloperEvent, NewSession, Sessions,
-    AGENT_LIFECYCLE_TOPIC,
+    agent_metadata_is_system_identity, AgentAccessGrants, AgentCredentials, AgentRef,
+    AgentRuntimes, Agents, DeveloperEvents, IdentitySessions, NewAgent, NewAgentRuntime,
+    NewDeveloperEvent, NewSession, Sessions, AGENT_LIFECYCLE_TOPIC,
 };
 use nexus_store::types::{AgentRow, SessionRow};
 use nexus_store::Store;
@@ -530,10 +530,13 @@ impl Identity {
         &self,
         row: &SessionRow,
         req: &RegisterRequest,
+        keep_agent_id: bool,
     ) -> Result<(), NexusError> {
         let canonical_name = req.agent_id.as_ref().and(req.name.as_deref());
         let requested_kind = kind_str(req.locality, req.kind);
         let requested_is_agent = req.kind.unwrap_or(Kind::Agent) == Kind::Agent;
+        // A verified system-identity app keeps its stable binding across same-key re-registration.
+        let keep_agent_id = requested_is_agent || keep_agent_id;
         let metadata_json =
             metadata_with_access(row.metadata_json.as_deref(), req.access.as_deref())?;
         // Stage metadata without announcing liveness before canonical runtime ownership exists.
@@ -557,7 +560,7 @@ impl Identity {
                     tier_str(req.tier).to_string(),
                     requested_kind,
                     metadata_json,
-                    i64::from(requested_is_agent),
+                    i64::from(keep_agent_id),
                     canonical_name
                 ],
             )
@@ -1713,7 +1716,9 @@ fn metadata_with_access(
         .map_err(|error| NexusError::Internal(format!("encode session metadata: {error}")))
 }
 
-fn scopes_allow_runtime_register(scopes_json: &str) -> bool {
+/// Whether a runtime credential's scopes let it register (`runtime:register`). Shared with the
+/// daemon's system-identity registry so both decide "usable" the same way.
+pub fn scopes_allow_runtime_register(scopes_json: &str) -> bool {
     serde_json::from_str::<Vec<String>>(scopes_json)
         .map(|scopes| scopes.iter().any(|scope| scope == "runtime:register"))
         .unwrap_or(false)
@@ -1726,13 +1731,42 @@ impl IdentityPort for Identity {
         let result: Result<RegisterResponse, NexusError> = async {
             let requested_kind = kind_str(req.locality, req.kind);
             let requested_nature = req.kind.unwrap_or(Kind::Agent);
-            if requested_nature != Kind::Agent && req.agent_id.is_some() {
+            // T-898: an `app` registration may bind a durable id only as a system identity, proven
+            // by that identity's own runtime credential (verified in preflight below). Every other
+            // non-agent binding, including an app that presents no credential, stays refused.
+            let app_binding = requested_nature == Kind::App
+                && req.agent_id.is_some()
+                && req.runtime_credential.is_some();
+            if requested_nature != Kind::Agent && req.agent_id.is_some() && !app_binding {
                 return Err(NexusError::Invalid(
                     "only agent registrations may bind an agent_id".into(),
                 ));
             }
+            // Tier `system` (Earl 12-10) belongs only to system identities: an app proving one may
+            // ask for `system` (or `agent`, as SDKs before the system tier do) and always lands as
+            // `system`; it never registers as admin. No other registration may claim `system`.
+            if app_binding && req.tier == Tier::Admin {
+                return Err(NexusError::Invalid(
+                    "a system identity never registers as admin".into(),
+                ));
+            }
+            if !app_binding && req.tier == Tier::System {
+                return Err(NexusError::Invalid(
+                    "tier system belongs only to system identities".into(),
+                ));
+            }
             let transition = Arc::new(self.store.lock_presence_transition().await);
             let prepared_agent = self.preflight_requested_agent(&req).await?;
+            if app_binding
+                && !prepared_agent.as_ref().is_some_and(|prepared| {
+                    agent_metadata_is_system_identity(prepared.agent.metadata_json.as_deref())
+                })
+            {
+                return Err(NexusError::Unauthorized);
+            }
+            if app_binding {
+                req.tier = Tier::System;
+            }
             if let Some(canonical_name) = prepared_agent
                 .as_ref()
                 .and_then(|prepared| prepared.agent.name.clone())
@@ -1808,8 +1842,21 @@ impl IdentityPort for Identity {
                             .is_empty(),
                         None => false,
                     };
+                    if app_binding {
+                        let requested = &prepared_agent.as_ref().expect("app binding preflighted").agent.agent_id;
+                        if row.agent_id.as_deref().is_some_and(|stored| stored != requested) {
+                            return Err(NexusError::Invalid(format!(
+                                "session {} is bound to another identity, not {requested}",
+                                row.session_id
+                            )));
+                        }
+                    }
                     let publish = row.presence.as_deref() != Some("online");
-                    self.rebind_resume(&row, &req).await?;
+                    self.rebind_resume(&row, &req, app_binding).await?;
+                    if app_binding && row.agent_id.is_none() {
+                        let requested = &prepared_agent.as_ref().expect("app binding preflighted").agent.agent_id;
+                        Sessions::new(&self.store).set_agent_id(&row.session_id, requested).await?;
+                    }
                     (
                         row.session_id.clone(),
                         "resume",
@@ -1822,7 +1869,7 @@ impl IdentityPort for Identity {
                     // An explicit immutable identity is already fully preflighted. Stamp it on the
                     // staged compatibility row before runtime creation so no post-runtime write can
                     // fail and leave the newly active runtime detached from its session.
-                    if row.is_agent() {
+                    if row.is_agent() || app_binding {
                         if let Some(prepared) = prepared_agent.as_ref() {
                             self.stamp_registration_agent(
                                 &row.session_id, &prepared.agent.agent_id, &mut captured, &mut disposition,
@@ -1853,6 +1900,13 @@ impl IdentityPort for Identity {
             } else {
                 (None, None)
             };
+            // A verified system-identity app reports its established stable id in the receipt; it
+            // is never an agent runtime, so the runtime binding above stays untouched.
+            let response_agent_id = agent_id.clone().or_else(|| {
+                app_binding
+                    .then(|| prepared_agent.as_ref().map(|p| AgentId(p.agent.agent_id.clone())))
+                    .flatten()
+            });
             let mut should_project_binding = false;
             if let Some((pre_row, pre_runtime, has_active_siblings)) = resumed_pre_state.as_ref() {
                 // The exact stable binding is committed before either representation becomes
@@ -1956,7 +2010,7 @@ impl IdentityPort for Identity {
             }
             Ok((
                 RegisterResponse {
-                    agent_id,
+                    agent_id: response_agent_id,
                     session_id,
                     directive: startup_directive(),
                 },
@@ -2048,6 +2102,15 @@ impl IdentityPort for Identity {
             let mut who = whoami_from_row(&row);
             if !row.is_agent() {
                 who.agent_id = None;
+                // Only a verified system identity's app binding is echoed; unbound and legacy app
+                // rows stay anonymous.
+                if let Some(stored) = row.agent_id.as_deref() {
+                    if let Some(agent) = Agents::new(&self.store).find_by_id(stored).await? {
+                        if agent_metadata_is_system_identity(agent.metadata_json.as_deref()) {
+                            who.agent_id = Some(AgentId(agent.agent_id));
+                        }
+                    }
+                }
                 return Ok(who);
             }
             who.agent_id = caller

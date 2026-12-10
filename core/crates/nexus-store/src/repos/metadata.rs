@@ -70,6 +70,34 @@ pub const AGENT_ACL_AUDIT_METADATA_KEY: &str = "nexusAclAudit";
 /// Most recent ACL audit events kept on one agent.
 pub const AGENT_ACL_AUDIT_MAX_EVENTS: usize = 20;
 
+/// Agent-metadata key carrying the daemon-owned system-identity record (`{ key, state,
+/// fingerprint, activity }`) for an SDK program's own identity (T-898). Like
+/// [`AGENT_ACL_AUDIT_METADATA_KEY`], only the daemon's internal writers change it: external
+/// `metadata.set` callers (operators included) can neither write nor remove it, so a revoked
+/// identity cannot be flipped back to active outside `local.system.restore`.
+pub const AGENT_SYSTEM_IDENTITY_METADATA_KEY: &str = "nexusSystem";
+
+/// The agent-metadata `role` value that marks a system identity.
+pub const AGENT_SYSTEM_ROLE: &str = "system";
+
+/// `true` when serialized agent `metadata_json` marks a system identity: role `system` (an
+/// operator-only key) plus the daemon-owned [`AGENT_SYSTEM_IDENTITY_METADATA_KEY`] record.
+pub fn agent_metadata_is_system_identity(metadata_json: Option<&str>) -> bool {
+    let Some(raw) = metadata_json else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    value
+        .get(AGENT_ROLE_METADATA_KEY)
+        .and_then(serde_json::Value::as_str)
+        == Some(AGENT_SYSTEM_ROLE)
+        && value
+            .get(AGENT_SYSTEM_IDENTITY_METADATA_KEY)
+            .is_some_and(serde_json::Value::is_object)
+}
+
 /// Canonical agent-metadata key configuring the daemon auto-reply policy (`off` | `humans` | `all`).
 pub const AGENT_AUTO_REPLY_METADATA_KEY: &str = "auto_reply";
 const AGENT_AUTO_REPLY_CAMEL_KEY: &str = "autoReply";
@@ -720,6 +748,14 @@ fn guard_protected_agent_metadata(
         return Err(NexusError::Forbidden(format!(
             "agent metadata key `{AGENT_ACL_AUDIT_METADATA_KEY}` is daemon-owned and cannot be \
              written or removed through metadata.set"
+        )));
+    }
+    if next.get(AGENT_SYSTEM_IDENTITY_METADATA_KEY)
+        != current.get(AGENT_SYSTEM_IDENTITY_METADATA_KEY)
+    {
+        return Err(NexusError::Forbidden(format!(
+            "agent metadata key `{AGENT_SYSTEM_IDENTITY_METADATA_KEY}` is daemon-owned and cannot \
+             be written or removed through metadata.set"
         )));
     }
     let role_before = current.get(AGENT_ROLE_METADATA_KEY);

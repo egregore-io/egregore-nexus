@@ -1800,6 +1800,68 @@ function lifecyclePhase(action: LifecycleAction, status: string): string {
   }
 }
 
+// ── System identities (T-898): operator-only thin proxies to the daemon `local.system.*` queries ──
+
+// Mirrors the daemon's canonical-name rule (system_identities.rs storage_name/validate_name):
+// a name of up to 128 characters, or an absolute path of up to 4096 bytes (a default script
+// name), with no surrounding whitespace and no control characters.
+const SYSTEM_IDENTITY_NAME_MAX_CHARS = 128;
+const SYSTEM_IDENTITY_PATH_MAX_BYTES = 4096;
+
+function parseSystemIdentityName(raw: string | undefined): string {
+  const name = raw ?? "";
+  // eslint-disable-next-line no-control-regex
+  if (name.trim() === "" || name.trim() !== name || /[\u0000-\u001f\u007f-\u009f]/.test(name)) {
+    throw new GatewayError(400, "system identity name must be non-empty, have no surrounding whitespace and contain no control characters");
+  }
+  const absolutePath = name.startsWith("/") && Buffer.byteLength(name, "utf8") <= SYSTEM_IDENTITY_PATH_MAX_BYTES;
+  if ([...name].length > SYSTEM_IDENTITY_NAME_MAX_CHARS && !absolutePath) {
+    throw new GatewayError(400, `system identity name exceeds ${SYSTEM_IDENTITY_NAME_MAX_CHARS} characters`);
+  }
+  return name;
+}
+
+function assertSystemIdentityOperator(
+  caller: GatewayCallerIdentity | undefined,
+): asserts caller is GatewayCallerIdentity {
+  assertLifecycleOperator(caller);
+  // The daemon requires its own local-operator proof, so an admin that is not the verified
+  // local operator can never reach these routes.
+  if (!isLocalOperatorCaller(caller)) {
+    throw new GatewayError(403, "system identities require the local operator");
+  }
+}
+
+async function systemIdentityQuery(
+  { deps, req }: Pick<HandlerCtx, "deps" | "req">,
+  method: string,
+  params: Record<string, unknown>,
+  name?: string,
+) {
+  assertSystemIdentityOperator(req.caller);
+  if (name !== undefined) parseSystemIdentityName(name);
+  if (!deps.daemonQuery) throw new GatewayError(503, "daemon IPC query is unavailable");
+  try {
+    return ok(await deps.daemonQuery(method, params, req.caller));
+  } catch (err) {
+    const mapped = mapDaemonQueryError(err);
+    // The daemon's NOT_FOUND (-32003) is a missing identity name: surface it as 404, not 502.
+    throw mapped.code === -32003 ? new GatewayError(404, mapped.message) : mapped;
+  }
+}
+
+export const listSystemIdentities: Handler = (ctx) =>
+  systemIdentityQuery(ctx, "local.system.list", {});
+
+export const getSystemIdentity: Handler = (ctx) =>
+  systemIdentityQuery(ctx, "local.system.show", { name: ctx.params.name ?? "" }, ctx.params.name);
+
+export const revokeSystemIdentity: Handler = (ctx) =>
+  systemIdentityQuery(ctx, "local.system.revoke", { name: ctx.params.name ?? "" }, ctx.params.name);
+
+export const restoreSystemIdentity: Handler = (ctx) =>
+  systemIdentityQuery(ctx, "local.system.restore", { name: ctx.params.name ?? "" }, ctx.params.name);
+
 export const getAgentLifecycleStatus: Handler = async ({ deps, params, req }) => {
   assertLifecycleOperator(req.caller);
   const query = agentLifecycleStatusQuerySchema.safeParse(req.query);

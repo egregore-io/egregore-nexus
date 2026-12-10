@@ -1247,10 +1247,18 @@ export enum Locality {
 	Trusted = "trusted",
 }
 
-/** Privilege tier (overview §5). The human user sits above tiers and is not represented here. */
+/**
+ * Privilege tier (overview §5). The human user sits above tiers and is not represented here.
+ *
+ * `System` (T-898, Earl 12-10) is the tier of an SDK program's system identity. It is separate
+ * from `Agent` and `Admin`: it has the message-path reach an admin has (any thread, DMs across
+ * policy groups) but none of the admin commands. Only `local.system.ensure` creates it; an
+ * ordinary registration or a tier grant can never claim it.
+ */
 export enum Tier {
 	Agent = "agent",
 	Admin = "admin",
+	System = "system",
 }
 
 /** Typed remote owner-device authority evidence carried on daemon IPC requests. */

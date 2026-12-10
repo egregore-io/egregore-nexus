@@ -56,6 +56,7 @@ pub mod slash_commands;
 mod source_wake;
 pub mod stream_raw_writer;
 pub mod subagents;
+pub(crate) mod system_identities;
 pub mod terminal_socket;
 pub mod transcript_archive;
 mod unsubmitted_paste;

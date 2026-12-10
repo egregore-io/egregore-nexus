@@ -190,10 +190,7 @@ pub(crate) fn kind_token(k: Kind) -> &'static str {
 
 /// The tier token stored on `sessions.tier`.
 pub(crate) fn tier_token(t: Tier) -> &'static str {
-    match t {
-        Tier::Agent => "agent",
-        Tier::Admin => "admin",
-    }
+    t.token()
 }
 
 pub(crate) fn claude_resume_session_id(args: &[String]) -> Option<&str> {

@@ -113,10 +113,10 @@ pub fn identity_from_env_result() -> Result<Option<RegisterRequest>, ContractErr
         .ok()
         .and_then(|s| HarnessId::new(s).ok())
         .unwrap_or_else(|| HarnessId::new("claude").expect("builtin harness id is valid"));
-    let tier = match std::env::var("NEXUS_TIER").ok().as_deref() {
-        Some("admin") => Tier::Admin,
-        _ => Tier::Agent,
-    };
+    let tier = std::env::var("NEXUS_TIER")
+        .ok()
+        .as_deref()
+        .map_or(Tier::Agent, Tier::from_stored);
     let kind = match std::env::var("NEXUS_KIND").ok().as_deref() {
         Some("agent") => Some(Kind::Agent),
         Some("human") => Some(Kind::Human),

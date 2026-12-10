@@ -750,10 +750,7 @@ async fn correlation_owned(
             .and_then(nexus_contracts::entity_kind::parse)
             != Some((requester.locality, requester.kind))
         || caller.caller_tier.as_deref()
-            != Some(match requester.tier {
-                Tier::Admin => "admin",
-                Tier::Agent => "agent",
-            })
+            != Some(requester.tier.token())
     {
         return Ok(false);
     }

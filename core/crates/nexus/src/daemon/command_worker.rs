@@ -2508,10 +2508,9 @@ async fn resolve_restart_validated_human_caller(
     if row.caller_runtime_id.as_deref() != Some(session_id) {
         return Ok(None);
     }
-    let tier = match row.caller_tier.as_deref() {
-        Some("admin") => Tier::Admin,
-        Some("agent") => Tier::Agent,
-        _ => return Ok(None),
+    let tier = match row.caller_tier.as_deref().and_then(Tier::from_token) {
+        Some(tier) => tier,
+        None => return Ok(None),
     };
     Ok(Some(Caller {
         agent_id: None,
@@ -2749,10 +2748,7 @@ fn unauthorized_command_caller(message: impl Into<String>) -> ContractError {
 }
 
 fn tier_from_session(session: &SessionRow) -> Tier {
-    match session.tier.as_str() {
-        "admin" => Tier::Admin,
-        _ => Tier::Agent,
-    }
+    Tier::from_stored(session.tier.as_str())
 }
 
 fn validate_command_caller_row(

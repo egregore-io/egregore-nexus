@@ -9,6 +9,7 @@
 //! to, not a closed list.
 
 pub mod admin;
+pub mod admin_scripts;
 pub mod agents;
 pub mod attach;
 pub mod desktop;

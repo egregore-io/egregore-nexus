@@ -16,6 +16,7 @@ import type { Client } from "@libsql/client";
 
 import { handleObserve, handleAgentSession } from "@server/agui/http";
 import { getReadDb } from "@drizzle/client";
+import { tierHasUserReach } from "@server/auth/principal";
 import {
   agentAccessGrantsByAgentId,
   agentOwnerByName,
@@ -186,9 +187,9 @@ function hasObserveAdminOverride(
   agent: AgentOwnerRow,
   identity: GatewayCallerIdentity,
 ): boolean {
-  if (identity.tier !== Tier.Admin) return false;
-  if (identity.kind === Kind.Human) return true;
-  return !isProtectedAgentObserveTarget(agent);
+  if (identity.tier === Tier.Admin && identity.kind === Kind.Human) return true;
+  // Admin agents and system identities (Earl 12-10, list A) observe unprotected agents.
+  return tierHasUserReach(identity.tier) && !isProtectedAgentObserveTarget(agent);
 }
 
 /** Managed `/agent` panes allow the owner, explicit delegates, or #48-gated admin override. */
