@@ -11,6 +11,7 @@ import {
   createRouter,
 } from "@tanstack/react-router";
 
+import { registerAuthRevokedHandler } from "@app/deviceAuth";
 import { AppProviders } from "@app/providers";
 import { ConversationPane } from "@modules/pane/ConversationPane";
 
@@ -263,5 +264,35 @@ describe("AppShell phone layout", () => {
     await waitFor(() =>
       expect(calls.some((c) => c.method === "POST" && c.url === "/api/v1/devices/dev_laptop/revoke")).toBe(true),
     );
+  });
+
+  it("sends the owner to sign in when the Gateway ends the phone's session after a revoke", async () => {
+    stubPhone(true);
+    const calls = stubFetch(OWNER_WHOAMI);
+    const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+    const base = fetchMock.getMockImplementation()!;
+    let revoked = false;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/v1/devices/dev_laptop/revoke") {
+        revoked = true;
+        calls.push({ url, method: "POST" });
+        return Response.json({ ok: true });
+      }
+      if (revoked && url === "/api/v1/devices") {
+        return Response.json({ error: { code: "unauthorized", message: "invalid or revoked device session" } }, { status: 401 });
+      }
+      return base(input, init);
+    });
+    // The root AuthGate registers this handler and navigates to /login with the reason.
+    const onRevoked = vi.fn();
+    const unregister = registerAuthRevokedHandler(onRevoked);
+    renderShell("/");
+    fireEvent.click(await screen.findByRole("link", { name: /Devices/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Office laptop/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Revoke" }));
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Revoke" }));
+    await waitFor(() => expect(onRevoked).toHaveBeenCalledWith("device_revoked"));
+    unregister();
   });
 });
