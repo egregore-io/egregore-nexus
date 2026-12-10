@@ -289,6 +289,35 @@ async fn fingerprint_change_is_recorded_and_never_rekeys() {
 }
 
 #[tokio::test]
+async fn ensure_can_deliver_a_credential_after_the_first_record_write_failed() {
+    let state = state().await;
+    // Fail only the final registry record write, on the fixture's isolated in-memory DB.
+    state.store.conn.execute_batch(r#"
+        CREATE TRIGGER fixture_reject_first_system_record
+        BEFORE UPDATE OF metadata_json ON agents
+        WHEN NEW.name = 'record-write-fault' AND json_type(NEW.metadata_json, '$.nexusSystem') = 'object'
+        BEGIN
+            SELECT RAISE(ABORT, 'fixture rejected registry record write');
+        END;
+    "#).await.unwrap();
+    let name = "record-write-fault";
+    let params = ensure_params(name, "/opt/scripts/record-write-fault.py", SHA_A);
+    let first = call(&state, Some(operator()), "local.system.ensure", params.clone()).await;
+    assert!(first.error.is_some(), "the first ensure must not report success");
+    assert!(first.result.is_none(), "a failed call delivered no credential");
+    state.store.conn
+        .execute_batch("DROP TRIGGER fixture_reject_first_system_record")
+        .await.unwrap();
+
+    let retry = ok(&state, "local.system.ensure", params).await;
+    let agent_id = retry["agentId"].as_str().expect("stable identity");
+    let secret = credential_of(&retry).expect("retry must deliver a usable new credential, not merely an id");
+    state.identity.register(app_register(name, agent_id, Some(secret)))
+        .await.expect("recovered credential is valid for its own identity");
+    assert_eq!(AgentCredentials::new(&state.store).find_active(agent_id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn list_show_revoke_restore_round_trip() {
     let state = state().await;
     let alpha = ensure(&state, "alpha", SHA_A).await;
@@ -401,6 +430,24 @@ async fn revoked_identity_is_refused_and_not_recreated_by_ensure() {
 }
 
 #[tokio::test]
+async fn revoked_identity_keeps_its_last_seen_history() {
+    let state = state().await;
+    let name = "seen-app";
+    let ensured = ensure(&state, name, SHA_A).await;
+    let agent_id = ensured["agentId"].as_str().unwrap();
+    state.identity
+        .register(app_register(name, agent_id, credential_of(&ensured)))
+        .await.unwrap();
+    let active = ok(&state, "local.system.show", json!({"name": name})).await;
+    let last_seen = active["lastSeenAt"].as_i64().expect("registration stamps last seen");
+
+    ok(&state, "local.system.revoke", json!({"name": name})).await;
+    let revoked = ok(&state, "local.system.show", json!({"name": name})).await;
+    assert_eq!(revoked["state"], "revoked");
+    assert_eq!(revoked["lastSeenAt"], json!(last_seen), "revocation does not erase historical activity");
+}
+
+#[tokio::test]
 async fn every_method_is_forbidden_without_operator_proof() {
     let state = state().await;
     ensure(&state, "guarded", SHA_A).await;
@@ -496,6 +543,17 @@ async fn activity_ledger_is_bounded_to_the_last_fifty_entries() {
 }
 
 #[tokio::test]
+async fn default_script_name_can_be_a_normal_nested_absolute_path() {
+    let state = state().await;
+    let path = "/home/worker/projects/egregore/labs/automation/fixtures/integration/desktop-platform/observability/presence-and-runtime/reporting/scripts/watch-status.py";
+    assert!(path.len() > 128);
+    let first = ok(&state, "local.system.ensure", ensure_params(path, path, SHA_A)).await;
+    let again = ok(&state, "local.system.ensure", ensure_params(path, path, SHA_A)).await;
+    assert_eq!(first["name"], path);
+    assert_eq!(first["agentId"], again["agentId"]);
+}
+
+#[tokio::test]
 async fn minted_credential_lets_an_app_registration_act_as_the_system_identity() {
     let state = state().await;
     let ensured = ensure(&state, "buildbox-watch", SHA_A).await;
@@ -555,6 +613,68 @@ async fn minted_credential_lets_an_app_registration_act_as_the_system_identity()
     assert!(
         list[0]["lastSeenAt"].as_i64().is_some(),
         "registration stamps last seen: {list}"
+    );
+    assert_eq!(
+        whoami.agent_id,
+        Some(AgentId(agent_id)),
+        "whoami reports the app's established durable identity"
+    );
+}
+
+#[tokio::test]
+async fn system_app_registration_returns_its_established_durable_id() {
+    let state = state().await;
+    let name = "receipt-app";
+    let ensured = ensure(&state, name, SHA_A).await;
+    let agent_id = ensured["agentId"].as_str().unwrap();
+
+    let registered = state
+        .identity
+        .register(app_register(name, agent_id, credential_of(&ensured)))
+        .await
+        .expect("credential-bound app registration");
+
+    assert_eq!(registered.agent_id, Some(AgentId(agent_id.into())));
+}
+
+#[tokio::test]
+async fn system_app_same_key_registration_preserves_its_durable_binding() {
+    let state = state().await;
+    let name = "resume-app";
+    let ensured = ensure(&state, name, SHA_A).await;
+    let agent_id = ensured["agentId"].as_str().unwrap();
+    let request = app_register(name, agent_id, credential_of(&ensured));
+
+    let initial = state
+        .identity
+        .register(request.clone())
+        .await
+        .expect("credential-bound app registration");
+    let sessions = Sessions::new(&state.store);
+    let initial_row = sessions
+        .find_by_session_id(&initial.session_id)
+        .await
+        .unwrap()
+        .expect("initial app session");
+    assert_eq!(initial_row.agent_id.as_deref(), Some(agent_id));
+
+    let resumed = state
+        .identity
+        .register(request)
+        .await
+        .expect("credential-bound app re-registration");
+    assert_eq!(resumed.session_id, initial.session_id);
+    let resumed_row = sessions
+        .find_by_session_id(&resumed.session_id)
+        .await
+        .unwrap()
+        .expect("resumed app session");
+    assert_eq!(resumed_row.kind, "local.app");
+    assert_eq!(resumed_row.tier, "agent");
+    assert_eq!(
+        resumed_row.agent_id.as_deref(),
+        Some(agent_id),
+        "successful re-registration must preserve the session's durable identity"
     );
 }
 
