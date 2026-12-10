@@ -114,6 +114,27 @@ class MessagingTests(unittest.IsolatedAsyncioTestCase):
                     await getattr(messaging, case['call'])(*case['args'], **case['kwargs'])
                 self.assertEqual(self.requests, [])
 
+    async def test_t898_error_body_cleanup_cannot_outlive_the_deadline(self):
+        release = asyncio.Event()
+
+        class SlowClose(Chunks):
+            async def aclose(self):
+                await release.wait()
+                await super().aclose()
+
+        _, messaging = self.make(httpx.Response(403, stream=SlowClose([bytes(64 * 1024 + 1)])))
+        task = asyncio.create_task(messaging.whoami())
+        try:
+            done, _ = await asyncio.wait([task], timeout=1.5)
+            self.assertIn(task, done, 'GatewayError still pending after 1.5s')
+            with self.assertRaises(GatewayError) as raised:
+                await task
+            self.assertEqual(raised.exception.status_code, 403)
+            self.assertEqual(len(self.requests), 1)
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
     # --- transport behaviour ---------------------------------------------------------------
 
     async def test_empty_body_is_none(self):

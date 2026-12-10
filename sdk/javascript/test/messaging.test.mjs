@@ -129,6 +129,26 @@ test('non-2xx cancels the response body', async () => {
   assert.equal(cancelled, true);
 });
 
+test('T-898 r2: closing an error body cannot defer the settled status past the deadline', async () => {
+  let release; let timer;
+  const released = new Promise(resolve => { release = resolve; });
+  const body = new ReadableStream({
+    start(controller) { controller.enqueue(new Uint8Array(64 * 1024 + 1)); },
+    cancel() { return released; },
+  });
+  const { calls, fetch } = fake(() => new Response(body, { status: 403 }));
+  const nexus = client(fetch);
+  const result = nexus.messaging.whoami().then(v => v, e => e);
+  try {
+    const value = await Promise.race([result, new Promise(resolve => {
+      timer = setTimeout(() => resolve('GatewayError still pending after 1.5s'), 1500);
+    })]);
+    assert.ok(value instanceof GatewayError, String(value));
+    assert.equal(value.statusCode, 403);
+    assert.equal(calls.length, 1);
+  } finally { clearTimeout(timer); release(); await result; await nexus.close(); }
+});
+
 test('response shape checks', async () => {
   let body;
   const { fetch } = fake(() => respond(200, body));
