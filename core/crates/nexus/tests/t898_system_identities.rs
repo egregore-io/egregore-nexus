@@ -1398,3 +1398,93 @@ async fn system_identity_dms_across_policy_groups_and_posts_to_any_thread() {
         .await
         .expect_err("an agent still needs thread membership");
 }
+
+// Earl 12-10, list A (automatic for a system identity, no declaration): thread management,
+// reading what the user can see except other agents' DMs, and prompting/interrupting agents.
+
+#[tokio::test]
+async fn system_identity_renames_threads_and_an_agent_still_cannot() {
+    let state = state().await;
+    state
+        .identity
+        .register(plain_register("blake", Tier::Agent, Kind::Agent))
+        .await
+        .unwrap();
+    let blake = state.identity.resolve("default", "blake").await.unwrap();
+    state
+        .bus
+        .create_thread(
+            &blake,
+            nexus_contracts::CreateThreadRequest {
+                name: "lane-a".into(),
+                members: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let rename = |name: &str, new_name: &str| nexus_contracts::RenameThreadRequest {
+        name: name.into(),
+        new_name: new_name.into(),
+    };
+    state
+        .bus
+        .rename_thread(&blake, rename("lane-a", "lane-b"))
+        .await
+        .expect_err("an agent still cannot rename threads");
+    let system = system_caller(&state, "thread-keeper").await;
+    state
+        .bus
+        .rename_thread(&system, rename("lane-a", "lane-b"))
+        .await
+        .expect("a system identity renames threads");
+
+    // The daemon's own `thread.rename` method applies the same rule.
+    let rpc = |caller: nexus_contracts::Caller, from: &str, to: &str| {
+        let state = state.clone();
+        let params = serde_json::to_value(rename(from, to)).unwrap();
+        async move {
+            nexus::daemon::dispatch(
+                &state,
+                Some(caller),
+                nexus_contracts::Request {
+                    jsonrpc: nexus_contracts::JSONRPC_VERSION.to_string(),
+                    id: Some(nexus_contracts::RequestId::Num(1)),
+                    method: "thread.rename".into(),
+                    params: Some(params),
+                },
+            )
+            .await
+        }
+    };
+    assert!(rpc(blake, "lane-b", "lane-c").await.error.is_some());
+    let renamed = rpc(system, "lane-b", "lane-c").await;
+    assert!(renamed.error.is_none(), "{:?}", renamed.error);
+}
+
+#[tokio::test]
+async fn system_identity_may_prompt_and_interrupt_any_agent_without_a_grant() {
+    use nexus::daemon::services::acp_session::authorize;
+    let state = state().await;
+    let target = state
+        .identity
+        .register(plain_register("worker", Tier::Agent, Kind::Agent))
+        .await
+        .unwrap();
+    let target_agent = target.agent_id.clone().unwrap().0;
+    state
+        .identity
+        .register(plain_register("bystander", Tier::Agent, Kind::Agent))
+        .await
+        .unwrap();
+    let bystander = state.identity.resolve("default", "bystander").await.unwrap();
+    authorize(&state.store, &bystander, &target_agent, &target.session_id, true)
+        .await
+        .expect_err("an agent without a grant cannot control another agent");
+
+    let system = system_caller(&state, "nudger").await;
+    for write in [false, true] {
+        authorize(&state.store, &system, &target_agent, &target.session_id, write)
+            .await
+            .expect("a system identity observes and controls agents without a grant");
+    }
+}

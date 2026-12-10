@@ -294,6 +294,16 @@ async fn only_the_owner_an_admin_or_a_grantee_may_read_the_lane() {
     let granted = call(&state, viewer, &request(OWNER)).await.unwrap();
     assert_eq!(granted.page.rows.len(), 3);
 
+    // A system identity (an SDK script, Earl 12-10) reads what the user can see.
+    let system = call(
+        &state,
+        caller("reminder", "s_reminder", Tier::System),
+        &request(OWNER),
+    )
+    .await
+    .unwrap();
+    assert_eq!(system.page.rows.len(), 3);
+
     // An unknown session is not found, even for an admin.
     let missing = call(
         &state,
