@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -188,6 +189,28 @@ describe("committed peer DM receiver failure", () => {
     expect(notices.rows).toHaveLength(1);
     expect(notices.rows[0]!.to_agent_id).toBeNull();
     expect(JSON.parse(String(notices.rows[0]!.provenance_json)).kind).toBe(Kind.Notification);
+  });
+
+  it("T-1203: a legitimate failure notice survives binding the original owner's durable identity", async () => {
+    const f = await fixture("origin");
+    await origin(f, true);
+    await applyCanonicalProjection(f.db, {
+      version: 1,
+      daemonEpoch: "owner-upgrade",
+      seq: 1,
+      eventId: "owner-identity-1",
+      occurredAt: 2,
+      kind: "identity.upserted",
+      payload: {
+        agentId: "h_owner", name: "operator", kind: "local.human", project: "default",
+        role: "owner", tier: "admin",
+      },
+    });
+    const result = await f.reporter.receive(report(), f.ctx);
+    expect(result.ok).toBe(true);
+    expect(f.submissions).toHaveLength(0);
+    const notices = await f.db.execute("SELECT * FROM bus_messages WHERE from_name = 'peer.delivery.failure'");
+    expect(notices.rows).toHaveLength(1);
   });
 
   it("retains a lost report ACK and resends only the same report, never the original DM", async () => {

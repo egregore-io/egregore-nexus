@@ -1,18 +1,23 @@
+// @vitest-environment node
+
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createClient } from "@libsql/client";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { Kind, Locality, Tier } from "@shared/types";
 import { historyRowsToPaneMessages } from "../../modules/pane/messageHistory";
 import { messageToAguiEvents } from "../agui/mapMessage";
 import { createGatewayNowStore } from "../now/nowStore.mjs";
-import { canonicalMessagesForTargetAfter } from "../messagePost/readView";
+import { canonicalMessagesForTargetAfter, createReadViewMessagePostRegistry } from "../messagePost/readView";
 import { applyCanonicalProjection } from "../projection/apply";
-import { canonicalMembers } from "../read/canonical";
+import type { ProjectionFrame } from "../projection/consumer";
+import { GatewayProjectionService } from "../projection/service";
+import { canonicalMembers, canonicalOwnerIdentity } from "../read/canonical";
+import { GatewayChangeBus } from "../store/changeBus";
 import { migrateGatewayStore } from "../store/migrations";
-import { getDmHistory } from "./handlers";
+import { getDmHistory, postMessage } from "./handlers";
 import type { ApiDeps, ApiRequest, GatewayCallerIdentity } from "./http";
 
 function makeOwnerPhoneCaller(name: string): GatewayCallerIdentity {
@@ -104,6 +109,50 @@ function makeReq(caller: GatewayCallerIdentity): ApiRequest {
 }
 
 describe("T-1203: durable human identity for phone owner DM history and live tail", () => {
+  it("T-1203 repro: the verified phone owner can reply to a durable inbox DM by message ID", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nexus-t1203-dm-reply-"));
+    const db = createClient({ url: `file:${join(dir, "gateway.db")}` });
+    try {
+      await migrateGatewayStore(db);
+      await applyCanonicalProjection(db, {
+        version: 1, daemonEpoch: "owner-reply", seq: 1, eventId: "owner-identity",
+        kind: "identity.upserted", occurredAt: 100,
+        payload: {
+          agentId: "h_owner", name: "Earl", kind: "local.human",
+          project: "default", role: "owner", tier: "admin",
+        },
+      });
+      await db.execute(`INSERT INTO bus_messages
+        (message_id, kind, from_name, from_agent_id, to_name, to_agent_id, body, provenance_json, created_at)
+        VALUES ('m_agent_reply', 'dm', 'trisha', 'a_trisha', 'Earl', 'h_owner', 'Ready for review', '{}', 101)`);
+      const sent: unknown[] = [];
+      const deps = {
+        canonicalDb: async () => db,
+        messagePost: {
+          send: async (body: unknown) => {
+            sent.push(body);
+            return { messageId: "m_owner_reply", fanout: 1 };
+          },
+        },
+      } as unknown as ApiDeps;
+      const req: ApiRequest = {
+        ...makeReq(makeOwnerPhoneCaller("Earl")),
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        body: { to: { verb: "reply", messageId: "m_agent_reply" }, body: "Thanks" },
+      };
+      const response = await postMessage({ deps, req, params: {} });
+      expect(response).toMatchObject({ status: 201 });
+      expect(sent).toEqual([expect.objectContaining({
+        to: { verb: "dm", name: "trisha", agentId: "a_trisha" },
+      })]);
+    } finally {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("keeps owner DMs and agent replies in one conversation across operator replies, legacy rows, and renames without leaking owner into members", async () => {
     const dir = await mkdtemp(join(tmpdir(), "nexus-t1203-dm-"));
     const db = createClient({ url: `file:${join(dir, "gateway.db")}` });
@@ -362,6 +411,95 @@ describe("T-1203: durable human identity for phone owner DM history and live tai
     );
       expect(durReplyEvents[0]?.role).toBe("assistant");
     } finally {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("delivers a DM committed after the durable owner's live tail is ready", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nexus-t1203-live-dm-"));
+    const db = createClient({ url: `file:${join(dir, "gateway.db")}` });
+    const changeBus = new GatewayChangeBus();
+    const registry = createReadViewMessagePostRegistry({
+      changeBus,
+      fetchMessages: (target, opts) => canonicalMessagesForTargetAfter(db, target, opts),
+    });
+    let receive!: (frame: ProjectionFrame) => void;
+    const ackProjection = vi.fn();
+    const projection = new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections(handlers) {
+        receive = handlers.onFrame;
+        return () => {};
+      },
+      ackProjection,
+      close() {},
+    }, changeBus);
+    try {
+      await migrateGatewayStore(db);
+      const ownerId = "h_owner_earl_001";
+      const trishaId = "a_trisha_001";
+      await applyCanonicalProjection(db, {
+        version: 1,
+        daemonEpoch: "boot_live",
+        seq: 1,
+        eventId: "evt_live_agent",
+        kind: "identity.upserted",
+        occurredAt: 99,
+        payload: { agentId: trishaId, name: "trisha", kind: "local.agent", project: "default", tier: "agent" },
+      });
+      await applyCanonicalProjection(db, {
+        version: 1,
+        daemonEpoch: "boot_live",
+        seq: 2,
+        eventId: "evt_live_owner",
+        kind: "identity.upserted",
+        occurredAt: 100,
+        payload: { agentId: ownerId, name: "Earl", kind: "local.human", project: "default", role: "owner", tier: "admin" },
+      });
+      const owner = await canonicalOwnerIdentity(db);
+      expect(owner?.agentId).toBe(ownerId);
+      await projection.start();
+
+      const target = { verb: "dm", name: "trisha", agentId: trishaId } as const;
+      const tailOptions = { after: 100, selfName: "Earl", selfAgentId: owner?.agentId };
+      const onMessage = vi.fn();
+      const source = registry.createSource({ target, ...tailOptions, onMessage });
+      await source.ready;
+      expect(onMessage).not.toHaveBeenCalled();
+
+      receive({
+        t: "projection",
+        event: {
+          version: 1,
+          daemonEpoch: "boot_live",
+          seq: 3,
+          eventId: "message:m_live_reply",
+          kind: "message.accepted",
+          occurredAt: 101,
+          payload: {
+            messageId: "m_live_reply",
+            scope: "dm",
+            fromName: "trisha",
+            fromAgentId: trishaId,
+            toName: "operator",
+            toAgentId: ownerId,
+            body: "live reply to Earl",
+            createdAt: 101,
+          },
+        },
+      });
+      await vi.waitFor(() => expect(ackProjection).toHaveBeenCalledWith(expect.objectContaining({ throughSeq: 3 })));
+      expect(changeBus.revision(`dm:${trishaId}`)).toBe(1);
+      const committed = await canonicalMessagesForTargetAfter(db, target, tailOptions);
+      expect(committed.map((message) => message.id)).toEqual(["m_live_reply"]);
+      await vi.waitFor(() => expect(onMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        id: "m_live_reply",
+        body: "live reply to Earl",
+      })));
+    } finally {
+      registry.close();
+      await projection.close();
       db.close();
       await rm(dir, { recursive: true, force: true });
     }
