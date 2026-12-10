@@ -69,7 +69,7 @@ function formatCountdown(expiresAt: number, now: number): string {
   return `${mins}m ${String(secs).padStart(2, "0")}s`;
 }
 
-function formatLastSeen(lastSeenAt: number | null): string {
+export function formatLastSeen(lastSeenAt: number | null): string {
   if (!lastSeenAt) return "Never";
   const diffSec = Math.max(0, Math.round((Date.now() - lastSeenAt) / 1000));
   if (diffSec < 60) return `${diffSec}s ago`;
@@ -80,12 +80,12 @@ function formatLastSeen(lastSeenAt: number | null): string {
   return `${Math.round(hrs / 24)}d ago`;
 }
 
-function errorMessageOf(error: unknown, fallback: string): string {
+export function errorMessageOf(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message) return error.message;
   return fallback;
 }
 
-interface PairingModalProps {
+export interface PairingModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   issued: IssuedEnrollmentDto | null;
@@ -93,7 +93,7 @@ interface PairingModalProps {
   pending: boolean;
 }
 
-function PairingModal({ open, onOpenChange, issued, error, pending }: PairingModalProps) {
+export function PairingModal({ open, onOpenChange, issued, error, pending }: PairingModalProps) {
   const [now, setNow] = useState(() => Date.now());
   const [copied, setCopied] = useState(false);
 

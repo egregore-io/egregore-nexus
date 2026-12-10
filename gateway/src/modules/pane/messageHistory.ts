@@ -4,14 +4,17 @@ import { gatewayFetch } from "@app/gatewayClient";
 import type { Ack, SendTarget } from "@shared/types";
 
 import { gatewayError, parseQualifiedName } from "./remoteMember";
-import type { PaneMessage } from "./types";
+import type { PaneMessage, SystemItem, SystemRow } from "./types";
 
 export interface GatewayHistoryRow {
   messageId: string;
   from: string;
   fromAgentId?: string;
+  /** Set by the Gateway on the caller's own messages: the only mark for "mine". */
   fromSelf?: boolean;
   fromKind?: string;
+  /** Sent by headless auto-reply. */
+  autoReply?: boolean;
   when?: number;
   body: string;
   cursor?: { createdAt: number; rowid: number; opaque?: string };
@@ -62,23 +65,96 @@ export function historyPath(
   return `${resource}?${params.toString()}`;
 }
 
+/** A whole delivered envelope: opening tag first, closing tag last. A quoted tag in prose is not one. */
+const BATCH_ENVELOPE = /^\s*<nexus-batch(?:\s[^>]*)?>[\s\S]*<\/nexus-batch>\s*$/;
+// Every `<nexus>` entry, bare ones included: a bare entry has no sender, so the envelope stays text.
+const BATCH_ITEM = /<nexus(?:\s+([^>]*))?>([\s\S]*?)<\/nexus>/g;
+const ATTR = /([a-z_]+)="([^"]*)"/g;
+
+/**
+ * Parse a raw `<nexus-batch …>` envelope (the daemon's drained-delivery wrapper) into its
+ * messages, each under its real sender. Returns `null` when `body` is not a batch envelope.
+ */
+export function parseNexusBatch(body: string): SystemItem[] | null {
+  if (!BATCH_ENVELOPE.test(body)) return null;
+  const items: SystemItem[] = [];
+  for (const match of body.matchAll(BATCH_ITEM)) {
+    const attrs: Record<string, string> = {};
+    for (const [, key, value] of (match[1] ?? "").matchAll(ATTR)) attrs[key!] = value!;
+    const who = attrs.from?.trim();
+    // One rule: if any entry has no sender, nothing in the envelope is a delivered message and the
+    // whole envelope stays ordinary text (so a bare entry is never dropped).
+    if (!who) return null;
+    const where = attrs.thread ? `#${attrs.thread}` : attrs.topic ? `topic ${attrs.topic}` : undefined;
+    items.push({
+      who,
+      glyph: (who.trim()[0] ?? "?").toUpperCase(),
+      body: match[2]!.trim(),
+      ...(where ? { where } : {}),
+    });
+  }
+  // Only an envelope that attributes at least one message to a sender becomes a batch row.
+  return items.length > 0 ? items : null;
+}
+
+const FAILURE_SENDER = /delivery[._-]?fail/i;
+
+/**
+ * The system row for a message, if it is one: a delivered `<nexus-batch>` envelope (whoever
+ * recorded it) or a Gateway notification. Shared by Message Post history and the agent-session
+ * stream so both lanes render the same row.
+ */
+export function systemRowFor(row: Pick<GatewayHistoryRow, "from" | "fromKind" | "body">): SystemRow | undefined {
+  const batch = parseNexusBatch(row.body);
+  if (batch) {
+    const n = batch.length;
+    return {
+      kind: "batch",
+      label: n === 1 ? "1 message delivered together" : `${n} messages delivered together`,
+      items: batch,
+    };
+  }
+  if (row.fromKind !== "notification") return undefined;
+  const alert = FAILURE_SENDER.test(row.from);
+  const firstLine = row.body.split("\n").find((line) => line.trim())?.trim() ?? row.body;
+  return {
+    kind: "notification",
+    label: alert ? firstLine : `${row.from} · ${firstLine}`,
+    items: [{ who: row.from, glyph: (row.from.trim()[0] ?? "?").toUpperCase(), body: row.body }],
+    ...(alert ? { alert: true } : {}),
+  };
+}
+
 export function historyRowsToPaneMessages(
   rows: GatewayHistoryRow[],
   you?: { who: string; glyph: string },
 ): PaneMessage[] {
   return rows.map((row) => {
-    const isYou = row.fromSelf === true || (!!you && row.from === you.who);
+    const system = systemRowFor(row);
+    // A notification or a delivered batch is never the operator's own message, whatever its
+    // `from` or `fromSelf` says (T-1205). Otherwise `fromSelf` marks "mine"; the name match is
+    // the fallback for Gateways that do not send `fromSelf` yet.
+    // A supplied `fromSelf` decides; without it, the name fallback applies only to a human sender
+    // (an agent that shares the operator's display name is never "you").
+    const nameFallback =
+      row.fromSelf === undefined &&
+      (row.fromKind === undefined || row.fromKind === "human") &&
+      !!you &&
+      row.from === you.who;
+    const isYou = !system && (row.fromSelf === true || nameFallback);
     const node = isYou ? undefined : parseQualifiedName(row.from)?.node;
     return {
       id: row.messageId,
       who: isYou && you ? you.who : row.from,
       glyph: isYou && you ? you.glyph : row.from.charAt(0).toUpperCase() || "?",
-      chip: isYou ? "you" : row.fromKind === "human" ? "human" : "agent",
+      chip: system ? "notification" : isYou ? "you" : row.fromKind === "human" ? "human" : "agent",
       ...(isYou ? { isYou: true } : {}),
       ...(node ? { node } : {}),
+      ...(system ? { system } : {}),
+      ...(row.autoReply ? { autoReply: true } : {}),
       time: row.when ? new Date(row.when).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : undefined,
       ...(row.cursor ? { messageCursor: row.cursor } : {}),
-      blocks: [{ b: "p", runs: [{ t: "text", v: row.body }] }],
+      blocks: system ? [] : [{ b: "p", runs: [{ t: "text", v: row.body }] }],
     } satisfies PaneMessage;
   });
 }

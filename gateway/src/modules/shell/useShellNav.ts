@@ -21,7 +21,7 @@ import { useCurrentIdentity } from "@app/identity";
 import { qk } from "@shared/queryKeys";
 import { isAgentMember } from "@shared/entityKind";
 import type { MemberCandidate } from "@modules/pane/liveData";
-import { normalizePresence, remoteNodeOf } from "@modules/pane/remoteMember";
+import { memberPresence, normalizePresence, remoteNodeOf } from "@modules/pane/remoteMember";
 import type {
   MemberRow,
   ProjectRow,
@@ -151,6 +151,27 @@ export function useDms() {
           && presence(m.presence) !== "offline"
           && isAddressableMember(m))
       .map(toDm)),
+    staleTime: STALE,
+  });
+}
+
+/**
+ * Real members → the phone Agents list: every addressable agent (offline and unreachable
+ * included, so the list can fold them), with `idle` kept apart from `online` and the agent's
+ * current work. Same members query and row mapping as the DM rail.
+ */
+export function useAgentRoster() {
+  return useQuery({
+    ...ROSTER_REFRESH,
+    queryKey: qk.members("all"),
+    queryFn: () => getJson<MemberRow[]>("/api/v1/members?includeOffline=true"),
+    select: (rows) => localDmsFirst(rows
+      .filter((m): m is AddressableMember => m.kind !== "human" && isAddressableMember(m))
+      .map((m) => ({
+        ...toDm(m),
+        presence: memberPresence(m.presence),
+        ...(m.currentWork?.trim() ? { currentWork: m.currentWork.trim() } : {}),
+      }))),
     staleTime: STALE,
   });
 }

@@ -363,8 +363,11 @@ export function LoginPage({
   }
 
   return (
-    <div className="fixed inset-0 flex items-center justify-center bg-bg-primary px-4">
-      <div className="w-[440px] max-w-[calc(100vw-2rem)] rounded-btn border border-border-subtle bg-bg-secondary p-7 shadow-[var(--lens-shadow-elevated)]">
+    <div className="fixed inset-0 flex items-center justify-center overflow-y-auto bg-bg-primary px-4 pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)]">
+      <div
+        data-login-card=""
+        className="w-[440px] max-w-[calc(100vw-2rem)] rounded-btn border border-border-subtle bg-bg-secondary p-7 shadow-[var(--lens-shadow-elevated)] max-sm:max-w-full max-sm:border-0 max-sm:bg-transparent max-sm:px-1 max-sm:shadow-none"
+      >
         <h1 className="mb-4 text-[15px] font-semibold text-text-normal">
           {isOwnerIntent ? "Claim ownership with a passkey" : "Sign in with passkey"}
         </h1>
