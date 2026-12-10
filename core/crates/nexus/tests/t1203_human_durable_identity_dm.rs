@@ -127,6 +127,62 @@ async fn t1203_existing_agent_with_operator_display_name_does_not_block_owner_se
 }
 
 #[tokio::test]
+async fn t1203_existing_app_session_display_name_does_not_block_owner_send() {
+    let state = test_state().await;
+    for (name, key, kind) in [
+        ("buildoperator", "ck_build_app", Kind::App),
+        ("reviewer", "ck_review_agent", Kind::Agent),
+    ] {
+        let registered = state
+            .identity
+            .register(RegisterRequest {
+                name: Some(name.into()),
+                agent_id: None,
+                harness: HarnessId::new("claude").unwrap(),
+                harness_session_id: format!("fixture_{name}"),
+                project: "default".into(),
+                client_key: key.into(),
+                runtime_credential: None,
+                tier: Tier::Agent,
+                kind: Some(kind),
+                locality: Locality::Local,
+                access: None,
+                role: None,
+                cwd: None,
+            })
+            .await
+            .expect("ordinary app/agent registration");
+        if kind == Kind::App {
+            assert!(
+                registered.agent_id.is_none(),
+                "app reserves only the session label"
+            );
+        }
+    }
+    let result = state
+        .bus
+        .send(
+            &local_operator_caller("buildoperator"),
+            SendRequest {
+                to: SendTarget::dm_name("reviewer"),
+                summary: None,
+                body: "review requested".into(),
+                mention: vec![],
+                metadata: None,
+                idempotency_key: None,
+                auto_reply: false,
+            },
+        )
+        .await
+        .expect("an existing app with the same display name must not block the owner's DM");
+    assert_eq!(result.fanout, Some(1));
+    assert!(message_agent_ids(&state.store, &result.message_id.0)
+        .await
+        .0
+        .is_some_and(|id| id.starts_with("h_")));
+}
+
+#[tokio::test]
 async fn t1203_owner_uses_durable_nexus_identity_for_dms_replies_and_renames() {
     let state = test_state().await;
 
