@@ -6164,4 +6164,205 @@ describe("AG-UI ACP lane bridge integration", () => {
       vi.useRealTimers();
     }
   });
+
+  it("T-1202: CommandQueueHub fails only the denied target on 403 snapshot refresh while sibling target keeps receiving snapshots", async () => {
+    vi.useFakeTimers();
+    const { CommandQueueHub } = await loadWs();
+    let seqA = 1;
+    let seqB = 1;
+    let denyTargetA = false;
+    let emitEventForB = false;
+
+    const hub = new CommandQueueHub({
+      commandQueueEventPollMs: 100,
+      commandQueueObservationPollMs: 60_000,
+      commandQueueIdleObservationPollMs: 0,
+      commandQueueObservationConnector: null,
+      fetchHandler: async (request: Request) => {
+        const url = new URL(request.url);
+        if (url.searchParams.has("eventsAfter")) {
+          if (emitEventForB) {
+            emitEventForB = false;
+            seqB = 2;
+            return Response.json({
+              events: [{
+                seq: 2,
+                sessionId: "s_b",
+                commandId: "cmd_b2",
+                state: "queued",
+                mode: "queue",
+                revision: 2,
+              }],
+              nextSeq: 2,
+              latestSeq: 2,
+              gap: false,
+            });
+          }
+          return Response.json({ events: [], nextSeq: seqB, latestSeq: seqB, gap: false });
+        }
+        const name = url.searchParams.get("name");
+        if (name === "a") {
+          if (denyTargetA) {
+            return Response.json({ error: "agent resource is not granted" }, { status: 403 });
+          }
+          return Response.json({
+            target: "a",
+            sessionId: "s_a",
+            seq: seqA,
+            revision: seqA,
+            commands: [],
+            turnActive: false,
+          });
+        }
+        return Response.json({
+          target: "b",
+          sessionId: "s_b",
+          seq: seqB,
+          revision: seqB,
+          commands: seqB === 2 ? [{ commandId: "cmd_b2", state: "queued", revision: 2, seq: 2 }] : [],
+          turnActive: false,
+        });
+      },
+    });
+
+    const snapshotsA: Array<Record<string, unknown>> = [];
+    const errorsA: Array<{ error: string; details: Record<string, unknown> }> = [];
+    const snapshotsB: Array<Record<string, unknown>> = [];
+    const transitionsB: unknown[] = [];
+    const errorsB: Array<{ error: string; details: Record<string, unknown> }> = [];
+    const sharedHeaders = { authorization: "Bearer bt_shared" };
+
+    const offA = hub.subscribe(
+      new Request("http://127.0.0.1/api/agui/ws?session=a", { headers: sharedHeaders }),
+      { name: "a", agentId: "a_a", expectedSessionId: "s_a" },
+      {
+        onSnapshot: (snap: Record<string, unknown>) => snapshotsA.push(snap),
+        onTransition: () => {},
+        onError: (error: string, details: Record<string, unknown>) => errorsA.push({ error, details }),
+        onRestored: () => {},
+      },
+    );
+    const offB = hub.subscribe(
+      new Request("http://127.0.0.1/api/agui/ws?session=b", { headers: sharedHeaders }),
+      { name: "b", agentId: "a_b", expectedSessionId: "s_b" },
+      {
+        onSnapshot: (snap: Record<string, unknown>) => snapshotsB.push(snap),
+        onTransition: (ev: unknown) => transitionsB.push(ev),
+        onError: (error: string, details: Record<string, unknown>) => errorsB.push({ error, details }),
+        onRestored: () => {},
+      },
+    );
+
+    try {
+      await vi.advanceTimersByTimeAsync(10);
+      expect(snapshotsA).toHaveLength(1);
+      expect(snapshotsB).toHaveLength(1);
+      expect(errorsA).toHaveLength(0);
+      expect(errorsB).toHaveLength(0);
+
+      // 403 on target A's snapshot refresh fails ONLY target A with fatal:true.
+      denyTargetA = true;
+      hub.requestRefresh?.({ name: "a", agentId: "a_a", expectedSessionId: "s_a" });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(errorsA).toEqual([
+        { error: "agent resource is not granted", details: { phase: "refresh", fatal: true } },
+      ]);
+      expect(errorsB).toHaveLength(0);
+
+      // Sibling target B in the same auth group stays ready and keeps receiving transitions + snapshots.
+      emitEventForB = true;
+      await vi.advanceTimersByTimeAsync(120);
+      expect(errorsB).toHaveLength(0);
+      expect(transitionsB).toHaveLength(1);
+      expect(snapshotsB.length).toBeGreaterThanOrEqual(2);
+      expect(snapshotsB.at(-1)?.seq).toBe(2);
+    } finally {
+      offA();
+      offB();
+      vi.useRealTimers();
+    }
+  });
+
+  it("T-1202: CommandQueueHub fails the whole auth group with fatal:true on 403 events poll and stops dead polling", async () => {
+    vi.useFakeTimers();
+    const { CommandQueueHub } = await loadWs();
+    let denyEvents = false;
+    let eventPollsDenied = 0;
+
+    const hub = new CommandQueueHub({
+      commandQueueEventPollMs: 100,
+      commandQueueObservationPollMs: 60_000,
+      commandQueueIdleObservationPollMs: 0,
+      commandQueueObservationConnector: null,
+      fetchHandler: async (request: Request) => {
+        const url = new URL(request.url);
+        if (url.searchParams.has("eventsAfter")) {
+          if (denyEvents) {
+            eventPollsDenied += 1;
+            return Response.json({ error: "device session revoked" }, { status: 403 });
+          }
+          return Response.json({ events: [], nextSeq: 1, latestSeq: 1, gap: false });
+        }
+        const name = url.searchParams.get("name");
+        return Response.json({
+          target: name,
+          sessionId: `s_${name}`,
+          seq: 1,
+          revision: 1,
+          commands: [],
+          turnActive: false,
+        });
+      },
+    });
+
+    const errorsA: Array<{ error: string; details: Record<string, unknown> }> = [];
+    const errorsB: Array<{ error: string; details: Record<string, unknown> }> = [];
+    const sharedHeaders = { authorization: "Bearer bt_group_403" };
+
+    const offA = hub.subscribe(
+      new Request("http://127.0.0.1/api/agui/ws?session=a", { headers: sharedHeaders }),
+      { name: "a", agentId: "a_a", expectedSessionId: "s_a" },
+      {
+        onSnapshot: () => {},
+        onTransition: () => {},
+        onError: (error: string, details: Record<string, unknown>) => errorsA.push({ error, details }),
+        onRestored: () => {},
+      },
+    );
+    const offB = hub.subscribe(
+      new Request("http://127.0.0.1/api/agui/ws?session=b", { headers: sharedHeaders }),
+      { name: "b", agentId: "a_b", expectedSessionId: "s_b" },
+      {
+        onSnapshot: () => {},
+        onTransition: () => {},
+        onError: (error: string, details: Record<string, unknown>) => errorsB.push({ error, details }),
+        onRestored: () => {},
+      },
+    );
+
+    try {
+      await vi.advanceTimersByTimeAsync(10);
+      expect(errorsA).toHaveLength(0);
+      expect(errorsB).toHaveLength(0);
+
+      // 403 on events poll fails BOTH subscribers in the auth group with fatal:true.
+      denyEvents = true;
+      await vi.advanceTimersByTimeAsync(120);
+      expect(errorsA).toEqual([
+        { error: "device session revoked", details: { phase: "events", fatal: true } },
+      ]);
+      expect(errorsB).toEqual([
+        { error: "device session revoked", details: { phase: "events", fatal: true } },
+      ]);
+      expect(eventPollsDenied).toBe(1);
+
+      // Dead group must NOT keep polling after 403 fatal failure.
+      await vi.advanceTimersByTimeAsync(500);
+      expect(eventPollsDenied).toBe(1);
+    } finally {
+      offA();
+      offB();
+      vi.useRealTimers();
+    }
+  });
 });
