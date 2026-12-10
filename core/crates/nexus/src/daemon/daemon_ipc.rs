@@ -1020,6 +1020,28 @@ async fn handle_query(
             }),
         );
     }
+    if method.starts_with(super::system_identities::METHOD_PREFIX) {
+        // T-898: system identities are created and controlled only with local operator proof.
+        if !caller.as_ref().is_some_and(is_local_operator) {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                format!("{method} requires local operator authority"),
+            );
+        }
+        let caller = caller.expect("checked above");
+        let project = if caller.project.trim().is_empty() {
+            state.project.clone()
+        } else {
+            caller.project
+        };
+        return match super::system_identities::handle(&state.store, &method, params, &project)
+            .await
+        {
+            Ok(result) => DaemonIpcResponse::success(request_id, result),
+            Err(error) => store_failure(request_id, error),
+        };
+    }
     if method == "local.peerVisibility.resolveGroup" {
         return peer_visibility_group::handle_query(state, request_id, caller, params).await;
     }

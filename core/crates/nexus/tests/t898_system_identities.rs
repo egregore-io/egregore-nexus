@@ -219,7 +219,10 @@ async fn ensure_creates_once_then_reuses_and_returns_the_credential_only_once() 
     assert_eq!(credentials[0].secret_hash, hash_runtime_credential(&secret));
     assert!(!credentials[0].secret_hash.contains(&secret));
     let scopes: Vec<String> = serde_json::from_str(&credentials[0].scopes_json).unwrap();
-    assert!(scopes.iter().any(|scope| scope == "runtime:register"), "{scopes:?}");
+    assert!(
+        scopes.iter().any(|scope| scope == "runtime:register"),
+        "{scopes:?}"
+    );
 
     let list = ok(&state, "local.system.list", Value::Null).await;
     assert_eq!(list.as_array().expect("list array").len(), 1, "{list}");
@@ -297,7 +300,10 @@ async fn list_show_revoke_restore_round_trip() {
     assert_eq!(list.len(), 2);
     for entry in list {
         assert_eq!(entry["state"], "active", "{entry}");
-        assert!(entry["owner"].as_str().is_some_and(|o| !o.is_empty()), "{entry}");
+        assert!(
+            entry["owner"].as_str().is_some_and(|o| !o.is_empty()),
+            "{entry}"
+        );
         assert!(entry["createdAt"].as_i64().is_some(), "{entry}");
         assert!(entry["fingerprint"]["sha256"].is_string(), "{entry}");
     }
@@ -321,8 +327,14 @@ async fn list_show_revoke_restore_round_trip() {
             )
         })
         .collect();
-    assert!(states.contains(&("alpha".into(), "revoked".into())), "{states:?}");
-    assert!(states.contains(&("beta".into(), "active".into())), "{states:?}");
+    assert!(
+        states.contains(&("alpha".into(), "revoked".into())),
+        "{states:?}"
+    );
+    assert!(
+        states.contains(&("beta".into(), "active".into())),
+        "{states:?}"
+    );
 
     let restored = ok(&state, "local.system.restore", json!({"name": "alpha"})).await;
     assert_eq!(restored["state"], "active");
@@ -433,13 +445,23 @@ async fn invalid_inputs_are_rejected_before_touching_the_store() {
         json!({"name": "ok", "fingerprint": {"path": "/a.py", "sha256": format!("{}g", &SHA_A[1..])}}),
         json!({"name": "ok"}),
     ] {
-        let response = call(&state, Some(operator()), "local.system.ensure", params.clone()).await;
+        let response = call(
+            &state,
+            Some(operator()),
+            "local.system.ensure",
+            params.clone(),
+        )
+        .await;
         let error = response
             .error
             .unwrap_or_else(|| panic!("accepted invalid ensure {params}"));
         assert_eq!(error.code, codes::INVALID_PARAMS, "{params}: {error:?}");
     }
-    for method in ["local.system.show", "local.system.revoke", "local.system.restore"] {
+    for method in [
+        "local.system.show",
+        "local.system.revoke",
+        "local.system.restore",
+    ] {
         let response = call(
             &state,
             Some(operator()),
@@ -520,7 +542,10 @@ async fn minted_credential_lets_an_app_registration_act_as_the_system_identity()
     for method in ["local.operator.token", "local.system.list"] {
         let response = call(&state, Some(app_caller.clone()), method, Value::Null).await;
         assert_eq!(
-            response.error.expect("system identity is not the owner").code,
+            response
+                .error
+                .expect("system identity is not the owner")
+                .code,
             codes::FORBIDDEN,
             "{method}"
         );
@@ -546,13 +571,19 @@ async fn app_registration_cannot_bind_an_id_without_a_verified_credential() {
         .await
         .expect_err("app without credential cannot bind an agent_id");
     assert!(
-        missing.message.contains("only agent registrations may bind an agent_id"),
+        missing
+            .message
+            .contains("only agent registrations may bind an agent_id"),
         "{missing:?}"
     );
 
     let wrong = state
         .identity
-        .register(app_register("no-cred", &agent_id, Some("nexus_rt_wrong".into())))
+        .register(app_register(
+            "no-cred",
+            &agent_id,
+            Some("nexus_rt_wrong".into()),
+        ))
         .await
         .expect_err("app with a wrong credential cannot bind");
     assert_eq!(wrong.code, codes::UNAUTHORIZED, "{wrong:?}");
@@ -566,7 +597,9 @@ async fn app_registration_cannot_bind_an_id_without_a_verified_credential() {
         .await
         .expect_err("human cannot bind an agent_id");
     assert!(
-        human.message.contains("only agent registrations may bind an agent_id"),
+        human
+            .message
+            .contains("only agent registrations may bind an agent_id"),
         "{human:?}"
     );
 
@@ -629,7 +662,12 @@ async fn revoked_identity_credential_can_no_longer_register() {
     let ensured = ensure(&state, "revoked-app", SHA_A).await;
     let agent_id = ensured["agentId"].as_str().unwrap().to_string();
     let secret = credential_of(&ensured).unwrap();
-    ok(&state, "local.system.revoke", json!({"name": "revoked-app"})).await;
+    ok(
+        &state,
+        "local.system.revoke",
+        json!({"name": "revoked-app"}),
+    )
+    .await;
     let error = state
         .identity
         .register(app_register("revoked-app", &agent_id, Some(secret)))
