@@ -608,6 +608,26 @@ where
                 let response = failure(request.request_id, codes::UNAUTHORIZED, denial.message());
                 return write_connection_response(&mut stream, &state, &response).await;
             }
+        } else if let Some(key) = request
+            .caller
+            .as_ref()
+            .and_then(|caller| caller.client_key.as_deref())
+            .filter(|key| !key.is_empty())
+        {
+            // Same session-handle process binding as every other request (T-1234): this method is
+            // served before the ordinary request path, so it must not become a bypass for a
+            // handle copied out of an agent's environment.
+            if let Err(denied) = Box::pin(enforce_handle_binding(
+                &state,
+                key,
+                &provenance,
+                probe.as_ref(),
+            ))
+            .await
+            {
+                let response = failure(request.request_id, codes::UNAUTHORIZED, denied.message());
+                return write_connection_response(&mut stream, &state, &response).await;
+            }
         }
         let DaemonIpcCall::Query { params, .. } = request.call else {
             unreachable!()
