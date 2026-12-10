@@ -29,6 +29,7 @@ pub struct ClaudeHookRecord {
     pub session_id: Option<String>,
     pub prompt_id: Option<String>,
     pub kind: Option<String>,
+    pub source: Option<String>,
     pub valid: bool,
     pub prompt: Option<String>,
     pub agent_id: Option<String>,
@@ -84,6 +85,7 @@ pub fn parse_hook_record(value: &Value, end_offset: u64) -> ClaudeHookRecord {
         string_field(payload, &["agent_transcript_path", "agentTranscriptPath"]);
     let model = string_field(payload, &["model", "model_name", "modelName"])
         .or_else(|| payload.pointer("/message/model").and_then(string_value));
+    let source = string_field(payload, &["source"]);
     let task = (kind.as_deref() == Some("SubagentStart"))
         .then(|| {
             string_field(
@@ -170,6 +172,7 @@ pub fn parse_hook_record(value: &Value, end_offset: u64) -> ClaudeHookRecord {
         session_id,
         prompt_id,
         kind,
+        source,
         valid,
         prompt,
         agent_id,

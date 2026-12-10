@@ -200,6 +200,7 @@ impl TerminalWriter for T1030FakeClaude {
                             session_id: Some("native_t1030".into()),
                             prompt_id: Some(pid),
                             kind: Some("UserPromptSubmit".into()),
+                            source: None,
                             valid: true,
                             prompt: Some(submitted_entry.clone()),
                             agent_id: None,
