@@ -12,8 +12,9 @@ import { createClient, type Client } from "@libsql/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 
+import { CommandQueueState, SteerCapability } from "@shared/types";
 import { makeDispatch } from "../../routes/api/v1/$";
-import { handleWs, attachAguiWsUpgrade } from "../agui/ws.mjs";
+import { CommandQueueHub, handleWs, attachAguiWsUpgrade } from "../agui/ws.mjs";
 import type { DaemonIpcCaller } from "../daemon/ipc";
 import { handleConversationQueueGet, handleConversationQueuePost } from "../command/sessionQueue";
 import { handleConversationInterruptPost } from "../httpApi/conversation.interrupt";
@@ -1008,6 +1009,173 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
       { getIdentityDb: async () => env.db, canonicalDb: () => env.db, now: env.getClock, daemonQuery: fakeDaemonQuery },
     );
     expect(globalQueueDenied.status).toBe(403);
+  });
+
+  it("T-1202: an authorized device queue must not fail fatally because global events are forbidden", async () => {
+    const env = await setupNode();
+    const enabled = await env.dispatch(new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: true, carrierMode: "direct" }),
+    }));
+    expect(enabled.ok).toBe(true);
+    const { deviceId, token } = await env.pairAndVerify("T-1202 authorized device");
+    const granted = await env.dispatch(new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/grants`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ scopes: ["read"], resources: { agentIds: ["a_trisha"] } }),
+    }));
+    expect(granted.ok).toBe(true);
+
+    const headers = { authorization: `Bearer ${token}` };
+    const readQueue = (request: Request) => handleConversationQueueGet(request, {
+      getIdentityDb: async () => env.db,
+      canonicalDb: () => env.db,
+      now: env.getClock,
+      daemonQueueRead: async () => ({
+        target: "trisha", sessionId: "s_trisha", seq: 1, revision: 1, commands: [], turnActive: false,
+        steerCapability: SteerCapability.NativeSteer,
+      }),
+    });
+    const globalDenied = await readQueue(new Request(
+      "https://node.remote.egregorelabs.io/api/conversation/prompt?eventsAfter=0", { headers },
+    ));
+    expect(globalDenied.status).toBe(403);
+    expect(await globalDenied.json()).toMatchObject({ error: { code: "resource_not_granted" } });
+
+    const snapshots: unknown[] = [];
+    const errors: Array<{ error: string; phase: unknown; fatal: unknown }> = [];
+    const hub = new CommandQueueHub({
+      commandQueueEventPollMs: 25,
+      commandQueueObservationConnector: null,
+      fetchHandler: readQueue,
+    });
+    const stop = hub.subscribe(
+      new Request("https://node.remote.egregorelabs.io/api/agui/ws", { headers }),
+      { name: "trisha", agentId: "a_trisha", expectedSessionId: "s_trisha" },
+      {
+        onSnapshot: (snapshot: unknown) => snapshots.push(snapshot),
+        onTransition: () => {},
+        onRestored: () => {},
+        onError: (error: string, details: Record<string, unknown>) => errors.push({
+          error, phase: details.phase, fatal: details.fatal,
+        }),
+      },
+    );
+    try {
+      await vi.waitFor(() => expect(snapshots).toEqual([expect.objectContaining({ sessionId: "s_trisha" })]));
+      // Allow several event poll intervals without requiring a global read after
+      // the fix (the device must never be granted access to that endpoint).
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(errors.filter((error) => error.fatal === true)).toEqual([]);
+    } finally {
+      stop();
+    }
+  });
+
+  it.each([false, true])("T-1202: authorized device continues exact refreshes after global events 403 (first poll unavailable: %s)", async (firstPollUnavailable) => {
+    const env = await setupNode();
+    const enabled = await env.dispatch(new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: true, carrierMode: "direct" }),
+    }));
+    expect(enabled.ok).toBe(true);
+    const { deviceId, token } = await env.pairAndVerify("T-1202 refresh+revoke device");
+    const granted = await env.dispatch(new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/grants`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ scopes: ["read"], resources: { agentIds: ["a_trisha"] } }),
+    }));
+    expect(granted.ok).toBe(true);
+
+    let seq = 1;
+    let globalPollCalls = 0;
+    const headers = { authorization: `Bearer ${token}` };
+    const readQueue = (request: Request) => {
+      const url = new URL(request.url);
+      if (url.searchParams.has("eventsAfter")) {
+        globalPollCalls += 1;
+        if (firstPollUnavailable && globalPollCalls === 1) {
+          return Promise.resolve(Response.json({ error: "queue store loading" }, { status: 503 }));
+        }
+      }
+      return handleConversationQueueGet(request, {
+        getIdentityDb: async () => env.db,
+        canonicalDb: () => env.db,
+        now: env.getClock,
+        daemonQueueRead: async () => ({
+          target: "trisha",
+          sessionId: "s_trisha",
+          seq,
+          revision: seq,
+          commands: seq > 1
+            ? [{ commandId: "cmd_2", text: "follow-up", mode: "queue", state: CommandQueueState.Queued, revision: seq, seq, createdAt: 100 }]
+            : [],
+          turnActive: false,
+          steerCapability: SteerCapability.NativeSteer,
+        }),
+      });
+    };
+
+    const snapshots: Array<Record<string, unknown>> = [];
+    const errors: Array<{ error: string; phase: unknown; fatal: unknown }> = [];
+    const restored: number[] = [];
+    const expectedPolls = firstPollUnavailable ? 2 : 1;
+    const transientErrors = firstPollUnavailable
+      ? [{ error: "queue store loading", phase: "events", fatal: false }]
+      : [];
+    const hub = new CommandQueueHub({
+      commandQueueEventPollMs: 25,
+      commandQueueObservationConnector: null,
+      fetchHandler: readQueue,
+    });
+    const target = { name: "trisha", agentId: "a_trisha", expectedSessionId: "s_trisha" };
+    const stop = hub.subscribe(
+      new Request("https://node.remote.egregorelabs.io/api/agui/ws", { headers }),
+      target,
+      {
+        onSnapshot: (snapshot: unknown) => snapshots.push(snapshot as Record<string, unknown>),
+        onTransition: () => {},
+        onRestored: (seq: number) => restored.push(seq),
+        onError: (error: string, details: Record<string, unknown>) => errors.push({
+          error, phase: details.phase, fatal: details.fatal,
+        }),
+      },
+    );
+    try {
+      await vi.waitFor(() => expect(snapshots).toHaveLength(1));
+      await vi.waitFor(() => expect(globalPollCalls).toBe(expectedPolls));
+      expect(errors).toEqual(transientErrors);
+
+      // Exact-session queue updates keep arriving via refresh without retrying global events.
+      seq = 2;
+      hub.requestRefresh?.(target);
+      await vi.waitFor(() => expect(snapshots.at(-1)?.seq).toBe(2));
+      expect(globalPollCalls).toBe(expectedPolls);
+      expect(errors).toEqual(transientErrors);
+      // After a typed nonfatal queue.err, Lens keeps queue authority disabled
+      // until it receives the explicit restore signal, even with fresh snapshots.
+      await vi.waitFor(() => expect(restored).toHaveLength(firstPollUnavailable ? 1 : 0));
+
+      // Revoking the device's grant for a_trisha causes the next exact-session refresh to fail fatally.
+      const revoked = await env.dispatch(new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ scopes: ["read"], resources: { agentIds: [] } }),
+      }));
+      expect(revoked.ok).toBe(true);
+      seq = 3;
+      hub.requestRefresh?.(target);
+      await vi.waitFor(() =>
+        expect(errors).toEqual([
+          ...transientErrors,
+          expect.objectContaining({ phase: "refresh", fatal: true }),
+        ]),
+      );
+    } finally {
+      stop();
+    }
   });
 
   it("R3: live grant revocation/narrowing, expiry/idle timers, and held-auth revocation race close WS/SSE with zero gap", async () => {
