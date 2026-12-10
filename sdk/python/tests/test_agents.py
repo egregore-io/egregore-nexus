@@ -88,6 +88,11 @@ class AgentsTests(unittest.IsolatedAsyncioTestCase):
                 if 'status' in case:
                     self.assertEqual(raised.exception.status_code, case['status'])
                     self.assertIn('not retried', str(raised.exception))
+                if 'code' in case:
+                    self.assertEqual(raised.exception.code, case['code'])
+                    self.assertEqual(raised.exception.remote_message, case['remoteMessage'])
+                    if case['remoteMessage']:
+                        self.assertIn(case['remoteMessage'], str(raised.exception))
                 self.assertEqual(len(self.requests), 1, 'never retried')
 
     async def test_fixture_invalid_calls_never_reach_the_transport(self):

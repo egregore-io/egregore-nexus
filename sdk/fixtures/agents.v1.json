@@ -116,7 +116,8 @@
     {"name": "launch ack without sessionId is a ProtocolError", "call": "launch", "args": ["claude"], "kwargs": {}, "response": {"status": 201, "body": {}}, "error": "ProtocolError"},
     {"name": "lifecycle receipt without commandId is a ProtocolError", "call": "restart", "args": ["a_ben", "s_ben"], "kwargs": {}, "response": {"status": 202, "body": {"status": "pending", "sessionId": "s_ben"}}, "error": "ProtocolError"},
     {"name": "lifecycle status without phase is a ProtocolError", "call": "lifecycle_status", "args": ["a_ben", "c_1", "s_ben"], "kwargs": {}, "response": {"status": 200, "body": {"commandId": "c_1", "agentId": "a_ben", "sessionId": "s_ben", "action": "stop"}}, "error": "ProtocolError"},
-    {"name": "duplicate JSON keys are a ProtocolError", "call": "get", "args": ["a_ben"], "kwargs": {}, "raw": "{\"agent\":{},\"agent\":{},\"runtimes\":[]}", "response": {"status": 200}, "error": "ProtocolError"}
+    {"name": "duplicate JSON keys are a ProtocolError", "call": "get", "args": ["a_ben"], "kwargs": {}, "raw": "{\"agent\":{},\"agent\":{},\"runtimes\":[]}", "response": {"status": 200}, "error": "ProtocolError"},
+    {"name": "a missing launch scope keeps the Gateway's code and message", "call": "launch", "args": ["claude"], "kwargs": {"name": "w1"}, "response": {"status": 403, "body": {"error": {"code": "forbidden", "message": "missing required scope: agent:launch"}}}, "error": "GatewayError", "status": 403, "code": "forbidden", "remoteMessage": "missing required scope: agent:launch"}
   ],
   "invalid": [
     {"name": "empty agent id", "call": "get", "args": [""], "kwargs": {}},

@@ -63,6 +63,11 @@ for (const entry of fixture.failures) {
       await assert.rejects(invoke(nexus, entry), error => {
         assert.ok(error instanceof kind, `${error?.name}: ${error?.message}`);
         if (entry.status !== undefined) assert.equal(error.statusCode, entry.status);
+        if ('code' in entry) {
+          assert.equal(error.code ?? null, entry.code);
+          assert.equal(error.remoteMessage ?? null, entry.remoteMessage);
+          if (entry.remoteMessage) assert.ok(error.message.includes(entry.remoteMessage), error.message);
+        }
         return true;
       });
       assert.equal(calls.length, 1, 'never retried');

@@ -150,7 +150,9 @@
     {"name": "non-2xx is a GatewayError with the status, not retried", "call": "post", "args": ["design", "x"], "kwargs": {}, "response": {"status": 403, "body": {"error": "forbidden"}}, "error": "GatewayError", "status": 403},
     {"name": "history that is not an array is a ProtocolError", "call": "thread_history", "args": ["design"], "kwargs": {}, "response": {"status": 200, "body": {"entries": []}}, "error": "ProtocolError"},
     {"name": "send ack without messageId is a ProtocolError", "call": "dm", "args": ["ben", "x"], "kwargs": {}, "response": {"status": 201, "body": {}}, "error": "ProtocolError"},
-    {"name": "duplicate JSON keys are a ProtocolError", "call": "whoami", "args": [], "kwargs": {}, "raw": "{\"name\":\"a\",\"name\":\"b\"}", "response": {"status": 200}, "error": "ProtocolError"}
+    {"name": "duplicate JSON keys are a ProtocolError", "call": "whoami", "args": [], "kwargs": {}, "raw": "{\"name\":\"a\",\"name\":\"b\"}", "response": {"status": 200}, "error": "ProtocolError"},
+    {"name": "a Gateway error body's code and message are kept on the GatewayError", "call": "post", "args": ["design", "x"], "kwargs": {}, "response": {"status": 403, "body": {"error": {"code": "forbidden", "message": "missing required scope: message:send"}}}, "error": "GatewayError", "status": 403, "code": "forbidden", "remoteMessage": "missing required scope: message:send"},
+    {"name": "a non-JSON error body leaves code and message empty", "call": "post", "args": ["design", "x"], "kwargs": {}, "raw": "<html>bad gateway</html>", "response": {"status": 502}, "error": "GatewayError", "status": 502, "code": null, "remoteMessage": null}
   ],
   "invalid": [
     {"name": "empty body", "call": "post", "args": ["design", "   "], "kwargs": {}},
