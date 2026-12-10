@@ -434,7 +434,7 @@ impl GatewayReadClient {
     }
 
     /// Resolve the per-boot local operator secret when `NEXUS_REST_TOKEN` is unset and the current
-    /// OS process is an eligible non-agent operator: first from Linux `@s` session keyring, then
+    /// OS process is an eligible non-agent operator: first from the OS secret store (legacy `@s` session keyring as read-only fallback), then
     /// falling back to `"local.operator.token"` over `daemon-ipc.sock`.
     pub async fn resolve_local_operator_token(&self) -> Option<String> {
         if self.bearer_token.is_some() {
@@ -446,7 +446,7 @@ impl GatewayReadClient {
         if !matches!(crate::cli::ambient::identity_from_env_result(), Ok(None)) {
             return None;
         }
-        if let Some(secret) = nexus_common::read_session_operator_secret(&self.nexus_home) {
+        if let Some(secret) = nexus_common::secret_store::read_operator_secret_os(&self.nexus_home) {
             return Some(secret);
         }
         let response = crate::daemon::daemon_ipc::call_daemon_ipc(

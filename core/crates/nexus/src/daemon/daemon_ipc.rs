@@ -254,19 +254,19 @@ pub fn spawn_daemon_ipc_with_provenance_probe(
         node_id,
     };
     let operator_secret = generate_operator_secret();
-    match nexus_common::publish_session_operator_secret(nexus_home, &operator_secret) {
+    match nexus_common::secret_store::publish_operator_secret(nexus_home, &operator_secret) {
         Ok(true) => {
-            tracing::debug!("published per-boot operator secret to @s session keyring");
+            tracing::debug!("published per-boot operator secret to the OS secret store");
         }
         Ok(false) => {
             tracing::debug!(
-                "session keyring unavailable or restricted; local.operator.token IPC remains active"
+                "OS secret store unavailable; operator secret is memory-only and local.operator.token IPC remains active"
             );
         }
         Err(error) => {
             tracing::warn!(
                 %error,
-                "failed to publish operator secret to @s session keyring; local.operator.token IPC remains active"
+                "failed to publish operator secret to the secret store; local.operator.token IPC remains active"
             );
         }
     }
