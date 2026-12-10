@@ -1881,7 +1881,28 @@ export async function revokeDevice(
     });
     revokedSessions = sessionRes.rowsAffected;
 
+    const priorPolicy = await readRemoteAccessPolicy(tx);
     policyRevision = await bumpPolicyRevisionInTx(tx, now, Boolean(params.sync && syncCols));
+    // T-1229: Revoking a device bumps the global policy revision to invalidate
+    // unrelated device sessions, but currently-active unrevoked owner sessions
+    // must remain signed in. Only sessions already at priorPolicy.policyRevision
+    // advance so sessions invalidated by an earlier policy cutover are never resurrected.
+    await tx.execute({
+      sql: `UPDATE device_sessions
+            SET policy_revision = ?
+            WHERE revoked_at IS NULL
+              AND expires_at > ?
+              AND policy_revision = ?
+              AND device_id != ?
+              AND EXISTS (
+                SELECT 1 FROM owner_devices d
+                WHERE d.device_id = device_sessions.device_id
+                  AND COALESCE(d.role, 'device') = 'owner'
+                  AND d.status = 'active'
+                  AND d.key_epoch = device_sessions.key_epoch
+              )`,
+      args: [policyRevision, now, priorPolicy.policyRevision, params.deviceId],
+    });
     const policy = await readRemoteAccessPolicy(tx);
     policyEnabled = policy.enabled;
 
@@ -2917,12 +2938,6 @@ export async function isDeviceSessionStillActive(
   if (!policy.enabled) {
     return { active: false, reason: "remote_access_disabled" };
   }
-  if (
-    expectedPolicyRevision !== undefined &&
-    policy.policyRevision !== expectedPolicyRevision
-  ) {
-    return { active: false, reason: "policy_revision_mismatch" };
-  }
 
   const res = await db.execute({
     sql: `SELECT s.session_id, s.device_id, s.key_epoch AS session_key_epoch,
@@ -2951,6 +2966,15 @@ export async function isDeviceSessionStillActive(
   if (Number(row.policy_revision) !== policy.policyRevision) {
     return { active: false, reason: "policy_revision_mismatch" };
   }
+  const role: DeviceRole = String(row.role ?? "device") === "owner" ? "owner" : "device";
+  if (
+    expectedPolicyRevision !== undefined &&
+    (role === "owner"
+      ? policy.policyRevision < expectedPolicyRevision
+      : policy.policyRevision !== expectedPolicyRevision)
+  ) {
+    return { active: false, reason: "policy_revision_mismatch" };
+  }
   const expiresAt = Number(row.expires_at);
   if (expiresAt <= now) {
     return { active: false, reason: "device_session_expired" };
@@ -2964,7 +2988,6 @@ export async function isDeviceSessionStillActive(
   }
 
   const grantRevision = Number(row.grant_revision ?? 1);
-  const role: DeviceRole = String(row.role ?? "device") === "owner" ? "owner" : "device";
   if (
     role !== "owner" &&
     expectedGrantRevision !== undefined &&

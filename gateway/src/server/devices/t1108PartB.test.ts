@@ -1991,7 +1991,10 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
     cleanups.push(() => db.close());
     await migrateGatewayStore(db);
     await initSchema(db);
-    const signing = loadOrCreateNodeSigningIdentity(join(dir, "node-identity.json"));
+    const signing = loadOrCreateNodeSigningIdentity({
+      nexusHome: dir,
+      readMachineId: () => `t1229-${dir}`,
+    });
     const hub = new DeviceSessionHub();
     let nowMs = 1_750_000_000_000;
 
@@ -2019,7 +2022,7 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
     const remoteDispatch = makeDispatch({
       db: async () => db,
       canonicalDb: () => db,
-      authMode: "remote-device",
+      authMode: "remote-human",
       now: () => nowMs,
       nodeSigningIdentity: () => signing,
       deviceSessionHub: hub,
@@ -2255,6 +2258,90 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
     );
     expect(freshVerifyRes.status).toBe(200);
     const freshOwner = (await freshVerifyRes.json()) as { token: string };
+
+    // 5a. Non-resurrection control: revoking a device after a policy cutover must NEVER resurrect
+    // the older invalidated owner session (ownerReg.token), while keeping freshOwner.token active.
+    const enrollRes2 = await remoteDispatch(
+      new Request("https://desk.example.test/api/v1/devices/enrollments", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${freshOwner.token}`,
+        },
+        body: JSON.stringify({}),
+      }),
+    );
+    expect(enrollRes2.status).toBe(201);
+    const issued2 = (await enrollRes2.json()) as {
+      enrollmentId: string;
+      pairingCode: string;
+      confirmationCode: string;
+    };
+    const pairedPasskey2 = generateEs256Passkey("cred_paired2_t1229");
+    const proofPayload2 = canonicalEnrollmentProofPayload({
+      nodeId: signing.nodeId,
+      enrollmentCode: issued2.pairingCode,
+      publicKeyFingerprint: pairedPasskey2.fingerprint,
+    });
+    const claimRes2 = await remoteDispatch(
+      new Request("https://desk.example.test/api/v1/device-auth/enroll/claim", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://desk.example.test" },
+        body: JSON.stringify({
+          pairingCode: issued2.pairingCode,
+          label: "Second Tablet",
+          deviceKind: "browser",
+          authKind: "webauthn_es256",
+          publicKeySpkiB64: pairedPasskey2.spkiB64,
+          credentialId: pairedPasskey2.credentialId,
+          proofAssertion: pairedPasskey2.buildAssertion({
+            challengeB64: sha256Buffer(proofPayload2).toString("base64url"),
+            origin: "https://desk.example.test",
+            rpId: "desk.example.test",
+            type: "webauthn.create",
+          }),
+        }),
+      }),
+    );
+    expect(claimRes2.status).toBe(202);
+    const approveRes2 = await remoteDispatch(
+      new Request(`https://desk.example.test/api/v1/devices/enrollments/${issued2.enrollmentId}/approve`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${freshOwner.token}`,
+        },
+        body: JSON.stringify({ confirmationCode: issued2.confirmationCode }),
+      }),
+    );
+    expect(approveRes2.status).toBe(200);
+    const approved2 = (await approveRes2.json()) as { device?: { deviceId: string }; deviceId?: string };
+    const pairedDeviceId2 = approved2.device?.deviceId ?? approved2.deviceId!;
+    const revokeRes2 = await remoteDispatch(
+      new Request(`https://desk.example.test/api/v1/devices/${pairedDeviceId2}/revoke`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${freshOwner.token}`,
+        },
+        body: JSON.stringify({ reason: "cleanup" }),
+      }),
+    );
+    expect(revokeRes2.status).toBe(200);
+    const staleOwnerStillRejected = await remoteDispatch(
+      new Request("https://desk.example.test/api/v1/whoami", {
+        headers: { authorization: `Bearer ${ownerReg.token}` },
+      }),
+    );
+    expect(staleOwnerStillRejected.status).toBe(401);
+    const freshOwnerStillValid = await remoteDispatch(
+      new Request("https://desk.example.test/api/v1/whoami", {
+        headers: { authorization: `Bearer ${freshOwner.token}` },
+      }),
+    );
+    expect(freshOwnerStillValid.status).toBe(200);
+
+    // 5b. Revoking the owner's OWN deviceId MUST sign it out.
     const selfRevoke = await remoteDispatch(
       new Request(`https://desk.example.test/api/v1/devices/${ownerReg.device.deviceId}/revoke`, {
         method: "POST",
