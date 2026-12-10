@@ -14,7 +14,7 @@ import { Button, PresenceDot, cn } from "@shared/ui";
 
 import type { DmNavItem } from "../nav";
 import { useAgentRoster } from "../useShellNav";
-import { PhoneAvatar, PhoneScreenHeader, PhoneSectionLabel } from "./PhoneParts";
+import { PHONE_BUTTON, PHONE_DANGER_BUTTON, PhoneAvatar, PhoneScreenHeader, PhoneSectionLabel } from "./PhoneParts";
 
 type Filter = "all" | "needs" | "busy" | "online" | "offline";
 
@@ -82,17 +82,15 @@ function NeedsYouRow({ request, agent }: { request: PendingPermission; agent?: D
         </span>
       </Link>
       <div className="flex gap-2 pl-[52px]">
-        <Button
-          variant="danger"
-          className="h-11 flex-1 text-[14px]"
+        <button type="button" className={cn(PHONE_DANGER_BUTTON, "flex-1")}
           disabled={respond.isPending}
           onClick={() => answer(false)}
         >
           Deny
-        </Button>
+        </button>
         <Button
           variant="secondary"
-          className="h-11 flex-1 text-[14px]"
+          className={cn(PHONE_BUTTON, "flex-1")}
           disabled={respond.isPending}
           onClick={() => answer(true)}
         >
@@ -148,8 +146,8 @@ export function PhoneAgents() {
                   : "border-border-subtle text-text-muted",
               )}
             >
-              {chip.label}
-              {chip.count}
+              <span>{chip.label}</span>
+              <span>{chip.count}</span>
             </button>
           ))}
         </div>

@@ -5,13 +5,13 @@
 //
 // The devices query runs for an owner session (owner passkey on the phone, or the local operator).
 // A scoped device key never sends it: the Gateway refuses `/api/v1/devices` for device keys.
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { Check, Eye, Laptop, MessageSquare, Plus, Radio, ShieldCheck, Smartphone, Zap } from "lucide-react";
 
-import { logoutDeviceSession } from "@app/deviceAuth";
+import { logoutDeviceSession, notifyAuthRevoked } from "@app/deviceAuth";
 import { useCurrentIdentity } from "@app/identity";
 import {
   PairingModal,
@@ -25,10 +25,11 @@ import {
   useRefuseEnrollment,
   useRevokeDevice,
 } from "@modules/pane/liveData";
+import { GatewayRequestError } from "@modules/pane/remoteMember";
 import type { DeviceScope, IssuedEnrollmentDto, OwnerDeviceRecordDto } from "@shared/readView";
 import { Button, PresenceDot, cn } from "@shared/ui";
 
-import { PhoneScreenHeader, PhoneSectionLabel } from "./PhoneParts";
+import { PHONE_BUTTON, PHONE_DANGER_BUTTON, PhoneScreenHeader, PhoneSectionLabel } from "./PhoneParts";
 
 const SCOPES: Array<{ scope: DeviceScope; label: string; Icon: typeof Eye }> = [
   { scope: "read", label: "See agents", Icon: Eye },
@@ -109,15 +110,13 @@ function DeviceSheet({
             </p>
             {error && <p role="alert" className="mt-2 text-[13px] text-[color:var(--lens-alert)]">{error}</p>}
             <div className="mt-4 flex gap-2">
-              <Button className="h-11 flex-1 text-[15px]" onClick={() => setConfirming(false)}>Cancel</Button>
-              <Button
-                variant="danger"
-                className="h-11 flex-1 border-[color:var(--lens-alert)]/60 text-[15px] text-[color:var(--lens-alert)]"
+              <Button className={cn(PHONE_BUTTON, "flex-1")} onClick={() => setConfirming(false)}>Cancel</Button>
+              <button type="button" className={cn(PHONE_DANGER_BUTTON, "flex-1")}
                 disabled={revoke.isPending}
                 onClick={() => { void handleRevoke(); }}
               >
                 Revoke
-              </Button>
+              </button>
             </div>
           </Dialog.Content>
         ) : (
@@ -131,7 +130,7 @@ function DeviceSheet({
               <div className="min-w-0">
                 <Dialog.Title className="truncate text-[18px] font-semibold text-text-normal">{device.label}</Dialog.Title>
                 <p id="phone-device-desc" className="text-[13px] text-text-muted">
-                  {device.authKind === "webauthn_es256" ? "passkey" : "device key"} · seen {formatLastSeen(device.lastSeenAt)}
+                  {device.authKind === "webauthn_es256" ? "passkey" : "device key"} · {device.lastSeenAt ? `seen ${formatLastSeen(device.lastSeenAt)}` : "not seen yet"}
                 </p>
               </div>
             </div>
@@ -147,13 +146,11 @@ function DeviceSheet({
                 );
               })}
             </ul>
-            <Button
-              variant="danger"
-              className="mt-4 h-11 w-full border-[color:var(--lens-alert)]/60 text-[15px] text-[color:var(--lens-alert)]"
+            <button type="button" className={cn(PHONE_DANGER_BUTTON, "mt-4 w-full")}
               onClick={() => setConfirming(true)}
             >
               Revoke
-            </Button>
+            </button>
           </Dialog.Content>
         ))}
       </Dialog.Portal>
@@ -175,6 +172,14 @@ export function PhoneDevices() {
   const [issued, setIssued] = useState<IssuedEnrollmentDto | null>(null);
   const [pairError, setPairError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  // The Gateway ends every device session, this phone's owner session included, when any device
+  // is revoked (it bumps the node policy revision). Send the owner back to sign in rather than
+  // leave a stale list on screen.
+  const sessionGone = overviewQuery.error instanceof GatewayRequestError && overviewQuery.error.status === 401;
+  useEffect(() => {
+    if (sessionGone) notifyAuthRevoked("device_revoked");
+  }, [sessionGone]);
 
   async function handleSignOut() {
     await logoutDeviceSession().catch(() => undefined);
@@ -216,7 +221,7 @@ export function PhoneDevices() {
     <section aria-label="Devices" className="flex min-h-0 flex-1 flex-col">
       <PhoneScreenHeader title="Devices" />
       <div className="min-h-0 flex-1 overflow-y-auto pb-6 lens-scroll">
-        {overviewQuery.error && (
+        {overviewQuery.error && !overviewQuery.data && (
           <p role="alert" className="mx-4 mt-4 text-[13px] text-[color:var(--lens-alert)]">
             {errorMessageOf(overviewQuery.error, "Could not load devices.")}
           </p>
@@ -246,12 +251,12 @@ export function PhoneDevices() {
                 <DeviceIcon kind={thisPhone.deviceKind} />
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-[16px] font-semibold text-text-normal">{thisPhone.label}</p>
-                  <p className="flex items-center gap-1.5 text-[14px] text-text-muted">
-                    <ShieldCheck aria-hidden="true" size={14} className="text-online" />
-                    Owner · passkey
+                  <p className="flex min-w-0 items-center gap-1.5 whitespace-nowrap text-[14px] text-text-muted">
+                    <ShieldCheck aria-hidden="true" size={14} className="shrink-0 text-online" />
+                    <span className="truncate">Owner · passkey</span>
                   </p>
                 </div>
-                <Button className="h-11 px-4 text-[14px]" onClick={() => { void handleSignOut(); }}>
+                <Button className={cn(PHONE_BUTTON, "px-4")} onClick={() => { void handleSignOut(); }}>
                   Sign out
                 </Button>
               </div>
@@ -277,9 +282,7 @@ export function PhoneDevices() {
                       </span>
                     </div>
                     <div className="flex gap-2 p-3">
-                      <Button
-                        variant="danger"
-                        className="h-11 flex-1 border-[color:var(--lens-alert)]/60 text-[15px] text-[color:var(--lens-alert)]"
+                      <button type="button" className={cn(PHONE_DANGER_BUTTON, "flex-1")}
                         disabled={refuse.isPending}
                         onClick={() => {
                           setActionError(null);
@@ -289,9 +292,9 @@ export function PhoneDevices() {
                         }}
                       >
                         Refuse
-                      </Button>
+                      </button>
                       <Button
-                        className="h-11 flex-1 text-[15px]"
+                        className={cn(PHONE_BUTTON, "flex-1")}
                         disabled={approve.isPending}
                         onClick={() => {
                           setActionError(null);
@@ -365,7 +368,7 @@ export function PhoneDevices() {
 
         {overview && (
           <div className="mx-4 mt-4">
-            <Button className="h-12 w-full text-[16px]" onClick={() => { void handlePair(); }}>
+            <Button className={cn(PHONE_BUTTON, "h-12 w-full text-[16px]")} onClick={() => { void handlePair(); }}>
               <Plus aria-hidden="true" size={18} />
               Pair a device
             </Button>

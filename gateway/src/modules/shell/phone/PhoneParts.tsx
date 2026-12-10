@@ -8,6 +8,15 @@ import type { PresenceValue } from "@shared/ui";
 
 export type PhoneTab = "agents" | "channels" | "devices";
 
+/** Phone sizing for the shared dark grey Button (44 px target, rounded like Lens controls). */
+export const PHONE_BUTTON = "h-11 rounded-btn text-[15px]";
+
+/** A destructive action (Refuse, Deny, Revoke): terracotta hairline and text, never filled. */
+export const PHONE_DANGER_BUTTON =
+  "inline-flex h-11 select-none items-center justify-center gap-2 rounded-btn border border-[color:var(--lens-alert)]/60 " +
+  "bg-transparent px-3 text-[15px] font-medium text-[color:var(--lens-alert)] outline-none transition-colors " +
+  "hover:bg-white/[0.04] focus-visible:ring-2 focus-visible:ring-white/20 disabled:pointer-events-none disabled:opacity-45";
+
 export function PhoneScreenHeader({ title, mark = false, actions }: { title: string; mark?: boolean; actions?: ReactNode }) {
   return (
     <header className="flex min-h-[60px] shrink-0 items-center gap-3 border-b border-border-subtle px-4 pt-[env(safe-area-inset-top)]">
