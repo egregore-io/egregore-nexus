@@ -331,7 +331,7 @@ describe("AppShell phone layout", () => {
     });
     renderShell();
     const needs = await screen.findByRole("list", { name: "Needs you" });
-    fireEvent.click(within(needs).getByRole("button", { name: "Allow", exact: true }));
+    fireEvent.click(within(needs).getByRole("button", { name: "Allow" }));
     await waitFor(() => expect(calls.some((call) => call.url.includes("/respond"))).toBe(true));
     const post = calls.find((call) => call.url.includes("/respond"))!;
     expect(JSON.parse(post.body!).outcome).toEqual({ outcome: "selected", optionId: "once" });
@@ -342,7 +342,7 @@ describe("AppShell phone layout", () => {
     stubFetch(OWNER_WHOAMI, PERMISSION, true);
     renderShell();
     fireEvent.click(await screen.findByRole("button", { name: "Needs you 1" }));
-    fireEvent.click(screen.getByRole("button", { name: "Allow", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Needs you 1" })).toBeNull());
     expect(within(screen.getByRole("list", { name: "Agents" })).queryByText("vega")).not.toBeNull();
   });
