@@ -26,35 +26,22 @@ import { isDaySep, type Block, type Inline, type PaneMessage, type SystemRow, ty
 
 export type ThreadTextRenderer = "inline" | "streamdown";
 
-/** Minimal mdast shape the plugin below touches. */
-interface MdNode {
-  type: string;
-  value?: string;
-  children?: MdNode[];
-}
-
 /**
- * HTML stays disabled (`skipHtml`), but raw HTML in a message is shown as the text it is rather
- * than dropped: a literal `<nexus-batch>` in prose stays visible (T-1205). Only mdast `html`
- * nodes change; links, autolinks, code spans and fenced code are other node types and render
- * exactly as before.
+ * Raw HTML is turned off in the Markdown parser itself (micromark's `htmlFlow` and `htmlText`
+ * constructs). A literal tag such as `<nexus-batch>` is then plain text in every context (prose,
+ * quotes, lists, tables), never opens an HTML block that swallows the lines after it, and code
+ * spans, fenced code and autolinks (`<https://…>`, a separate construct) parse as before. No text
+ * is rewritten before parsing (T-1205).
  */
-function remarkHtmlAsText() {
-  return (tree: MdNode) => {
-    const walk = (node: MdNode) => {
-      if (node.type === "html") {
-        node.type = "text";
-        return;
-      }
-      node.children?.forEach(walk);
-    };
-    walk(tree);
-  };
+function remarkDisableRawHtml(this: { data: () => Record<string, unknown> }) {
+  const data = this.data();
+  const extensions = (data.micromarkExtensions ??= []) as unknown[];
+  extensions.push({ disable: { null: ["htmlFlow", "htmlText"] } });
 }
 
 const THREAD_REMARK_PLUGINS = [
+  remarkDisableRawHtml,
   ...Object.values(defaultRemarkPlugins),
-  remarkHtmlAsText,
 ] as NonNullable<ComponentProps<typeof Streamdown>["remarkPlugins"]>;
 
 /**
@@ -403,40 +390,10 @@ function markdownFromRuns(runs: Inline[]): string {
   return runs.map(markdownFromRun).join("");
 }
 
-const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/;
-/** A line that would open a CommonMark HTML block (a tag name, then space, `/`, `>` or the end). */
-const TAG_LINE = /^( {0,3})(<\/?[A-Za-z][A-Za-z0-9-]*(?=[\s/>]|$))/;
-
-/**
- * A line starting with a literal tag opens an HTML block, which swallows the lines after it (a
- * following link becomes inert text). Escape only that leading `<`, outside fenced code, so the
- * tag shows as typed and later lines parse as usual. Autolinks (`<https://…>`) are not tag names
- * and are left alone; inline tags are handled by `remarkHtmlAsText`.
- */
-export function escapeTagLines(markdown: string): string {
-  let fence: string | null = null;
-  return markdown
-    .split("\n")
-    .map((line) => {
-      if (fence) {
-        const close = new RegExp(`^ {0,3}${fence[0] === "`" ? "`" : "~"}{${fence.length},}\\s*$`);
-        if (close.test(line)) fence = null;
-        return line;
-      }
-      const open = FENCE_OPEN.exec(line);
-      if (open) {
-        fence = open[1]!;
-        return line;
-      }
-      return line.replace(TAG_LINE, "$1\\$2");
-    })
-    .join("\n");
-}
-
 function markdownFromRun(run: Inline): string {
   switch (run.t) {
     case "text":
-      return escapeTagLines(run.v);
+      return run.v;
     case "code":
       return inlineCodeMarkdown(run.v);
     case "mention":
