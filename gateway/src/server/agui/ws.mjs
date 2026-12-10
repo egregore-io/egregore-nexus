@@ -2350,11 +2350,11 @@ export class CommandQueueHub {
             });
           }
         }
-        this.#queueRestored(
-          subscriber,
-          "refresh",
-          nonNegativeInteger(snapshot?.seq) ?? subscriber.cursor,
-        );
+        const restoredSeq = nonNegativeInteger(snapshot?.seq) ?? subscriber.cursor;
+        if (group.globalEventsForbidden) {
+          this.#queueRestored(subscriber, "events", restoredSeq);
+        }
+        this.#queueRestored(subscriber, "refresh", restoredSeq);
       }
       const key = sessionTargetKey(active[0].target);
       const pending = group.pendingRefreshes.get(key);
@@ -2459,7 +2459,20 @@ export class CommandQueueHub {
             // Scoped paired devices are intentionally denied the unscoped global event feed while
             // remaining authorized for exact-session snapshots. Stop polling the global feed and
             // keep servicing exact-session refreshes and observation updates for this group.
+            // If any subscriber was previously degraded on `events` (e.g. a transient 503 before
+            // the 403 downgrade), enqueue an exact-session refresh now so queue authority restores
+            // only once the replacement exact lane is proven healthy.
             group.globalEventsForbidden = true;
+            for (const subscriber of this.#subscribers) {
+              if (
+                subscriber.authKey !== authKey
+                || subscriber.closed
+                || subscriber.failed
+                || !subscriber.ready
+                || !subscriber.degradedPhases.has("events")
+              ) continue;
+              this.#markSubscriberDirty(subscriber, group);
+            }
           } else {
             throw statusError;
           }
