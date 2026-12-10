@@ -356,3 +356,44 @@ fn new_backlog_represents_a_restart_with_a_new_empty_epoch_and_no_persistence() 
         );
     }
 }
+
+// T-1004: events evicted behind an overflow gap (for example identity.upserted and thread.declared
+// while the Gateway was down) are never replayed. Once the Gateway ACKs past that loss boundary,
+// the daemon must republish current state, so the backlog requests a resync exactly then.
+#[test]
+fn acking_past_an_overflow_gap_requests_a_state_resync() {
+    let backlog = GatewayProjectionBacklog::with_epoch(config(2, 100_000, 10), "boot-a");
+    for id in ["m1", "m2", "m3", "m4"] {
+        append(&backlog, id, GatewayProjectionKind::MessageAccepted, "x");
+    }
+    assert!(
+        !backlog.take_resync_required(),
+        "no resync while the loss is still unacknowledged (the Gateway may be down)"
+    );
+
+    let replay = backlog.replay_batch();
+    let gap = replay.gap.expect("overflow declares a loss gap");
+    assert_eq!((gap.after_seq, gap.through_seq), (0, 2));
+    assert_eq!(
+        backlog.ack(&GatewayProjectionAck {
+            daemon_epoch: "boot-a".into(),
+            through_seq: 2,
+        }),
+        Ok(0)
+    );
+    assert!(backlog.take_resync_required());
+    assert!(
+        !backlog.take_resync_required(),
+        "resync scheduling is edge-triggered"
+    );
+
+    // An ordinary ACK with no gap involved never requests a resync.
+    assert_eq!(
+        backlog.ack(&GatewayProjectionAck {
+            daemon_epoch: "boot-a".into(),
+            through_seq: 4,
+        }),
+        Ok(2)
+    );
+    assert!(!backlog.take_resync_required());
+}
