@@ -2765,10 +2765,18 @@ impl IdentityPort for Identity {
                         trimmed_project.to_string()
                     };
                     let trimmed_name = fallback_name.trim();
-                    let display_name = if trimmed_name.is_empty() {
+                    let candidate_name = if trimmed_name.is_empty() {
                         "operator".to_string()
                     } else {
                         trimmed_name.to_string()
+                    };
+                    // Never fail durable owner provisioning or hijack an existing agent's unique
+                    // display name: leave the durable human owner row unnamed when another
+                    // identity already owns that display label.
+                    let available_name = if agents.find_by_name(&candidate_name).await?.is_some() {
+                        None
+                    } else {
+                        Some(candidate_name)
                     };
                     let raw_id = new_binding_id();
                     let suffix = raw_id.trim_start_matches("b_");
@@ -2777,7 +2785,7 @@ impl IdentityPort for Identity {
                         .create(NewAgent {
                             agent_id: owner_id.clone(),
                             project: proj,
-                            name: Some(display_name),
+                            name: available_name,
                             default_harness: None,
                             role: Some("owner".into()),
                             tier: Some("admin".into()),

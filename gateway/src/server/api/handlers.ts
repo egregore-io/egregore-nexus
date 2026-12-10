@@ -789,17 +789,21 @@ async function lookupReplyParentById(
   return mapReplyParentRow(res.rows[0] as Record<string, unknown> | undefined);
 }
 
-function isDmParticipant(parent: ReplyParentRow, caller: GatewayCallerIdentity): {
+function isDmParticipant(
+  parent: ReplyParentRow,
+  caller: GatewayCallerIdentity,
+  durableCallerAgentId?: string,
+): {
   allowed: boolean;
   matchesRecipient: boolean;
 } {
-  const callerAgentId = caller.agentId?.trim() || undefined;
+  const callerAgentId = caller.agentId?.trim() || durableCallerAgentId?.trim() || undefined;
   const callerName = caller.name.trim();
   const matchesRecipient = callerAgentId
-    ? parent.toAgentId === callerAgentId
+    ? parent.toAgentId === callerAgentId || (!parent.toAgentId && parent.toName === callerName)
     : !parent.toAgentId && parent.toName === callerName;
   const matchesSender = callerAgentId
-    ? parent.fromAgentId === callerAgentId
+    ? parent.fromAgentId === callerAgentId || (!parent.fromAgentId && parent.fromName === callerName)
     : !parent.fromAgentId && parent.fromName === callerName;
   if (isLocalOperatorCaller(caller)) {
     return { allowed: true, matchesRecipient: matchesRecipient || !matchesSender };
@@ -874,12 +878,11 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
         }
         if (resolved.kind === "dm") {
           if (resolved.messageId && deps.canonicalDb) {
-            const parent = await lookupReplyParentById(
-              await deps.canonicalDb(),
-              resolved.messageId,
-            );
+            const db = await deps.canonicalDb();
+            const parent = await lookupReplyParentById(db, resolved.messageId);
             if (parent && parent.kind === "dm") {
-              const participant = isDmParticipant(parent, rest.req.caller);
+              const durableCallerId = await resolveCallerDurableIdentityId(db, rest.req.caller);
+              const participant = isDmParticipant(parent, rest.req.caller, durableCallerId);
               replyPeerWitness = replyPeerWitnessForParent(parent, participant.matchesRecipient);
             }
           }
@@ -920,7 +923,8 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
         return fail(404, `reply parent message not found: ${explicitMessageId}`, "not_found");
       }
       if (parent.kind === "dm") {
-        const participant = isDmParticipant(parent, rest.req.caller);
+        const durableCallerId = await resolveCallerDurableIdentityId(db, rest.req.caller);
+        const participant = isDmParticipant(parent, rest.req.caller, durableCallerId);
         if (!participant.allowed) {
           return fail(403, "cannot reply to a private DM you are not a participant of", "forbidden");
         }

@@ -155,11 +155,17 @@ impl Router {
             NotifyTarget::Name { name } => self.resolve_dm(caller, name).await,
             NotifyTarget::Group { group } => self.resolve_group(caller, group).await,
             NotifyTarget::Thread { thread } => self.resolve_thread(caller, thread).await,
-            NotifyTarget::Auto { value }
-                if value.starts_with("a_") || value.starts_with("h_") =>
-            {
+            NotifyTarget::Auto { value } if value.starts_with("a_") => {
                 self.resolve_dm_agent_id(caller, AgentId(value.clone()))
                     .await
+            }
+            NotifyTarget::Auto { value } if value.starts_with("h_") => {
+                if Agents::new(&self.store).find_by_id(value).await?.is_some() {
+                    self.resolve_dm_agent_id(caller, AgentId(value.clone()))
+                        .await
+                } else {
+                    self.resolve_notify_auto(caller, value).await
+                }
             }
             NotifyTarget::Auto { value } => self.resolve_notify_auto(caller, value).await,
         }
@@ -537,18 +543,20 @@ impl Router {
         agent_id: AgentId,
     ) -> Result<Resolved, NexusError> {
         if agent_id.0.starts_with("h_") {
-            let name = match Agents::new(&self.store).find_by_id(&agent_id.0).await? {
-                Some(agent) => agent.name,
+            let existing = match Agents::new(&self.store).find_by_id(&agent_id.0).await? {
+                Some(agent) => Some(agent.name),
                 None => Sessions::new(&self.store)
                     .find_by_agent_id(&agent_id.0)
                     .await?
-                    .and_then(|s| s.name),
+                    .map(|s| s.name),
             };
-            let display_name = name.unwrap_or_else(|| "operator".to_string());
-            return Ok(Resolved::LocalOperatorDm {
-                name: display_name,
-                agent_id: Some(agent_id),
-            });
+            if let Some(name) = existing {
+                let display_name = name.unwrap_or_else(|| "operator".to_string());
+                return Ok(Resolved::LocalOperatorDm {
+                    name: display_name,
+                    agent_id: Some(agent_id),
+                });
+            }
         }
         let recipient = self.recipient_for_agent_id(caller, agent_id.clone()).await?;
         if recipient.session.0 == "local-operator" {

@@ -256,11 +256,13 @@ export class PeerDeliveryFailureReporter {
     }
     if (!row) throw new PeerLinkError("receipt_pending", "original committed DM receipt unavailable", 409);
     const provenance = row.m_provenance_json ? JSON.parse(String(row.m_provenance_json)) : undefined;
-    const agentId = typeof row.m_from_agent_id === "string"
+    const rawAgentId = typeof row.m_from_agent_id === "string"
       ? row.m_from_agent_id
       : typeof row.sender_agent_id === "string"
         ? row.sender_agent_id
         : undefined;
+    const isHumanOwnerSender = Boolean(rawAgentId?.startsWith("h_"));
+    const agentId = isHumanOwnerSender ? undefined : rawAgentId;
     const fromName = typeof row.m_from_name === "string"
       ? row.m_from_name
       : typeof row.sender_name === "string"
@@ -271,8 +273,12 @@ export class PeerDeliveryFailureReporter {
     if (agentId && (row.caller_key !== agentId || senderKind !== Kind.Agent || senderLocality !== Locality.Local)) {
       throw new PeerLinkError("forbidden", "original sender is not a local agent", 403);
     }
-    const operator = !agentId && fromName === this.deps.localOperatorName() &&
-      senderKind === Kind.Human && senderLocality === Locality.Local;
+    const operator = !agentId
+      && senderKind === Kind.Human
+      && (
+        (fromName === this.deps.localOperatorName() && senderLocality === Locality.Local)
+        || (isHumanOwnerSender && (senderLocality === Locality.Local || provenance?.access === "owner"))
+      );
     if (!agentId && !operator) throw new PeerLinkError("forbidden", "original sender is not a local notification target", 403);
     const id = `peer-delivery:${link.linkId}:${report.reportId}`;
     const caller: GatewayCallerIdentity = {

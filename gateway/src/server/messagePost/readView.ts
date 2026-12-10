@@ -428,19 +428,25 @@ interface Subscriber {
   onError?: MessagePostSourceOptions["onError"];
 }
 
-function canonicalTargetKey(target: SendTarget, selfName?: string, selfAgentId?: string): string {
+function canonicalTargetKey(target: SendTarget, selfName?: string): string {
   switch (target.verb) {
     case "post":
       return `thread-name:${target.thread}`;
     case "publish":
       return `topic:${target.topic}`;
-    case "dm": {
-      const base = target.agentId ? `dm:${target.agentId}` : `dm-name:${target.name ?? selfName ?? ""}`;
-      return selfAgentId ? `${base}:self:${selfAgentId}` : base;
-    }
+    case "dm":
+      return target.agentId ? `dm:${target.agentId}` : `dm-name:${target.name ?? selfName ?? ""}`;
     case "reply":
       throw new Error("cannot tail context-aware reply without a concrete target");
   }
+}
+
+function canonicalPollerKey(target: SendTarget, selfName?: string, selfAgentId?: string): string {
+  const wakeKey = canonicalTargetKey(target, selfName);
+  if (target.verb === "dm" && selfAgentId) {
+    return `${wakeKey}:self:${selfAgentId}`;
+  }
+  return wakeKey;
 }
 
 function cursorBefore(left: MessagePostCursor, right: MessagePostCursor): boolean {
@@ -471,7 +477,8 @@ export function createReadViewMessagePostRegistry(
   let subscriberSeq = 0;
 
   function makePoller(
-    key: string,
+    pollerKey: string,
+    wakeKey: string,
     target: SendTarget,
     selfName: string | undefined,
     selfAgentId: string | undefined,
@@ -582,7 +589,7 @@ export function createReadViewMessagePostRegistry(
       }
     };
 
-    const unsubscribe = changeBus.subscribe(key, requestTick);
+    const unsubscribe = changeBus.subscribe(wakeKey, requestTick);
 
     return {
       add(opts: MessagePostSourceOptions): MessagePostSource {
@@ -629,7 +636,7 @@ export function createReadViewMessagePostRegistry(
               stopped = true;
               if (heartbeatTimer) clearTimeout(heartbeatTimer);
               unsubscribe();
-              pollers.delete(key);
+              pollers.delete(pollerKey);
             }
           },
         };
@@ -649,11 +656,12 @@ export function createReadViewMessagePostRegistry(
 
   return {
     createSource(opts) {
-      const key = canonicalTargetKey(opts.target, opts.selfName, opts.selfAgentId);
-      let poller = pollers.get(key);
+      const wakeKey = canonicalTargetKey(opts.target, opts.selfName);
+      const pollerKey = canonicalPollerKey(opts.target, opts.selfName, opts.selfAgentId);
+      let poller = pollers.get(pollerKey);
       if (!poller) {
-        poller = makePoller(key, opts.target, opts.selfName, opts.selfAgentId);
-        pollers.set(key, poller);
+        poller = makePoller(pollerKey, wakeKey, opts.target, opts.selfName, opts.selfAgentId);
+        pollers.set(pollerKey, poller);
       }
       return poller.add(opts);
     },
