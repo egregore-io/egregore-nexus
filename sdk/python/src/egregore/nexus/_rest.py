@@ -66,26 +66,32 @@ async def _error(response) -> GatewayError:
     """The GatewayError for a non-success answer, with the Gateway's code and message when the
     body (bounded in size and time) carries them. A body that is too large, too slow, not UTF-8
     or not JSON adds no detail."""
-    encoding = response.headers.get('content-encoding', '').strip().lower()
-    if encoding not in ('', 'identity'):
-        return GatewayError(response.status_code)  # no decoding of compressed error detail
-
     async def read():
-        # The raw stream, not aiter_bytes(): httpx closes the stream at EOF inside its
-        # iterators, and a slow close must not cost a complete body its detail. Retiring the
-        # response is separate (_close_later).
+        # A caller's response hook may already have buffered the body: use it as-is.
+        try:
+            buffered = response.content
+        except httpx.ResponseNotRead:
+            buffered = None
+        if buffered is not None:
+            return bytearray(buffered) if len(buffered) <= MAX_ERROR_BODY_BYTES else None
+        # Otherwise read the raw stream and decode it with httpx's own content decoder (gzip,
+        # deflate, br, ... as negotiated), not aiter_bytes(): httpx closes the stream at EOF
+        # inside its iterators, and a slow close must not cost a complete body its detail.
+        # Retiring the response is separate (_close_later). The cap applies to decoded bytes.
+        decoder = response._get_content_decoder()
         raw = bytearray()
         async for chunk in response.stream:
-            raw.extend(chunk)
+            raw.extend(decoder.decode(chunk))
             if len(raw) > MAX_ERROR_BODY_BYTES:
                 return None
-        return raw
+        raw.extend(decoder.flush())
+        return raw if len(raw) <= MAX_ERROR_BODY_BYTES else None
     try:
         raw = await asyncio.wait_for(read(), ERROR_BODY_DEADLINE_S)
         if raw is None:
             return GatewayError(response.status_code)
         return GatewayError.from_body(response.status_code, _json(raw.decode('utf-8')) if raw else None)
-    except (UnicodeError, ProtocolError, httpx.HTTPError, asyncio.TimeoutError, TimeoutError):
+    except (UnicodeError, ProtocolError, httpx.HTTPError, asyncio.TimeoutError, TimeoutError, AttributeError):
         return GatewayError(response.status_code)
 
 
