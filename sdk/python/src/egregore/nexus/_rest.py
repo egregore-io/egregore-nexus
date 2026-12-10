@@ -43,17 +43,27 @@ def _bool(value: Any, what: str) -> bool:
     return value
 
 
+#: An error body is read for at most this long; a stalled body adds no detail.
+ERROR_BODY_DEADLINE_S = 1.0
+
+
 async def _error(response) -> GatewayError:
     """The GatewayError for a non-success answer, with the Gateway's code and message when the
-    (bounded) body carries them. A body that is too large, not UTF-8 or not JSON adds no detail."""
-    raw = bytearray()
-    try:
+    body (bounded in size and time) carries them. A body that is too large, too slow, not UTF-8
+    or not JSON adds no detail."""
+    async def read():
+        raw = bytearray()
         async for chunk in response.aiter_bytes():
             raw.extend(chunk)
             if len(raw) > MAX_ERROR_BODY_BYTES:
-                return GatewayError(response.status_code)
+                return None
+        return raw
+    try:
+        raw = await asyncio.wait_for(read(), ERROR_BODY_DEADLINE_S)
+        if raw is None:
+            return GatewayError(response.status_code)
         return GatewayError.from_body(response.status_code, _json(raw.decode('utf-8')) if raw else None)
-    except (UnicodeError, ProtocolError, httpx.HTTPError):
+    except (UnicodeError, ProtocolError, httpx.HTTPError, asyncio.TimeoutError, TimeoutError):
         return GatewayError(response.status_code)
 
 

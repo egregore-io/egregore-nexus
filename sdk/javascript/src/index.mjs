@@ -26,15 +26,20 @@ export class GatewayError extends Error {
     return new this(statusCode, typeof error.code === 'string' ? error.code : undefined, typeof error.message === 'string' ? error.message : undefined);
   }
 }
-/** An error body is read only up to this many bytes for its code and message. */
+/** An error body is read only up to this many bytes, and for at most this long, for its code and message. */
 const MAX_ERROR_BODY_BYTES = 64 * 1024;
+const ERROR_BODY_DEADLINE_MS = 1000;
 async function gatewayErrorFrom(response) {
   const reader = response.body?.getReader?.();
   if (!reader) return new GatewayError(response.status);
   const parts = []; let size = 0;
+  let timer;
+  const expired = new Promise(resolve => { timer = setTimeout(() => resolve(null), ERROR_BODY_DEADLINE_MS); timer.unref?.(); });
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      const next = await Promise.race([reader.read(), expired]);
+      if (next === null) return new GatewayError(response.status);
+      const { done, value } = next;
       if (done) break;
       size += value.byteLength;
       if (size > MAX_ERROR_BODY_BYTES) return new GatewayError(response.status);
@@ -47,6 +52,7 @@ async function gatewayErrorFrom(response) {
   } catch {
     return new GatewayError(response.status);
   } finally {
+    clearTimeout(timer);
     try { await reader.cancel(); } catch { /* already closed */ } finally { reader.releaseLock(); }
   }
 }
