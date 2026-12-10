@@ -13,16 +13,47 @@ export { NEXUS_SESSION_METHODS, nexusExtensions, nexusSessionEvent } from './acp
 export { JsonNumber, AcpProtocolError, parseAcpJson, parseAcpMessage, stringifyAcpJson } from './acp-json.mjs';
 export { Mcp, McpError } from './mcp.mjs';
 
+/** A non-success Gateway answer. `code` and `remoteMessage` come from the Gateway's
+ * `{"error": {"code", "message"}}` body when it has one, else they are undefined. */
 export class GatewayError extends Error {
-  constructor(statusCode) { super(`Gateway returned HTTP ${statusCode}; not retried`); this.name = 'GatewayError'; this.statusCode = statusCode; }
+  constructor(statusCode, code, message) {
+    super(message ? `Gateway returned HTTP ${statusCode} (${code}): ${message}; not retried` : `Gateway returned HTTP ${statusCode}; not retried`);
+    this.name = 'GatewayError'; this.statusCode = statusCode; this.code = code; this.remoteMessage = message;
+  }
+  /** Build from a parsed error body; anything not shaped `{"error": {...}}` adds no detail. */
+  static fromBody(statusCode, body) {
+    const error = body && typeof body === 'object' && !Array.isArray(body) && body.error && typeof body.error === 'object' && !Array.isArray(body.error) ? body.error : {};
+    return new this(statusCode, typeof error.code === 'string' ? error.code : undefined, typeof error.message === 'string' ? error.message : undefined);
+  }
+}
+/** An error body is read only up to this many bytes for its code and message. */
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
+async function gatewayErrorFrom(response) {
+  const reader = response.body?.getReader?.();
+  if (!reader) return new GatewayError(response.status);
+  const parts = []; let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_ERROR_BODY_BYTES) return new GatewayError(response.status);
+      parts.push(value);
+    }
+    const bytes = new Uint8Array(size); let at = 0;
+    for (const part of parts) { bytes.set(part, at); at += part.byteLength; }
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return GatewayError.fromBody(response.status, text ? JSON.parse(text) : undefined);
+  } catch {
+    return new GatewayError(response.status);
+  } finally {
+    try { await reader.cancel(); } catch { /* already closed */ } finally { reader.releaseLock(); }
+  }
 }
 export class ProtocolError extends Error { constructor(message) { super(message); this.name = 'ProtocolError'; } }
 /** The Gateway refused a provider request in `mcp.serve()` (conflict, forbidden, bad declaration...). */
 export class McpProviderError extends GatewayError {
-  constructor(statusCode, code, message) {
-    super(statusCode); this.name = 'McpProviderError'; this.code = code; this.remoteMessage = message;
-    if (message) this.message = `Gateway returned HTTP ${statusCode} (${code}): ${message}; not retried`;
-  }
+  constructor(statusCode, code, message) { super(statusCode, code, message); this.name = 'McpProviderError'; }
 }
 /** The Gateway was not reached or did not answer in time; a send may still have been accepted. Not retried. */
 export class TransportError extends Error { constructor(message, options) { super(message, options); this.name = 'TransportError'; } }
@@ -78,7 +109,7 @@ export class Client {
       const response = await this.#fetch(url, { method, credentials: 'omit', redirect: 'manual', signal: combined,
         headers: { ...headers, Authorization: `Bearer ${this.#token}`, Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-      if (!MESSAGING_OK.includes(response.status)) { await response.body?.cancel(); throw new GatewayError(response.status); }
+      if (!MESSAGING_OK.includes(response.status)) throw await gatewayErrorFrom(response);
       return await readGatewayJson(response);
     } catch (error) {
       if (error instanceof GatewayError || error instanceof ProtocolError) throw error;

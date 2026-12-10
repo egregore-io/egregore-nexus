@@ -279,8 +279,7 @@ class ProviderRun {
   }
 
   static refused(status, body) {
-    const error = object(body) && object(body.error) ? body.error : {};
-    return new McpProviderError(status, typeof error.code === 'string' ? error.code : undefined, typeof error.message === 'string' ? error.message : undefined);
+    return McpProviderError.fromBody(status, body);
   }
 
   async run(stop) {

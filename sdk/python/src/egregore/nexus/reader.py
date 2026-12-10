@@ -23,9 +23,29 @@ class BufferLimitError(ProtocolError):
 
 
 class GatewayError(NexusError):
-    def __init__(self, status_code: int):
+    """A non-success Gateway answer. ``code`` and ``remote_message`` come from the Gateway's
+    ``{"error": {"code", "message"}}`` body when it has one, else ``None``."""
+
+    def __init__(self, status_code: int, code: str | None = None, message: str | None = None):
         self.status_code = status_code
-        super().__init__(f"Gateway returned HTTP {status_code}; not retried")
+        self.code, self.remote_message = code, message
+        if message:
+            super().__init__(f"Gateway returned HTTP {status_code} ({code}): {message}; not retried")
+        else:
+            super().__init__(f"Gateway returned HTTP {status_code}; not retried")
+
+    @classmethod
+    def from_body(cls, status_code: int, body):
+        """Build from a parsed error body; anything not shaped ``{"error": {...}}`` adds no detail."""
+        error = body.get('error') if type(body) is dict else None
+        if type(error) is dict:
+            code, message = error.get('code'), error.get('message')
+            return cls(status_code, code if type(code) is str else None, message if type(message) is str else None)
+        return cls(status_code)
+
+
+#: An error body is read only up to this many bytes for its code and message.
+MAX_ERROR_BODY_BYTES = 64 * 1024
 
 
 class StreamRemoteError(NexusError):

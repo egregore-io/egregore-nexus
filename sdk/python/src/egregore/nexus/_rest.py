@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 import httpx
 
-from .reader import GatewayError, ProtocolError, TransportError, _json
+from .reader import MAX_ERROR_BODY_BYTES, GatewayError, ProtocolError, TransportError, _json
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _DEADLINE_S = 35
@@ -41,6 +41,20 @@ def _bool(value: Any, what: str) -> bool:
     if type(value) is not bool:
         raise ValueError(f'{what} must be a bool')
     return value
+
+
+async def _error(response) -> GatewayError:
+    """The GatewayError for a non-success answer, with the Gateway's code and message when the
+    (bounded) body carries them. A body that is too large, not UTF-8 or not JSON adds no detail."""
+    raw = bytearray()
+    try:
+        async for chunk in response.aiter_bytes():
+            raw.extend(chunk)
+            if len(raw) > MAX_ERROR_BODY_BYTES:
+                return GatewayError(response.status_code)
+        return GatewayError.from_body(response.status_code, _json(raw.decode('utf-8')) if raw else None)
+    except (UnicodeError, ProtocolError, httpx.HTTPError):
+        return GatewayError(response.status_code)
 
 
 class _Rest:
@@ -88,7 +102,7 @@ class _Rest:
         try:
             response = await client._http.send(request, stream=True, follow_redirects=False, auth=None)
             if response.status_code not in _OK:
-                raise GatewayError(response.status_code)
+                raise await _error(response)
             raw = bytearray()
             async for chunk in response.aiter_bytes():
                 if len(raw) + len(chunk) > MAX_RESPONSE_BYTES:

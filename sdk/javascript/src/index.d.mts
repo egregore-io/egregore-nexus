@@ -3,7 +3,7 @@ export interface RequestOptions { signal?: AbortSignal }
 export interface Binding { agentId: string; runtimeId: string; sessionId: string }
 export interface AcpState { version: 1; binding: Binding; backend: 'acp' | 'headed' | 'unsupported'; revision: number; initialize: Record<string, Json> | null; session: Record<string, Json> | null; methods: string[] }
 export interface Models { version: 1; binding: Binding; configOptions: Json[]; selectors: Json[]; configured: Json[]; methods: string[]; availability: 'available' | 'unsupported'; reason: string | null }
-export class GatewayError extends Error { statusCode: number }
+export class GatewayError extends Error { statusCode: number; code?: string; remoteMessage?: string; static fromBody(statusCode: number, body: unknown): GatewayError }
 export class ProtocolError extends Error {}
 /** The Gateway was not reached or missed the 35 s deadline; a send may still have been accepted. Not retried. */
 export class TransportError extends Error {}

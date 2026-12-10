@@ -79,11 +79,7 @@ class McpProviderError(GatewayError):
     ``code`` and ``remote_message`` come from the Gateway's ``{"error": {...}}`` body when present.
     """
 
-    def __init__(self, status_code: int, code: str | None = None, message: str | None = None):
-        super().__init__(status_code)
-        self.code, self.remote_message = code, message
-        if message:
-            self.args = (f'Gateway returned HTTP {status_code} ({code}): {message}; not retried',)
+    # ``code`` and ``remote_message`` (and the message text) are GatewayError's.
 
 
 @dataclass(frozen=True)
@@ -520,11 +516,7 @@ class _Provider:
 
     @staticmethod
     def refused(status, body) -> McpProviderError:
-        error = body.get('error') if type(body) is dict else None
-        if type(error) is dict:
-            code, message = error.get('code'), error.get('message')
-            return McpProviderError(status, code if type(code) is str else None, message if type(message) is str else None)
-        return McpProviderError(status)
+        return McpProviderError.from_body(status, body)
 
     # --- lifecycle ----------------------------------------------------------------------------
 
