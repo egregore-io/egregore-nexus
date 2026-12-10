@@ -7,8 +7,8 @@ import unittest
 
 class LosslessAcpJson(unittest.TestCase):
     def module(self):
-        self.assertIsNotNone(importlib.util.find_spec('egregore_nexus.acp_json'), 'lossless ACP parser is missing')
-        return importlib.import_module('egregore_nexus.acp_json')
+        self.assertIsNotNone(importlib.util.find_spec('egregore.nexus.acp_json'), 'lossless ACP parser is missing')
+        return importlib.import_module('egregore.nexus.acp_json')
 
     def test_raw_numbers_and_immutable_values(self):
         m = self.module()

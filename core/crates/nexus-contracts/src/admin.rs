@@ -31,6 +31,10 @@ pub enum SpawnIdentityPolicy {
     ExplicitName,
     /// The request name is an explicit stable `a_*` agent id.
     ExplicitAgentId,
+    /// The request name must create a brand-new identity. The daemon refuses the launch with
+    /// `DUPLICATE_NAME` when any existing agent or session already carries that name, instead of
+    /// reusing, reclaiming or resuming it. Requires a plain name and no native resume key.
+    FreshName,
 }
 
 #[typeshare]

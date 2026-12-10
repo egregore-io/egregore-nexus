@@ -3,13 +3,20 @@ export interface RequestOptions { signal?: AbortSignal }
 export interface Binding { agentId: string; runtimeId: string; sessionId: string }
 export interface AcpState { version: 1; binding: Binding; backend: 'acp' | 'headed' | 'unsupported'; revision: number; initialize: Record<string, Json> | null; session: Record<string, Json> | null; methods: string[] }
 export interface Models { version: 1; binding: Binding; configOptions: Json[]; selectors: Json[]; configured: Json[]; methods: string[]; availability: 'available' | 'unsupported'; reason: string | null }
-export class GatewayError extends Error { statusCode: number }
+export class GatewayError extends Error { statusCode: number; code?: string; remoteMessage?: string; static fromBody(statusCode: number, body: unknown): GatewayError }
 export class ProtocolError extends Error {}
+/** The Gateway was not reached or missed the 35 s deadline; a send may still have been accepted. Not retried. */
+export class TransportError extends Error {}
 export class AcpError extends Error { code: number; data?: Json }
 export class Client {
   constructor(gateway: string, token: string, options?: { fetch?: typeof globalThis.fetch });
   readonly sessions: { bind(agentId: string, sessionId: string): { acp: SessionAcp } };
-  readonly agents: { bind(agentId: string, expectedSessionId: string): { readonly acp: { connect(options?: AcpConnectOptions): Promise<AcpChannel> } } };
+  /** Harness side: agent/runtime reads, launch and lifecycle, plus ACP to one exact session. */
+  readonly agents: Agents;
+  /** Typed bus calls through `/api/v1`; `close()` aborts calls in flight. */
+  readonly messaging: Messaging;
+  /** MCP through the Gateway: call tools (/api/mcp) and provide tools (/api/v1/mcp/providers). */
+  readonly mcp: Mcp;
   /** Fences synchronously, aborts HTTP waits, and joins owned duplex transports. Never rejects. */
   close(): Promise<void>;
 }
@@ -67,7 +74,49 @@ export interface AcpPrimarySession {
   prompt(content: readonly AcpInput[], options?: RequestOptions): Promise<AcpPromptResult>;
   /** Explicit native notification; successful write is not cancellation evidence. */
   cancel(options?: RequestOptions): Promise<void>;
+  /** `_nexus/session/send_queued_now`. One request, never retried; a refusal or unadvertised method rejects with AcpRemoteError. */
+  sendQueuedNow(options?: RequestOptions): Promise<NexusControlOutcome>;
+  /** `_nexus/session/background_task`. Offered only when advertised; see nexusExtensions(). */
+  backgroundTask(options?: RequestOptions): Promise<NexusControlOutcome>;
+  /** `_nexus/session/queue/snapshot`: Core's durable queue for this session. Numbers stay JsonNumber. */
+  queueSnapshot(options?: RequestOptions): Promise<LosslessObject>;
+  /** `_nexus/session/queue/mutate`. A revision conflict rejects with AcpRemoteError code -32000 and leaves the channel open. */
+  queueMutate(mutation: NexusQueueMutation, options?: RequestOptions): Promise<LosslessObject>;
 }
+export type NexusControlOutcome = LosslessObject & ({ readonly outcome: 'sent' } | { readonly outcome: 'not_sent'; readonly reason: string });
+export interface NexusQueueMutation {
+  action: 'cancel' | 'edit' | 'reorder' | 'redirect_now';
+  /** Caller-chosen idempotency label; must be nonempty. */
+  clientMutationId: string;
+  commandId?: string;
+  expectedRevision?: number;
+  text?: string;
+  commandIds?: readonly string[];
+  expectedRevisions?: readonly { commandId: string; revision: number }[];
+}
+export const NEXUS_SESSION_METHODS: Readonly<{
+  sendQueuedNow: '_nexus/session/send_queued_now'; backgroundTask: '_nexus/session/background_task';
+  reception: '_nexus/session/reception'; requestSettled: '_nexus/session/request_settled';
+  queueSnapshot: '_nexus/session/queue/snapshot'; queueMutate: '_nexus/session/queue/mutate';
+}>;
+/** Extension methods advertised in `initialize` `_meta.nexus.extensions`; `[]` when absent. */
+export function nexusExtensions(initializeResult: LosslessJson): readonly string[];
+export interface NexusReceptionEvent {
+  readonly type: 'reception'; readonly sessionId: string;
+  /** `terminal_received`, then `api_accepted`; later stages may be added. */
+  readonly stage: string;
+  /** Present on `terminal_received`: `submitted`, `native_queued` or `written`. */
+  readonly admission: string | undefined;
+  readonly hasRequestId: boolean;
+  /** The JSON-RPC id of the `session/prompt` this fact belongs to. */
+  readonly requestId: LosslessJson | undefined;
+}
+export interface NexusRequestSettledEvent {
+  readonly type: 'request_settled'; readonly sessionId: string; readonly requestId: string;
+  readonly state: string; readonly resolvedBy: string;
+}
+/** Classify a frame from `updates()`; `undefined` for anything that is not a Nexus session fact. */
+export function nexusSessionEvent(frame: AcpWireMessage): NexusReceptionEvent | NexusRequestSettledEvent | undefined;
 export class AcpChannel {
   readonly intent: 'initial-launch-authentication' | undefined;
   private constructor();
@@ -92,4 +141,171 @@ export class SessionAcp {
   setConfigOption(configId: string, value: string | boolean, options?: RequestOptions): Promise<{ configOptions: Json[] }>;
   setMode(modeId: string, options?: RequestOptions): Promise<Record<string, Json>>;
   cancel(options?: RequestOptions): Promise<void>;
+}
+
+export type JsonObject = { [key: string]: Json };
+export interface SendOptions extends RequestOptions {
+  summary?: string;
+  mention?: readonly string[];
+  /** Set it when the caller may retry a send whose outcome is unknown. */
+  idempotencyKey?: string;
+}
+export interface SendAck extends JsonObject { messageId: string }
+/** `before` pages backward, `after` forward; `afterRowid` and `waitMs` (0..30000) require `after`.
+ * `afterRowid` breaks ties between messages with the same timestamp and `waitMs` long-polls for the next one.
+ * Both are passed through as given; a Gateway read path that does not support one ignores it. */
+export type HistoryOptions = RequestOptions & { limit?: number } & (
+  | { before?: number | bigint | string; after?: undefined; afterRowid?: undefined; waitMs?: undefined }
+  | { before?: undefined; after: number | bigint | string; afterRowid?: number; waitMs?: number });
+export interface ThreadRoster extends JsonObject { members: Json[] }
+/** Gateway `/api/v1` messaging. Every call is one request, never retried; argument errors throw TypeError before sending,
+ * non-2xx throws GatewayError, a wrong response shape throws ProtocolError. */
+export class Messaging {
+  private constructor();
+  post(thread: string, body: string, options?: SendOptions): Promise<SendAck>;
+  dm(name: string, body: string, options?: SendOptions): Promise<SendAck>;
+  dmById(agentId: string, body: string, options?: SendOptions): Promise<SendAck>;
+  publish(topic: string, body: string, options?: SendOptions): Promise<SendAck>;
+  reply(body: string, options?: SendOptions): Promise<SendAck>;
+  read(messageId: string, options?: RequestOptions): Promise<JsonObject>;
+  threadHistory(thread: string, options?: HistoryOptions): Promise<JsonObject[]>;
+  dmHistory(name: string, options?: HistoryOptions): Promise<JsonObject[]>;
+  threads(options?: RequestOptions): Promise<JsonObject[]>;
+  createThread(name: string, options?: RequestOptions & { members?: readonly string[] }): Promise<Json>;
+  threadMembers(thread: string, options?: RequestOptions): Promise<ThreadRoster>;
+  addMember(thread: string, member: string, options?: RequestOptions): Promise<Json>;
+  removeMember(thread: string, member: string, options?: RequestOptions): Promise<Json>;
+  join(thread: string, options?: RequestOptions): Promise<Json>;
+  leave(thread: string, options?: RequestOptions): Promise<Json>;
+  members(options?: RequestOptions & { includeOffline?: boolean }): Promise<JsonObject[]>;
+  whoami(options?: RequestOptions): Promise<JsonObject>;
+}
+export type AutoReplyMode = 'off' | 'humans' | 'all';
+export const AUTO_REPLY_MODES: readonly AutoReplyMode[];
+export interface AgentRuntime extends JsonObject { runtimeId: string }
+/** `GET /agents/:id`: the durable agent (agentId, name, disabled, and when present defaultHarness, tier,
+ * autoReply, activeRuntime) plus its runtimes, stopped ones included. */
+export interface AgentShow extends JsonObject { agent: JsonObject & { agentId: string; name: string; disabled: boolean }; runtimes: AgentRuntime[] }
+/** `{agentId, runtimes}` for one agent, `{runtimes}` for the fleet. */
+export interface RuntimeList { agentId?: string; runtimes: AgentRuntime[]; [key: string]: Json | undefined }
+export interface LaunchOptions extends RequestOptions {
+  name?: string; cwd?: string; headless?: boolean; initialPrompt?: string; autoReply?: AutoReplyMode;
+}
+export interface LaunchAck extends JsonObject { sessionId: string }
+export interface LifecycleOptions extends RequestOptions {
+  /** Exact id (1..256, no spaces, slashes or controls); set it when the caller may retry. */
+  idempotencyKey?: string;
+}
+/** Durable command receipt returned as soon as the lifecycle command is queued. */
+export interface LifecycleReceipt extends JsonObject { commandId: string; status: string; createdAt: number; revision: number; seq: number; sessionId: string }
+export type LifecyclePhase = 'queued' | 'stopping' | 'resuming' | 'stopped' | 'resumed' | 'failed' | 'cancelled' | 'unknown';
+export interface LifecycleStatus {
+  [key: string]: Json | undefined;
+  commandId: string; agentId: string; sessionId: string; action: 'stop' | 'restart' | 'resume'; phase: LifecyclePhase;
+  /** Typed failure reason: busy, draft_present, subagents, approval_pending, not_running, wait_timed_out. */
+  reason?: string; revision: number;
+}
+/** Gateway `/api/v1` agents (harness side). Every REST call is one request, never retried; argument errors throw
+ * TypeError before sending, non-2xx throws GatewayError, a wrong response shape throws ProtocolError.
+ * Prompting, cancelling and permissions are ACP: `acp()` and `config()`. */
+export class Agents {
+  private constructor();
+  get(agentId: string, options?: RequestOptions): Promise<AgentShow>;
+  runtimes(options?: RequestOptions & { agentId?: string; includeStopped?: boolean }): Promise<RuntimeList>;
+  launch(kind: string, options?: LaunchOptions): Promise<LaunchAck>;
+  stop(agentId: string, sessionId: string, options?: LifecycleOptions): Promise<LifecycleReceipt>;
+  restart(agentId: string, sessionId: string, options?: LifecycleOptions): Promise<LifecycleReceipt>;
+  resume(agentId: string, sessionId: string, options?: LifecycleOptions): Promise<LifecycleReceipt>;
+  lifecycleStatus(agentId: string, commandId: string, sessionId: string, options?: RequestOptions): Promise<LifecycleStatus>;
+  /** Native ACP configuration of one exact session; sends nothing until called. */
+  config(agentId: string, sessionId: string): SessionAcp;
+  /** The owned ACP duplex channel to one exact running session; `client.close()` closes it. */
+  acp(agentId: string, expectedSessionId: string, options?: AcpConnectOptions): Promise<AcpChannel>;
+  bind(agentId: string, expectedSessionId: string): { readonly acp: { connect(options?: AcpConnectOptions): Promise<AcpChannel> } };
+}
+/** One tool as MCP tools/list describes it. */
+export interface McpTool {
+  name: string;
+  title?: string;
+  description: string;
+  inputSchema: { [key: string]: Json };
+  outputSchema?: { [key: string]: Json };
+  annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean };
+  [key: string]: Json | undefined;
+}
+/** MCP CallToolResult. A tool that ran and failed has isError: true. */
+export interface McpCallResult {
+  content: Json[];
+  isError?: boolean;
+  structuredContent?: Json;
+  [key: string]: Json | undefined;
+}
+export interface McpCallOptions extends RequestOptions { idempotencyKey?: string }
+/** The Gateway answered with a JSON-RPC error (unknown tool, bad arguments, provider offline...). */
+export class McpError extends Error { readonly code: number; readonly remoteMessage: string; readonly data?: Json }
+/** A provider request in serve() was refused in a way registering again cannot fix. */
+export class McpProviderError extends GatewayError { readonly code?: string; readonly remoteMessage?: string }
+/** The hub-verified identity of whoever called a tool; never taken from tool arguments. */
+export interface McpCaller {
+  agentId: string; sessionId: string; incarnationId: string; name: string; project: string; role: string;
+  origin: 'local' | 'remote'; node: string;
+  [key: string]: Json | undefined;
+}
+/** The second argument of every tool handler. serve() refuses an invocation without a caller
+ * object, an integer deadline or a registration id instead of running the handler. */
+export interface McpToolContext {
+  readonly caller: McpCaller;
+  readonly requestId: string;
+  readonly toolId: string;
+  readonly providerId: string;
+  readonly registrationId: string;
+  /** Wall-clock epoch ms; the handler's result is no longer awaited after it. */
+  readonly deadlineAtMs: number;
+  readonly timeoutMs?: number;
+  readonly idempotencyKey?: string;
+  readonly mcpSessionId?: string;
+  /** Aborted when the deadline passes or serve() stops. A handler that ignores it keeps its
+   * concurrency slot for at most 5 s more, then runs on unobserved. */
+  readonly signal: AbortSignal;
+}
+/** A string is text content; a plain object is structuredContent plus its JSON text; an object
+ * with a `content` array passes through; null/undefined is no content; other JSON is JSON text. */
+export type McpToolReturn = Json | McpCallResult | undefined;
+export type McpToolHandler = (args: { [key: string]: Json }, ctx: McpToolContext) => McpToolReturn | Promise<McpToolReturn>;
+export interface McpToolOptions {
+  description?: string;
+  /** Defaults to { type: 'object' }. */
+  inputSchema?: { [key: string]: Json };
+  outputSchema?: { [key: string]: Json };
+  effect?: 'read' | 'write' | 'destructive' | 'admin';
+  title?: string;
+  annotations?: McpTool['annotations'];
+  /** At most 60000. */
+  timeoutMs?: number;
+}
+export interface McpServeOptions {
+  /** Aborting it stops serve(), which resolves after at most 5 s for handlers plus the DELETE. */
+  signal?: AbortSignal;
+  displayName?: string;
+  version?: string;
+  /** 1..300, default 30; the lease is renewed every leaseTtlSec / 3 seconds. */
+  leaseTtlSec?: number;
+  /** Invocations running at once, default 8; a handler ignoring ctx.signal holds its slot at most 5 s past its deadline. */
+  concurrency?: number;
+}
+export class Mcp {
+  private constructor();
+  /** Every tool the caller may list; follows nextCursor. The Gateway's MCP access list decides
+   * list and call separately: call() of a listed tool may still return an isError result
+   * `not allowed to call <name>`. */
+  tools(options?: RequestOptions): Promise<McpTool[]>;
+  /** Call one tool by wire name; throws McpError when the Gateway refuses the call. */
+  call(name: string, args?: { [key: string]: Json } | null, options?: McpCallOptions): Promise<McpCallResult>;
+  /** Declare a tool for serve(); callers see it as `<providerId>__<name>`. */
+  tool(name: string, options: McpToolOptions, handler: McpToolHandler): this;
+  tool(name: string, handler: McpToolHandler): this;
+  /** Publish the declared tools and answer calls until `signal` aborts or the client closes.
+   * Needs the Gateway's MCP provide right for `providerId` (by default only operators have it).
+   * Transient registration failures are retried with 1-30 s backoff for about 5 minutes. */
+  serve(providerId: string, options?: McpServeOptions): Promise<void>;
 }

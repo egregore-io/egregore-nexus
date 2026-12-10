@@ -77,6 +77,18 @@
   omitted from that peer's roster and return recipient-not-found for incoming DMs.
   Change an explicit list with `nexus link visibility <peer> --add <list>` and
   `--remove <list>` (repeatable); removing while visibility is all is refused.
+- Rename the Python SDK to the shared namespace: import `egregore.nexus` (was
+  `egregore_nexus`), distribution `egregore-nexus` (was `egregore-nexus-sdk`), with no
+  compatibility alias. The Gateway hook runner now launches `-m egregore.nexus.hooks.runner`,
+  so the SDK installed in the hook interpreter must be upgraded together with the Gateway.
+  Add the lazy `Nexus(url=..., token=...)` entry point and the default `nexus` client.
+
+- Add typed Nexus session extension calls to the JavaScript and Python SDK channel clients:
+  send queued now, background task, queue snapshot and mutate, advertised-extension discovery,
+  and typed reception and request-settled facts. Wire shapes only; no retry or policy.
+- Add `nexus launch --fresh` and the `freshName` spawn identity policy: a fresh-only launch
+  is refused with `DUPLICATE_NAME` before anything starts when the requested name already
+  belongs to any agent or session, instead of silently reusing that identity.
 
 - Discover headed Claude Code's real per-account model catalog and per-model effort levels
   from the installed `claude` CLI via its non-LLM `stream-json` `initialize` control handshake
@@ -159,6 +171,9 @@
   Gateway immediately to refresh the existing stamped queue observation instead of waiting
   for its periodic refresh. Keep acknowledgment separate from native idle evidence and add
   non-secret timing diagnostics. See `docs/contracts/stop-observation.md` (T-937).
+- `nexus attach` never launches, revives or resumes a runtime. A stopped, dead or headless
+  target now exits non-zero without submitting any daemon command and points to the explicit
+  `nexus resume`; previously attach submitted a name-resolved headed launch for it.
 
 - Preserve the canonical Nexus session ID on explicit operator resume by routing the exact
   stored target through the shared lifecycle instead of a name/native-key launch heuristic.

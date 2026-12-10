@@ -190,6 +190,10 @@ pub struct LaunchArgs {
     pub cwd: Option<String>,
     #[arg(long)]
     pub name: Option<String>,
+    /// Fresh-only: refuse the launch when `--name` already belongs to any existing agent or
+    /// session, instead of reusing that identity. Requires a plain `--name` and no resume.
+    #[arg(long, requires = "name")]
+    pub fresh: bool,
     #[arg(long)]
     pub project: Option<String>,
     #[arg(long)]
@@ -407,6 +411,14 @@ pub async fn launch(store: &StoreClient, read: &ReadClient, a: LaunchArgs, json:
     }
     let (request_name, identity_policy) =
         launch_identity_fields(&a.kind, a.name.clone(), resolved.resume.as_deref());
+    let identity_policy =
+        match fresh_launch_policy(a.fresh, identity_policy, resolved.is_resume_or_reuse) {
+            Ok(policy) => policy,
+            Err(message) => {
+                eprintln!("error: {message}");
+                return ExitCode::from(2);
+            }
+        };
     let spawn_req = SpawnRequest {
         kind: a.kind.clone(),
         name: request_name.clone(),
@@ -503,6 +515,33 @@ pub fn parse_launch_meta(raw: Option<&str>) -> Result<Option<serde_json::Value>,
         return Err("--meta must be a JSON object, e.g. --meta '{\"lens-owned\":true}'".into());
     }
     Ok(Some(value))
+}
+
+/// Apply `nexus launch --fresh` to the identity policy derived from `--name`.
+///
+/// Fresh-only is valid only for a plain new name with no native resume key; anything else is a
+/// usage error decided before a command is submitted. The daemon enforces the same rules and
+/// owns the existing-name refusal.
+pub fn fresh_launch_policy(
+    fresh: bool,
+    policy: SpawnIdentityPolicy,
+    is_resume_or_reuse: bool,
+) -> Result<SpawnIdentityPolicy, &'static str> {
+    if !fresh {
+        return Ok(policy);
+    }
+    if is_resume_or_reuse {
+        return Err("--fresh cannot be combined with resuming a native session");
+    }
+    match policy {
+        SpawnIdentityPolicy::ExplicitName | SpawnIdentityPolicy::FreshName => {
+            Ok(SpawnIdentityPolicy::FreshName)
+        }
+        SpawnIdentityPolicy::ExplicitAgentId => {
+            Err("--fresh needs a new --name, not an existing agent id")
+        }
+        SpawnIdentityPolicy::Implicit => Err("--fresh requires --name"),
+    }
 }
 
 pub fn launch_identity_fields(

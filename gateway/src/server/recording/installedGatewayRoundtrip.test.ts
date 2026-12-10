@@ -63,7 +63,7 @@ it.skipIf(!process.env.SDK_RECORDING_TEST_PYTHON)("Gateway owns SDK/native recor
     const reader = await issueOperatorBearerToken({ name: 'read-fixture', scopes: ['message:read', 'agent:read'] }, { db, now: Date.now });
     child = spawn(python, ['-I', '-c', `
 import asyncio,importlib.util,json,os,sys
-from egregore_nexus import Client
+from egregore.nexus import Client
 async def main():
     async with Client(os.environ['FIXTURE_GATEWAY'],os.environ['FIXTURE_TOKEN']) as client:
         binding=client.sessions.bind('a_fixture','s_fixture')

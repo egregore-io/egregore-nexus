@@ -60,7 +60,7 @@ describe("automatic agent event hooks", () => {
     expect(() => agentHookConfig({ NEXUS_AGENT_OUTPUT_HOOK: '["python"]' })).toThrow();
     expect(() => agentHookConfig({ NEXUS_AGENT_OUTPUT_HOOK: '[]' })).toThrow();
     expect(agentHookConfig({ NEXUS_AGENT_OUTPUT_HOOK: JSON.stringify({ python: process.execPath, script: "/hook.py" }) }))
-      .toMatchObject({ command: [process.execPath, "-I", "-m", "egregore_nexus.hooks.runner", "--script", "/hook.py",
+      .toMatchObject({ command: [process.execPath, "-I", "-m", "egregore.nexus.hooks.runner", "--script", "/hook.py",
         "--generation", expect.any(String)], generation: expect.any(String) });
   });
 

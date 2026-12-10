@@ -7,7 +7,7 @@ from unittest.mock import patch
 import httpx
 from websockets.asyncio.server import serve
 
-from egregore_nexus import Client
+from egregore.nexus import Client
 
 
 async def receive(ws):
@@ -164,7 +164,7 @@ class AcpChannelTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(Exception): await channel.send_raw('{"jsonrpc":"2.0","method":"fixture/no"}')
 
     async def test_noncooperative_handler_close_is_visible_then_can_be_joined(self):
-        from egregore_nexus.acp_channel import AcpIncompleteCloseError
+        from egregore.nexus.acp_channel import AcpIncompleteCloseError
         entered = asyncio.Event(); release = asyncio.Event(); socket_closed = asyncio.Event(); late = []
         async def peer(ws):
             await ws.send('{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{"options":[]}}')
@@ -300,7 +300,7 @@ class AcpChannelTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Exception): await ticket.answer({'outcome': {'outcome':'cancelled'}})
 
     async def test_native_error_envelope_remains_lossless_and_exception_sanitized(self):
-        from egregore_nexus.acp_channel import AcpRemoteError
+        from egregore.nexus.acp_channel import AcpRemoteError
         async def peer(ws):
             async for raw in ws:
                 request = json.loads(raw)
@@ -315,7 +315,7 @@ class AcpChannelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(caught.exception.message, 'private-provider-error')
 
     async def test_unconsumed_notifications_fail_closed_at_retained_data_slots(self):
-        from egregore_nexus.acp_channel import AcpCapacityError
+        from egregore.nexus.acp_channel import AcpCapacityError
         send = asyncio.Event()
         async def peer(ws):
             await send.wait()
@@ -330,12 +330,12 @@ class AcpChannelTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(AcpCapacityError): await anext(channel.updates())
 
     async def test_package_exposes_lossless_duplex_types_lazily(self):
-        import egregore_nexus as sdk
+        import egregore.nexus as sdk
         for name in ['AcpChannel', 'AcpFrame', 'JsonNumber', 'AcpIncompleteCloseError', 'AcpRemoteError']:
             self.assertTrue(hasattr(sdk, name), name + ' should be a public lazy export')
 
     async def test_optional_dependency_error_is_lazy_and_clear(self):
-        from egregore_nexus.acp_transport import AcpFeatureError
+        from egregore.nexus.acp_transport import AcpFeatureError
         with patch.dict('sys.modules', {'websockets':None}):
             binding = self.client.agents.bind('a', 's')
             with self.assertRaisesRegex(AcpFeatureError, r'\[acp\]'):
@@ -365,7 +365,7 @@ class AcpChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(target_connections, [])
 
     async def test_callback_cancelled_before_handler_first_poll_releases_ticket(self):
-        from egregore_nexus.acp_json import parse_acp
+        from egregore.nexus.acp_json import parse_acp
         async def peer(ws): await ws.wait_closed()
         async def permission(frame, context):
             self.fail('handler must not run after immediate revocation')
@@ -408,7 +408,7 @@ class AcpChannelTests(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(size, 16 * 1024 * 1024)
 
     async def test_client_close_reports_all_incomplete_channels_and_still_closes_http(self):
-        from egregore_nexus.acp_channel import AcpIncompleteCloseError
+        from egregore.nexus.acp_channel import AcpIncompleteCloseError
         class Incomplete:
             async def close(inner): raise AcpIncompleteCloseError(1)
         first, second = Incomplete(), Incomplete()
@@ -466,7 +466,7 @@ class AcpChannelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(channel._out.bytes, 0)
 
     async def test_early_response_active_bytes_cannot_be_reused_by_second_data_frame(self):
-        from egregore_nexus.acp_channel import AcpCapacityError
+        from egregore.nexus.acp_channel import AcpCapacityError
         asyncio.get_running_loop().slow_callback_duration = 3
         active = asyncio.Event(); release = asyncio.Event()
         async def peer(ws):
@@ -504,13 +504,13 @@ class AcpChannelTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(*(task for task in (first, second, control) if task is not None), return_exceptions=True)
 
     async def test_ready_socket_is_close_joined_on_construction_or_start_failure(self):
-        from egregore_nexus.acp_channel import AcpChannel
+        from egregore.nexus.acp_channel import AcpChannel
         for location in ['constructor', 'start']:
             opened = asyncio.Event(); closed = asyncio.Event()
             async def peer(ws):
                 opened.set(); await ws.wait_closed(); closed.set()
             acp = await self.fixture(peer)
-            guard = (patch('egregore_nexus.acp_channel.AcpChannel', side_effect=RuntimeError('assembly failure'))
+            guard = (patch('egregore.nexus.acp_channel.AcpChannel', side_effect=RuntimeError('assembly failure'))
                      if location == 'constructor' else patch.object(AcpChannel, '_start', side_effect=RuntimeError('assembly failure')))
             with guard, self.assertRaisesRegex(RuntimeError, 'assembly failure'):
                 await acp.connect()
@@ -552,7 +552,7 @@ class AcpChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.client._acp_connecting)
 
     async def test_client_close_joins_ready_socket_cleanup_despite_connect_cancellation(self):
-        import egregore_nexus.acp_channel as module
+        import egregore.nexus.acp_channel as module
         for location, cancel_connect in [('constructor', False), ('constructor', True), ('start', False), ('start', True)]:
             with self.subTest(location=location, cancel_connect=cancel_connect):
                 client = self.client = Client('http://127.0.0.1', 'fixture-token')
@@ -599,7 +599,7 @@ class AcpChannelTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(client._acp_socket_cleanups)
 
     async def test_write_and_pending_lease_handles_are_independently_idempotent(self):
-        from egregore_nexus.acp_channel import _Budget
+        from egregore.nexus.acp_channel import _Budget
         budget = _Budget()
         pending = budget.acquire(100)
         writer = pending.retain()
@@ -609,7 +609,7 @@ class AcpChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((budget.bytes, budget.frames), (0, 0))
 
     async def test_initialize_helper_refuses_non_v1_or_nonobject_result(self):
-        from egregore_nexus.acp_json import AcpProtocolError
+        from egregore.nexus.acp_json import AcpProtocolError
         for result in ['{"protocolVersion":2}', 'null', '[]', '{}', '{"protocolVersion":"1"}', '{"protocolVersion":true}', '{"protocolVersion":1.0001}', '{"protocolVersion":1e400}']:
             async def peer(ws):
                 request = await receive(ws)
@@ -620,7 +620,7 @@ class AcpChannelTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(AcpProtocolError): await channel.initialize()
 
     async def test_prompt_helper_refuses_missing_invalid_or_nonobject_stop_reason(self):
-        from egregore_nexus.acp_json import AcpProtocolError
+        from egregore.nexus.acp_json import AcpProtocolError
         for result in ['{"stopReason":"invented"}', 'null', '[]', '{}', '{"stopReason":1}']:
             async def peer(ws):
                 request = await receive(ws)
@@ -631,7 +631,7 @@ class AcpChannelTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(AcpProtocolError): await channel.attach_existing().prompt([])
 
     async def test_named_helpers_keep_exact_valid_v1_tokens_metadata_and_native_errors(self):
-        from egregore_nexus.acp_channel import AcpRemoteError
+        from egregore.nexus.acp_channel import AcpRemoteError
         async def peer(ws):
             index = 0
             async for raw in ws:

@@ -1,9 +1,27 @@
 # Nexus Python SDK
 
 Python 3.11+; dependency: `httpx>=0.28.1,<0.29`. Distribution name:
-`egregore-nexus-sdk`; import name: `egregore_nexus`.
+`egregore-nexus`; import name: `egregore.nexus`.
 This repository-local package is Apache-2.0 licensed; no published PyPI release
 is implied.
+
+## Entry point
+
+```python
+from egregore.nexus import nexus            # lazy default, configured from the environment
+from egregore.nexus import Nexus
+
+mine = Nexus(url="http://127.0.0.1:4100", token=token)   # explicit
+```
+
+`Nexus` talks only to the Gateway. Nothing is read or opened until first use: an omitted `url`
+or `token` falls back to `NEXUS_GATEWAY_URL` / `NEXUS_REST_TOKEN` at that point, and a missing
+value raises `NexusConfigError` naming the variable. `nexus.client` is the shared Gateway
+`Client`; `await nexus.close()` closes what was opened. The token never appears in `repr`.
+
+`egregore` is a namespace shared with the Egregore framework. This distribution ships only
+`egregore/nexus/` and no `egregore/__init__.py`. The import name was `egregore_nexus` and the
+distribution `egregore-nexus-sdk` before this change; there is no compatibility alias.
 
 ## Automatic local agent hook
 
@@ -17,7 +35,7 @@ Install this SDK into the Python environment selected by Gateway and configure
 The complete script can be:
 
 ```python
-from egregore_nexus.hooks import output_hook
+from egregore.nexus.hooks import output_hook
 
 @output_hook
 def observe(event):
@@ -82,7 +100,7 @@ authoritative state afterward instead of automatically replaying a setter.
 
 ## Owned raw ACP channel (optional extra)
 
-Install `egregore-nexus-sdk[acp]` in your application's environment. This extra pins
+Install `egregore-nexus[acp]` in your application's environment. This extra pins
 `websockets==17.2` (BSD-3-Clause); the base package remains Python 3.11+ with only
 httpx. WebSocket support is imported lazily. There is no local runtime discovery,
 credential lookup, daemon IPC, token creation, proxy inheritance, redirect,
@@ -91,7 +109,7 @@ reconnection, or mutation replay in this client.
 For an ACP-only owner, including an explicitly supplied human session:
 
 ```python
-from egregore_nexus import AcpAuth, AcpClient
+from egregore.nexus import AcpAuth, AcpClient
 
 auth = AcpAuth(human_cookie=human_session_value, csrf=matching_csrf_value)
 # Alternatively: AcpAuth(bearer=bearer_token).
@@ -148,7 +166,7 @@ of one owner's channels (16 total); byte/frame bounds below remain per channel.
 The existing bearer/HTTP owner also provides the channel:
 
 ```python
-from egregore_nexus import Client
+from egregore.nexus import Client
 
 async def permission(request, context):
     # Explicitly decide from request.value["params"]["options"]. This example denies.
@@ -257,11 +275,41 @@ These tests establish synthetic local WebSocket behavior, not shipping
 Core/Gateway/provider integration, official standardized WebSocket transport,
 or local deployment. Nexus's WebSocket route is a custom ACP transport.
 
+### Nexus session extensions
+
+`attach_existing()` also has typed calls for the `_nexus/session/*` extensions. Each call is
+one request, never retried, with the conversation pinned to `primary`:
+
+```python
+from egregore.nexus import NEXUS_SESSION_METHODS, nexus_extensions, nexus_session_event
+
+offered = nexus_extensions(await channel.initialize())      # () when none are advertised
+session = channel.attach_existing()
+pushed = await session.send_queued_now()                     # {'outcome': 'sent'} or {'outcome': 'not_sent', 'reason': ...}
+if NEXUS_SESSION_METHODS['background_task'] in offered:
+    await session.background_task()
+queue = await session.queue_snapshot()                       # Core's durable queue; numbers stay JsonNumber
+await session.queue_mutate('edit', 'm-1', command_id=command_id, expected_revision=4, text='new text')
+
+async for frame in channel.updates():
+    fact = nexus_session_event(frame)                         # None for session/update and anything else
+    ...                                                       # NexusReception or NexusRequestSettled
+```
+
+`send_queued_now` and `background_task` exist only on headed terminal bindings that advertise
+them; an unadvertised or refused method raises the peer's own `AcpRemoteError` (`-32601`
+unsupported, `-32000` with `data['reason']` when the outcome is not confirmed). A queue revision
+conflict is also `-32000`, carries the conflict body in `data`, and leaves the channel open.
+`queue_mutate` accepts `cancel`, `edit`, `reorder` and `redirect_now`; an unknown action or an
+empty `client_mutation_id` raises `ValueError` before anything is sent. A result or fact with
+the wrong shape raises `AcpProtocolError`. `NexusReception.request_id` is the JSON-RPC id of
+the `session/prompt` it describes.
+
 ## Optional network session reader
 
 ```python
 import os
-from egregore_nexus import Client, StreamGap
+from egregore.nexus import Client, StreamGap
 
 async def observe():
     async with Client("https://gateway.example", os.environ["NEXUS_TOKEN"]) as client:
@@ -389,13 +437,166 @@ source/file-bound strings, not event-stream checkpoints. Stored records remain
 opaque JSON to this package. Their interpretation and durable-commit guarantees
 belong to the recording integration, not to the transport SDK.
 
+## Agents
+
+`nexus.agents` (or `Agents(client)`) is the harness side through the Gateway's `/api/v1`
+REST routes: read agents and runtimes, launch, stop, restart and resume, and reach a running
+session over ACP. The same calls exist in the JavaScript SDK as `client.agents`.
+
+**Token scopes.** Reads need `agent:read`. `launch` needs `agent:launch`, and `stop`, `restart`,
+`resume` and `lifecycle_status` need `agent:lifecycle`; without them the Gateway answers 403.
+
+**A failed launch may still have started the agent.** On Nexus 3cd4b54e the Gateway waits
+10 seconds for the daemon, and a headless launch can take longer. It then answers 503 even
+though the agent goes on to start. Treat a `launch` 503 as "outcome unknown" and check with
+`get(name)` before launching again.
+
+```python
+agents = nexus.agents
+shown = await agents.get('a_ben')                 # {'agent': {...}, 'runtimes': [...]}; id or name
+rows = await agents.runtimes('a_ben')             # {'agentId', 'runtimes'}; include_stopped=True for all
+fleet = await agents.runtimes()                   # {'runtimes': [...]} across every visible agent
+ack = await agents.launch('claude', name='worker-1', cwd='/work/repo', headless=True,
+                          initial_prompt='Read the plan.', auto_reply='humans')   # {'sessionId': ...}
+worker = (await agents.get('worker-1'))['agent']      # the new worker's own agent id
+receipt = await agents.restart(worker['agentId'], ack['sessionId'], idempotency_key='restart-1')
+status = await agents.lifecycle_status(worker['agentId'], receipt['commandId'], ack['sessionId'])
+```
+
+`stop`, `restart` and `resume` queue one durable command and return its receipt
+(`commandId`, `status`, `createdAt`, `revision`, `seq`, `sessionId`); the Gateway allows them
+for operators only. `lifecycle_status` returns `commandId`, `agentId`, `sessionId`, `action`,
+`revision` and `phase` (`queued`, `stopping`, `resuming`, `stopped`, `resumed`, `failed`,
+`cancelled` or `unknown`), plus a typed `reason` when a failure has one. `auto_reply` is
+`'off'`, `'humans'` or `'all'`; omitted launch fields take the Gateway's defaults. The
+owner-operator `launchConfig` is not exposed.
+
+Prompting, cancelling and permissions are ACP, not REST. Both helpers reuse the SDK's
+existing ACP surfaces on the same Gateway client and token:
+
+```python
+config = agents.config('a_ben', session_id)       # SessionAcp: state, models, set_config_option, set_mode, cancel
+await config.set_mode('code')
+async with agents.acp('a_ben', session_id, on_permission=decide) as channel:
+    session = channel.attach_existing()           # the owned raw ACP channel described above
+```
+
+Every REST call is one request, never retried. Bad arguments raise `ValueError` before
+anything is sent: ids are nonempty bounded strings without controls, and session ids,
+command ids and idempotency keys follow the Gateway's exact-id rule (1 to 256 characters,
+not `.` or `..`, no whitespace, slashes or controls). A non-2xx reply raises `GatewayError`
+with `status_code`; a reply of the wrong shape, over 8 MiB, not UTF-8 or with duplicate JSON
+keys raises `ProtocolError`. A call that misses its 35 s deadline or cannot reach the
+Gateway raises `TransportError`: a lifecycle command may still have been accepted, so pass
+`idempotency_key` before retrying one. `await nexus.close()` cancels calls in flight and
+closes ACP channels opened through `acp()`. Wire cases shared with the JavaScript SDK live in
+`../fixtures/agents.v1.json`.
+
+## MCP tools
+
+`nexus.mcp` (or `Mcp(client)`) calls MCP tools through the Gateway and publishes tools of
+your own. Identity always comes from the bearer token: the Gateway resolves it to your
+verified Principal, never from tool arguments.
+
+```python
+from egregore.nexus import nexus
+
+for tool in await nexus.mcp.tools():           # every tool you may LIST, all pages
+    print(tool['name'], tool.get('description'))
+
+result = await nexus.mcp.call('notes__search', {'q': 'lease'}, idempotency_key='k1')
+if result['isError']:
+    print('tool failed or was not allowed:', result['content'])
+```
+
+`call()` returns the MCP `CallToolResult`. A tool that ran and failed returns
+`isError: True`; a call the Gateway or hub refuses (unknown tool, bad arguments, provider
+offline, timeout) raises `McpError` with the JSON-RPC `code`, `remote_message` and `data`.
+Nothing is retried: a call that timed out may still have run, so pass `idempotency_key`
+before retrying one.
+
+Providing tools:
+
+```python
+@nexus.mcp.tool(description='Search notes by text.', input_schema={'type': 'object', 'properties': {'q': {'type': 'string'}}})
+async def search(arguments, ctx):
+    # ctx.caller is the hub-verified caller; ctx.deadline_at_ms is wall-clock epoch ms.
+    return {'hits': await find(arguments['q'])}
+
+await nexus.mcp.serve('notes', concurrency=8)   # callers see notes__search; runs until cancelled
+```
+
+A handler may be sync (run in a worker thread) or async. It returns a string, a dict
+(structured content plus its JSON text), an MCP-shaped `{'content': [...]}` result, `None` or
+other JSON; an exception becomes an `isError` result carrying only its message. An invocation
+without a caller object, an integer `deadlineAtMs`, a `toolId` or a `registrationId` is
+refused with an `invalid_invocation` error result and the handler is not run; one without a
+usable `requestId` is skipped and logged.
+
+### Permissions
+
+The Gateway's MCP access list decides `list`, `call` and `provide` independently, per agent,
+principal, role or group and per provider or tool:
+
+- `tools()` returns the tools you may **list**, not necessarily call.
+- `call()` of a tool you may not call returns `isError: True` with the text
+  `not allowed to call <name>` (no exception), before the hub is contacted.
+- `serve(provider_id)` needs the `provide` right for that provider id; by default only
+  operators have it. Without it registration is refused with `McpProviderError`
+  (`status_code` 403) and `serve()` raises at once. A provider id held live by another
+  principal is refused with 409 `provider_conflict`.
+
+### Deadlines, concurrency and stopping
+
+- At a call's deadline `serve()` posts a timeout result and cancels an async handler. A sync
+  handler's thread cannot be stopped and keeps running.
+- `concurrency` bounds invocations, not the work they started. An invocation keeps its slot
+  until its handler really finishes, but for at most **5 s** after the deadline (or after a
+  stop). A handler still running then (an async one that swallows cancellation, a blocked
+  thread) is left running unobserved, a warning is logged, its late result is discarded and
+  the slot is reused, so such handlers can exceed `concurrency`. A thread that never returns
+  also delays interpreter exit.
+- Cancelling the `serve()` task (`CancelledError` propagates) or `Client.close()` /
+  `Nexus.close()` (`serve()` returns `None`) cancels handlers in flight, waits at most 5 s for
+  them, then deletes the registration best-effort within 5 s. If a registration's answer was
+  lost or interrupted, the DELETE goes by provider id, which removes your principal's
+  registration for that id.
+
+### Recovery
+
+- Transient failures (HTTP 408, 429, 5xx, transport errors) of the first registration and of
+  re-registration are retried with backoff from 1 s doubling to 30 s, until about 5 minutes of
+  waiting have passed; then the last failure is raised. Refusals (400, 403, 409...) raise at
+  once.
+- When the hub forgets the registration (HTTP 410, or 404 after a Gateway restart) `serve()`
+  registers again and keeps going. If the hub still holds the old lease after a Gateway
+  restart (409 `provider_conflict`), it waits for that lease to lapse once.
+- The lease is renewed every `lease_ttl_sec / 3`. Transient renewal failures back off from 1 s
+  but never wait longer than `lease_ttl_sec / 3`, so renewal is retried before the lease lapses.
+  Polls back off from 1 s to 30 s without a limit.
+- Handler work is never replayed: a result that could not be posted is dropped, and an
+  invocation is never run twice by the SDK.
+
+Wire cases shared with the JavaScript SDK live in `../fixtures/mcp.v1.json`.
+
 ## Offline verification
 
+Run the suite against the built wheel installed in Python 3.11 or later:
+
 ```sh
-PYTHONPATH=sdk/python/src python3.11 -m unittest discover -s sdk/python/tests -v
+cd sdk/python
+python3.12 -m venv /tmp/nexus-sdk-venv
+/tmp/nexus-sdk-venv/bin/pip install build && /tmp/nexus-sdk-venv/bin/python -m build --wheel -o /tmp/nexus-sdk-wheel .
+/tmp/nexus-sdk-venv/bin/pip install /tmp/nexus-sdk-wheel/*.whl websockets==17.2 pytest
+/tmp/nexus-sdk-venv/bin/python -m pytest -q tests
 ```
+
+The hook runner tests start isolated interpreters (`python -I`), which ignore
+`PYTHONPATH`, so they need the package installed in that interpreter. With only
+`PYTHONPATH=src` they fail; that is the setup, not a bug. The other tests also
+run with `PYTHONPATH=src`.
 
 Tests use controllable `httpx.AsyncByteStream` transports to reproduce fragmented
 frames, transport EOF/errors, pending reads, and cancellation deterministically.
-They also consume `sdk/fixtures/session-events.v1.json`. No running Nexus home,
-runtime, provider, package install, or real bearer credential is needed.
+They also consume the shared fixtures in `sdk/fixtures/`. No running Nexus home,
+runtime, provider, or real bearer credential is needed.

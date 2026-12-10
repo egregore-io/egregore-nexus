@@ -573,7 +573,7 @@ _owner: HookLaneRecorder | None = None
 
 
 def _register():
-    from egregore_nexus.hooks import output_hook
+    from egregore.nexus.hooks import output_hook
     require(_owner is not None, "not_started")
     output_hook(_owner.observe)
 
@@ -586,8 +586,8 @@ def _write_all(protocol_fd: int, output: bytes) -> None:
 
 
 def _handle_single(request: dict, generation: str, owner: HookLaneRecorder) -> dict:
-    from egregore_nexus.hooks.events import HookEvent, encode_frame, parse_request
-    from egregore_nexus.hooks.runner import _validate_result
+    from egregore.nexus.hooks.events import HookEvent, encode_frame, parse_request
+    from egregore.nexus.hooks.runner import _validate_result
 
     identity = {key: request.get(key) for key in ("protocol", "requestId", "invocationId", "generation")}
     try:
@@ -611,7 +611,7 @@ def _handle_single(request: dict, generation: str, owner: HookLaneRecorder) -> d
 
 
 def _handle_batch(request: dict, generation: str, owner: HookLaneRecorder) -> dict:
-    from egregore_nexus.hooks.events import HookEvent, encode_frame, parse_request, _token as sdk_token
+    from egregore.nexus.hooks.events import HookEvent, encode_frame, parse_request, _token as sdk_token
 
     identity = {key: request.get(key) for key in ("protocol", "requestId", "generation")}
     allowed_keys = {"protocol", "requestId", "generation", "events"}
@@ -659,7 +659,7 @@ def _handle_batch(request: dict, generation: str, owner: HookLaneRecorder) -> di
 
 
 def _handle_gap(request: dict, generation: str, owner: HookLaneRecorder) -> dict:
-    from egregore_nexus.hooks.events import encode_frame, _token as sdk_token
+    from egregore.nexus.hooks.events import encode_frame, _token as sdk_token
 
     identity = {key: request.get(key) for key in ("protocol", "requestId", "generation")}
     required_keys = {"protocol", "requestId", "generation", "binding", "gap"}
@@ -691,7 +691,7 @@ def _handle_gap(request: dict, generation: str, owner: HookLaneRecorder) -> dict
 
 
 def _handle_gap_refill(request: dict, generation: str, owner: HookLaneRecorder) -> dict:
-    from egregore_nexus.hooks.events import encode_frame, _token as sdk_token
+    from egregore.nexus.hooks.events import encode_frame, _token as sdk_token
 
     identity = {key: request.get(key) for key in ("protocol", "requestId", "generation")}
     required_keys = {"protocol", "requestId", "generation", "binding", "gapId", "harness"}
@@ -741,8 +741,8 @@ def _serve(
     stdin_fd: int | None = None,
     poll_interval: float = DEFAULT_MAINTENANCE_POLL_INTERVAL_SECS,
 ) -> int:
-    from egregore_nexus.hooks.events import MAX_FRAME_BYTES, encode_frame
-    from egregore_nexus.hooks.runner import _integer, _pairs
+    from egregore.nexus.hooks.events import MAX_FRAME_BYTES, encode_frame
+    from egregore.nexus.hooks.runner import _integer, _pairs
 
     fd = sys.stdin.fileno() if stdin_fd is None else stdin_fd
     buf = bytearray()

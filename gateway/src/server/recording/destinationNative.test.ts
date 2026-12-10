@@ -14,7 +14,7 @@ import { createDirectRecordingReader, type DirectRecordingReader } from "./direc
 const python = process.env.NEXUS_DIRECT_RECORDER_TEST_PYTHON;
 describe.skipIf(!python)("installed direct destination, native storage and readback", () => {
   it("records without SDK/Client, joins, reopens and retries without another native commit", async () => {
-    execFileSync(python!, ["-I", "-c", "import importlib.util; assert importlib.util.find_spec('egregore_nexus') is None"]);
+    execFileSync(python!, ["-I", "-c", "import importlib.util; assert (importlib.util.find_spec('egregore') is None or importlib.util.find_spec('egregore.nexus') is None)"]);
     const root = await mkdtemp(join(tmpdir(), "nexus-direct-native-"));
     const config = { python: python!, root, gatewayUrl: "http://127.0.0.1:43119" };
     const destination = { identity: "pact-native", generation: "qualified-test-v1" };

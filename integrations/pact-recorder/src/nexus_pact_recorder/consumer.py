@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from egregore_nexus import Client, ProtocolError, StreamGap
+from egregore.nexus import Client, ProtocolError, StreamGap
 
 from .evidence import batch_for_record, gap_record, occurrence_record, source_identity
 from .protocol import RecorderError, require, validate_receipt

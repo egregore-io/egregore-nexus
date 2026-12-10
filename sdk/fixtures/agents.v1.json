@@ -1,0 +1,151 @@
+{
+  "description": "Gateway /api/v1 agent wire cases (harness side) shared by the Python and JavaScript SDK tests. 'call' and 'kwargs' use Python names; the JavaScript tests map them to camelCase (lifecycle_status -> lifecycleStatus, idempotency_key -> idempotencyKey) and pass kwargs as the trailing options object. request.headers lists headers that must be present; an Idempotency-Key not listed must be absent. Shapes verified against gateway/src/server/api/{router,handlers,schemas}.ts, gateway/src/server/read/queries.ts, gateway/src/server/command/ingress.ts and gateway/src/shared/types/contracts.gen.ts at e382756c.",
+  "version": 1,
+  "gateway": "http://gateway.test:4100",
+  "token": "fixture-token",
+  "cases": [
+    {
+      "name": "get one agent with its runtimes",
+      "call": "get", "args": ["a_ben"], "kwargs": {},
+      "request": {"method": "GET", "path": "/api/v1/agents/a_ben", "query": {}, "headers": {}, "body": null},
+      "response": {"status": 200, "body": {
+        "agent": {"agentId": "a_ben", "name": "ben", "defaultHarness": "claude", "tier": "agent", "disabled": false, "autoReply": "humans",
+                  "activeRuntime": {"runtimeId": "s_ben", "agentId": "a_ben", "harness": "claude", "presence": "online", "active": true, "startedAt": 1700000000000}},
+        "runtimes": [{"runtimeId": "s_ben", "agentId": "a_ben", "harness": "claude", "presence": "online", "active": true, "startedAt": 1700000000000},
+                     {"runtimeId": "s_ben_old", "agentId": "a_ben", "harness": "claude", "presence": "offline", "active": false, "startedAt": 1690000000000, "stoppedAt": 1690000500000}]}},
+      "result": {
+        "agent": {"agentId": "a_ben", "name": "ben", "defaultHarness": "claude", "tier": "agent", "disabled": false, "autoReply": "humans",
+                  "activeRuntime": {"runtimeId": "s_ben", "agentId": "a_ben", "harness": "claude", "presence": "online", "active": true, "startedAt": 1700000000000}},
+        "runtimes": [{"runtimeId": "s_ben", "agentId": "a_ben", "harness": "claude", "presence": "online", "active": true, "startedAt": 1700000000000},
+                     {"runtimeId": "s_ben_old", "agentId": "a_ben", "harness": "claude", "presence": "offline", "active": false, "startedAt": 1690000000000, "stoppedAt": 1690000500000}]}
+    },
+    {
+      "name": "get by name, id is path-escaped",
+      "call": "get", "args": ["odd/name x"], "kwargs": {},
+      "request": {"method": "GET", "path": "/api/v1/agents/odd%2Fname%20x", "query": {}, "headers": {}, "body": null},
+      "response": {"status": 200, "body": {"agent": {"agentId": "a_odd", "name": "odd/name x", "disabled": false}, "runtimes": []}},
+      "result": {"agent": {"agentId": "a_odd", "name": "odd/name x", "disabled": false}, "runtimes": []}
+    },
+    {
+      "name": "runtimes of one agent",
+      "call": "runtimes", "args": [], "kwargs": {"agent_id": "a_ben"},
+      "request": {"method": "GET", "path": "/api/v1/agents/a_ben/runtimes", "query": {}, "headers": {}, "body": null},
+      "response": {"status": 200, "body": {"agentId": "a_ben", "runtimes": [{"runtimeId": "s_ben", "agentId": "a_ben", "harness": "claude", "presence": "online", "active": true, "startedAt": 1700000000000}]}},
+      "result": {"agentId": "a_ben", "runtimes": [{"runtimeId": "s_ben", "agentId": "a_ben", "harness": "claude", "presence": "online", "active": true, "startedAt": 1700000000000}]}
+    },
+    {
+      "name": "runtimes of one agent including stopped ones",
+      "call": "runtimes", "args": [], "kwargs": {"agent_id": "a_ben", "include_stopped": true},
+      "request": {"method": "GET", "path": "/api/v1/agents/a_ben/runtimes", "query": {"includeStopped": "true"}, "headers": {}, "body": null},
+      "response": {"status": 200, "body": {"agentId": "a_ben", "runtimes": [{"runtimeId": "s_ben", "active": true}, {"runtimeId": "s_ben_old", "active": false}]}},
+      "result": {"agentId": "a_ben", "runtimes": [{"runtimeId": "s_ben", "active": true}, {"runtimeId": "s_ben_old", "active": false}]}
+    },
+    {
+      "name": "fleet runtimes",
+      "call": "runtimes", "args": [], "kwargs": {},
+      "request": {"method": "GET", "path": "/api/v1/runtimes", "query": {}, "headers": {}, "body": null},
+      "response": {"status": 200, "body": {"runtimes": [{"runtimeId": "s_ben", "name": "ben", "agentId": "a_ben", "harness": "claude", "presence": "online", "active": true, "startedAt": 1700000000000}]}},
+      "result": {"runtimes": [{"runtimeId": "s_ben", "name": "ben", "agentId": "a_ben", "harness": "claude", "presence": "online", "active": true, "startedAt": 1700000000000}]}
+    },
+    {
+      "name": "launch with only a harness",
+      "call": "launch", "args": ["claude"], "kwargs": {},
+      "request": {"method": "POST", "path": "/api/v1/agents", "query": {}, "headers": {}, "body": {"kind": "claude"}},
+      "response": {"status": 201, "body": {"sessionId": "s_new"}},
+      "result": {"sessionId": "s_new"}
+    },
+    {
+      "name": "launch with every caller field",
+      "call": "launch", "args": ["codex"],
+      "kwargs": {"name": "worker-1", "cwd": "/work/repo", "headless": true, "initial_prompt": "Read the plan.\nThen start.", "auto_reply": "humans"},
+      "request": {"method": "POST", "path": "/api/v1/agents", "query": {}, "headers": {},
+                  "body": {"kind": "codex", "name": "worker-1", "cwd": "/work/repo", "headless": true, "initialPrompt": "Read the plan.\nThen start.", "autoReply": "humans"}},
+      "response": {"status": 201, "body": {"sessionId": "s_worker"}},
+      "result": {"sessionId": "s_worker"}
+    },
+    {
+      "name": "launch headed with auto reply off",
+      "call": "launch", "args": ["gemini"], "kwargs": {"headless": false, "auto_reply": "off"},
+      "request": {"method": "POST", "path": "/api/v1/agents", "query": {}, "headers": {}, "body": {"kind": "gemini", "headless": false, "autoReply": "off"}},
+      "response": {"status": 201, "body": {"sessionId": "s_g"}},
+      "result": {"sessionId": "s_g"}
+    },
+    {
+      "name": "stop one runtime",
+      "call": "stop", "args": ["a_ben", "s_ben"], "kwargs": {},
+      "request": {"method": "POST", "path": "/api/v1/agents/a_ben/lifecycle", "query": {}, "headers": {}, "body": {"sessionId": "s_ben", "action": "stop"}},
+      "response": {"status": 202, "body": {"commandId": "c_1", "status": "pending", "createdAt": 1700000001000, "revision": 1, "seq": 7, "sessionId": "s_ben"}},
+      "result": {"commandId": "c_1", "status": "pending", "createdAt": 1700000001000, "revision": 1, "seq": 7, "sessionId": "s_ben"}
+    },
+    {
+      "name": "restart with an idempotency key",
+      "call": "restart", "args": ["a_ben", "s_ben"], "kwargs": {"idempotency_key": "restart-ben-1"},
+      "request": {"method": "POST", "path": "/api/v1/agents/a_ben/lifecycle", "query": {}, "headers": {"idempotency-key": "restart-ben-1"}, "body": {"sessionId": "s_ben", "action": "restart"}},
+      "response": {"status": 202, "body": {"commandId": "c_2", "status": "pending", "createdAt": 1700000002000, "revision": 1, "seq": 8, "sessionId": "s_ben"}},
+      "result": {"commandId": "c_2", "status": "pending", "createdAt": 1700000002000, "revision": 1, "seq": 8, "sessionId": "s_ben"}
+    },
+    {
+      "name": "resume a stopped runtime, agent id is path-escaped",
+      "call": "resume", "args": ["a b", "s_old"], "kwargs": {},
+      "request": {"method": "POST", "path": "/api/v1/agents/a%20b/lifecycle", "query": {}, "headers": {}, "body": {"sessionId": "s_old", "action": "resume"}},
+      "response": {"status": 202, "body": {"commandId": "c_3", "status": "pending", "createdAt": 1700000003000, "revision": 1, "seq": 9, "sessionId": "s_old"}},
+      "result": {"commandId": "c_3", "status": "pending", "createdAt": 1700000003000, "revision": 1, "seq": 9, "sessionId": "s_old"}
+    },
+    {
+      "name": "lifecycle status of a settled stop",
+      "call": "lifecycle_status", "args": ["a_ben", "c_1", "s_ben"], "kwargs": {},
+      "request": {"method": "GET", "path": "/api/v1/agents/a_ben/lifecycle/c_1", "query": {"sessionId": "s_ben"}, "headers": {}, "body": null},
+      "response": {"status": 200, "body": {"commandId": "c_1", "agentId": "a_ben", "sessionId": "s_ben", "action": "stop", "phase": "stopped", "revision": 3}},
+      "result": {"commandId": "c_1", "agentId": "a_ben", "sessionId": "s_ben", "action": "stop", "phase": "stopped", "revision": 3}
+    },
+    {
+      "name": "lifecycle status of a failed restart carries the reason",
+      "call": "lifecycle_status", "args": ["a_ben", "c_2", "s_ben"], "kwargs": {},
+      "request": {"method": "GET", "path": "/api/v1/agents/a_ben/lifecycle/c_2", "query": {"sessionId": "s_ben"}, "headers": {}, "body": null},
+      "response": {"status": 200, "body": {"commandId": "c_2", "agentId": "a_ben", "sessionId": "s_ben", "action": "restart", "phase": "failed", "reason": "busy", "revision": 2}},
+      "result": {"commandId": "c_2", "agentId": "a_ben", "sessionId": "s_ben", "action": "restart", "phase": "failed", "reason": "busy", "revision": 2}
+    }
+  ],
+  "failures": [
+    {"name": "unknown agent is a GatewayError 404, not retried", "call": "get", "args": ["ghost"], "kwargs": {}, "response": {"status": 404, "body": {"error": "agent not found: ghost"}}, "error": "GatewayError", "status": 404},
+    {"name": "lifecycle refused for a non-operator is a GatewayError 403", "call": "stop", "args": ["a_ben", "s_ben"], "kwargs": {}, "response": {"status": 403, "body": {"error": "forbidden"}}, "error": "GatewayError", "status": 403},
+    {"name": "agent.show without an agent object is a ProtocolError", "call": "get", "args": ["a_ben"], "kwargs": {}, "response": {"status": 200, "body": {"runtimes": []}}, "error": "ProtocolError"},
+    {"name": "agent.show that is an array is a ProtocolError", "call": "get", "args": ["a_ben"], "kwargs": {}, "response": {"status": 200, "body": []}, "error": "ProtocolError"},
+    {"name": "runtimes without a runtimes array is a ProtocolError", "call": "runtimes", "args": [], "kwargs": {}, "response": {"status": 200, "body": {"runtimes": {}}}, "error": "ProtocolError"},
+    {"name": "runtime rows that are not objects are a ProtocolError", "call": "runtimes", "args": [], "kwargs": {"agent_id": "a_ben"}, "response": {"status": 200, "body": {"agentId": "a_ben", "runtimes": ["s_ben"]}}, "error": "ProtocolError"},
+    {"name": "launch ack without sessionId is a ProtocolError", "call": "launch", "args": ["claude"], "kwargs": {}, "response": {"status": 201, "body": {}}, "error": "ProtocolError"},
+    {"name": "lifecycle receipt without commandId is a ProtocolError", "call": "restart", "args": ["a_ben", "s_ben"], "kwargs": {}, "response": {"status": 202, "body": {"status": "pending", "sessionId": "s_ben"}}, "error": "ProtocolError"},
+    {"name": "lifecycle status without phase is a ProtocolError", "call": "lifecycle_status", "args": ["a_ben", "c_1", "s_ben"], "kwargs": {}, "response": {"status": 200, "body": {"commandId": "c_1", "agentId": "a_ben", "sessionId": "s_ben", "action": "stop"}}, "error": "ProtocolError"},
+    {"name": "T-898: partial lifecycle receipt must be refused", "call": "stop", "args": ["a_ben", "s_ben"], "kwargs": {}, "response": {"status": 202, "body": {"commandId": "c_1"}}, "error": "ProtocolError"},
+    {"name": "T-898: partial lifecycle status must be refused", "call": "lifecycle_status", "args": ["a_ben", "c_1", "s_ben"], "kwargs": {}, "response": {"status": 200, "body": {"commandId": "c_1", "phase": "stopped"}}, "error": "ProtocolError"},
+    {"name": "T-898: unknown literal lifecycle phase must be refused", "call": "lifecycle_status", "args": ["a_ben", "c_1", "s_ben"], "kwargs": {}, "response": {"status": 200, "body": {"commandId": "c_1", "agentId": "a_ben", "sessionId": "s_ben", "action": "stop", "phase": "not-a-phase", "revision": 3}}, "error": "ProtocolError"},
+    {"name": "T-898 r2: lifecycle status for a different agent must be refused", "call": "lifecycle_status", "args": ["a_ben", "c_1", "s_ben"], "kwargs": {}, "response": {"status": 200, "body": {"commandId": "c_1", "agentId": "a_other", "sessionId": "s_ben", "action": "stop", "phase": "stopped", "revision": 3}}, "error": "ProtocolError"},
+    {"name": "duplicate JSON keys are a ProtocolError", "call": "get", "args": ["a_ben"], "kwargs": {}, "raw": "{\"agent\":{},\"agent\":{},\"runtimes\":[]}", "response": {"status": 200}, "error": "ProtocolError"},
+    {"name": "a missing launch scope keeps the Gateway's code and message", "call": "launch", "args": ["claude"], "kwargs": {"name": "w1"}, "response": {"status": 403, "body": {"error": {"code": "forbidden", "message": "missing required scope: agent:launch"}}}, "error": "GatewayError", "status": 403, "code": "forbidden", "remoteMessage": "missing required scope: agent:launch"}
+  ],
+  "invalid": [
+    {"name": "empty agent id", "call": "get", "args": [""], "kwargs": {}},
+    {"name": "control character in agent id", "call": "get", "args": ["a\nb"], "kwargs": {}},
+    {"name": "empty agent id for runtimes", "call": "runtimes", "args": [], "kwargs": {"agent_id": " "}},
+    {"name": "include_stopped not a bool", "call": "runtimes", "args": [], "kwargs": {"include_stopped": "yes"}},
+    {"name": "harness id with upper case", "call": "launch", "args": ["Claude"], "kwargs": {}},
+    {"name": "empty harness id", "call": "launch", "args": [""], "kwargs": {}},
+    {"name": "harness id over 64 characters", "call": "launch", "args": ["a1234567890123456789012345678901234567890123456789012345678901234"], "kwargs": {}},
+    {"name": "empty launch name", "call": "launch", "args": ["claude"], "kwargs": {"name": ""}},
+    {"name": "control character in cwd", "call": "launch", "args": ["claude"], "kwargs": {"cwd": "/work\u0000"}},
+    {"name": "headless not a bool", "call": "launch", "args": ["claude"], "kwargs": {"headless": "yes"}},
+    {"name": "blank initial prompt", "call": "launch", "args": ["claude"], "kwargs": {"initial_prompt": "   "}},
+    {"name": "unknown auto reply mode", "call": "launch", "args": ["claude"], "kwargs": {"auto_reply": "sometimes"}},
+    {"name": "empty agent id for stop", "call": "stop", "args": ["", "s_ben"], "kwargs": {}},
+    {"name": "session id with a space", "call": "stop", "args": ["a_ben", "s ben"], "kwargs": {}},
+    {"name": "session id with a slash", "call": "restart", "args": ["a_ben", "s/ben"], "kwargs": {}},
+    {"name": "session id is a dot segment", "call": "resume", "args": ["a_ben", ".."], "kwargs": {}},
+    {"name": "session id with a C1 control", "call": "stop", "args": ["a_ben", "s\u0085"], "kwargs": {}},
+    {"name": "empty session id", "call": "stop", "args": ["a_ben", ""], "kwargs": {}},
+    {"name": "idempotency key with a space", "call": "restart", "args": ["a_ben", "s_ben"], "kwargs": {"idempotency_key": "key 1"}},
+    {"name": "empty idempotency key", "call": "resume", "args": ["a_ben", "s_ben"], "kwargs": {"idempotency_key": ""}},
+    {"name": "empty command id", "call": "lifecycle_status", "args": ["a_ben", "", "s_ben"], "kwargs": {}},
+    {"name": "command id with a slash", "call": "lifecycle_status", "args": ["a_ben", "c/1", "s_ben"], "kwargs": {}},
+    {"name": "status session id with a tab", "call": "lifecycle_status", "args": ["a_ben", "c_1", "s\tben"], "kwargs": {}}
+  ]
+}

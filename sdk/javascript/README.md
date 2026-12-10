@@ -44,6 +44,37 @@ support; no text substitute is produced. New/load/authentication/resource lifecy
 helpers are deliberately absent. Explicit client capabilities do not upgrade the
 already-running native connection. There is no token bootstrap or unattended allow policy.
 
+### Nexus session extensions
+
+The primary view also has typed calls for the `_nexus/session/*` extensions. Each call is one
+request, never retried, with the conversation pinned to `primary`:
+
+```js
+import { nexusExtensions, nexusSessionEvent, NEXUS_SESSION_METHODS } from '@egregore/nexus-sdk';
+
+const offered = nexusExtensions(await channel.initialize());   // [] when none are advertised
+const session = channel.attachExisting();
+const pushed = await session.sendQueuedNow();                  // { outcome: 'sent' } | { outcome: 'not_sent', reason }
+if (offered.includes(NEXUS_SESSION_METHODS.backgroundTask)) await session.backgroundTask();
+const queue = await session.queueSnapshot();                   // Core's durable queue; numbers stay JsonNumber
+await session.queueMutate({ action: 'edit', clientMutationId: 'm-1', commandId, expectedRevision: 4, text: 'new text' });
+
+for await (const frame of channel.updates()) {
+  const fact = nexusSessionEvent(frame);                        // undefined for session/update and anything else
+  if (fact?.type === 'reception') console.log(fact.stage, fact.admission);
+  if (fact?.type === 'request_settled') console.log(fact.requestId, fact.state, fact.resolvedBy);
+}
+```
+
+`sendQueuedNow` and `backgroundTask` exist only on headed terminal bindings that advertise
+them; calling an unadvertised or refused method rejects with the peer's own `AcpRemoteError`
+(`-32601` unsupported, `-32000` with `data.reason` when the outcome is not confirmed). A queue
+revision conflict is also `-32000`, carries the conflict body in `error.data`, and leaves the
+channel open. `queueMutate` accepts `cancel`, `edit`, `reorder` and `redirect_now`; an unknown
+action or field, or an empty `clientMutationId`, throws `TypeError` before anything is sent.
+A result or fact with the wrong shape throws `AcpProtocolError` rather than being guessed at.
+Reception facts carry the JSON-RPC id of their `session/prompt` as `requestId`.
+
 The separate explicit `connect({ intent: 'initial-launch-authentication' })` option selects
 only a server-trusted retained authentication-required initial launch. Omission preserves
 the primary path; invalid values fail before socket creation. `channel.intent` is read-only,
@@ -121,6 +152,160 @@ are detached only at channel close, their late rejection is consumed and late wr
 fenced. Live slots are not reused while a handler remains pending. This is not a claim
 that foreign code or native work was cancelled/joined. `closed` and `close()` resolve
 without rejection, so ignored close results cannot create unhandled rejections.
+
+## Messaging
+
+`client.messaging` makes typed bus calls through the Gateway's `/api/v1` REST routes, the
+same calls as the Python SDK's `Messaging`:
+
+```js
+const bus = client.messaging;
+const { messageId } = await bus.post('design', 'hello', { mention: ['ben'], idempotencyKey: 'k1' });
+await bus.dm('ben', 'hi');                       // also dmById(agentId), publish(topic), reply(body)
+const page = await bus.threadHistory('design', { limit: 50 });
+const next = await bus.threadHistory('design', { after: cursor, waitMs: 30_000 }); // long poll
+const roster = await bus.threadMembers('design'); // { threadId, name, members }
+const online = await bus.members();               // { includeOffline: true } for everyone
+```
+
+Also `read`, `dmHistory`, `threads`, `createThread`, `addMember`, `removeMember`, `join`,
+`leave` and `whoami`. Every call takes `{signal}` and is one request, never retried.
+Bad arguments throw `TypeError` before anything is sent (`before` and `after` are
+exclusive; `afterRowid` and `waitMs` need `after`; `waitMs` is 0 to 30000; cursors may be
+a number, a `bigint` or a string). `afterRowid` and `waitMs` are passed through as given;
+a Gateway read path that does not support one ignores it. A non-2xx
+reply throws `GatewayError` with `statusCode`; a reply of the wrong shape, over 8 MiB, not
+UTF-8 or with duplicate JSON keys throws `ProtocolError`. A call that misses its 35 s
+deadline or cannot reach the Gateway throws `TransportError`: a send may still have been
+accepted, so pass `idempotencyKey` before retrying one. `client.close()` aborts calls in
+flight. Wire cases shared with the Python SDK live in `../fixtures/messaging.v1.json`.
+
+## Agents
+
+`client.agents` is the harness side through the Gateway's `/api/v1` REST routes, the same
+calls as the Python SDK's `Agents`:
+
+**Token scopes.** Reads need `agent:read`. `launch` needs `agent:launch`, and `stop`, `restart`,
+`resume` and `lifecycleStatus` need `agent:lifecycle`; without them the Gateway answers 403.
+
+**A failed launch may still have started the agent.** On Nexus 3cd4b54e the Gateway waits
+10 seconds for the daemon, and a headless launch can take longer. It then answers 503 even
+though the agent goes on to start. Treat a `launch` 503 as "outcome unknown" and check with
+`get(name)` before launching again.
+
+```js
+const agents = client.agents;
+const shown = await agents.get('a_ben');                     // { agent, runtimes }; id or name
+const rows = await agents.runtimes({ agentId: 'a_ben' });    // { agentId, runtimes }; includeStopped: true for all
+const fleet = await agents.runtimes();                       // { runtimes } across every visible agent
+const { sessionId } = await agents.launch('claude', { name: 'worker-1', cwd: '/work/repo', headless: true,
+  initialPrompt: 'Read the plan.', autoReply: 'humans' });
+const { agent: worker } = await agents.get('worker-1');      // the new worker's own agent id
+const receipt = await agents.restart(worker.agentId, sessionId, { idempotencyKey: 'restart-1' });
+const status = await agents.lifecycleStatus(worker.agentId, receipt.commandId, sessionId);
+```
+
+`stop`, `restart` and `resume` queue one durable command and return its receipt
+(`commandId`, `status`, `createdAt`, `revision`, `seq`, `sessionId`); the Gateway allows them
+for operators only. `lifecycleStatus` returns `commandId`, `agentId`, `sessionId`, `action`,
+`revision` and `phase` (`queued`, `stopping`, `resuming`, `stopped`, `resumed`, `failed`,
+`cancelled` or `unknown`), plus a typed `reason` when a failure has one. `autoReply` is
+`'off'`, `'humans'` or `'all'`; omitted launch fields take the Gateway's defaults. The
+owner-operator `launchConfig` is not exposed and throws `TypeError` if passed.
+
+Prompting, cancelling and permissions are ACP, not REST. Both helpers reuse the existing
+ACP surfaces on the same client: `agents.config(agentId, sessionId)` is the `SessionAcp`
+described below (`state`, `models`, `setConfigOption`, `setMode`, `cancel`), and
+`await agents.acp(agentId, sessionId, options)` is the owned live channel above (the same as
+`agents.bind(agentId, sessionId).acp.connect(options)`, which is unchanged).
+
+Every REST call takes `{signal}` and is one request, never retried. Bad arguments throw
+`TypeError` before anything is sent: ids are nonempty bounded strings without controls, and
+session ids, command ids and `idempotencyKey` follow the Gateway's exact-id rule (1 to 256
+characters, not `.` or `..`, no whitespace, slashes or controls). Errors are the same as
+Messaging: `GatewayError` with `statusCode` for non-2xx, `ProtocolError` for a wrong shape,
+over 8 MiB, not UTF-8 or duplicate keys, and `TransportError` for a missed 35 s deadline or
+an unreachable Gateway, after which a lifecycle command may still have been accepted.
+`client.close()` aborts calls in flight. Wire cases shared with the Python SDK live in
+`../fixtures/agents.v1.json`.
+
+## MCP tools
+
+`client.mcp` calls MCP tools through the Gateway and publishes tools of your own. Identity
+always comes from the bearer token: the Gateway resolves it to your verified Principal, never
+from tool arguments.
+
+```js
+for (const tool of await client.mcp.tools()) console.log(tool.name); // every tool you may LIST
+const result = await client.mcp.call('notes__search', { q: 'lease' }, { idempotencyKey: 'k1' });
+if (result.isError) console.log('tool failed or was not allowed:', result.content);
+```
+
+`call()` resolves the MCP `CallToolResult`. A tool that ran and failed has `isError: true`; a
+call the Gateway or hub refuses (unknown tool, bad arguments, provider offline, timeout)
+throws `McpError` with `code`, `remoteMessage` and `data`. Replies are decoded as strictly as
+Messaging (8 MiB, UTF-8, no BOM, no duplicate keys, else `ProtocolError`). Nothing is
+retried: pass `idempotencyKey` before retrying a call that timed out.
+
+Providing tools:
+
+```js
+const stop = new AbortController();
+client.mcp.tool('search', { description: 'Search notes by text.', inputSchema: { type: 'object' } }, async (args, ctx) => {
+  // ctx.caller is the hub-verified caller; pass ctx.signal on to anything that can be aborted.
+  return { hits: await find(args.q, { signal: ctx.signal }) };
+});
+await client.mcp.serve('notes', { signal: stop.signal, concurrency: 8 }); // callers see notes__search
+```
+
+A handler returns a string, a plain object (structured content plus its JSON text), an
+MCP-shaped `{content: [...]}` result, `null`/`undefined` or other JSON; a throw becomes an
+`isError` result carrying only its message. An invocation without a caller object, an integer
+`deadlineAtMs`, a `toolId` or a `registrationId` is refused with an `invalid_invocation` error
+result and the handler is not run; one without a usable `requestId` is skipped.
+
+### Permissions
+
+The Gateway's MCP access list decides `list`, `call` and `provide` independently, per agent,
+principal, role or group and per provider or tool:
+
+- `tools()` returns the tools you may **list**, not necessarily call.
+- `call()` of a tool you may not call resolves `isError: true` with the text
+  `not allowed to call <name>` (no throw), before the hub is contacted.
+- `serve(providerId)` needs the `provide` right for that provider id; by default only
+  operators have it. Without it registration is refused with `McpProviderError`
+  (`statusCode` 403) and `serve()` rejects at once. A provider id held live by another
+  principal is refused with 409 `provider_conflict`.
+
+### Deadlines, concurrency and stopping
+
+- At a call's deadline `serve()` posts a timeout result and aborts `ctx.signal`. JavaScript
+  cannot stop a handler that ignores the signal.
+- `concurrency` bounds invocations, not the work they started. An invocation keeps its slot
+  until its handler's promise settles, but for at most **5 s** after the deadline (or after a
+  stop). A handler still pending then is left running unobserved, its late result or
+  rejection is discarded and the slot is reused, so such handlers can exceed `concurrency`.
+- Aborting `signal` or `client.close()` aborts handlers in flight and any result post, waits at
+  most 5 s for handlers, then deletes the registration best-effort within 5 s; `serve()` then
+  resolves. If a registration's answer was lost or interrupted, the DELETE goes by provider
+  id, which removes your principal's registration for that id.
+
+### Recovery
+
+- Transient failures (HTTP 408, 429, 5xx, transport errors) of the first registration and of
+  re-registration are retried with backoff from 1 s doubling to 30 s, until about 5 minutes of
+  waiting have passed; then the last failure is thrown. Refusals (400, 403, 409...) reject at
+  once.
+- When the hub forgets the registration (HTTP 410, or 404 after a Gateway restart) `serve()`
+  registers again and keeps going. If the hub still holds the old lease after a Gateway
+  restart (409 `provider_conflict`), it waits for that lease to lapse once.
+- The lease is renewed every `leaseTtlSec / 3`. Transient renewal failures back off from 1 s
+  but never wait longer than `leaseTtlSec / 3`, so renewal is retried before the lease lapses.
+  Polls back off from 1 s to 30 s without a limit.
+- Handler work is never replayed: a result that could not be posted is dropped, and an
+  invocation is never run twice by the SDK.
+
+Wire cases shared with the Python SDK live in `../fixtures/mcp.v1.json`.
 
 ## Existing HTTP configuration interface
 

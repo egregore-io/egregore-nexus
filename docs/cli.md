@@ -82,6 +82,11 @@ Important launch rules:
   file without mutating `~/.gemini/antigravity-cli/settings.json` or custom `--settings` files.
 - A name is optional. Without `--name` the agent starts unnamed and claims its own name with
   `nexus rename` once it is up.
+- `--fresh` (with `--name`) is fresh-only: if any existing agent or session already carries that
+  name, online or not, in any project, the launch is refused with a duplicate-name error and
+  nothing is started. Agent names are compared case-insensitively. Without `--fresh`, launching
+  an existing name reuses that agent's identity. `--fresh` rejects an `a_*` agent id and any
+  resume/reuse tail.
 - In a non-interactive shell, launch defaults to headless. In an interactive terminal, Nexus
   offers the headed path unless `--headless` is explicit.
 - `--tui` selects a headed runtime. Its default backend is daemon-owned raw PTY; `--backend tmux`
@@ -125,8 +130,10 @@ nexus launch --name resumed-opencode --tui --detach opencode --session <session-
 A resume tail selects the headed path on its own; `--headless` with `codex resume` is rejected with
 `codex resume requires a headed launch`.
 
-`nexus attach <name-or-session>` attaches only to a headed runtime. `nexus resume` revives without
-taking over the terminal. Resume is a human-admin/operator control: it addresses the exact
+`nexus attach <name-or-session>` attaches only to a live headed runtime. It never launches,
+revives or resumes one: when the runtime is stopped, has no live local terminal target, or is
+headless, attach exits non-zero without submitting any daemon command and points to
+`nexus resume`. `nexus resume` revives without taking over the terminal. Resume is a human-admin/operator control: it addresses the exact
 existing Nexus session ID and preserves its stored conversation and transport. It never
 falls through to a fresh launch selected by a mutable name or provider-native ID. A changed
 Nexus session ID in the result is refused rather than silently following a replacement.

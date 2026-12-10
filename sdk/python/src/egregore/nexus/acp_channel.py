@@ -14,6 +14,9 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from .acp_json import AcpFrame, AcpProtocolError, JsonNumber, MAX_FRAME_BYTES, encode_json, id_key, parse_acp
+from .acp_extensions import (
+    BACKGROUND_TASK, QUEUE_MUTATE, QUEUE_SNAPSHOT, SEND_QUEUED_NOW, control_outcome, queue_mutate_params, queue_result,
+)
 from .acp_transport import open_socket
 from .errors import NexusError, TransportError
 
@@ -217,6 +220,26 @@ class AcpSession:
 
     async def cancel(self):
         await self._channel.send_raw(encode_json({'jsonrpc':'2.0','method':'session/cancel','params':{'sessionId':self.session_id}}))
+
+    # Nexus extensions. Each is one request with no retry; an unadvertised or refused
+    # method raises AcpRemoteError exactly as the peer answered it.
+    async def send_queued_now(self):
+        return control_outcome(await self._channel.request(SEND_QUEUED_NOW, {'sessionId':self.session_id}))
+
+    async def background_task(self):
+        """Offered only when advertised; see nexus_extensions()."""
+        return control_outcome(await self._channel.request(BACKGROUND_TASK, {'sessionId':self.session_id}))
+
+    async def queue_snapshot(self):
+        """Core's durable queue for this session. Numbers stay JsonNumber."""
+        return queue_result(await self._channel.request(QUEUE_SNAPSHOT, {'sessionId':self.session_id}))
+
+    async def queue_mutate(self, action, client_mutation_id, *, command_id=None, expected_revision=None, text=None,
+                           command_ids=None, expected_revisions=None):
+        """A revision conflict raises AcpRemoteError code -32000 and leaves the channel open."""
+        params = queue_mutate_params(action, client_mutation_id, command_id=command_id, expected_revision=expected_revision,
+                                     text=text, command_ids=command_ids, expected_revisions=expected_revisions)
+        return queue_result(await self._channel.request(QUEUE_MUTATE, params))
 
 
 class AcpChannel:

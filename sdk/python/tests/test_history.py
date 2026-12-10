@@ -1,7 +1,7 @@
 import unittest
 import httpx
 
-from egregore_nexus import Client, ProtocolError
+from egregore.nexus import Client, ProtocolError
 
 
 class HistoryResourceTests(unittest.IsolatedAsyncioTestCase):

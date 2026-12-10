@@ -3,11 +3,16 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from ._nexus import Nexus, NexusConfigError, nexus
+    from .messaging import Messaging
+    from .agents import Agents
     from .acp_client import AcpAuth, AcpClient
     from .acp_json import AcpFrame, JsonNumber, AcpProtocolError
     from .acp_channel import AcpChannel, AcpRemoteError, AcpClosedError, AcpCapacityError, AcpIncompleteCloseError, AcpCloseError
     from .acp_transport import AcpFeatureError
+    from .acp_extensions import NEXUS_SESSION_METHODS, NexusReception, NexusRequestSettled, nexus_extensions, nexus_session_event
     from .acp import AcpError, SessionAcp
+    from .mcp import Mcp, McpError, McpProviderError, ToolContext
     from .reader import (
         BufferLimitError, Client, Delivery, EventStream, GatewayError, NexusError,
         ProtocolError, RetryPolicy, StreamGap, StreamLimits, StreamRemoteError,
@@ -15,10 +20,13 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
+    "Nexus", "NexusConfigError", "nexus", "Messaging", "Agents",
     "AcpAuth", "AcpClient",
     "AcpChannel", "AcpFrame", "JsonNumber", "AcpProtocolError", "AcpRemoteError",
     "AcpClosedError", "AcpCapacityError", "AcpIncompleteCloseError", "AcpCloseError", "AcpFeatureError",
+    "NEXUS_SESSION_METHODS", "NexusReception", "NexusRequestSettled", "nexus_extensions", "nexus_session_event",
     "AcpError", "SessionAcp",
+    "Mcp", "McpError", "McpProviderError", "ToolContext",
     "BufferLimitError", "Client", "Delivery", "EventStream", "GatewayError", "NexusError",
     "ProtocolError", "RetryPolicy", "StreamGap", "StreamLimits", "StreamRemoteError",
     "StreamSource", "TransportError",
@@ -30,7 +38,16 @@ def __getattr__(name):
     # imports keep the same public classes without constructing a Client.
     if name not in __all__:
         raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
-    if name in ("NexusError", "ProtocolError", "TransportError"):
+    if name in ("Nexus", "NexusConfigError", "nexus"):
+        from . import _nexus
+        value = getattr(_nexus, name)
+    elif name == "Messaging":
+        from .messaging import Messaging
+        value = Messaging
+    elif name == "Agents":
+        from .agents import Agents
+        value = Agents
+    elif name in ("NexusError", "ProtocolError", "TransportError"):
         from . import errors
         value = getattr(errors, name)
     elif name in ("AcpAuth", "AcpClient"):
@@ -45,6 +62,12 @@ def __getattr__(name):
     elif name in ("AcpChannel", "AcpRemoteError", "AcpClosedError", "AcpCapacityError", "AcpIncompleteCloseError", "AcpCloseError"):
         from . import acp_channel
         value = getattr(acp_channel, name)
+    elif name in ("NEXUS_SESSION_METHODS", "NexusReception", "NexusRequestSettled", "nexus_extensions", "nexus_session_event"):
+        from . import acp_extensions
+        value = getattr(acp_extensions, name)
+    elif name in ("Mcp", "McpError", "McpProviderError", "ToolContext"):
+        from . import mcp
+        value = getattr(mcp, name)
     elif name in ("AcpError", "SessionAcp"):
         from . import acp
         value = getattr(acp, name)

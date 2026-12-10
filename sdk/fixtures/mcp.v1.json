@@ -1,0 +1,178 @@
+{
+  "description": "Gateway POST /api/mcp (JSON-RPC 2.0) wire cases shared by the Python and JavaScript SDK tests. 'call' and 'kwargs' use Python names; the JavaScript tests map them to camelCase (idempotency_key -> idempotencyKey). Each case is a sequence of exchanges; JSON-RPC ids count from 1 per Mcp instance. Shapes verified against gateway/src/server/mcp/http.ts and gateway/src/routes/api/mcp.ts at 26bea721; result and error shapes match nexus-mcp-hub http.rs/types.rs at 84e131f3 (CallToolResult, tools/list wire tool, _meta.idempotencyKey). The 'provider' section holds the provider-half wire cases (serve()): Gateway /api/v1/mcp/providers routes at 825f68c1 (gateway/src/server/mcp/hubClient.ts, api/router.ts) over the hub's dynamic.rs/http.rs at 84e131f3.",
+  "version": 1,
+  "gateway": "http://gateway.test:4100",
+  "token": "fixture-token",
+  "cases": [
+    {
+      "name": "list tools",
+      "call": "tools", "args": [], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 1, "result": {"tools": [
+           {"name": "dm", "description": "Send a private direct message to another agent or human by name.",
+            "inputSchema": {"type": "object", "required": ["to", "message"], "properties": {"to": {"type": "string"}, "message": {"type": "string"}, "summary": {"type": "string"}}}},
+           {"name": "notes__search", "title": "Search notes", "description": "Search notes.",
+            "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}}, "annotations": {"readOnlyHint": true}}
+         ]}}}}
+      ],
+      "result": [
+        {"name": "dm", "description": "Send a private direct message to another agent or human by name.",
+         "inputSchema": {"type": "object", "required": ["to", "message"], "properties": {"to": {"type": "string"}, "message": {"type": "string"}, "summary": {"type": "string"}}}},
+        {"name": "notes__search", "title": "Search notes", "description": "Search notes.",
+         "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}}, "annotations": {"readOnlyHint": true}}
+      ]
+    },
+    {
+      "name": "list tools follows nextCursor",
+      "call": "tools", "args": [], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "a", "description": "", "inputSchema": {"type": "object"}}], "nextCursor": "c2"}}}},
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"cursor": "c2"}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 2, "result": {"tools": [{"name": "b", "description": "", "inputSchema": {"type": "object"}}]}}}}
+      ],
+      "result": [
+        {"name": "a", "description": "", "inputSchema": {"type": "object"}},
+        {"name": "b", "description": "", "inputSchema": {"type": "object"}}
+      ]
+    },
+    {
+      "name": "call a tool",
+      "call": "call", "args": ["post", {"thread": "design", "message": "hello"}], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "post", "arguments": {"thread": "design", "message": "hello"}}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "{\n  \"messageId\": \"m_1\"\n}"}], "isError": false}}}}
+      ],
+      "result": {"content": [{"type": "text", "text": "{\n  \"messageId\": \"m_1\"\n}"}], "isError": false}
+    },
+    {
+      "name": "call with no arguments and an idempotency key",
+      "call": "call", "args": ["notes__search"], "kwargs": {"idempotency_key": "k1"},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "notes__search", "arguments": {}, "_meta": {"idempotencyKey": "k1"}}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "{\"hits\":2}"}], "isError": false, "structuredContent": {"hits": 2}}}}}
+      ],
+      "result": {"content": [{"type": "text", "text": "{\"hits\":2}"}], "isError": false, "structuredContent": {"hits": 2}}
+    },
+    {
+      "name": "a tool that ran and failed is a result, not an exception",
+      "call": "call", "args": ["post", {"thread": "design"}], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "post", "arguments": {"thread": "design"}}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "missing required argument 'message'"}], "isError": true}}}}
+      ],
+      "result": {"content": [{"type": "text", "text": "missing required argument 'message'"}], "isError": true}
+    },
+    {
+      "name": "unknown tool is a JSON-RPC error",
+      "call": "call", "args": ["nope", {}], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "nope", "arguments": {}}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "unknown tool 'nope'"}}}}
+      ],
+      "error": {"type": "McpError", "code": -32601, "message": "unknown tool 'nope'"}
+    },
+    {
+      "name": "offline provider is a JSON-RPC error (hub code -32004)",
+      "call": "call", "args": ["notes__search", {}], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "notes__search", "arguments": {}}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 1, "error": {"code": -32004, "message": "provider 'notes' is offline", "data": {"providerId": "notes"}}}}}
+      ],
+      "error": {"type": "McpError", "code": -32004, "message": "provider 'notes' is offline", "data": {"providerId": "notes"}}
+    },
+    {
+      "name": "missing Principal is an HTTP error",
+      "call": "tools", "args": [], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}},
+         "response": {"status": 401, "body": {"error": {"code": "unauthorized", "message": "missing or invalid Principal"}}}}
+      ],
+      "error": {"type": "GatewayError", "status": 401}
+    },
+    {
+      "name": "mismatched response id is refused",
+      "call": "tools", "args": [], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 7, "result": {"tools": []}}}}
+      ],
+      "error": {"type": "ProtocolError"}
+    },
+    {
+      "name": "a response id that is not exactly the request id is refused",
+      "call": "tools", "args": [], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": true, "result": {"tools": []}}}}
+      ],
+      "error": {"type": "ProtocolError"}
+    },
+    {
+      "name": "malformed tools/call result is refused",
+      "call": "call", "args": ["post", {}], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "post", "arguments": {}}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 1, "result": {"content": "text"}}}}
+      ],
+      "error": {"type": "ProtocolError"}
+    },
+    {
+      "name": "malformed tools/list result is refused",
+      "call": "tools", "args": [], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"description": "no name"}]}}}}
+      ],
+      "error": {"type": "ProtocolError"}
+    }
+  ],
+  "provider": {
+    "description": "serve() wire cases. Paths are under the Gateway origin; 'tools' use Python names (input_schema, timeout_ms) and JavaScript maps them to camelCase options. Handlers are called as handler(arguments, ctx). 'results' map one handler outcome ({returns: value} or {raises: message}) or one malformed invocation to the exact result body serve() posts. Invocation deadlines are set relative to the test's clock.",
+    "serve": {"providerId": "notes", "displayName": "Notes", "version": "1.2.0", "leaseTtlSec": 30},
+    "tools": [
+      {"name": "search", "title": "Search notes", "description": "Search notes by text.", "input_schema": {"type": "object", "required": ["q"], "properties": {"q": {"type": "string"}}}, "effect": "read", "timeout_ms": 5000},
+      {"name": "echo", "description": "Echo the arguments back.", "effect": "write"}
+    ],
+    "register": {"request": {"method": "POST", "path": "/api/v1/mcp/providers", "body": {"providerId": "notes", "displayName": "Notes", "version": "1.2.0", "leaseTtlSec": 30, "invoke": {"transport": "pull"}, "tools": [{"id": "search", "title": "Search notes", "description": "Search notes by text.", "inputSchema": {"type": "object", "required": ["q"], "properties": {"q": {"type": "string"}}}, "effect": "read", "timeoutMs": 5000}, {"id": "echo", "description": "Echo the arguments back.", "inputSchema": {"type": "object"}, "effect": "write"}]}}, "response": {"status": 200, "body": {"providerId": "notes", "registrationId": "reg_1", "leaseExpiresAtMs": 1796000030000, "toolCount": 2}}},
+    "reregister": {"response": {"status": 200, "body": {"providerId": "notes", "registrationId": "reg_2", "leaseExpiresAtMs": 1796000030000, "toolCount": 2}}},
+    "heartbeatIntervalSec": 10,
+    "heartbeat": {"request": {"method": "POST", "path": "/api/v1/mcp/providers/notes/heartbeat", "body": {"registrationId": "reg_1", "leaseTtlSec": 30}}, "response": {"status": 200, "body": {"providerId": "notes", "registrationId": "reg_1", "leaseExpiresAtMs": 1796000040000}}},
+    "poll": {"request": {"method": "POST", "path": "/api/v1/mcp/providers/notes/invocations/poll?waitMs=25000", "body": {"registrationId": "reg_1"}}, "idle": {"status": 204}},
+    "invocation": {"requestId": "req_1", "providerId": "notes", "registrationId": "reg_1", "toolId": "search", "arguments": {"q": "lease"}, "caller": {"agentId": "a_reader", "sessionId": "s_reader", "incarnationId": "gateway", "name": "reader", "project": "demo", "role": "agent", "origin": "local", "node": "local"}, "idempotencyKey": "k1", "timeoutMs": 5000, "deadlineAtMs": 0},
+    "result": {"request": {"method": "POST", "path": "/api/v1/mcp/providers/notes/invocations/req_1/result"}, "response": {"status": 200, "body": {"ok": true, "requestId": "req_1"}}, "expired": {"status": 404, "body": {"error": {"code": "not_found", "message": "unknown or expired invocation 'req_1'"}}}},
+    "unregister": {"request": {"method": "DELETE", "path": "/api/v1/mcp/providers/notes?registrationId=reg_1"}, "response": {"status": 204}},
+    "gone": [
+      {"status": 410, "body": {"error": {"code": "provider_gone", "message": "provider registration is no longer active on the MCP hub; register again"}}},
+      {"status": 410, "body": {"error": {"code": "provider_offline", "message": "provider 'notes' is offline"}}},
+      {"status": 404, "body": {"error": {"code": "not_found", "message": "provider 'notes' is not registered through this Gateway"}}}
+    ],
+    "conflict": {"status": 409, "body": {"error": {"code": "provider_conflict", "message": "provider id 'notes' is registered by another principal"}}},
+    "timeoutText": "tool 'search' did not finish before its deadline",
+    "results": [
+      {"name": "a string is text content", "handler": {"returns": "2 hits"}, "body": {"registrationId": "reg_1", "content": [{"type": "text", "text": "2 hits"}], "isError": false}},
+      {"name": "an object is structuredContent plus its JSON text", "handler": {"returns": {"hits": 2, "q": "lease"}}, "body": {"registrationId": "reg_1", "content": [{"type": "text", "text": "{\n  \"hits\": 2,\n  \"q\": \"lease\"\n}"}], "isError": false, "structuredContent": {"hits": 2, "q": "lease"}}},
+      {"name": "an MCP-shaped result passes through", "handler": {"returns": {"content": [{"type": "text", "text": "nothing found"}], "isError": true, "structuredContent": {"hits": 0}}}, "body": {"registrationId": "reg_1", "content": [{"type": "text", "text": "nothing found"}], "isError": true, "structuredContent": {"hits": 0}}},
+      {"name": "null is empty content", "handler": {"returns": null}, "body": {"registrationId": "reg_1", "content": [], "isError": false}},
+      {"name": "a list is JSON text", "handler": {"returns": [1, 2]}, "body": {"registrationId": "reg_1", "content": [{"type": "text", "text": "[\n  1,\n  2\n]"}], "isError": false}},
+      {"name": "an exception is an isError result with its message only", "handler": {"raises": "index unavailable"}, "body": {"registrationId": "reg_1", "content": [{"type": "text", "text": "index unavailable"}], "isError": true}},
+      {"name": "an unknown tool id is an error result", "invocation": {"toolId": "missing"}, "handler": {"returns": "unused"}, "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "unknown_tool", "message": "unknown tool 'missing'"}}},
+      {"name": "non-object arguments are an error result", "invocation": {"arguments": [1]}, "handler": {"returns": "unused"}, "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_arguments", "message": "arguments must be a JSON object"}}}
+    ],
+    "malformedDescription": "Invocations that are not trustworthy enough to run a handler for. 'omit' removes fields from the fixture invocation and 'invocation' overrides them. With no usable requestId the invocation is skipped (no result is posted); otherwise serve() posts 'body' without calling the handler.",
+    "malformed": [
+      {"name": "no requestId is skipped", "omit": ["requestId"], "skipped": true},
+      {"name": "an unusable requestId is skipped", "invocation": {"requestId": "bad id/"}, "skipped": true},
+      {"name": "no toolId", "omit": ["toolId"], "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_invocation", "message": "malformed invocation: toolId"}}},
+      {"name": "no registrationId", "omit": ["registrationId"], "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_invocation", "message": "malformed invocation: registrationId"}}},
+      {"name": "an empty registrationId", "invocation": {"registrationId": ""}, "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_invocation", "message": "malformed invocation: registrationId"}}},
+      {"name": "no caller", "omit": ["caller"], "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_invocation", "message": "malformed invocation: caller"}}},
+      {"name": "a caller that is not an object", "invocation": {"caller": "a_reader"}, "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_invocation", "message": "malformed invocation: caller"}}},
+      {"name": "no deadline", "omit": ["deadlineAtMs"], "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_invocation", "message": "malformed invocation: deadlineAtMs"}}},
+      {"name": "a string deadline", "invocation": {"deadlineAtMs": "1796000000000"}, "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_invocation", "message": "malformed invocation: deadlineAtMs"}}},
+      {"name": "a boolean deadline", "invocation": {"deadlineAtMs": true}, "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_invocation", "message": "malformed invocation: deadlineAtMs"}}},
+      {"name": "a fractional deadline", "invocation": {"deadlineAtMs": 1796000000000.5}, "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_invocation", "message": "malformed invocation: deadlineAtMs"}}}
+    ]
+  }
+}

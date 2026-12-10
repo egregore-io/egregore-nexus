@@ -578,7 +578,10 @@ impl ReadClient {
         self.pty_attach_descriptor_for_row(&row).await
     }
 
-    /// Return the daemon launch request needed to revive a dead headed runtime for `nexus attach`.
+    /// Return the daemon launch request that would revive a dead headed runtime.
+    ///
+    /// `nexus attach` no longer consumes this plan: attach never revives. It remains the headed
+    /// revivability read used by the daemon IPC surface.
     ///
     /// The plan is deliberately built from durable store metadata: the compatibility row gives the
     /// name/project/cwd/transport, while harness-native sidecar state provides native resume ids
@@ -1228,7 +1231,8 @@ fn mux_attach_descriptor(session: &SessionId) -> PtyAttachDescriptor {
     }
 }
 
-/// Transports that `nexus attach` may repair by submitting a headed daemon launch.
+/// Transports whose dead runtime a headed daemon launch could repair (the headed revive plan).
+/// `nexus attach` itself never submits that launch.
 ///
 /// Direct tmux attach remains stricter: `acp` rows have no local terminal. Harnesses whose
 /// contract opts into [`ResumeStyle`]-backed ACP repair (`acp_attach_revivable`) may replace a
