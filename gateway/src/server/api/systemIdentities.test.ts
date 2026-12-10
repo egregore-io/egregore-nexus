@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { seedDb } from "@drizzle/__mocks__/seedDb";
 import type { ReadDb } from "@drizzle/client";
 import { Kind, Tier } from "@shared/types";
+import { localOperatorCaller } from "@server/auth/webAuthMode";
 import { handle, restCapabilityRoutes, type ApiDeps, type ApiRequest } from "./router";
 import { GatewayError, type GatewayCallerIdentity } from "./http";
 
@@ -21,6 +22,12 @@ const OPERATOR: GatewayCallerIdentity = {
 const AGENT: GatewayCallerIdentity = { ...OPERATOR, kind: Kind.Agent, agentId: "a_agent" };
 const DEVICE = { ...OPERATOR, devicePrincipal: { deviceId: "phone" } } as unknown as GatewayCallerIdentity;
 const NON_ADMIN: GatewayCallerIdentity = { ...OPERATOR, tier: Tier.Agent };
+const LOCAL_OPERATOR = localOperatorCaller("default", {
+  env: {},
+  homeDir: () => "/fixture/operator",
+  readFile: () => "",
+  userInfo: () => ({ username: "fixture-operator" }),
+});
 
 let db: ReadDb;
 beforeEach(async () => {
@@ -102,6 +109,37 @@ describe("system identity routes proxy the daemon unchanged", () => {
     ] as const) {
       expect(routes.some((r) => r.method === method && r.path === path), `${method} ${path}`).toBe(true);
     }
+  });
+
+  it.each([
+    { method: "GET", suffix: "", ipcMethod: "local.system.show" },
+    { method: "POST", suffix: "/revoke", ipcMethod: "local.system.revoke" },
+    { method: "POST", suffix: "/restore", ipcMethod: "local.system.restore" },
+  ] as const)("$method :name$suffix accepts a long default script name returned by list", async ({
+    method, suffix, ipcMethod,
+  }) => {
+    const name = "/home/worker/projects/egregore/labs/automation/fixtures/integration/desktop-platform/observability/presence-and-runtime/reporting/scripts/watch-status.py";
+    expect(name.length).toBeGreaterThan(128);
+    const system = { agentId: "a_script", name, state: "active" };
+    const daemonQuery = vi.fn(async (query: string) => query === "local.system.list" ? [system] : system);
+    const caller = LOCAL_OPERATOR;
+    const route = "/api/v1/system-identities";
+    const listed = await handle(req({ caller }), depsWith(daemonQuery));
+    expect(listed.body).toEqual([system]);
+    const res = await handle(
+      req({ caller, method, path: `${route}/${encodeURIComponent(name)}${suffix}` }),
+      depsWith(daemonQuery),
+    );
+    expect(res.status).toBe(200);
+    expect(daemonQuery.mock.calls.at(-1)?.slice(0, 2)).toEqual([ipcMethod, { name }]);
+  });
+
+  it("passes the admitted local operator principal across the daemon query boundary", async () => {
+    const caller = LOCAL_OPERATOR;
+    const daemonQuery = vi.fn(async () => LIST);
+    const res = await handle(req({ caller }), depsWith(daemonQuery));
+    expect(res.status).toBe(200);
+    expect(daemonQuery).toHaveBeenCalledExactlyOnceWith("local.system.list", {}, caller);
   });
 });
 
