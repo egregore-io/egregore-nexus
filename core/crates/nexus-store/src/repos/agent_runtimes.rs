@@ -1378,7 +1378,7 @@ impl<'a> AgentRuntimes<'a> {
                  ON CONFLICT(runtime_id) DO NOTHING",
                 params![expected.runtime_id.as_str(), expected.agent_id.as_str(), legacy.project.as_str(),
                     expected.harness.as_str(), expected.cwd.as_deref(), native_root,
-                    legacy.client_key.as_deref(), now()]
+                    legacy.client_key.as_deref().map(crate::client_key::to_stored), now()]
             ).await? != 1 { return Ok(false); }
             // In an unsplit legacy store this projection shares the transaction.
             if !split && tx.execute(

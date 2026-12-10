@@ -999,7 +999,11 @@ impl AppState {
                 }
                 let fresh_kind = harness_from_token(fresh_row.agent.as_deref());
                 let fresh_name = fresh_row.name.as_deref().unwrap_or(&name);
-                let fresh_ck = fresh_row.client_key.as_deref().unwrap_or(&sid.0);
+                let fresh_ck_owned = self
+                    .launch_client_key(sid)
+                    .await
+                    .map_err(|e| PlanRejection::Ineligible(e.to_contract_error()))?;
+                let fresh_ck = fresh_ck_owned.as_str();
                 self.revive_readiness_for_row(&fresh_row)
                     .await
                     .map_err(PlanRejection::ReadinessHold)?;
@@ -1671,6 +1675,19 @@ impl AppState {
         &self,
         plan: &mut RevivePlan,
     ) -> Result<Option<String>, ContractError> {
+        // A respawn hands the new process a handle this daemon can still produce in plaintext
+        // (the store keeps only its hash); adopted live processes keep theirs.
+        if let RevivePlan::Acp(m, ..)
+        | RevivePlan::CodexAppServer(m, ..)
+        | RevivePlan::OpenCodePlugin(m, ..)
+        | RevivePlan::HeadedPty(m, ..) = plan
+        {
+            let key = self
+                .launch_client_key(&m.row.session_id)
+                .await
+                .map_err(|error| error.to_contract_error())?;
+            m.row.client_key = Some(key);
+        }
         let meta = match plan {
             RevivePlan::AlreadyLive | RevivePlan::AdoptMux(_) => return Ok(None),
             RevivePlan::CodexAppServer(_, _, _, _, _, _, true, ..) => return Ok(None),

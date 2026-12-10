@@ -544,7 +544,7 @@ async fn fresh_projection_preserves_request_metadata_without_started_fact() {
             assert!(created);
             assert_eq!(row.name, req.name);
             assert_eq!(row.agent.as_deref(), Some("claude"));
-            assert_eq!(row.client_key.as_deref(), Some(req.client_key.as_str()));
+            assert_eq!(row.client_key, Some(nexus_store::client_key::hash(&req.client_key)));
             assert_eq!(
                 row.harness_session_id.as_deref(),
                 Some(req.harness_session_id.as_str())

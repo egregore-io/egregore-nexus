@@ -20,6 +20,7 @@ pub(crate) mod device_authority;
 mod elicitation_content;
 pub mod gateway_agent_hook;
 pub mod gateway_hook_bridge;
+pub mod handle_binding;
 pub mod gateway_projection_backlog;
 pub mod gateway_stream_socket;
 pub mod harness_launch;

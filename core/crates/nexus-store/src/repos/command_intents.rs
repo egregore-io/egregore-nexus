@@ -502,7 +502,7 @@ impl<'a> CommandIntents<'a> {
                     row.caller_session_id,
                     row.caller_agent_id,
                     row.caller_runtime_id,
-                    row.caller_client_key,
+                    row.caller_client_key.as_deref().map(crate::client_key::to_stored),
                     row.caller_principal_id,
                     caller_validated_boot_epoch,
                     caller_device_authority_json,
@@ -830,6 +830,14 @@ impl<'a> CommandIntents<'a> {
     ) -> Result<Option<String>, NexusError> {
         let session_input = kind == crate::command_kinds::harness::PROMPT
             || kind == crate::command_kinds::harness::STEER;
+        // Rows hold the hashed handle; the caller may hand us either form.
+        let stored_caller_key = caller_client_key.map(|key| {
+            if crate::client_key::is_stored(key) {
+                key.to_string()
+            } else {
+                crate::client_key::hash(key)
+            }
+        });
         let query = if session_input {
             self.store
                 .identity_conn()
@@ -842,7 +850,7 @@ impl<'a> CommandIntents<'a> {
                         project,
                         crate::command_kinds::harness::PROMPT,
                         crate::command_kinds::harness::STEER,
-                        caller_client_key,
+                        stored_caller_key.as_deref(),
                         caller_session_id,
                         caller_name,
                         idempotency_key
@@ -859,7 +867,7 @@ impl<'a> CommandIntents<'a> {
                     params![
                         project,
                         kind,
-                        caller_client_key,
+                        stored_caller_key.as_deref(),
                         caller_session_id,
                         caller_name,
                         idempotency_key
@@ -1772,7 +1780,7 @@ impl<'a> CommandIntents<'a> {
                     .find_by_session_id(&nexus_contracts::SessionId(session_id.to_string()))
                     .await?
             } else if let Some(client_key) = candidate.caller_client_key.as_deref() {
-                sessions.find_by_client_key_any_project(client_key).await?
+                sessions.find_by_stored_client_key_any_project(client_key).await?
             } else {
                 None
             };
@@ -2178,7 +2186,10 @@ fn matching_existing_command(
         && existing.caller_session_id == requested.caller_session_id
         && existing.caller_agent_id == requested.caller_agent_id
         && existing.caller_runtime_id == requested.caller_runtime_id
-        && existing.caller_client_key == requested.caller_client_key
+        && same_optional_handle(
+            existing.caller_client_key.as_deref(),
+            requested.caller_client_key.as_deref(),
+        )
         && existing.caller_principal_id == requested.caller_principal_id
         && existing.caller_kind == requested.caller_kind
         && existing.caller_tier == requested.caller_tier
@@ -2460,4 +2471,12 @@ fn matching_idempotent_kind(existing: &str, requested: &str) -> bool {
             || kind == crate::command_kinds::harness::STEER
     };
     is_session_input(existing) && is_session_input(requested)
+}
+
+fn same_optional_handle(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => crate::client_key::same_handle(a, b),
+        _ => false,
+    }
 }
