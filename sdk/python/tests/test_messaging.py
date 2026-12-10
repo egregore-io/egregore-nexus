@@ -259,6 +259,35 @@ class MessagingTests(unittest.IsolatedAsyncioTestCase):
             "rejecting detail over the 64 KiB cap must not materialize the entire decoded body",
         )
 
+    async def test_t898_error_detail_survives_optional_httpx_content_negotiation(self):
+        try:
+            import brotli
+        except ImportError:
+            self.skipTest("requires HTTPX's optional Brotli decoder")
+        payload = b'{"error":{"code":"forbidden","message":"fixture refusal"}}'
+        advertised = []
+
+        async def handle(request):
+            encodings = [v.strip().lower() for v in request.headers.get('accept-encoding', '').split(',')]
+            advertised.append(encodings)
+            if 'br' in encodings:
+                encoding, body = 'br', brotli.compress(payload)
+            elif 'gzip' in encodings:
+                encoding, body = 'gzip', gzip.compress(payload)
+            else:
+                encoding, body = 'identity', payload
+            return httpx.Response(403, stream=Chunks([body]), headers={'content-encoding': encoding})
+
+        async with Client(GATEWAY, TOKEN, transport=httpx.MockTransport(handle)) as client:
+            with self.assertRaises(GatewayError) as refused:
+                await Messaging(client).whoami()
+        self.assertEqual(refused.exception.status_code, 403)
+        self.assertEqual(
+            (refused.exception.code, refused.exception.remote_message),
+            ('forbidden', 'fixture refusal'),
+            f'advertised encodings: {advertised!r}',
+        )
+
     # --- transport behaviour ---------------------------------------------------------------
 
     async def test_empty_body_is_none(self):
