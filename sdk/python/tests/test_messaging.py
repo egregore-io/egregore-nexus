@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import json
 import os
 import unittest
@@ -183,6 +184,55 @@ class MessagingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.requests), 1)
         finally:
             release.set()
+
+    async def test_t898_error_detail_survives_a_caller_response_hook_buffering_the_body(self):
+        payload = b'{"error":{"code":"forbidden","message":"fixture refusal"}}'
+        requests = []
+        buffered = []
+
+        class OneShot(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                if not buffered:
+                    yield payload
+
+        async def hook(response):
+            buffered.append(await response.aread())
+
+        async def handle(request):
+            requests.append(request)
+            return httpx.Response(403, stream=OneShot())
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle), event_hooks={"response": [hook]}) as http:
+            async with Client(GATEWAY, TOKEN, http_client=http) as client:
+                with self.assertRaises(GatewayError) as refused:
+                    await Messaging(client).whoami()
+
+        self.assertEqual(buffered, [payload])
+        self.assertEqual(refused.exception.status_code, 403)
+        self.assertEqual((refused.exception.code, refused.exception.remote_message), ('forbidden', 'fixture refusal'))
+        self.assertEqual(len(requests), 1)
+
+    async def test_t898_error_detail_survives_ordinary_content_negotiation(self):
+        payload = b'{"error":{"code":"forbidden","message":"fixture refusal"}}'
+        requests = []
+
+        async def handle(request):
+            encodings = [value.strip().lower() for value in request.headers.get('accept-encoding', '').split(',')]
+            requests.append(encodings)
+            encoded = 'gzip' in encodings and 'identity' not in encodings
+            return httpx.Response(
+                403, stream=Chunks([gzip.compress(payload) if encoded else payload]),
+                headers={'content-encoding': 'gzip'} if encoded else {},
+            )
+
+        async with Client(GATEWAY, TOKEN, transport=httpx.MockTransport(handle)) as client:
+            with self.assertRaises(GatewayError) as refused:
+                await Messaging(client).whoami()
+
+        self.assertEqual(refused.exception.status_code, 403)
+        self.assertEqual((refused.exception.code, refused.exception.remote_message), ('forbidden', 'fixture refusal'),
+                         f'advertised encodings: {requests!r}')
+        self.assertEqual(len(requests), 1)
 
     # --- transport behaviour ---------------------------------------------------------------
 
