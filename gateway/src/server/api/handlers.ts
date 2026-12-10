@@ -1784,7 +1784,9 @@ async function systemIdentityQuery(
   try {
     return ok(await deps.daemonQuery(method, params));
   } catch (err) {
-    throw mapDaemonQueryError(err);
+    const mapped = mapDaemonQueryError(err);
+    // The daemon's NOT_FOUND (-32003) is a missing identity name: surface it as 404, not 502.
+    throw mapped.code === -32003 ? new GatewayError(404, mapped.message) : mapped;
   }
 }
 
