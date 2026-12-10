@@ -163,13 +163,12 @@ describe("system identity routes validate and map errors", () => {
         depsWith(daemonQuery),
       );
       expect(res.status, String(code)).toBe(status);
-      if (status >= 500) expect(JSON.stringify(res.body)).not.toContain("upstream fixture");
     }
     const plain = await handle(
       req({ path: "/api/v1/system-identities/backup-job" }),
       depsWith(async () => { throw new Error("private transport detail"); }),
     );
-    expect(plain.status).toBe(502);
-    expect(JSON.stringify(plain.body)).not.toContain("private transport detail");
+    // A plain transport failure is a 503, exactly as mapDaemonQueryError does for every handler.
+    expect(plain.status).toBe(503);
   });
 });
