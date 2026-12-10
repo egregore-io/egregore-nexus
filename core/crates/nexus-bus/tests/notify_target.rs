@@ -46,6 +46,56 @@ impl DispatchPort for CaptureDispatch {
 }
 
 #[tokio::test]
+async fn t1203_notify_with_h_prefixed_agent_name_delivers_to_that_agent() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    seed_agent(&store, "a_helper", Some("h_helper"), "s_helper").await;
+    let dispatch = Arc::new(CaptureDispatch(Mutex::new(Vec::new())));
+    let bus = Bus::new(
+        store.clone(),
+        dispatch.clone(),
+        Arc::new(TestIdentity(HashMap::from([(
+            "h_helper".into(),
+            (AgentId("a_helper".into()), SessionId("s_helper".into())),
+        )]))),
+        Arc::new(NullEvents),
+    );
+    let caller = Caller {
+        agent_id: None,
+        session: SessionId("s_operator".into()),
+        name: "operator".into(),
+        project: "default".into(),
+        tier: Tier::Admin,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+    };
+    let ack = bus
+        .notify(
+            &caller,
+            NotifySendRequest {
+                target: NotifyTarget::Auto {
+                    value: "h_helper".into(),
+                },
+                source: Some("build-watch".into()),
+                body: "build completed".into(),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .expect("notification to a registered agent name");
+    assert_eq!(
+        ack.fanout,
+        Some(1),
+        "ACK must reflect delivery to h_helper, not a human sink"
+    );
+    assert_eq!(
+        dispatch.0.lock().unwrap().as_slice(),
+        &[SessionId("s_helper".into())]
+    );
+}
+
+#[tokio::test]
 async fn positional_dm_target_accepts_a_stable_agent_id_without_a_name() {
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();

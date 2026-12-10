@@ -80,6 +80,53 @@ async fn message_agent_ids(store: &Store, message_id: &str) -> (Option<String>, 
 }
 
 #[tokio::test]
+async fn t1203_existing_agent_with_operator_display_name_does_not_block_owner_send() {
+    let state = test_state().await;
+    for (name, harness_id, client_key) in [
+        ("buildoperator", "h_buildoperator", "ck_buildoperator"),
+        ("reviewer", "h_reviewer", "ck_reviewer"),
+    ] {
+        state
+            .identity
+            .register(RegisterRequest {
+                name: Some(name.into()),
+                agent_id: None,
+                harness: HarnessId::new("claude").unwrap(),
+                harness_session_id: harness_id.into(),
+                project: "default".into(),
+                client_key: client_key.into(),
+                runtime_credential: None,
+                tier: Tier::Agent,
+                kind: Some(Kind::Agent),
+                locality: Locality::Local,
+                access: None,
+                role: None,
+                cwd: None,
+            })
+            .await
+            .expect("register an ordinary existing agent");
+    }
+
+    let result = state
+        .bus
+        .send(
+            &local_operator_caller("buildoperator"),
+            SendRequest {
+                to: SendTarget::dm_name("reviewer"),
+                summary: None,
+                body: "review requested".into(),
+                mention: vec![],
+                metadata: None,
+                idempotency_key: None,
+                auto_reply: false,
+            },
+        )
+        .await
+        .expect("an existing agent of the same display name must not block the owner's DM");
+    assert_eq!(result.fanout, Some(1));
+}
+
+#[tokio::test]
 async fn t1203_owner_uses_durable_nexus_identity_for_dms_replies_and_renames() {
     let state = test_state().await;
 
