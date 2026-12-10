@@ -43,14 +43,19 @@ def _bool(value: Any, what: str) -> bool:
     return value
 
 
-_closing: set = set()
+#: A background close of an error response is abandoned after this long.
+ERROR_CLEANUP_DEADLINE_S = 5.0
 
 
-def _close_later(response) -> None:
-    """Close a response in the background; the caller already has its answer."""
-    task = asyncio.ensure_future(response.aclose())
-    _closing.add(task)
-    task.add_done_callback(lambda done: (_closing.discard(done), done.cancelled() or done.exception()))
+def _close_later(client, response) -> None:
+    """Close an error response in the background; the caller already has its answer.
+
+    The task is owned by the client: bounded by ERROR_CLEANUP_DEADLINE_S, and cancelled and
+    awaited by ``Client.close()``, so no cleanup outlives the client that started it.
+    """
+    task = asyncio.ensure_future(asyncio.wait_for(response.aclose(), ERROR_CLEANUP_DEADLINE_S))
+    client._error_cleanups.add(task)
+    task.add_done_callback(lambda done: (client._error_cleanups.discard(done), done.cancelled() or done.exception()))
 
 
 #: An error body is read for at most this long; a stalled body adds no detail.
@@ -61,9 +66,16 @@ async def _error(response) -> GatewayError:
     """The GatewayError for a non-success answer, with the Gateway's code and message when the
     body (bounded in size and time) carries them. A body that is too large, too slow, not UTF-8
     or not JSON adds no detail."""
+    encoding = response.headers.get('content-encoding', '').strip().lower()
+    if encoding not in ('', 'identity'):
+        return GatewayError(response.status_code)  # no decoding of compressed error detail
+
     async def read():
+        # The raw stream, not aiter_bytes(): httpx closes the stream at EOF inside its
+        # iterators, and a slow close must not cost a complete body its detail. Retiring the
+        # response is separate (_close_later).
         raw = bytearray()
-        async for chunk in response.aiter_bytes():
+        async for chunk in response.stream:
             raw.extend(chunk)
             if len(raw) > MAX_ERROR_BODY_BYTES:
                 return None
@@ -129,7 +141,7 @@ class _Rest:
                 error = await _error(response)
                 # The status is known: closing the body must not extend the error budget.
                 closing, response = response, None
-                _close_later(closing)
+                _close_later(client, closing)
                 raise error
             raw = bytearray()
             async for chunk in response.aiter_bytes():

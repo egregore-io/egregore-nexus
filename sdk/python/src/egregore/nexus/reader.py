@@ -246,6 +246,7 @@ class Client:
         self._acp_connecting = set()
         self._acp_socket_cleanups = set()
         self._acp_handler_tasks = set()
+        self._error_cleanups: set[asyncio.Task] = set()
         self._closed = False
         self.sessions = _Sessions(self)
         self.agents = _Agents(self)
@@ -259,7 +260,7 @@ class Client:
         await self.close()
 
     async def close(self):
-        if self._closed and not self._acp_channels and not self._acp_connecting and not self._acp_socket_cleanups:
+        if self._closed and not self._acp_channels and not self._acp_connecting and not self._acp_socket_cleanups and not self._error_cleanups:
             return
         self._closed = True
         connecting = tuple(self._acp_connecting)
@@ -281,6 +282,11 @@ class Client:
             request.cancel()
         if requests:
             await asyncio.gather(*requests, return_exceptions=True)
+        cleanups = tuple(self._error_cleanups)
+        for cleanup in cleanups:
+            cleanup.cancel()
+        if cleanups:
+            await asyncio.gather(*cleanups, return_exceptions=True)
         for stream in tuple(self._streams):
             await stream.close()
         if self._owns_http:
