@@ -93,4 +93,36 @@ describe("T-1204 r2: literal tags in prose", () => {
     expect(log.querySelector("pre")).toHaveTextContent("<inside>");
     expect(log).toHaveTextContent(prose);
   });
+
+  it("T-1204 r3 review: a line with a prose tag does not turn the next Markdown link into plain text", () => {
+    renderMarkdown("<nexus-batch>\n[Guide](<https://example.com/guide>)");
+    expect(screen.getByRole("log")).toHaveTextContent("<nexus-batch>");
+    expect(screen.getByRole("button", { name: "Guide" })).toBeInTheDocument();
+  });
+});
+
+describe("T-1204 r4: a literal tag line never changes how later lines parse", () => {
+  function renderMarkdown(body: string) {
+    render(<Thread items={[{
+      id: "markdown",
+      who: "agent",
+      glyph: "A",
+      chip: "agent",
+      blocks: [{ b: "p", runs: [{ t: "text", v: body }] }],
+    }]} />);
+  }
+
+  it("keeps fenced code (with an indented closing fence) byte-for-byte and parses what follows", () => {
+    renderMarkdown(["```", "<inside>", "[x](y)", "  ```", "<nexus-batch>", "[Guide](<https://example.com/guide>)"].join("\n"));
+    const log = screen.getByRole("log");
+    expect(log.querySelector("pre")).toHaveTextContent("<inside> [x](y)");
+    expect(log).toHaveTextContent("<nexus-batch>");
+    expect(screen.getByRole("button", { name: "Guide" })).toBeInTheDocument();
+  });
+
+  it("leaves an autolink at the start of a line as a link", () => {
+    renderMarkdown("<https://example.com/guide>\nnext line");
+    expect(screen.getByRole("button", { name: /example\.com/ })).toBeInTheDocument();
+    expect(screen.getByRole("log")).toHaveTextContent("next line");
+  });
 });
