@@ -2877,7 +2877,10 @@ async fn t997_r1_incomplete_loaded_list_fails_closed_without_persisting_digest()
 #[cfg(unix)]
 #[tokio::test]
 async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_successor_turn() {
-    use nexus_contracts::{DispatchPort, Kind, Message, MessageId, ProjectId, Provenance, Scope};
+    use nexus_contracts::{
+        AgentTurnExecutionPort, BatchCounts, DispatchPort, InjectError, Kind, Message, MessageId,
+        NexusBatch, ProjectId, Provenance, Scope,
+    };
     use nexus_dispatch::{AgentRegistry, Bell, DispatchService, EventLoop, LoopDeps, ServiceDeps};
     use std::time::Duration;
 
@@ -2895,6 +2898,26 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
     let resume_file = root.join("resume_response.json");
     let complete_file = root.join("complete_active.json");
     let turn_cfg_log = root.join("turn_start_configs.jsonl");
+    let completed = serde_json::json!({
+        "method": "turn/completed",
+        "params": { "threadId": "THREAD_ID", "turnId": "t1" }
+    });
+    let turn_scripts = serde_json::json!({
+        (tid): [[{
+            "method": "item/completed",
+            "params": {
+                "threadId": "THREAD_ID", "turnId": "t1",
+                "item": {
+                    "type": "userMessage", "id": "native-t1197",
+                    "content": [{
+                        "type": "text",
+                        "text": "<nexus id=\"m_t1197_deferred\">deliver only under the reconciled configuration</nexus>"
+                    }]
+                }
+            }
+        }, completed.clone()], [completed]]
+    })
+    .to_string();
     let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
 
@@ -2942,6 +2965,7 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
                         "FAKE_CODEX_TURN_START_CONFIG_LOG",
                         turn_cfg_log.to_str().unwrap(),
                     ),
+                    ("FAKE_CODEX_THREAD_SCRIPTS", &turn_scripts),
                 ],
                 "anchor",
                 &s_anchor.0,
@@ -3040,6 +3064,7 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
         .await
         .expect_err("steer must be refused while config reconciliation is pending");
     assert!(steer_err.message.contains("reconciliation is pending"));
+    assert!(!steer_err.message.starts_with("headed_pre_entry_deferred:"));
     let admit_err = bridge2
         .transport()
         .admit_operator_prompt(
@@ -3051,17 +3076,48 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
         .await
         .expect_err("active operator prompt must be refused while reconciliation is pending");
     assert!(admit_err.message.contains("reconciliation is pending"));
+    assert!(!admit_err.message.starts_with("headed_pre_entry_deferred:"));
     let queue_err = bridge2
         .transport()
         .queue_prompt_observed(
             &s_bob,
             "must not steer via bus queue".into(),
             Arc::new(RecSink::default()),
-            dummy_event,
+            dummy_event.clone(),
         )
         .await
         .expect_err("active bus prompt must be refused while reconciliation is pending");
     assert!(queue_err.message.contains("reconciliation is pending"));
+    assert!(queue_err.message.starts_with("headed_pre_entry_deferred:"));
+    // If dispatch sampled idle just before the adopted turn appeared, its observed
+    // start port must return the typed equivalent without waiting under an inbox claim.
+    let idle_route = tokio::time::timeout(
+        Duration::from_secs(1),
+        bridge2.transport().inject_turn_observed(
+            &s_bob,
+            &NexusBatch {
+                counts: BatchCounts {
+                    dms: 0,
+                    thread: 0,
+                    total: 0,
+                },
+                dms: vec![],
+                threads: vec![],
+                dm_message_ids: vec![],
+                thread_message_ids: vec![],
+                message_ids: vec![],
+            },
+            rec.clone(),
+            dummy_event,
+        ),
+    )
+    .await
+    .expect("pre-entry idle-route race must not wait on the old turn");
+    assert!(matches!(
+        idle_route,
+        Err(InjectError::Deferred { session, reason, .. })
+            if session == s_bob && reason.contains("reconciliation is pending")
+    ));
 
     // T-1197: go through the real inbox/wake/dispatch loop, not just the Codex port.
     // The active turn was adopted, not started by this dispatcher.
@@ -3147,7 +3203,7 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
     // The dispatcher preserves claim attempts for audit; they are not native sends.
-    if held.0 != "notified" || held.2.is_some() || held.3.is_some() {
+    if held.0 != "notified" || held.1 == 0 || held.2.is_some() || held.3.is_some() {
         dispatch.abort();
         bridge2.finalize_for_shutdown().await;
         bridge1.finalize_for_shutdown().await;
@@ -3197,8 +3253,9 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    let methods_on_successor: Vec<String> = read_json_lines(&req_log)
-        .into_iter()
+    let successor_requests = read_json_lines(&req_log);
+    let methods_on_successor: Vec<String> = successor_requests
+        .iter()
         .filter_map(|v| v["method"].as_str().map(str::to_owned))
         .collect();
     let archive_pos = methods_on_successor
@@ -3214,6 +3271,10 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
         .position(|m| m == "turn/start")
         .expect("successor prompt must send turn/start after reconciliation");
     assert!(archive_pos < unarchive_pos && unarchive_pos < turn_start_pos);
+    assert!(successor_requests[turn_start_pos]["params"]["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("m_t1197_deferred"));
     assert!(!methods_on_successor
         .iter()
         .any(|m| matches!(m.as_str(), "turn/steer" | "turn/interrupt")));
