@@ -68,7 +68,7 @@ fn accounts_differ_per_nexus_home_and_purpose() {
     let a = SecretStore::with_backend(Path::new("/tmp/nexus-home-a"), Box::new(FakeBackend::default()));
     let b = SecretStore::with_backend(Path::new("/tmp/nexus-home-b"), Box::new(FakeBackend::default()));
     assert_ne!(a.account("script"), b.account("script"));
-    assert_ne!(a.account("script"), a.account("script"));
+    assert_ne!(a.account("script"), a.account("cli-token"));
     assert_eq!(a.account("script"), a.account("script"));
 }
 
