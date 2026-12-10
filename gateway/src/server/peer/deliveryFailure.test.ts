@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Client } from "@libsql/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getDmHistory } from "@server/api/handlers";
+import { getDmHistory, postMessage } from "@server/api/handlers";
 import type { ApiDeps, CommandIntentSender, GatewayCallerIdentity } from "@server/api/http";
 import { applyCanonicalProjection } from "@server/projection/apply";
 import { canonicalDmHistory } from "@server/read/canonical";
@@ -13,6 +13,7 @@ import { GatewayChangeBus } from "@server/store/changeBus";
 import { createGatewayStore } from "@server/store/client";
 import { insertCanonicalMessage } from "@server/store/repos/messages";
 import { Kind, Locality, Tier } from "@shared/types";
+import { PeerBusBridge } from "./busBridge";
 import { PeerLinkError, PeerLinkManager } from "./manager";
 import { insertPeerLink, bindPeerDmDelivery, replacePeerRemoteAgents } from "./store";
 import { DM_FAILURE_RPC, PeerDeliveryFailureReporter, failureReportId } from "./deliveryFailure";
@@ -252,6 +253,59 @@ describe("committed peer DM receiver failure", () => {
     expect(phone.status).toBe(200);
     expect((phone.body as Array<{ messageId: string }>).map((row) => row.messageId))
       .toEqual(["m-original", receipt.messageId]);
+  });
+
+  it.each(["desktop", "phone"] as const)("T-1203 r3: a new peer DM from the verified %s owner has a phone-visible failure notice", async (source) => {
+    const f = await fixture("origin");
+    await applyCanonicalProjection(f.db, {
+      version: 1, daemonEpoch: "owner-before-send", seq: 1, eventId: "owner-before-send",
+      occurredAt: 2, kind: "identity.upserted",
+      payload: { agentId: "h_owner", name: "Earl", kind: "local.human", project: "default", role: "owner", tier: "admin" },
+    });
+    await replacePeerRemoteAgents(f.db, "remote", [{
+      agentId: "a-receiver", name: "receiver", harness: "claude", mode: "headed",
+      presence: "online", active: true, startedAt: 10, updatedAt: 10,
+    }], { now: 10 });
+    const phone: GatewayCallerIdentity = {
+      id: "owner:dev_phone", name: "Earl", project: "default", kind: Kind.Human, locality: Locality.External,
+      access: "owner", principalId: "owner:dev_phone", tier: Tier.Admin, credentialFacet: "device",
+      sessionLocality: "remote", sessionId: "dvs_phone", runtimeId: "dvs_phone", scopes: ["message:read", "message:send"],
+      ownerSession: { deviceId: "dev_phone", sessionId: "dvs_phone", keyEpoch: 1, policyRevision: 1,
+        expiresAt: Date.now() + 60_000, idleTimeoutMs: 60_000, ownerName: "Earl" },
+    };
+    const desktop: GatewayCallerIdentity = {
+      id: "local-operator", name: "operator", project: "default", kind: Kind.Human, locality: Locality.Local,
+      tier: Tier.Admin, sessionId: "local-operator", runtimeId: "local-operator", scopes: ["message:read", "message:send"],
+    };
+    vi.spyOn(f.manager, "isPeerConnected").mockReturnValue(true);
+    const outgoing = vi.spyOn(f.manager, "callRpcForGeneration")
+      .mockImplementation(async <T>() => ({ ok: true, messageId: "m-committed-at-receiver" }) as T);
+    const bridge = new PeerBusBridge({
+      db: () => f.db, manager: f.manager, localOperatorName: () => "operator",
+      commands: { async submit() { throw new Error("confirmed peer send must not submit locally"); } },
+    });
+    const deps = { canonicalDb: async () => f.db, peerBus: () => bridge } as unknown as ApiDeps;
+    const sent = await postMessage({
+      deps, params: {},
+      req: { method: "POST", path: "/api/v1/messages", query: {}, headers: {},
+        caller: source === "phone" ? phone : desktop,
+        body: { to: { verb: "dm", name: "receiver@remote" }, body: "fixture message" },
+      },
+    });
+    expect(sent.status).toBe(201);
+    expect(outgoing).toHaveBeenCalledTimes(1);
+    const { deliveryId } = outgoing.mock.calls[0]![3] as { deliveryId: string };
+    expect(deliveryId).toBeTruthy();
+    const fields = { ...report(f.link.generation), deliveryId };
+    const receipt = await f.reporter.receive({ ...fields, reportId: failureReportId(fields) }, f.ctx);
+    expect(receipt.ok).toBe(true);
+    const result = await getDmHistory({
+      deps, params: { name: "receiver@remote" },
+      req: { method: "GET", path: "/api/v1/dms/receiver@remote/history", query: {}, headers: {}, caller: phone },
+    });
+    expect(result.status).toBe(200);
+    expect((result.body as Array<{ messageId: string }>).map(row => row.messageId))
+      .toContain(receipt.messageId);
   });
 
   it("retains a lost report ACK and resends only the same report, never the original DM", async () => {
