@@ -24,6 +24,11 @@ describe("T-1204 r2", () => {
       { optionId: "no", kind: "reject_once" },
     ])).toEqual({ allowOptionId: "always", allowAlways: true, denyOptionId: "no" });
     expect(permissionChoices([{ optionId: "no", kind: "reject_once" }])).toEqual({ denyOptionId: "no" });
+    // r3: a permanent reject is used only when it is the only reject option, and flagged.
+    expect(permissionChoices([
+      { optionId: "once", kind: "allow_once" },
+      { optionId: "never", kind: "reject_always" },
+    ])).toEqual({ allowOptionId: "once", denyOptionId: "never", denyAlways: true });
   });
 
   it("an agent-session bus batch is a system row in the desktop rows layout too", () => {
@@ -52,9 +57,35 @@ describe("T-1204 r2", () => {
 });
 
 describe("T-1204 r2: literal tags in prose", () => {
-  it("escapes < in prose but never inside code spans or fenced blocks", async () => {
-    const { escapeTagsOutsideCode } = await import("./Thread");
-    expect(escapeTagsOutsideCode("a <b> `c<d>` x")).toBe("a \\<b> `c<d>` x");
-    expect(escapeTagsOutsideCode("```\n<x>\n```\n<y>")).toBe("```\n<x>\n```\n\\<y>");
+  function renderMarkdown(body: string) {
+    render(<Thread items={[{
+      id: "markdown",
+      who: "agent",
+      glyph: "A",
+      chip: "agent",
+      blocks: [{ b: "p", runs: [{ t: "text", v: body }] }],
+    }]} />);
+  }
+
+  it("shows a literal tag in prose and leaves code spans and fenced blocks as code", () => {
+    renderMarkdown("a <b> `c<d>` x\n\n```\n<x>\n```\n\n<y> after");
+    const log = screen.getByRole("log");
+    expect(log).toHaveTextContent("a <b>");
+    expect(log.querySelector("code")).toHaveTextContent("c<d>");
+    expect(log.querySelector("pre")).toHaveTextContent("<x>");
+    expect(log).toHaveTextContent("<y> after");
+  });
+
+  it("preserves valid angle-delimited Markdown link destinations", () => {
+    renderMarkdown("[Guide](<https://example.com/guide>)");
+    expect(screen.getByRole("link", { name: "Guide" })).toHaveAttribute("href", "https://example.com/guide");
+  });
+
+  it("preserves a literal prose tag after a valid indented closing fence", () => {
+    const prose = "<nexus-batch> stays visible after the fence.";
+    renderMarkdown(["```", "<inside>", "  ```", "", prose].join("\n"));
+    const log = screen.getByRole("log");
+    expect(log.querySelector("pre")).toHaveTextContent("<inside>");
+    expect(log).toHaveTextContent(prose);
   });
 });

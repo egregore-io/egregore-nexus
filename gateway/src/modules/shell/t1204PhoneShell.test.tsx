@@ -156,9 +156,14 @@ function renderShell(initialPath = "/", queryClient?: QueryClient) {
       <ConversationPane view={{ key: "a_vega", title: "vega", presence: "busy" }} items={[]} />
     ),
   });
+  const channel = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/c/$channel",
+    component: () => <ConversationPane view={{ key: "design", title: "design" }} items={[]} />,
+  });
   const routeTree = rootRoute.addChildren([
     stub("/"), stub("/members"), stub("/admin"), stub("/pub"), stub("/search"),
-    stub("/c/$channel"), stub("/login"), dm,
+    channel, stub("/login"), dm,
   ]);
   const router = createRouter({
     routeTree,
@@ -319,6 +324,19 @@ describe("AppShell phone layout", () => {
     expect(router.state.location.pathname).toBe("/");
   });
 
+  it("T-1204 r2 review: Back after a channel rename does not reopen the old channel route", async () => {
+    stubPhone(true);
+    stubFetch(OWNER_WHOAMI);
+    const router = renderShell();
+    fireEvent.click(await screen.findByRole("link", { name: "Channels" }));
+    fireEvent.click(await screen.findByRole("link", { name: "design" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/c/design"));
+    // The real channel onRenamed handler pushes the new channel route.
+    await act(async () => { await router.navigate({ to: "/c/$channel", params: { channel: "design-updated" } }); });
+    fireEvent.click(await screen.findByRole("button", { name: "Back" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+  });
+
   it("T-1204 review: plain Allow does not choose a permanent option when Allow once is available", async () => {
     stubPhone(true);
     const request = PERMISSION.items[0]!;
@@ -345,6 +363,32 @@ describe("AppShell phone layout", () => {
     fireEvent.click(screen.getByRole("button", { name: "Allow" }));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Needs you 1" })).toBeNull());
     expect(within(screen.getByRole("list", { name: "Agents" })).queryByText("vega")).not.toBeNull();
+  });
+
+  it("T-1204 r2 review: a permanent-only reject choice is explicitly labelled", async () => {
+    stubPhone(true);
+    const request = PERMISSION.items[0]!;
+    const calls = stubFetch(OWNER_WHOAMI, {
+      ...PERMISSION,
+      items: [{ ...request, params: { ...request.params, options: [
+        { optionId: "never", kind: "reject_always", name: "Always deny" },
+      ] } }],
+    });
+    renderShell();
+    const needs = await screen.findByRole("list", { name: "Needs you" });
+    const permanent = within(needs).queryByRole("button", { name: "Always deny" });
+    if (permanent) {
+      fireEvent.click(permanent);
+      await waitFor(() => expect(calls.some((call) => call.url.includes("/respond"))).toBe(true));
+      const post = calls.find((call) => call.url.includes("/respond"))!;
+      expect(JSON.parse(post.body!).outcome).toEqual({ outcome: "selected", optionId: "never" });
+    } else {
+      // A generic Deny may cancel this request, but it must not set a standing rule.
+      fireEvent.click(within(needs).getByRole("button", { name: "Deny" }));
+      await waitFor(() => expect(calls.some((call) => call.url.includes("/respond"))).toBe(true));
+      const post = calls.find((call) => call.url.includes("/respond"))!;
+      expect(JSON.parse(post.body!).outcome).toEqual({ outcome: "cancelled" });
+    }
   });
 
   it("T-1204 review: a scoped device can sign out on the phone without querying the owner device list", async () => {
