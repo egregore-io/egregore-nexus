@@ -48,6 +48,7 @@ import {
   issueDeviceEnrollment,
   listOwnerDevices,
   readRemoteAccessPolicy,
+  resolveActiveDeviceSession,
   updateRemoteAccessPolicy,
 } from "./store";
 
@@ -1984,7 +1985,9 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
     expect(outboundCalls).toEqual(["net.connect:node.egregorelabs.io"]);
   });
 
-  it("T-1229: revoking another device keeps active owner sessions signed in, while revoking self or toggling remote access off/on invalidates them", async () => {
+  it.each(["sequential", "owner request overlaps revoke", "stream recheck overlaps revoke"] as const)(
+    "T-1229 (%s): revoking another device keeps active owner sessions signed in, while revoking self or toggling remote access off/on invalidates them",
+    async (scenario) => {
     const dir = await mkdtemp(join(tmpdir(), "nexus-t1229-"));
     tempDirs.push(dir);
     const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
@@ -2162,7 +2165,7 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
 
     // 3. Owner revokes the paired device from their owner session.
     nowMs += 1000;
-    const revokeRes = await remoteDispatch(
+    const revokeAnotherDevice = () => remoteDispatch(
       new Request(`https://desk.example.test/api/v1/devices/${pairedDeviceId}/revoke`, {
         method: "POST",
         headers: {
@@ -2172,6 +2175,41 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
         body: JSON.stringify({ reason: "no_longer_needed" }),
       }),
     );
+    let revokeResponse: Promise<Response> | undefined;
+    const revokeOnce = () => (revokeResponse ??= revokeAnotherDevice());
+    const authDb = new Proxy(db, {
+      get(target, key) {
+        if (key === "execute") {
+          const execute: Client["execute"] = async (statement) => {
+            const result = await target.execute(statement);
+            const sql = typeof statement === "string"
+              ? statement
+              : "sql" in statement ? statement.sql : "";
+            // A normal device revoke may commit while an owner read is in flight.
+            // Return all actual DB results unchanged, on either side of the commit.
+            if (!revokeResponse && /\bFROM remote_access_policy\b/i.test(sql)) {
+              await revokeOnce();
+            }
+            return result;
+          };
+          return execute;
+        }
+        const value = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    let overlappingRead: boolean | undefined;
+    if (scenario === "owner request overlaps revoke") {
+      overlappingRead = (await resolveActiveDeviceSession(authDb, {
+        token: ownerReg.token,
+        now: nowMs,
+      })).ok;
+    } else if (scenario === "stream recheck overlaps revoke") {
+      overlappingRead = (await isDeviceSessionStillActive(
+        authDb, ownerReg.sessionId, ownerReg.device.deviceId, policyBeforeRevoke, undefined, { now: nowMs },
+      )).active;
+    }
+    const revokeRes = await revokeOnce();
     expect(revokeRes.status).toBe(200);
     const revokeBody = (await revokeRes.json()) as { policyRevision: number };
     expect(revokeBody.policyRevision).toBeGreaterThan(policyBeforeRevoke);
@@ -2206,6 +2244,9 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
       { now: nowMs },
     );
     expect(stillActive.active).toBe(true);
+    if (scenario !== "sequential") {
+      expect(overlappingRead).toBe(true);
+    }
 
     // 4. Negative control: toggling remote access OFF then back ON MUST still invalidate older owner sessions.
     nowMs += 1000;
