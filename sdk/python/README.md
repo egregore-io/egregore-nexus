@@ -443,6 +443,14 @@ belong to the recording integration, not to the transport SDK.
 REST routes: read agents and runtimes, launch, stop, restart and resume, and reach a running
 session over ACP. The same calls exist in the JavaScript SDK as `client.agents`.
 
+**Token scopes.** Reads need `agent:read`. `launch` needs `agent:launch`, and `stop`, `restart`,
+`resume` and `lifecycle_status` need `agent:lifecycle`; without them the Gateway answers 403.
+
+**A failed launch may still have started the agent.** On Nexus 3cd4b54e the Gateway waits
+10 seconds for the daemon, and a headless launch can take longer. It then answers 503 even
+though the agent goes on to start. Treat a `launch` 503 as "outcome unknown" and check with
+`get(name)` before launching again.
+
 ```python
 agents = nexus.agents
 shown = await agents.get('a_ben')                 # {'agent': {...}, 'runtimes': [...]}; id or name

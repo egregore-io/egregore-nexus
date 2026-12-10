@@ -185,6 +185,14 @@ flight. Wire cases shared with the Python SDK live in `../fixtures/messaging.v1.
 `client.agents` is the harness side through the Gateway's `/api/v1` REST routes, the same
 calls as the Python SDK's `Agents`:
 
+**Token scopes.** Reads need `agent:read`. `launch` needs `agent:launch`, and `stop`, `restart`,
+`resume` and `lifecycleStatus` need `agent:lifecycle`; without them the Gateway answers 403.
+
+**A failed launch may still have started the agent.** On Nexus 3cd4b54e the Gateway waits
+10 seconds for the daemon, and a headless launch can take longer. It then answers 503 even
+though the agent goes on to start. Treat a `launch` 503 as "outcome unknown" and check with
+`get(name)` before launching again.
+
 ```js
 const agents = client.agents;
 const shown = await agents.get('a_ben');                     // { agent, runtimes }; id or name
