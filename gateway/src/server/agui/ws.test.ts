@@ -6153,7 +6153,7 @@ describe("AG-UI ACP lane bridge integration", () => {
 
       // 401 during snapshot refresh is fatal:true (forces reconnect/re-auth).
       mode = "401-refresh";
-      hub.requestRefresh({ name: "trisha", agentId: "a_trisha", expectedSessionId: "s_trisha" });
+      hub.requestRefresh?.({ name: "trisha", agentId: "a_trisha", expectedSessionId: "s_trisha" });
       await vi.advanceTimersByTimeAsync(20);
       expect(errors.at(-1)).toEqual({
         error: "invalid bearer token",

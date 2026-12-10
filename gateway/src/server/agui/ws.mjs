@@ -2234,7 +2234,7 @@ export class CommandQueueHub {
       this.#deps,
       new Request(url, { method: "GET", headers: request.headers }),
     );
-    if (!response.ok) throw new Error(await errorReason(response));
+    if (!response.ok) throw await httpStatusError(response);
     return response.json();
   }
 
@@ -2368,11 +2368,41 @@ export class CommandQueueHub {
       }
       return "done";
     } catch (error) {
+      const authKey = active[0].authKey;
       if (
-        this.#groups.get(active[0].authKey) !== group
+        this.#groups.get(authKey) !== group
         || group.generation !== generation
         || !group.ready
       ) return "stale";
+      const fatal = isQueueAuthFailure(error);
+      if (fatal) {
+        if (error?.status === 401) {
+          for (const subscriber of this.#subscribers) {
+            if (subscriber.authKey !== authKey || subscriber.closed || subscriber.failed) continue;
+            this.#queueError(subscriber, error, "refresh", true);
+          }
+          group.pendingRefreshes.clear();
+          group.observationWakes.clear();
+          group.wakeAfterPoll = false;
+          if (group.timer) {
+            clearTimeout(group.timer);
+            group.timer = undefined;
+          }
+          this.#reconcileGroup(authKey, group);
+          return "stale";
+        }
+        const key = sessionTargetKey(active[0].target);
+        const pending = group.pendingRefreshes.get(key);
+        for (const subscriber of active) {
+          if (!subscriber.closed && !subscriber.failed) {
+            this.#queueError(subscriber, error, "refresh", true);
+          }
+          pending?.delete(subscriber);
+        }
+        if (pending && pending.size === 0) group.pendingRefreshes.delete(key);
+        this.#reconcileGroup(authKey, group);
+        return "done";
+      }
       const superseded = active.some(
         (subscriber) =>
           !subscriber.closed
@@ -2422,7 +2452,7 @@ export class CommandQueueHub {
         this.#deps,
         new Request(url, { method: "GET", headers: group.request.headers }),
       );
-    if (!response.ok) throw new Error(await errorReason(response));
+      if (!response.ok) throw await httpStatusError(response);
       const body = await response.json();
       if (
         this.#groups.get(authKey) !== group
@@ -2542,9 +2572,20 @@ export class CommandQueueHub {
         && group.generation === generation
         && group.ready
       ) {
+        const fatal = isQueueAuthFailure(error);
         for (const subscriber of this.#subscribers) {
           if (subscriber.authKey !== authKey || subscriber.closed || subscriber.failed) continue;
-          this.#queueError(subscriber, error, "events", false);
+          this.#queueError(subscriber, error, "events", fatal);
+        }
+        if (fatal) {
+          group.pendingRefreshes.clear();
+          group.observationWakes.clear();
+          group.wakeAfterPoll = false;
+          if (group.timer) {
+            clearTimeout(group.timer);
+            group.timer = undefined;
+          }
+          this.#reconcileGroup(authKey, group);
         }
       }
     } finally {
@@ -2685,6 +2726,16 @@ function queueTargetsMatch(subscriberTarget, refreshTarget) {
     return subscriberTarget.name === refreshTarget.name;
   }
   return false;
+}
+
+async function httpStatusError(response) {
+  const err = new Error(await errorReason(response));
+  err.status = response.status;
+  return err;
+}
+
+function isQueueAuthFailure(error) {
+  return error?.status === 401 || error?.status === 403;
 }
 
 function commandQueueAuthKey(request) {
