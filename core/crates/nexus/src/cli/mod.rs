@@ -125,6 +125,9 @@ pub enum Command {
     /// Manage the separately installed Nexus REST/WebSocket gateway.
     #[command(subcommand)]
     Gateway(commands::gateway::GatewayCmd),
+    /// Control the SDK system identities you own (list, show, revoke, restore).
+    #[command(subcommand)]
+    System(commands::system::SystemCmd),
     /// Manage peer links with other Nexus nodes.
     #[command(subcommand)]
     Link(commands::link::LinkCmd),
@@ -319,6 +322,7 @@ pub async fn run(cli: Cli) -> ExitCode {
             commands::agents::run(&store, &read, c, json).await
         }
         Command::Gateway(c) => commands::gateway::run(c, json).await,
+        Command::System(c) => commands::system::run(c, json).await,
         Command::Link(c) => commands::link::run(c, json).await,
         Command::Device(c) => commands::device::run(c, json).await,
         Command::RemoteAccess(c) => commands::remote_access::run(c, json).await,

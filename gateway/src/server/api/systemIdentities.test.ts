@@ -19,7 +19,7 @@ const OPERATOR: GatewayCallerIdentity = {
   scopes: ["admin:*"],
 };
 const AGENT: GatewayCallerIdentity = { ...OPERATOR, kind: Kind.Agent, agentId: "a_agent" };
-const DEVICE: GatewayCallerIdentity = { ...OPERATOR, devicePrincipal: "device:phone" } as GatewayCallerIdentity;
+const DEVICE = { ...OPERATOR, devicePrincipal: { deviceId: "phone" } } as unknown as GatewayCallerIdentity;
 const NON_ADMIN: GatewayCallerIdentity = { ...OPERATOR, tier: Tier.Agent };
 
 let db: ReadDb;
