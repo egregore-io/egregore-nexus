@@ -10,6 +10,10 @@
 
 ### Fixed
 
+- Keep ordinary mail queued while an adopted Codex turn or unresolved archive
+  restoration blocks launch-config reconciliation. Deliver after reconciliation,
+  instead of reporting known-unsent mail as a terminal error (T-1197).
+
 - Restore headed Antigravity (`agy`) MCP Hub `nexus-bus` tool loading (`T-1135`):
   - Launch-local `agy` plugins now connect to Nexus MCP Hub via stdio `nexus mcp-proxy --url <hub_url>`
     reading `NEXUS_MCP_TOKEN` from the inherited process environment (zero bearer tokens on disk or in

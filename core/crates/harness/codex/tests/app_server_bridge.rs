@@ -2877,6 +2877,24 @@ async fn t997_r1_incomplete_loaded_list_fails_closed_without_persisting_digest()
 #[cfg(unix)]
 #[tokio::test]
 async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_successor_turn() {
+    t1197_deferred_mail_case(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t1197_archive_timeout_must_not_dead_letter_unsubmitted_mail() {
+    t1197_deferred_mail_case(true).await;
+}
+
+#[cfg(unix)]
+async fn t1197_deferred_mail_case(hold_archive_reply: bool) {
+    use nexus_contracts::{
+        AgentTurnExecutionPort, BatchCounts, DispatchPort, InjectError, Kind, Message, MessageId,
+        NexusBatch, ProjectId, Provenance, Scope,
+    };
+    use nexus_dispatch::{AgentRegistry, Bell, DispatchService, EventLoop, LoopDeps, ServiceDeps};
+    use std::time::Duration;
+
     let root = tempdir("t997-r2-deferred");
     let shared_dir = root.join("codex-app-server");
     let codex_home = root.join("codex-home");
@@ -2886,11 +2904,46 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
     }
     let tid = "019f4d4b-r2-active";
     write_rollout(&root, tid);
+    // Adoption pins a concrete rollout path. Seed it at the same path where the
+    // fake app-server will append the native user-input record on turn/start.
+    std::fs::rename(
+        codex_home.join("sessions/2026/06/rollout-test.jsonl"),
+        codex_home.join(format!("sessions/rollout-{tid}.jsonl")),
+    )
+    .unwrap();
     let req_log = root.join("requests.jsonl");
     let effective_probe = root.join("effective.json");
     let resume_file = root.join("resume_response.json");
     let complete_file = root.join("complete_active.json");
     let turn_cfg_log = root.join("turn_start_configs.jsonl");
+    let archive_entered = root.join("archive-entered");
+    let archive_release = root.join("archive-release");
+    let unarchive_fail = root.join("unarchive-fail");
+    if hold_archive_reply {
+        std::fs::write(&unarchive_fail, b"fail").unwrap();
+    } else {
+        std::fs::write(&archive_release, "").unwrap();
+    }
+    let completed = serde_json::json!({
+        "method": "turn/completed",
+        "params": { "threadId": "THREAD_ID", "turnId": "t1" }
+    });
+    let turn_scripts = serde_json::json!({
+        (tid): [[{
+            "method": "item/completed",
+            "params": {
+                "threadId": "THREAD_ID", "turnId": "t1",
+                "item": {
+                    "type": "userMessage", "id": "native-t1197",
+                    "content": [{
+                        "type": "text",
+                        "text": "<nexus id=\"m_t1197_deferred\">deliver only under the reconciled configuration</nexus>"
+                    }]
+                }
+            }
+        }, completed.clone()], [completed]]
+    })
+    .to_string();
     let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
 
@@ -2937,6 +2990,19 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
                     (
                         "FAKE_CODEX_TURN_START_CONFIG_LOG",
                         turn_cfg_log.to_str().unwrap(),
+                    ),
+                    ("FAKE_CODEX_THREAD_SCRIPTS", &turn_scripts),
+                    (
+                        "FAKE_CODEX_ARCHIVE_ENTERED",
+                        archive_entered.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_ARCHIVE_RELEASE",
+                        archive_release.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_UNARCHIVE_FAIL_FILE",
+                        unarchive_fail.to_str().unwrap(),
                     ),
                 ],
                 "anchor",
@@ -2989,6 +3055,7 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
     std::fs::write(&req_log, "").unwrap();
     let bridge2 = CodexBridge::new();
     let s_bob = SessionId("s_t997_r2_bob".into());
+    let rec = Arc::new(RecSink::default());
     let unpublished = bridge2
         .adopt_unpublished_revive_with_timeout_base(
             t997_agent_opts(
@@ -3002,7 +3069,7 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
                 &s_bob.0,
                 "key-new",
             ),
-            Arc::new(RecSink::default()),
+            rec.clone(),
             BridgeLaunchOptions {
                 known_thread_id: Some(tid.into()),
                 runtime_store: Some(store.clone()),
@@ -3035,6 +3102,7 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
         .await
         .expect_err("steer must be refused while config reconciliation is pending");
     assert!(steer_err.message.contains("reconciliation is pending"));
+    assert!(!steer_err.message.starts_with("headed_pre_entry_deferred:"));
     let admit_err = bridge2
         .transport()
         .admit_operator_prompt(
@@ -3046,17 +3114,142 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
         .await
         .expect_err("active operator prompt must be refused while reconciliation is pending");
     assert!(admit_err.message.contains("reconciliation is pending"));
+    assert!(!admit_err.message.starts_with("headed_pre_entry_deferred:"));
     let queue_err = bridge2
         .transport()
         .queue_prompt_observed(
             &s_bob,
             "must not steer via bus queue".into(),
             Arc::new(RecSink::default()),
-            dummy_event,
+            dummy_event.clone(),
         )
         .await
         .expect_err("active bus prompt must be refused while reconciliation is pending");
     assert!(queue_err.message.contains("reconciliation is pending"));
+    assert!(queue_err.message.starts_with("headed_pre_entry_deferred:"));
+    // If dispatch sampled idle just before the adopted turn appeared, its observed
+    // start port must return the typed equivalent without waiting under an inbox claim.
+    let idle_route = tokio::time::timeout(
+        Duration::from_secs(1),
+        bridge2.transport().inject_turn_observed(
+            &s_bob,
+            &NexusBatch {
+                counts: BatchCounts {
+                    dms: 0,
+                    thread: 0,
+                    total: 0,
+                },
+                dms: vec![],
+                threads: vec![],
+                dm_message_ids: vec![],
+                thread_message_ids: vec![],
+                message_ids: vec![],
+            },
+            rec.clone(),
+            dummy_event,
+        ),
+    )
+    .await
+    .expect("pre-entry idle-route race must not wait on the old turn");
+    assert!(matches!(
+        idle_route,
+        Err(InjectError::Deferred { session, reason, .. })
+            if session == s_bob && reason.contains("reconciliation is pending")
+    ));
+
+    // T-1197: go through the real inbox/wake/dispatch loop, not just the Codex port.
+    // The active turn was adopted, not started by this dispatcher.
+    let project = "default";
+    let message = MessageId("m_t1197_deferred".into());
+    nexus_store::repos::Messages::new(&store)
+        .insert(&Message {
+            id: message.clone(),
+            project: ProjectId(project.into()),
+            from: "alex".into(),
+            scope: Scope::Dm,
+            thread: None,
+            topic: None,
+            body: "deliver only under the reconciled configuration".into(),
+            summary: None,
+            provenance: Provenance {
+                from: "alex".into(),
+                kind: Kind::Human,
+                locality: Default::default(),
+                access: None,
+                thread: None,
+                topic: None,
+                stamp: None,
+            },
+            created_at: 0,
+            auto_reply: false,
+        })
+        .await
+        .unwrap();
+    let bell = Bell::new();
+    let registry = AgentRegistry::new();
+    let service = DispatchService::new(ServiceDeps {
+        store: store.clone(),
+        bell: bell.clone(),
+        registry: registry.clone(),
+        project: project.into(),
+        drain_limit: 50,
+        preview_chars: 10_000,
+    });
+    let dispatch = EventLoop::spawn(
+        s_bob.clone(),
+        LoopDeps {
+            store: store.clone(),
+            bell,
+            registry,
+            turn_exec: Arc::new(bridge2.transport()),
+            events: rec.clone(),
+            project: project.into(),
+            drain_limit: 50,
+            preview_chars: 10_000,
+            // The reconciliation RPC itself waits 30s; do not measure the
+            // dispatcher's unrelated overall timeout in this fault case.
+            completion_timeout: Duration::from_secs(if hold_archive_reply { 50 } else { 10 }),
+            provider_limit_default_cooldown: Duration::from_millis(50),
+        },
+    );
+    service.enqueue(&s_bob, &message).await.unwrap();
+    let delivery_row = || async {
+        let mut rows = store
+            .conn
+            .query(
+                "SELECT state, attempt_count, error_code, error_reason FROM in_flight WHERE message_id = ?1",
+                [message.0.as_str()],
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        (
+            row.get::<String>(0).unwrap(),
+            row.get::<i64>(1).unwrap(),
+            row.get::<Option<String>>(2).unwrap(),
+            row.get::<Option<String>>(3).unwrap(),
+        )
+    };
+    // Keep the native turn open across a dispatcher boundary recheck. Fail fast on RED.
+    let held_until = tokio::time::Instant::now() + Duration::from_millis(1250);
+    let held = loop {
+        let row = delivery_row().await;
+        if row.0 == "error"
+            || (tokio::time::Instant::now() >= held_until && row.0 != "injecting")
+        {
+            break row;
+        }
+        assert!(tokio::time::Instant::now() < held_until + Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    // The dispatcher preserves claim attempts for audit; they are not native sends.
+    if held.0 != "notified" || held.1 == 0 || held.2.is_some() || held.3.is_some() {
+        dispatch.abort();
+        bridge2.finalize_for_shutdown().await;
+        bridge1.finalize_for_shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+        panic!("T-1197: active adopted turn must retain the unsent delivery, got {held:?}");
+    }
 
     let methods_while_active: Vec<String> = read_json_lines(&req_log)
         .into_iter()
@@ -3085,16 +3278,85 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 
-    // Request a successor prompt on the existing binding: reconciliation MUST run BEFORE turn/start.
-    std::fs::write(&req_log, "").unwrap();
-    bridge2
-        .transport()
-        .prompt(&s_bob, "successor prompt".into())
-        .await
-        .expect("successor prompt must reconcile config and start");
+    if hold_archive_reply {
+        let entered_until = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !archive_entered.exists() {
+            assert!(
+                tokio::time::Instant::now() < entered_until,
+                "fake never reached thread/archive"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The fake has already archived but withholds the response beyond the
+        // real 30s deadline. A late response is not a native input receipt.
+        let after_rpc_deadline = tokio::time::Instant::now() + Duration::from_secs(33);
+        let after_timeout = loop {
+            let row = delivery_row().await;
+            if matches!(row.0.as_str(), "error" | "notified")
+                || tokio::time::Instant::now() >= after_rpc_deadline
+            {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        let outbound_input = read_json_lines(&req_log)
+            .iter()
+            .filter(|event| matches!(event["method"].as_str(), Some("turn/start" | "turn/steer")))
+            .count();
+        std::fs::write(&archive_release, "").unwrap();
+        if after_timeout.0 != "notified" {
+            dispatch.abort();
+            bridge2.finalize_for_shutdown().await;
+            bridge1.finalize_for_shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        assert!(
+            after_timeout.0 == "notified" && after_timeout.2.is_none()
+                && after_timeout.3.is_none() && outbound_input == 0,
+            "T-1197: archive RPC timeout must retain known-unsent mail: in_flight={after_timeout:?}; native start/steer count={outbound_input}"
+        );
 
-    let methods_on_successor: Vec<String> = read_json_lines(&req_log)
-        .into_iter()
+        // A definite unarchive refusal still leaves the exact-thread archive
+        // obligation unresolved. It must hold the same delivery a second time.
+        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let row = delivery_row().await;
+            assert!(
+                matches!(row.0.as_str(), "notified" | "injecting")
+                    && row.2.is_none()
+                    && row.3.is_none()
+                    && tokio::time::Instant::now() < retry_deadline,
+                "T-1197: a failed unarchive must leave mail retryable: {row:?}"
+            );
+            if row.0 == "notified" && row.1 > after_timeout.1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!read_json_lines(&req_log)
+            .iter()
+            .any(|event| matches!(event["method"].as_str(), Some("turn/start" | "turn/steer"))));
+        std::fs::remove_file(&unarchive_fail).unwrap();
+    }
+
+    // The existing dispatcher recheck drains the same row at idle, with no new message/bell.
+    let delivered_until = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let row = delivery_row().await;
+        if row.0 == "delivered" {
+            assert!(row.1 > held.1 && row.2.is_none() && row.3.is_none(), "{row:?}");
+            break;
+        }
+        assert!(
+            row.0 != "error" && tokio::time::Instant::now() < delivered_until,
+            "T-1197: retained mail did not deliver after the native boundary: {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let successor_requests = read_json_lines(&req_log);
+    let methods_on_successor: Vec<String> = successor_requests
+        .iter()
         .filter_map(|v| v["method"].as_str().map(str::to_owned))
         .collect();
     let archive_pos = methods_on_successor
@@ -3110,6 +3372,31 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
         .position(|m| m == "turn/start")
         .expect("successor prompt must send turn/start after reconciliation");
     assert!(archive_pos < unarchive_pos && unarchive_pos < turn_start_pos);
+    assert_eq!(
+        methods_on_successor
+            .iter()
+            .filter(|m| *m == "thread/archive")
+            .count(),
+        1,
+        "retry must restore the original archive, not archive again"
+    );
+    if hold_archive_reply {
+        assert!(
+            methods_on_successor
+                .iter()
+                .filter(|m| *m == "thread/unarchive")
+                .count()
+                >= 2,
+            "the failed unarchive and its retry must both precede delivery"
+        );
+    }
+    assert!(successor_requests[turn_start_pos]["params"]["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("m_t1197_deferred"));
+    assert!(!methods_on_successor
+        .iter()
+        .any(|m| matches!(m.as_str(), "turn/steer" | "turn/interrupt")));
 
     let turn_cfgs = read_json_lines(&turn_cfg_log);
     assert_eq!(turn_cfgs.len(), 1);
@@ -3145,6 +3432,7 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
         "already-reconciled continuation must not reload again: {methods_followup:?}"
     );
 
+    dispatch.abort();
     bridge2.finalize_for_shutdown().await;
     bridge1.finalize_for_shutdown().await;
     assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());

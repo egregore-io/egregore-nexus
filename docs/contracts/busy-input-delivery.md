@@ -44,6 +44,15 @@ grant. Existing fixture tests establish bounded transport behavior only.
 | Headless ACP Codex | `AgentService`: NexusMainTurnQueue; not headed Codex steering | Queue at main-idle unless this exact ACP mechanism is separately proven safe | Unqualified | LIVE PENDING: main-idle drain with background child; no cancel |
 | Headless ACP agy | `AgentService`: NexusMainTurnQueue; not headed agy composer queue | Queue at main-idle unless this exact ACP mechanism is separately proven safe | Unqualified | LIVE PENDING: main-idle drain with background child; no cancel |
 
+After a restart, an adopted Codex app-server can still be running a turn with its
+previous launch configuration. If reconciliation must wait for that turn, ordinary
+mail remains in the existing Nexus inbox. Nexus retries after the native boundary.
+If archive restoration is still unresolved for that exact server and thread, the
+same unsent inbox row stays retryable; the existing restoration fence must clear
+before a successor starts. Nexus waits for the native input receipt before marking
+delivery. This does not retry arbitrary reconciliation failures or input that may
+already have been submitted, and does not change explicit operator steer refusals.
+
 An explicit operator Stop is a different action. Explicit send-now may interrupt
 the **main** turn only according to that harness's own observed semantics. If an
 interrupt destroys background agents, keep the message queued while they run and

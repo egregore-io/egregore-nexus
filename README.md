@@ -220,6 +220,8 @@ record. Lens can show Queued when Claude or Antigravity displays a preview that
 uniquely identifies the pending input. Unconfirmed writes stay at their last known
 status in Lens and are recorded for daemon review.
 See [composer delivery](docs/composer-delivery.md#headed-composer-delivery-t-539).
+Ordinary mail to an adopted Codex turn with stale launch configuration waits in
+Nexus until the [turn ends and any pending archive restoration clears](docs/contracts/busy-input-delivery.md).
 
 ## Core Concepts
 
