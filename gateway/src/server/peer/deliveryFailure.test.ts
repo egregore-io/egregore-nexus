@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Client } from "@libsql/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { CommandIntentSender, GatewayCallerIdentity } from "@server/api/http";
+import { getDmHistory } from "@server/api/handlers";
+import type { ApiDeps, CommandIntentSender, GatewayCallerIdentity } from "@server/api/http";
 import { applyCanonicalProjection } from "@server/projection/apply";
 import { canonicalDmHistory } from "@server/read/canonical";
 import { GatewayChangeBus } from "@server/store/changeBus";
@@ -211,6 +212,46 @@ describe("committed peer DM receiver failure", () => {
     expect(f.submissions).toHaveLength(0);
     const notices = await f.db.execute("SELECT * FROM bus_messages WHERE from_name = 'peer.delivery.failure'");
     expect(notices.rows).toHaveLength(1);
+  });
+
+  it("T-1203 re-review: the same verified owner sees a committed peer failure on the phone under a different display name", async () => {
+    const f = await fixture("origin");
+    await origin(f, true);
+    await applyCanonicalProjection(f.db, {
+      version: 1, daemonEpoch: "owner-upgrade", seq: 1, eventId: "owner-renamed",
+      occurredAt: 2, kind: "identity.upserted",
+      payload: {
+        agentId: "h_owner", name: "Earl", kind: "local.human", project: "default",
+        role: "owner", tier: "admin",
+      },
+    });
+    const receipt = await f.reporter.receive(report(), f.ctx);
+    expect(receipt.ok).toBe(true);
+    expect(f.submissions).toHaveLength(0);
+
+    const desktop = await canonicalDmHistory(f.db, "receiver@remote", "operator", {
+      limit: 20, callerAgentId: "h_owner", includeOperatorFailureNotices: true,
+    });
+    expect(desktop.rows.map((row) => row.messageId)).toEqual(["m-original", receipt.messageId]);
+
+    const caller: GatewayCallerIdentity = {
+      id: "owner:dev_phone", name: "Earl", project: "default", kind: Kind.Human,
+      locality: Locality.External, access: "owner", principalId: "owner:dev_phone", tier: Tier.Admin,
+      credentialFacet: "device", sessionLocality: "remote", sessionId: "dvs_phone", runtimeId: "dvs_phone",
+      scopes: ["message:read"],
+      ownerSession: {
+        deviceId: "dev_phone", sessionId: "dvs_phone", keyEpoch: 1, policyRevision: 1,
+        expiresAt: Date.now() + 60_000, idleTimeoutMs: 60_000, ownerName: "Earl",
+      },
+    };
+    const phone = await getDmHistory({
+      deps: { canonicalDb: async () => f.db } as ApiDeps,
+      params: { name: "receiver@remote" },
+      req: { method: "GET", path: "/api/v1/dms/receiver@remote/history", query: {}, headers: {}, caller },
+    });
+    expect(phone.status).toBe(200);
+    expect((phone.body as Array<{ messageId: string }>).map((row) => row.messageId))
+      .toEqual(["m-original", receipt.messageId]);
   });
 
   it("retains a lost report ACK and resends only the same report, never the original DM", async () => {
