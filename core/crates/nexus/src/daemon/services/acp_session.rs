@@ -116,7 +116,7 @@ pub(crate) async fn authorized_grant_for_action(
         .map_err(|e| e.to_contract_error())?
         .ok_or_else(|| error(codes::NOT_FOUND, "unknown agent"))?;
     let caller_agent = caller.agent_id.as_ref().map(|id| id.0.as_str());
-    if caller.tier == Tier::Admin
+    if caller.tier.has_user_reach()
         || caller.session == *session
         || caller_agent == Some(agent_id)
         || crate::daemon::device_authority::is_verified_owner_peer_caller(caller)
@@ -279,8 +279,8 @@ async fn check_requesting_principal(store: &Store, caller: &Caller) -> Result<()
         .map_err(|_| "authority_unavailable")?
         .ok_or("authority_revoked")?;
     let agent_id = caller.agent_id.as_ref().map(|id| id.0.as_str());
-    if row.agent_id.as_deref() != agent_id || (row.tier == "admin") != (caller.tier == Tier::Admin)
-    {
+    // The exact stored tier: a caller must not keep a reach (admin or system) its row lost.
+    if row.agent_id.as_deref() != agent_id || Tier::from_stored(&row.tier) != caller.tier {
         return Err("authority_revoked");
     }
     // Only look up the retained stable IDs. A name must never select another caller.

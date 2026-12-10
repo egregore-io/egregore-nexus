@@ -35,6 +35,16 @@ const LOCAL_IPC_BUS_SCOPES: PrincipalScope[] = [
   "thread:read",
 ];
 
+/**
+ * A system identity (an SDK script) also gets the user's reach without admin commands (Earl 12-10,
+ * list A): observe and control agents, manage threads. Lifecycle, launch and admin stay out.
+ */
+const SYSTEM_IDENTITY_EXTRA_SCOPES: PrincipalScope[] = [
+  "thread:write",
+  "agent:read",
+  "agent:configure",
+];
+
 const FORWARDED_PROXY_HEADERS = [
   "x-forwarded-for",
   "forwarded",
@@ -343,6 +353,7 @@ async function resolveLocalIpcCaller(
     }
     const agentId = resolved.agentId?.trim() || undefined;
     const sessionId = resolved.sessionId?.trim() || undefined;
+    const tier = tierFromToken(resolved.tier);
     return {
       caller: {
         id: agentId ?? sessionId ?? `local:${clientKey}`,
@@ -350,9 +361,11 @@ async function resolveLocalIpcCaller(
         project: resolved.project?.trim() || "default",
         kind: parseLocalCallerKind(resolved.kind),
         locality: parseLocalCallerLocality(resolved.locality),
-        tier: tierFromToken(resolved.tier),
+        tier,
         credentialFacet: "machine",
-        scopes: [...LOCAL_IPC_BUS_SCOPES],
+        scopes: tier === Tier.System
+          ? [...LOCAL_IPC_BUS_SCOPES, ...SYSTEM_IDENTITY_EXTRA_SCOPES]
+          : [...LOCAL_IPC_BUS_SCOPES],
         ...(agentId ? { agentId } : {}),
         ...(sessionId ? { sessionId, runtimeId: sessionId } : {}),
         clientKey,

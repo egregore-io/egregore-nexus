@@ -169,9 +169,11 @@ export function isDeviceResourceAllowedSync(dp, kind, id) {
 }
 
 function hasObserveAdminOverride(owner, caller) {
-  if (caller?.tier !== "admin") return false;
+  // Admin, or a system identity (Earl 12-10, list A; same rule as tierHasUserReach in
+  // server/auth/principal.ts).
+  if (caller?.tier !== "admin" && caller?.tier !== "system") return false;
   if (caller.devicePrincipal) return false;
-  if (caller.kind === "human") return true;
+  if (caller.tier === "admin" && caller.kind === "human") return true;
   return !isProtectedAgentObserveTarget(owner);
 }
 
@@ -1477,7 +1479,8 @@ export function createGatewayNowStore(options = {}) {
       return false;
     }
     if (head.scope === "thread") {
-      if (isHumanAdmin) return true;
+      // A system identity sees every thread (list A) but never other agents' DMs (list B).
+      if (isHumanAdmin || caller.tier === "system") return true;
       const byId = head.threadId ? threadMembers.get(head.threadId) : undefined;
       const byName = head.threadName ? threadMembers.get(head.threadName) : undefined;
       const byTarget = head.target ? threadMembers.get(head.target) : undefined;

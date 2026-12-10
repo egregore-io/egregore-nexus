@@ -301,6 +301,17 @@ fn require_admin<'a>(caller: &'a Option<Caller>) -> Result<&'a Caller, RpcError>
     }
 }
 
+/// The user's reach (admin, or a system identity; see [`Tier::has_user_reach`]) without any admin
+/// command. Used for user abilities such as thread management.
+fn require_user_reach<'a>(caller: &'a Option<Caller>) -> Result<&'a Caller, RpcError> {
+    let c = require(caller)?;
+    if c.tier.has_user_reach() {
+        Ok(c)
+    } else {
+        Err(unauthorized("admin or system tier required"))
+    }
+}
+
 fn require_admin_or_owner_peer<'a>(caller: &'a Option<Caller>) -> Result<&'a Caller, RpcError> {
     let c = require(caller)?;
     if c.tier == Tier::Admin || super::device_authority::is_verified_owner_peer_caller(c) {
@@ -1999,7 +2010,7 @@ async fn route_request_inner(
             Ok(Value::Null)
         }
         "thread.rename" => {
-            let c = require_admin(caller)?;
+            let c = require_user_reach(caller)?;
             let r: RenameThreadRequest = parse(p)?;
             state
                 .bus

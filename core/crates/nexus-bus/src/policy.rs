@@ -8,7 +8,7 @@
 //! revokes the DM allowance on the next send.
 
 use nexus_common::NexusError;
-use nexus_contracts::enums::{Locality, Tier};
+use nexus_contracts::enums::Locality;
 use nexus_contracts::ports::Caller;
 use nexus_store::repos::{AgentGroups, Threads};
 use nexus_store::Store;
@@ -36,7 +36,7 @@ impl<'a> MessagePolicy<'a> {
             Resolved::Dm(recipient) => self.check_dm(caller, recipient).await,
             Resolved::LocalOperatorDm(_) => Ok(()),
             Resolved::Thread(thread_id, _) => {
-                if tier_has_message_reach(caller.tier) {
+                if caller.tier.has_user_reach() {
                     return Ok(());
                 }
                 if caller.locality == Locality::Trusted
@@ -71,7 +71,7 @@ impl<'a> MessagePolicy<'a> {
     }
 
     async fn check_dm(&self, caller: &Caller, recipient: &Recipient) -> Result<(), NexusError> {
-        if tier_has_message_reach(caller.tier) {
+        if caller.tier.has_user_reach() {
             return Ok(());
         }
         let Some(from_agent_id) = caller.agent_id.as_ref() else {
@@ -114,13 +114,6 @@ impl<'a> MessagePolicy<'a> {
             recipient.name.as_deref().unwrap_or(&recipient.session.0)
         )))
     }
-}
-
-/// Whether a tier reaches every thread and DMs across policy groups without membership. Admin
-/// and system identities do (Earl 12-10: a system identity gets all messaging, never admin
-/// commands). The one place this rule lives, so T-1234 step 2(b) moves it as a single change.
-pub(crate) fn tier_has_message_reach(tier: Tier) -> bool {
-    matches!(tier, Tier::Admin | Tier::System)
 }
 
 fn policy_denied(reason: String) -> NexusError {

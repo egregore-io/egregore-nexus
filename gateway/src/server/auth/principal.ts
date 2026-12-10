@@ -116,6 +116,23 @@ export function tierFromToken(value: unknown): Tier {
   }
 }
 
+/**
+ * The user's reach across agents without any admin command (mirrors the daemon's
+ * `Tier::has_user_reach`): admin, or a system identity (Earl 12-10, list A).
+ */
+export function tierHasUserReach(tier: Tier | string | undefined): boolean {
+  return tier === Tier.Admin || tier === Tier.System;
+}
+
+/** A route's tier gate; `userReach` routes also admit a system identity (never an admin command). */
+export function principalMeetsRouteTier(
+  principal: GatewayCallerIdentity | undefined,
+  required: Tier,
+  userReach: boolean,
+): boolean {
+  return principalMeetsTier(principal, required) || (userReach && tierHasUserReach(principal?.tier));
+}
+
 export function principalMeetsTier(
   principal: GatewayCallerIdentity | undefined,
   required: Tier = Tier.Agent,

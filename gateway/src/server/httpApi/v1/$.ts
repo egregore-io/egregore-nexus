@@ -37,6 +37,7 @@ import {
   AGENT_LAUNCH_SCOPE,
   MCP_PROVIDE_SCOPE,
   principalHasScope,
+  principalMeetsRouteTier,
   principalMeetsTier,
 } from "@server/auth/principal";
 import { Kind, Locality, Tier, type RuntimeSubagentSummary } from "@shared/types";
@@ -719,7 +720,7 @@ export function makeDispatch(deps: DispatchDeps) {
       }
 
       const policy = routePolicyFor(apiReq);
-      if (policy.tier && !principalMeetsTier(apiReq.caller, policy.tier)) {
+      if (policy.tier && !principalMeetsRouteTier(apiReq.caller, policy.tier, policy.userReach === true)) {
         return json(
           { error: { code: "forbidden", message: `requires ${policy.tier} tier` } },
           403,
@@ -2246,6 +2247,8 @@ async function bearerDeps(deps: DispatchDeps) {
 interface RoutePolicy {
   scope?: PrincipalScope;
   tier?: Tier;
+  /** Also admit the user's reach (a system identity) on this admin-tier route; never an admin command. */
+  userReach?: boolean;
   localOnly?: boolean;
   localLinkAdmin?: boolean;
 }
@@ -2362,7 +2365,7 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
     (method === "PATCH" && /^\/api\/v1\/threads\/[^/]+$/.test(path)) ||
     (method === "DELETE" && /^\/api\/v1\/threads\/[^/]+$/.test(path))
   ) {
-    return { scope: "thread:write", tier: Tier.Admin };
+    return { scope: "thread:write", tier: Tier.Admin, userReach: true };
   }
   if (method === "POST" && path === "/api/v1/messages") {
     return { scope: "message:send", tier: Tier.Agent };
