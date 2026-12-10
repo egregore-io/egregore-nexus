@@ -285,3 +285,24 @@ async fn cli_round_trips_against_a_live_daemon_ipc() {
 
     ipc.shutdown().await;
 }
+
+/// Earl 12-10: script management lives under `nexus admin scripts`; `nexus system` is removed
+/// outright (no alias).
+#[test]
+fn script_management_lives_under_admin_scripts_and_nexus_system_is_gone() {
+    let parse_result = |args: &[&str]| {
+        Cli::try_parse_from(std::iter::once("nexus").chain(args.iter().copied()))
+    };
+    for args in [
+        &["admin", "scripts", "list"][..],
+        &["admin", "scripts", "show", "backup-job"][..],
+        &["admin", "scripts", "revoke", "backup-job"][..],
+        &["admin", "scripts", "restore", "backup-job"][..],
+        &["admin", "scripts", "list", "--json"][..],
+    ] {
+        assert!(parse_result(args).is_ok(), "{args:?} must parse");
+    }
+    for args in [&["system", "list"][..], &["system", "show", "backup-job"][..]] {
+        assert!(parse_result(args).is_err(), "{args:?} must no longer parse");
+    }
+}

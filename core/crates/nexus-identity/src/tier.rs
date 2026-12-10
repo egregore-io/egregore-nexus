@@ -1,4 +1,6 @@
 //! Privilege-tier gating (backend spec §8). The only ordering that matters: `Agent < Admin`.
+//! `System` ranks with `Agent` here: a system identity has no admin commands (Earl 12-10); its
+//! extra message-path reach is decided by the bus message policy, not by this gate.
 //! The human user sits *above* both tiers and is not represented here (the daemon authenticates
 //! the human out of band).
 
@@ -6,10 +8,10 @@ use nexus_common::NexusError;
 use nexus_contracts::enums::Tier;
 use nexus_contracts::ports::Caller;
 
-/// Rank a tier for comparison. `Agent = 0 < Admin = 1`.
+/// Rank a tier for comparison. `Agent = System = 0 < Admin = 1`.
 fn rank(t: Tier) -> u8 {
     match t {
-        Tier::Agent => 0,
+        Tier::Agent | Tier::System => 0,
         Tier::Admin => 1,
     }
 }

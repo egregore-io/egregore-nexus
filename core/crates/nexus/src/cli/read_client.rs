@@ -1428,10 +1428,7 @@ impl ReadCaller {
 }
 
 fn tier_from_store(value: &str) -> Tier {
-    match value {
-        "admin" => Tier::Admin,
-        _ => Tier::Agent,
-    }
+    Tier::from_stored(value)
 }
 
 fn source_from_row(row: nexus_store::repos::SourceRow) -> Source {

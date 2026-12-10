@@ -2,7 +2,7 @@
 //! credential-bound `app` registration).
 //!
 //! A system identity is a durable `agents` row owned by the local operator, role `system`, tier
-//! `agent`. It holds its OWN runtime credential (the identity's permission set) and acts as itself;
+//! `system` (its own tier, Earl 12-10: all messaging and user abilities, no admin commands). It holds its OWN runtime credential (the identity's permission set) and acts as itself;
 //! the owner's authority is only the cap and is never presented at request time.
 
 // The composed daemon IPC future exceeds the default test crate layout depth.
@@ -194,14 +194,14 @@ async fn ensure_creates_once_then_reuses_and_returns_the_credential_only_once() 
     assert_eq!(second["agentId"], agent_id.as_str());
     assert_eq!(credential_of(&second), None, "{second}");
 
-    // A durable agent row owned by the local operator, tier agent (never admin), role system.
+    // A durable agent row owned by the local operator, tier system (its own tier), role system.
     let row = Agents::new(&state.store)
         .find_by_id(&agent_id)
         .await
         .unwrap()
         .expect("identity row");
     assert_eq!(row.name.as_deref(), Some("buildbox-watch"));
-    assert_eq!(row.tier, "agent");
+    assert_eq!(row.tier, "system");
     assert_eq!(row.owner_session_id.as_deref(), Some("local-operator"));
     let metadata = Metadata::new(&state.store)
         .get("", MetadataEntity::Agent, &agent_id)
@@ -743,7 +743,7 @@ async fn minted_credential_lets_an_app_registration_act_as_the_system_identity()
         .unwrap()
         .expect("app session");
     assert_eq!(session.kind, "local.app");
-    assert_eq!(session.tier, "agent");
+    assert_eq!(session.tier, "system");
     assert_eq!(session.agent_id.as_deref(), Some(agent_id.as_str()));
 
     let app_caller = DaemonIpcCaller {
@@ -757,7 +757,7 @@ async fn minted_credential_lets_an_app_registration_act_as_the_system_identity()
         locality: Default::default(),
         access: None,
         principal_id: None,
-        tier: Tier::Agent,
+        tier: Tier::System,
         device_authority: None,
     };
     let response = call(&state, Some(app_caller.clone()), "whoami", Value::Null).await;
@@ -765,7 +765,7 @@ async fn minted_credential_lets_an_app_registration_act_as_the_system_identity()
     let whoami: Whoami = serde_json::from_value(response.result.unwrap()).unwrap();
     assert_eq!(whoami.name.as_deref(), Some("buildbox-watch"));
     assert_eq!(whoami.session_id, registered.session_id);
-    assert_eq!(whoami.tier, Tier::Agent);
+    assert_eq!(whoami.tier, Tier::System);
     assert_ne!(whoami.session_id.0, "local-operator");
 
     // It acts as itself, not as its owner: operator-only methods stay closed to it.
@@ -842,7 +842,7 @@ async fn system_app_same_key_registration_preserves_its_durable_binding() {
         .unwrap()
         .expect("resumed app session");
     assert_eq!(resumed_row.kind, "local.app");
-    assert_eq!(resumed_row.tier, "agent");
+    assert_eq!(resumed_row.tier, "system");
     assert_eq!(
         resumed_row.agent_id.as_deref(),
         Some(agent_id),
@@ -1059,4 +1059,342 @@ async fn ensure_never_adopts_a_same_named_non_system_row() {
         .unwrap();
     let response = call(&state, Some(operator()), "local.system.ensure", ensure_params("taken", "/opt/scripts/taken.py", &"b".repeat(64))).await;
     assert!(response.error.is_some(), "a non-system row with the same name must not be adopted");
+}
+
+// ---------------------------------------------------------------------------------------------
+// System tier (Earl 12-10): a system identity has its own tier, `system`, separate from `agent`
+// and `admin`. It may use every messaging path (any thread, DMs across policy groups) and never
+// the admin commands. Only `local.system.ensure` creates it.
+// ---------------------------------------------------------------------------------------------
+
+fn local_operator_caller() -> nexus_contracts::Caller {
+    nexus_contracts::Caller {
+        agent_id: None,
+        session: nexus_contracts::SessionId("local-operator".into()),
+        name: "Local Operator".into(),
+        project: "default".into(),
+        tier: Tier::Admin,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+    }
+}
+
+fn plain_register(name: &str, tier: Tier, kind: Kind) -> RegisterRequest {
+    RegisterRequest {
+        agent_id: None,
+        name: Some(name.into()),
+        harness: hid("other"),
+        harness_session_id: format!("harness-{name}"),
+        project: "default".into(),
+        client_key: format!("client-{name}"),
+        runtime_credential: None,
+        tier,
+        kind: Some(kind),
+        locality: Default::default(),
+        access: None,
+        role: None,
+        cwd: None,
+    }
+}
+
+/// Ensure a system identity and register its app session; returns its resolved caller.
+async fn system_caller(state: &AppState, name: &str) -> nexus_contracts::Caller {
+    let ensured = ensure(state, name, SHA_A).await;
+    let agent_id = ensured["agentId"].as_str().unwrap().to_string();
+    state
+        .identity
+        .register(app_register(name, &agent_id, credential_of(&ensured)))
+        .await
+        .expect("credential-bound app registration");
+    state
+        .identity
+        .resolve("default", name)
+        .await
+        .expect("resolve system identity")
+}
+
+#[tokio::test]
+async fn system_identity_resolves_with_its_own_tier_and_fails_the_admin_gate() {
+    let state = state().await;
+    let caller = system_caller(&state, "tier-check").await;
+    assert_eq!(caller.tier, Tier::System);
+    assert!(nexus_identity::tier_guard(&caller, Tier::Agent).is_ok());
+    assert!(
+        nexus_identity::tier_guard(&caller, Tier::Admin).is_err(),
+        "the system tier never passes an admin gate"
+    );
+}
+
+#[tokio::test]
+async fn system_app_registration_may_request_tier_system_and_is_stored_as_system() {
+    let state = state().await;
+    let ensured = ensure(&state, "new-sdk", SHA_A).await;
+    let agent_id = ensured["agentId"].as_str().unwrap().to_string();
+    let mut request = app_register("new-sdk", &agent_id, credential_of(&ensured));
+    request.tier = Tier::System;
+    let registered = state
+        .identity
+        .register(request)
+        .await
+        .expect("an SDK that asks for tier system is accepted");
+    let session = Sessions::new(&state.store)
+        .find_by_session_id(&registered.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.tier, "system");
+}
+
+#[tokio::test]
+async fn only_a_system_identity_can_hold_tier_system() {
+    let state = state().await;
+    for kind in [Kind::Agent, Kind::Human, Kind::App] {
+        let name = format!("claims-system-{kind:?}").to_lowercase();
+        state
+            .identity
+            .register(plain_register(&name, Tier::System, kind))
+            .await
+            .expect_err("an ordinary registration cannot claim tier system");
+        assert!(Sessions::new(&state.store)
+            .find_by_client_key_any_project(&format!("client-{name}"))
+            .await
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_tier_grant_can_neither_mint_system_nor_retier_a_system_identity() {
+    let state = state().await;
+    let plain = state
+        .identity
+        .register(plain_register("plain-target", Tier::Agent, Kind::Agent))
+        .await
+        .unwrap();
+    let operator = local_operator_caller();
+    state
+        .grant_agent_tier(
+            &operator,
+            nexus_contracts::GrantTierRequest {
+                agent_id: plain.agent_id.clone(),
+                name: "plain-target".into(),
+                tier: Tier::System,
+            },
+        )
+        .await
+        .expect_err("tier system is never granted; only ensure creates it");
+    let plain_row = Agents::new(&state.store)
+        .find_by_id(&plain.agent_id.unwrap().0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(plain_row.tier, "agent");
+
+    let ensured = ensure(&state, "no-retier", SHA_A).await;
+    let agent_id = ensured["agentId"].as_str().unwrap().to_string();
+    for tier in [Tier::Admin, Tier::Agent] {
+        state
+            .grant_agent_tier(
+                &operator,
+                nexus_contracts::GrantTierRequest {
+                    agent_id: Some(AgentId(agent_id.clone())),
+                    name: "no-retier".into(),
+                    tier,
+                },
+            )
+            .await
+            .expect_err("a system identity's tier is not grantable (admin needs a declared grant)");
+    }
+    let row = Agents::new(&state.store)
+        .find_by_id(&agent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.tier, "system");
+}
+
+#[tokio::test]
+async fn ensure_upgrades_a_legacy_agent_tier_identity_and_its_session_to_system() {
+    let state = state().await;
+    let ensured = ensure(&state, "legacy", SHA_A).await;
+    let agent_id = ensured["agentId"].as_str().unwrap().to_string();
+    let request = app_register("legacy", &agent_id, credential_of(&ensured));
+    let registered = state.identity.register(request.clone()).await.unwrap();
+    // Slices 1-2 wrote tier agent; simulate such an identity and its live session.
+    Agents::new(&state.store)
+        .set_tier(&agent_id, "agent")
+        .await
+        .unwrap();
+    Sessions::new(&state.store)
+        .set_tier(&registered.session_id, "agent")
+        .await
+        .unwrap();
+
+    ensure(&state, "legacy", SHA_A).await;
+    let row = Agents::new(&state.store)
+        .find_by_id(&agent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.tier, "system", "ensure upgrades the identity row");
+
+    // The old SDK still asks for tier agent; the re-registration lands as system.
+    let resumed = state.identity.register(request).await.unwrap();
+    let session = Sessions::new(&state.store)
+        .find_by_session_id(&resumed.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.tier, "system");
+}
+
+#[tokio::test]
+async fn completing_a_half_created_identity_sets_tier_system() {
+    let state = state().await;
+    Agents::new(&state.store)
+        .create(NewAgent {
+            agent_id: "a_half_tier".into(),
+            project: "default".into(),
+            name: Some("half-tier".into()),
+            default_harness: None,
+            role: Some("system".into()),
+            tier: Some("agent".into()),
+            owner: Some(nexus_store::repos::AgentOwner {
+                name: "Local Operator".into(),
+                project: "default".into(),
+                session_id: Some("local-operator".into()),
+                agent_id: None,
+            }),
+        })
+        .await
+        .unwrap();
+    ensure(&state, "half-tier", SHA_A).await;
+    let row = Agents::new(&state.store)
+        .find_by_id("a_half_tier")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.tier, "system");
+}
+
+#[tokio::test]
+async fn system_identity_dms_across_policy_groups_and_posts_to_any_thread() {
+    let state = state().await;
+    let blake = state
+        .identity
+        .register(plain_register("blake", Tier::Agent, Kind::Agent))
+        .await
+        .unwrap();
+    state
+        .identity
+        .register(plain_register("bianca", Tier::Agent, Kind::Agent))
+        .await
+        .unwrap();
+    nexus_store::repos::AgentGroups::new(&state.store)
+        .assign(
+            "default",
+            "backend",
+            blake.agent_id.as_ref().unwrap(),
+            "blake",
+        )
+        .await
+        .unwrap();
+    let blake_caller = state.identity.resolve("default", "blake").await.unwrap();
+    state
+        .bus
+        .create_thread(
+            &blake_caller,
+            nexus_contracts::CreateThreadRequest {
+                name: "private-lane".into(),
+                members: vec!["bianca".into()],
+            },
+        )
+        .await
+        .unwrap();
+
+    let system = system_caller(&state, "daily-reminder").await;
+    nexus_store::repos::AgentGroups::new(&state.store)
+        .assign(
+            "default",
+            "scripts",
+            system
+                .agent_id
+                .as_ref()
+                .expect("system caller has its durable id"),
+            "daily-reminder",
+        )
+        .await
+        .unwrap();
+    let send = |to: nexus_contracts::SendTarget, body: &str| nexus_contracts::SendRequest {
+        to,
+        summary: None,
+        body: body.into(),
+        mention: vec![],
+        metadata: None,
+        idempotency_key: None,
+        auto_reply: false,
+    };
+    state
+        .bus
+        .send(
+            &system,
+            send(
+                nexus_contracts::SendTarget::dm_name("blake"),
+                "reminder across groups",
+            ),
+        )
+        .await
+        .expect("a system identity DMs across policy groups");
+    state
+        .bus
+        .send(
+            &system,
+            send(
+                nexus_contracts::SendTarget::Post {
+                    thread: "private-lane".into(),
+                },
+                "reminder into a lane",
+            ),
+        )
+        .await
+        .expect("a system identity posts to any thread");
+
+    // Control: an ordinary agent in another group is still refused both.
+    state
+        .identity
+        .register(plain_register("roman", Tier::Agent, Kind::Agent))
+        .await
+        .unwrap();
+    let roman = state.identity.resolve("default", "roman").await.unwrap();
+    nexus_store::repos::AgentGroups::new(&state.store)
+        .assign(
+            "default",
+            "scripts",
+            roman.agent_id.as_ref().unwrap(),
+            "roman",
+        )
+        .await
+        .unwrap();
+    state
+        .bus
+        .send(
+            &roman,
+            send(nexus_contracts::SendTarget::dm_name("blake"), "agent dm"),
+        )
+        .await
+        .expect_err("an agent still needs a shared group");
+    state
+        .bus
+        .send(
+            &roman,
+            send(
+                nexus_contracts::SendTarget::Post {
+                    thread: "private-lane".into(),
+                },
+                "agent post",
+            ),
+        )
+        .await
+        .expect_err("an agent still needs thread membership");
 }

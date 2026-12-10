@@ -1459,10 +1459,7 @@ impl IdentityAdminService {
 
 /// The tier token stored on `sessions.tier`.
 fn tier_token(t: Tier) -> &'static str {
-    match t {
-        Tier::Agent => "agent",
-        Tier::Admin => "admin",
-    }
+    t.token()
 }
 
 fn protected_remove_target(row: &SessionRow) -> bool {

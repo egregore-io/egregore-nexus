@@ -478,8 +478,5 @@ async fn run_dlq(client: &StoreClient, cmd: AdminDlqCmd, json: bool) -> ExitCode
 }
 
 fn tier_label(tier: Tier) -> &'static str {
-    match tier {
-        Tier::Agent => "agent",
-        Tier::Admin => "admin",
-    }
+    tier.token()
 }

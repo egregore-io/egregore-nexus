@@ -38,12 +38,45 @@ pub enum Scope {
 }
 
 /// Privilege tier (overview §5). The human user sits above tiers and is not represented here.
+///
+/// `System` (T-898, Earl 12-10) is the tier of an SDK program's system identity. It is separate
+/// from `Agent` and `Admin`: it has the message-path reach an admin has (any thread, DMs across
+/// policy groups) but none of the admin commands. Only `local.system.ensure` creates it; an
+/// ordinary registration or a tier grant can never claim it.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
     Agent,
     Admin,
+    System,
+}
+
+impl Tier {
+    /// The stored and wire token (`agent` | `admin` | `system`).
+    pub const fn token(self) -> &'static str {
+        match self {
+            Tier::Agent => "agent",
+            Tier::Admin => "admin",
+            Tier::System => "system",
+        }
+    }
+
+    /// Parse a stored token. Unknown values are `None`; callers that read storage fall back to
+    /// `Agent` (least privilege) with [`Tier::from_stored`].
+    pub fn from_token(token: &str) -> Option<Tier> {
+        match token {
+            "agent" => Some(Tier::Agent),
+            "admin" => Some(Tier::Admin),
+            "system" => Some(Tier::System),
+            _ => None,
+        }
+    }
+
+    /// Parse a stored token, falling back to `Agent` (least privilege) for anything unknown.
+    pub fn from_stored(token: &str) -> Tier {
+        Tier::from_token(token).unwrap_or(Tier::Agent)
+    }
 }
 
 /// Agent-session access grant role. `viewer` may observe; `coOwner` may observe and delegate.

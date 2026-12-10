@@ -2784,10 +2784,7 @@ async fn resolve_registered_client_key(
                 session: session.session_id.clone(),
                 name: agent.name.unwrap_or_else(|| session.display_name()),
                 project: agent.project,
-                tier: match session.tier.as_str() {
-                    "admin" => Tier::Admin,
-                    _ => Tier::Agent,
-                },
+                tier: Tier::from_stored(session.tier.as_str()),
                 locality: session
                     .entity_kind()
                     .map_err(|error| error.to_contract_error())?
@@ -2811,10 +2808,7 @@ async fn resolve_registered_client_key(
                     unauthorized("daemon IPC human caller session has no canonical name")
                 })?,
                 project: session.project.clone(),
-                tier: match session.tier.as_str() {
-                    "admin" => Tier::Admin,
-                    _ => Tier::Agent,
-                },
+                tier: Tier::from_stored(session.tier.as_str()),
                 locality: session
                     .entity_kind()
                     .map_err(|error| error.to_contract_error())?
@@ -3512,10 +3506,7 @@ fn anonymous_caller() -> DaemonIpcCaller {
 }
 
 fn tier_token(tier: Tier) -> &'static str {
-    match tier {
-        Tier::Agent => "agent",
-        Tier::Admin => "admin",
-    }
+    tier.token()
 }
 
 fn session_queue_failure(request_id: String, error: nexus_common::NexusError) -> DaemonIpcResponse {
