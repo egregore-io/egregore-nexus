@@ -1035,6 +1035,47 @@ mod inbox {
     }
 
     #[tokio::test]
+    async fn t1249_restore_deferred_pre_entry_does_not_inflate_attempt_count() {
+        let store = migrated().await;
+        let recipient = SessionId("s_deferred_attempt".into());
+        let message = MessageId("m_deferred_attempt".into());
+        Messages::new(&store)
+            .insert(&msg(&message.0, "deferred pre-entry"))
+            .await
+            .unwrap();
+        let inbox = Inbox::new(&store);
+        inbox.enqueue(&message, &recipient).await.unwrap();
+        inbox.mark_notified(&recipient).await.unwrap();
+
+        for _ in 0..5 {
+            assert_eq!(inbox.mark_injecting(&message, &recipient).await.unwrap(), 1);
+            assert_eq!(
+                inbox
+                    .restore_deferred_pre_entry(&message, &recipient)
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+
+        let mut rows = store
+            .conn
+            .query(
+                "SELECT state, attempt_count FROM in_flight WHERE message_id = 'm_deferred_attempt'",
+                (),
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), "notified");
+        assert_eq!(
+            row.get::<i64>(1).unwrap(),
+            0,
+            "restore_deferred_pre_entry must undo the pre-entry claim attempt increment"
+        );
+    }
+
+    #[tokio::test]
     async fn structured_delivery_errors_are_terminal_before_or_after_attempt_claim() {
         let store = migrated().await;
         let recipient = SessionId("s_ana".into());

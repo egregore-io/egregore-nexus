@@ -232,6 +232,10 @@ fn daemon_install_enables_and_starts_the_systemd_user_service() {
         unit.contains(&fake_bin.display().to_string()),
         "install-time PATH missing from unit: {unit}"
     );
+    assert!(
+        unit.contains("Environment=\"RUST_LOG=error,nexus_dispatch::loop=warn,nexus::codex_bridge=warn\""),
+        "nexus-daemon.service must enable warn logging for deferred_loop and codex_bridge: {unit}"
+    );
 }
 
 #[cfg(target_os = "linux")]

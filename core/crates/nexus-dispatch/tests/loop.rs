@@ -5691,3 +5691,93 @@ async fn t546_operator_action_hold_wakes_immediately_on_provider_limited_clear_a
     wait_for_delivery_state(&store, "m_setup_wake_1", "delivered").await;
     task.abort();
 }
+
+#[tokio::test]
+async fn t1249_deferred_pre_entry_retries_do_not_inflate_attempt_count() {
+    struct DeferThenDeliverExec {
+        defer_remaining: std::sync::atomic::AtomicUsize,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AgentTurnExecutionPort for DeferThenDeliverExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> Result<(), ContractError> {
+            unreachable!()
+        }
+
+        async fn inject_turn_observed(
+            &self,
+            recipient: &SessionId,
+            _: &NexusBatch,
+            events: Arc<dyn EventSink>,
+            accepted_event: WsEvent,
+        ) -> InjectResult<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.defer_remaining.load(Ordering::SeqCst) > 0 {
+                self.defer_remaining.fetch_sub(1, Ordering::SeqCst);
+                return Err(InjectError::Deferred {
+                    session: recipient.clone(),
+                    reason: "codex launch-config reconciliation is pending".into(),
+                    retry_after_ms: Some(15),
+                });
+            }
+            events.emit(accepted_event).await;
+            Ok(())
+        }
+
+        async fn launch(&self, _: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+            unreachable!()
+        }
+
+        async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+            unreachable!()
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_t1249_attempt_count".into());
+    insert(&store, &dm("m_t1249_attempts", "trisha", "check attempts")).await;
+    Inbox::new(&store)
+        .enqueue(&MessageId("m_t1249_attempts".into()), &session)
+        .await
+        .unwrap();
+
+    let exec = Arc::new(DeferThenDeliverExec {
+        defer_remaining: std::sync::atomic::AtomicUsize::new(6),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let cfg = Config::default();
+    let task = EventLoop::spawn(
+        session.clone(),
+        LoopDeps {
+            store: store.clone(),
+            bell: Bell::new(),
+            registry: AgentRegistry::new(),
+            turn_exec: exec.clone(),
+            events: Arc::new(RecordingSink::default()),
+            project: PROJECT.into(),
+            drain_limit: cfg.drain_limit,
+            preview_chars: cfg.msg_preview_chars,
+            completion_timeout: Duration::from_secs(10),
+            provider_limit_default_cooldown: Duration::from_secs(300),
+        },
+    );
+
+    wait_for_delivery_state(&store, "m_t1249_attempts", "delivered").await;
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 7);
+    let mut rows = store
+        .conn
+        .query(
+            "SELECT attempt_count FROM in_flight WHERE message_id = 'm_t1249_attempts'",
+            (),
+        )
+        .await
+        .unwrap();
+    let attempts = rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap();
+    assert_eq!(
+        attempts, 1,
+        "6 pre-entry deferrals followed by 1 delivery must record attempt_count=1, not 7"
+    );
+    task.abort();
+}
