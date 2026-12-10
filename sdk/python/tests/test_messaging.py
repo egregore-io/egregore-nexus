@@ -135,6 +135,30 @@ class MessagingTests(unittest.IsolatedAsyncioTestCase):
             release.set()
             await asyncio.gather(task, return_exceptions=True)
 
+    async def test_t898_client_close_retires_its_background_error_body_cleanup(self):
+        entered, release, exited = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        class HeldClose(Chunks):
+            async def aclose(self):
+                entered.set()
+                try:
+                    await release.wait()
+                finally:
+                    exited.set()
+
+        client, messaging = self.make(httpx.Response(403, stream=HeldClose([bytes(64 * 1024 + 1)])))
+        try:
+            with self.assertRaises(GatewayError) as refused:
+                await asyncio.wait_for(messaging.whoami(), timeout=1.5)
+            self.assertEqual(refused.exception.status_code, 403)
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            await asyncio.wait_for(client.close(), timeout=1.5)
+            self.assertTrue(exited.is_set(), 'Client.close returned with its error-body cleanup still running')
+            self.assertEqual(len(self.requests), 1)
+        finally:
+            release.set()
+            await asyncio.wait_for(exited.wait(), timeout=1)
+
     # --- transport behaviour ---------------------------------------------------------------
 
     async def test_empty_body_is_none(self):
