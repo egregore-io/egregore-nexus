@@ -228,6 +228,7 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
             config.gateway_projection,
             boot_epoch.clone(),
         );
+    let projection_state_resync = gateway_stream.state_resync_notifier();
     let gateway_stream_socket = nexus::daemon::gateway_stream_socket::spawn_gateway_stream_socket(
         store.clone(),
         gateway_stream.clone(),
@@ -254,6 +255,14 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         Some(gateway_stream),
         Some(hook_decisions_broker),
     );
+    // After the Gateway accepts a projection loss boundary, republish durable identities and
+    // threads it could no longer receive (T-1004).
+    let _projection_state_resync =
+        nexus::daemon::projection_state_resync::spawn_projection_state_resync(
+            store.clone(),
+            Arc::new(state.ws.clone()),
+            projection_state_resync,
+        );
 
     // --- Store-backed ingress: producers submit command rows; the daemon executes them. ---
     state.wait_for_runtime_identity_ready().await?;

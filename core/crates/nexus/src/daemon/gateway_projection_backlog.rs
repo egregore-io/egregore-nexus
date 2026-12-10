@@ -258,7 +258,10 @@ impl GatewayProjectionBacklog {
             .as_ref()
             .is_some_and(|pending| pending.sent && pending.gap.through_seq <= ack.through_seq)
         {
+            // The Gateway accepted the loss boundary. Evicted events are never replayed, so the
+            // state they carried (identities, threads, memberships) must be republished (T-1004).
             state.pending_gap = None;
+            state.resync_required = true;
         }
         state.acked_through = ack.through_seq;
         Ok(trimmed)

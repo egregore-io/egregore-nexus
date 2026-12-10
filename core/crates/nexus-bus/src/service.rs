@@ -36,6 +36,7 @@ use nexus_contracts::threads::{
 use nexus_contracts::topics::{
     SubscribeRequest, SubscribeResponse, TopicListResponse, TopicSummary, UnsubscribeRequest,
 };
+use nexus_store::repos::threads::ThreadRow;
 use nexus_store::repos::{DeveloperEvents, Messages, Threads, Topics};
 use nexus_store::Store;
 use sha2::{Digest, Sha256};
@@ -1308,37 +1309,9 @@ impl Bus {
             .find_any_by_name(name)
             .await?
             .ok_or_else(|| NexusError::NotFound(format!("thread:{name}")))?;
-        let members = threads.members(&row.thread_id).await?;
-        let declared = serde_json::json!({
-            "threadId": row.thread_id.0,
-            "name": row.name,
-            "project": row.project,
-            "topic": row.topic,
-            "description": row.description,
-            "createdBy": row.created_by,
-            "createdAt": row.created_at,
-            "archivedAt": row.archived_at,
-        });
-        self.events
-            .project(projection_effect(
-                "thread",
-                nexus_contracts::GatewayProjectionKind::ThreadDeclared,
-                declared,
-            ))
-            .await;
-        let membership = serde_json::json!({
-            "threadId": row.thread_id.0,
-            "name": name,
-            "members": members,
-            "project": row.project,
-        });
-        self.events
-            .project(projection_effect(
-                "thread-membership",
-                nexus_contracts::GatewayProjectionKind::ThreadMembershipChanged,
-                membership,
-            ))
-            .await;
+        for effect in thread_projection_effects(&self.store, &row).await? {
+            self.events.project(effect).await;
+        }
         Ok(())
     }
 
@@ -1421,6 +1394,43 @@ impl Bus {
             .await;
         Ok(())
     }
+}
+
+/// The canonical `thread.declared` and `thread.membership.changed` effects for one thread, in
+/// that order. Live thread changes and the daemon's post-gap state republish (T-1004) share them.
+pub async fn thread_projection_effects(
+    store: &Store,
+    row: &ThreadRow,
+) -> Result<Vec<nexus_contracts::GatewayProjectionEffect>, NexusError> {
+    let members = Threads::new(store).members(&row.thread_id).await?;
+    let declared = serde_json::json!({
+        "threadId": row.thread_id.0,
+        "name": row.name,
+        "project": row.project,
+        "topic": row.topic,
+        "description": row.description,
+        "createdBy": row.created_by,
+        "createdAt": row.created_at,
+        "archivedAt": row.archived_at,
+    });
+    let membership = serde_json::json!({
+        "threadId": row.thread_id.0,
+        "name": row.name,
+        "members": members,
+        "project": row.project,
+    });
+    Ok(vec![
+        projection_effect(
+            "thread",
+            nexus_contracts::GatewayProjectionKind::ThreadDeclared,
+            declared,
+        ),
+        projection_effect(
+            "thread-membership",
+            nexus_contracts::GatewayProjectionKind::ThreadMembershipChanged,
+            membership,
+        ),
+    ])
 }
 
 fn projection_effect(

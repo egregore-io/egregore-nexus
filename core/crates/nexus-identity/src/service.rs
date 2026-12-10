@@ -1211,22 +1211,8 @@ impl Identity {
                     return;
                 }
             };
-            let access_grants = match AgentAccessGrants::new(&self.store)
-                .list_for_agent(agent_id)
-                .await
-            {
-                Ok(rows) => rows
-                    .into_iter()
-                    .map(|row| {
-                        serde_json::json!({
-                            "principalProject": row.principal_project,
-                            "principalName": row.principal_name,
-                            "principalSessionId": row.principal_session_id,
-                            "principalAgentId": row.principal_agent_id,
-                            "role": row.role,
-                        })
-                    })
-                    .collect::<Vec<_>>(),
+            let payload = match identity_upserted_payload(&self.store, &agent).await {
+                Ok(payload) => payload,
                 Err(error) => {
                     tracing::warn!(
                         target: "nexus::gateway_projection",
@@ -1237,35 +1223,6 @@ impl Identity {
                     return;
                 }
             };
-            let agent_metadata = agent
-                .metadata_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-                .filter(|value| value.is_object())
-                .unwrap_or_else(|| serde_json::json!({}));
-            let identity_kind = if agent.agent_id.starts_with("h_") {
-                "local.human"
-            } else {
-                "local.agent"
-            };
-            let payload = serde_json::json!({
-                "agentId": agent.agent_id,
-                "name": agent.name,
-                "kind": identity_kind,
-                "project": agent.project,
-                "defaultHarness": agent.default_harness,
-                "role": agent.role,
-                "tier": agent.tier,
-                "owner": agent.owner_name,
-                "ownerProject": agent.owner_project,
-                "ownerSessionId": agent.owner_session_id,
-                "ownerAgentId": agent.owner_agent_id,
-                "accessGrants": access_grants,
-                "disabledAt": agent.disabled_at,
-                "createdAt": agent.created_at,
-                "agentMetadata": agent_metadata,
-                "metadataRevision": agent.metadata_revision,
-            });
 
             before_emit().await;
 
@@ -2875,4 +2832,55 @@ impl IdentityPort for Identity {
         .await;
         to_port(result)
     }
+}
+
+/// The canonical `identity.upserted` projection payload for one durable agent. Live identity
+/// changes and the daemon's post-gap state republish (T-1004) share it, so both carry one shape.
+pub async fn identity_upserted_payload(
+    store: &Store,
+    agent: &AgentRow,
+) -> Result<serde_json::Value, NexusError> {
+    let access_grants = AgentAccessGrants::new(store)
+        .list_for_agent(&agent.agent_id)
+        .await?
+        .into_iter()
+        .map(|row| {
+            serde_json::json!({
+                "principalProject": row.principal_project,
+                "principalName": row.principal_name,
+                "principalSessionId": row.principal_session_id,
+                "principalAgentId": row.principal_agent_id,
+                "role": row.role,
+            })
+        })
+        .collect::<Vec<_>>();
+    let agent_metadata = agent
+        .metadata_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .filter(|value| value.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let identity_kind = if agent.agent_id.starts_with("h_") {
+        "local.human"
+    } else {
+        "local.agent"
+    };
+    Ok(serde_json::json!({
+        "agentId": agent.agent_id,
+        "name": agent.name,
+        "kind": identity_kind,
+        "project": agent.project,
+        "defaultHarness": agent.default_harness,
+        "role": agent.role,
+        "tier": agent.tier,
+        "owner": agent.owner_name,
+        "ownerProject": agent.owner_project,
+        "ownerSessionId": agent.owner_session_id,
+        "ownerAgentId": agent.owner_agent_id,
+        "accessGrants": access_grants,
+        "disabledAt": agent.disabled_at,
+        "createdAt": agent.created_at,
+        "agentMetadata": agent_metadata,
+        "metadataRevision": agent.metadata_revision,
+    }))
 }
