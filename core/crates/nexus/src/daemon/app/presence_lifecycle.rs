@@ -145,6 +145,16 @@ impl AppState {
         self.boot_readiness.wait_ingress().await
     }
 
+    /// Ensure the node's durable human owner identity (`h_*`) exists in `nexus-identity`,
+    /// is bound to `"local-operator"`, and has been projected to Gateway.
+    pub async fn ensure_owner_identity(&self) -> Result<Option<nexus_contracts::AgentId>, NexusError> {
+        let display_name = crate::local_operator::display_name();
+        self.identity
+            .ensure_owner_identity(&self.project, &display_name)
+            .await
+            .map_err(NexusError::from)
+    }
+
     /// Run one automatic Claude resume-id harvest pass.
     ///
     /// This fills older headed Claude sidecar rows that have an exact native `session_id` in their

@@ -409,6 +409,31 @@ async function materialize(
         const revision = optionalNonNegativeInteger(payload.metadataRevision) ?? 0;
         await upsertAgentMetadata(tx, agentId, payload.agentMetadata, revision, event.occurredAt);
       }
+      const projectedKind = optionalString(payload.kind)?.toLowerCase();
+      const projectedRole = optionalString(payload.role)?.toLowerCase();
+      if (
+        (agentId.startsWith("h_") || projectedKind === "human" || projectedKind === "local.human")
+        && projectedRole === "owner"
+      ) {
+        // Idempotently bind legacy pre-upgrade owner/operator DM rows to the durable human owner id.
+        await tx.execute({
+          sql: `UPDATE bus_messages
+                SET to_agent_id = ?
+                WHERE kind = 'dm' AND to_agent_id IS NULL AND lower(to_name) = 'operator'`,
+          args: [agentId],
+        });
+        await tx.execute({
+          sql: `UPDATE bus_messages
+                SET from_agent_id = ?
+                WHERE kind = 'dm' AND from_agent_id IS NULL
+                  AND json_extract(provenance_json, '$.kind') = 'human'
+                  AND (
+                    json_extract(provenance_json, '$.locality') = 'local'
+                    OR json_extract(provenance_json, '$.access') = 'owner'
+                  )`,
+          args: [agentId],
+        });
+      }
       return;
     }
     case "identity.metadata.updated": {
@@ -464,6 +489,31 @@ async function materialize(
       if (isPlainObject(payload.agentMetadata)) {
         const revision = optionalNonNegativeInteger(payload.metadataRevision) ?? 0;
         await upsertAgentMetadata(tx, agentId, payload.agentMetadata, revision, event.occurredAt);
+      }
+      const projectedKind = optionalString(payload.kind)?.toLowerCase();
+      const projectedRole = optionalString(payload.role)?.toLowerCase();
+      if (
+        (agentId.startsWith("h_") || projectedKind === "human" || projectedKind === "local.human")
+        && projectedRole === "owner"
+      ) {
+        // Idempotently bind legacy pre-upgrade owner/operator DM rows to the durable human owner id.
+        await tx.execute({
+          sql: `UPDATE bus_messages
+                SET to_agent_id = ?
+                WHERE kind = 'dm' AND to_agent_id IS NULL AND lower(to_name) = 'operator'`,
+          args: [agentId],
+        });
+        await tx.execute({
+          sql: `UPDATE bus_messages
+                SET from_agent_id = ?
+                WHERE kind = 'dm' AND from_agent_id IS NULL
+                  AND json_extract(provenance_json, '$.kind') = 'human'
+                  AND (
+                    json_extract(provenance_json, '$.locality') = 'local'
+                    OR json_extract(provenance_json, '$.access') = 'owner'
+                  )`,
+          args: [agentId],
+        });
       }
       return;
     }

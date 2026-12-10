@@ -40,7 +40,7 @@ use nexus_store::repos::sessions::{
 };
 use nexus_store::repos::{
     AgentAccessGrants, AgentCredentials, AgentRef, AgentRuntimes, Agents, DeveloperEvents,
-    IdentitySessions, NewAgent, NewAgentRuntime, NewDeveloperEvent, Sessions,
+    IdentitySessions, NewAgent, NewAgentRuntime, NewDeveloperEvent, NewSession, Sessions,
     AGENT_LIFECYCLE_TOPIC,
 };
 use nexus_store::types::{AgentRow, SessionRow};
@@ -372,6 +372,7 @@ pub struct Identity {
     heartbeat_ttl_ms: i64,
     runtime_activation: Option<Arc<dyn RuntimeActivation>>,
     identity_sync: IdentitySyncRegistry,
+    owner_identity_lock: tokio::sync::Mutex<()>,
 }
 
 struct PreparedAgentRegistration {
@@ -389,6 +390,7 @@ impl Identity {
             heartbeat_ttl_ms: config.heartbeat_ttl_ms,
             runtime_activation: None,
             identity_sync: Arc::new(Mutex::new(HashMap::new())),
+            owner_identity_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1241,10 +1243,15 @@ impl Identity {
                 .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
                 .filter(|value| value.is_object())
                 .unwrap_or_else(|| serde_json::json!({}));
+            let identity_kind = if agent.agent_id.starts_with("h_") {
+                "local.human"
+            } else {
+                "local.agent"
+            };
             let payload = serde_json::json!({
                 "agentId": agent.agent_id,
                 "name": agent.name,
-                "kind": "local.agent",
+                "kind": identity_kind,
                 "project": agent.project,
                 "defaultHarness": agent.default_harness,
                 "role": agent.role,
@@ -2514,18 +2521,30 @@ impl IdentityPort for Identity {
 
             // Resync the roster everywhere (same event the UI reconciles names on at register).
             if let (Some(handle), Some(id)) = (sync_handle.as_ref(), agent_id.as_ref()) {
-                let _publish_guard = handle.state().publish_lock.lock().await;
-                if Some(handle.state().version.load(Ordering::SeqCst)) == committed_version {
-                    if let Ok(Some(current_agent)) =
-                        Agents::new(&self.store).find_by_id(&id.0).await
-                    {
-                        self.events
-                            .emit(WsEvent::AgentSpawned {
-                                session_id: SessionId(row.session_id.0.clone()),
-                                name: current_agent.name.or_else(|| Some(new_name.clone())),
-                                agent_id: Some(id.0.clone()),
-                            })
-                            .await;
+                if !row.is_agent() || id.0.starts_with("h_") {
+                    if let Some(version) = committed_version {
+                        self.project_identity_upserted_best_effort(
+                            &id.0,
+                            version,
+                            handle,
+                            || std::future::ready(()),
+                        )
+                        .await;
+                    }
+                } else {
+                    let _publish_guard = handle.state().publish_lock.lock().await;
+                    if Some(handle.state().version.load(Ordering::SeqCst)) == committed_version {
+                        if let Ok(Some(current_agent)) =
+                            Agents::new(&self.store).find_by_id(&id.0).await
+                        {
+                            self.events
+                                .emit(WsEvent::AgentSpawned {
+                                    session_id: SessionId(row.session_id.0.clone()),
+                                    name: current_agent.name.or_else(|| Some(new_name.clone())),
+                                    agent_id: Some(id.0.clone()),
+                                })
+                                .await;
+                        }
                     }
                 }
             } else {
@@ -2719,6 +2738,110 @@ impl IdentityPort for Identity {
                 .set_native_resume_key(&session.0, resume_key)
                 .await?;
             Ok(())
+        }
+        .await;
+        to_port(result)
+    }
+
+    async fn ensure_owner_identity(
+        &self,
+        project: &str,
+        fallback_name: &str,
+    ) -> PortResult<Option<AgentId>> {
+        let result: Result<Option<AgentId>, NexusError> = async {
+            let _guard = self.owner_identity_lock.lock().await;
+            let agents = Agents::new(&self.store);
+            let sessions = Sessions::new(&self.store);
+            let owner_session_id = SessionId("local-operator".into());
+            let mut should_project = false;
+
+            let owner_row = match agents.find_human_owner().await? {
+                Some(row) => row,
+                None => {
+                    let trimmed_project = project.trim();
+                    let proj = if trimmed_project.is_empty() {
+                        "default".to_string()
+                    } else {
+                        trimmed_project.to_string()
+                    };
+                    let trimmed_name = fallback_name.trim();
+                    let display_name = if trimmed_name.is_empty() {
+                        "operator".to_string()
+                    } else {
+                        trimmed_name.to_string()
+                    };
+                    let raw_id = new_binding_id();
+                    let suffix = raw_id.trim_start_matches("b_");
+                    let owner_id = format!("h_{suffix}");
+                    agents
+                        .create(NewAgent {
+                            agent_id: owner_id.clone(),
+                            project: proj,
+                            name: Some(display_name),
+                            default_harness: None,
+                            role: Some("owner".into()),
+                            tier: Some("admin".into()),
+                            owner: None,
+                        })
+                        .await?;
+                    should_project = true;
+                    agents
+                        .find_by_id(&owner_id)
+                        .await?
+                        .ok_or_else(|| NexusError::Store("created owner identity missing".into()))?
+                }
+            };
+
+            match sessions.find_by_session_id(&owner_session_id).await? {
+                Some(existing_session) => {
+                    if existing_session.agent_id.as_deref() != Some(owner_row.agent_id.as_str()) {
+                        sessions
+                            .set_agent_id(&owner_session_id, &owner_row.agent_id)
+                            .await?;
+                        should_project = true;
+                    }
+                    if let Some(name) = owner_row.name.as_deref() {
+                        if existing_session.name.as_deref() != Some(name) {
+                            sessions.set_name(&owner_session_id, name).await?;
+                        }
+                    }
+                }
+                None => {
+                    sessions
+                        .create(NewSession {
+                            session_id: owner_session_id.clone(),
+                            name: owner_row.name.clone(),
+                            agent: None,
+                            kind: "local.human".into(),
+                            role: Some("owner".into()),
+                            tier: "admin".into(),
+                            harness_session_id: None,
+                            client_key: None,
+                            cwd: None,
+                            project: owner_row.project.clone(),
+                            transport: None,
+                        })
+                        .await?;
+                    sessions
+                        .set_agent_id(&owner_session_id, &owner_row.agent_id)
+                        .await?;
+                    should_project = true;
+                }
+            }
+
+            if should_project {
+                let sync_handle = self.agent_identity_sync_state(&owner_row.agent_id);
+                let version = sync_handle.state().version.load(Ordering::SeqCst);
+                self.project_identity_upserted_best_effort(
+                    &owner_row.agent_id,
+                    version,
+                    &sync_handle,
+                    || std::future::ready(()),
+                )
+                .await;
+            }
+
+            Ok(Some(AgentId(owner_row.agent_id)))
         }
         .await;
         to_port(result)

@@ -151,6 +151,7 @@ import {
   canonicalAgentAccessGrantsByAgentId,
   canonicalDmChangeKeys,
   canonicalDmHistory,
+  canonicalOwnerIdentity,
   canonicalAgentRuntimesFor,
   canonicalAgentSessionTarget,
   canonicalAgentShow,
@@ -362,16 +363,21 @@ export const getDmHistory: Handler = async ({ deps, params, req }) => {
   }
   if (deps.canonicalDb) {
     const db = await deps.canonicalDb();
-    const includeOperatorFailureNotices =
+    const isHumanOwner =
       caller.kind === Kind.Human
       && (caller.locality === Locality.Local || isOwnerPasskeyCaller(caller))
       && !caller.agentId
+      && !caller.devicePrincipal
       && !caller.clientKey;
+    const callerAgentId = caller.agentId
+      ?? (isHumanOwner ? (await canonicalOwnerIdentity(db))?.agentId : undefined);
+    const includeOperatorFailureNotices = isHumanOwner;
     const read = () => canonicalDmHistory(db, params.name!, caller.name, {
       limit: intParam(req.query.limit) ?? 50,
       before: req.query.before,
       after: req.query.after,
       includeOperatorFailureNotices,
+      ...(callerAgentId ? { callerAgentId } : {}),
     });
     const keys = await canonicalDmChangeKeys(db, params.name!);
     const page = await longPollCanonicalPage({
@@ -453,11 +459,29 @@ export function readerName(req: Parameters<Handler>[0]["req"]): string | undefin
   return me;
 }
 
+async function resolveCallerDurableIdentityId(
+  db: Client,
+  caller: GatewayCallerIdentity | undefined,
+): Promise<string | undefined> {
+  if (!caller) return undefined;
+  if (caller.agentId) return caller.agentId;
+  const isHumanOwner =
+    caller.kind === Kind.Human
+    && (caller.locality === Locality.Local || isOwnerPasskeyCaller(caller))
+    && !caller.devicePrincipal
+    && !caller.clientKey;
+  return isHumanOwner ? (await canonicalOwnerIdentity(db))?.agentId : undefined;
+}
+
 export const getSearch: Handler = async ({ deps, req }) => {
   const query = req.query.q ?? req.query.query ?? "";
   const caller = readerName(req);
-  return ok(
-    deps.canonicalDb ? await canonicalSearch(await deps.canonicalDb(), {
+  if (deps.canonicalDb) {
+    const db = await deps.canonicalDb();
+    const callerAgentId = !req.query.me?.trim() || req.query.me.trim() === req.caller?.name
+      ? await resolveCallerDurableIdentityId(db, req.caller)
+      : undefined;
+    return ok(await canonicalSearch(db, {
       query,
       mode: req.query.mode ?? (req.query.semantic ? "semantic" : req.query.hybrid ? "hybrid" : "fts"),
       thread: req.query.thread,
@@ -465,25 +489,33 @@ export const getSearch: Handler = async ({ deps, req }) => {
       with: req.query.with,
       since: intParam(req.query.since),
       caller,
+      ...(callerAgentId ? { callerAgentId } : {}),
       limit: intParam(req.query.limit) ?? 50,
-    }) : await searchMessages(await deps.db(), {
-      query,
-      mode: req.query.mode ?? (req.query.semantic ? "semantic" : req.query.hybrid ? "hybrid" : "fts"),
-      thread: req.query.thread,
-      topic: req.query.topic,
-      with: req.query.with,
-      since: intParam(req.query.since),
-      project: req.query.project ?? req.caller?.project,
-      caller,
-      limit: intParam(req.query.limit),
-    }),
-  );
+    }));
+  }
+  return ok(await searchMessages(await deps.db(), {
+    query,
+    mode: req.query.mode ?? (req.query.semantic ? "semantic" : req.query.hybrid ? "hybrid" : "fts"),
+    thread: req.query.thread,
+    topic: req.query.topic,
+    with: req.query.with,
+    since: intParam(req.query.since),
+    project: req.query.project ?? req.caller?.project,
+    caller,
+    limit: intParam(req.query.limit),
+  }));
 };
 
 export const getHistory: Handler = async ({ deps, req }) => {
   if (!deps.canonicalDb) return fail(503, "Gateway canonical history is unavailable");
-  return ok(await canonicalHistory(await deps.canonicalDb(), {
-    caller: readerName(req),
+  const db = await deps.canonicalDb();
+  const caller = readerName(req);
+  const callerAgentId = !req.query.me?.trim() || req.query.me.trim() === req.caller?.name
+    ? await resolveCallerDurableIdentityId(db, req.caller)
+    : undefined;
+  return ok(await canonicalHistory(db, {
+    caller,
+    ...(callerAgentId ? { callerAgentId } : {}),
     thread: req.query.thread,
     with: req.query.with,
     topic: req.query.topic,
@@ -1110,11 +1142,14 @@ export const getMessage: Handler = async ({ deps, params, req }) => {
     }
   }
   const message = deps.canonicalDb
-    ? await canonicalMessageById(
-      await deps.canonicalDb(),
-      params.id!,
-      readerName(req),
-    )
+    ? await (async () => {
+      const db = await deps.canonicalDb!();
+      const caller = readerName(req);
+      const callerAgentId = !req.query.me?.trim() || req.query.me.trim() === req.caller?.name
+        ? await resolveCallerDurableIdentityId(db, req.caller)
+        : undefined;
+      return canonicalMessageById(db, params.id!, caller, callerAgentId);
+    })()
     : await messageById(await deps.db(), params.id!, req.caller?.project);
   if (!message) return fail(404, `message not found: ${params.id}`);
   await markHumanReadMessages(deps, req, [message.id]);

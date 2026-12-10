@@ -76,9 +76,15 @@ const textEnd = (messageId: string): BaseEvent =>
  * `user` for the watcher's own posts, `assistant` for everyone else. An empty body
  * renders nothing.
  */
-export function messageToAguiEvents(msg: Message, selfName?: string): BaseEvent[] {
+export function messageToAguiEvents(
+  msg: Message & { fromAgentId?: string },
+  selfName?: string,
+  selfAgentId?: string,
+): BaseEvent[] {
   if (!msg.body.trim()) return [];
-  const isSelf = selfName != null && msg.from === selfName;
+  const isSelf =
+    (selfAgentId != null && msg.fromAgentId === selfAgentId)
+    || (selfName != null && msg.from === selfName);
   const cursor = messageCursor(msg);
   const provenance = msg.provenance as unknown;
   const kind =

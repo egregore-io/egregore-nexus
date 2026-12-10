@@ -6,6 +6,7 @@
 use crate::broadcast_messages::WriteSpec;
 use crate::router::Recipient;
 use nexus_contracts::enums::Scope;
+use nexus_contracts::ids::AgentId;
 
 /// Build the durable write spec for a DM to a single recipient session.
 pub(crate) fn spec(recipient: &[Recipient]) -> WriteSpec<'_> {
@@ -14,6 +15,7 @@ pub(crate) fn spec(recipient: &[Recipient]) -> WriteSpec<'_> {
         thread: None,
         topic: None,
         dm_name: recipient.first().and_then(|r| r.name.clone()),
+        dm_agent_id: None,
         thread_name: None,
         topic_name: None,
         project: None,
@@ -22,10 +24,12 @@ pub(crate) fn spec(recipient: &[Recipient]) -> WriteSpec<'_> {
     }
 }
 
-/// Build the durable write spec for a DM addressed to the local web-console operator. The operator
-/// is a human read-view sink, not a runtime session, so this deliberately carries no recipients.
+/// Build the durable write spec for a DM addressed to the local web-console operator / human owner.
+/// The human owner is a read-view sink, not a runtime session, so this deliberately carries no
+/// recipients while preserving the owner's durable `agent_id` (`h_*`) when known.
 pub(crate) fn local_operator_spec<'a>(
     operator_name: String,
+    agent_id: Option<AgentId>,
     recipients: &'a [Recipient],
 ) -> WriteSpec<'a> {
     WriteSpec {
@@ -33,6 +37,7 @@ pub(crate) fn local_operator_spec<'a>(
         thread: None,
         topic: None,
         dm_name: Some(operator_name),
+        dm_agent_id: agent_id,
         thread_name: None,
         topic_name: None,
         project: None,
@@ -49,6 +54,7 @@ pub(crate) fn group_spec(group: String, recipients: &[Recipient]) -> WriteSpec<'
         thread: None,
         topic: None,
         dm_name: Some(group),
+        dm_agent_id: None,
         thread_name: None,
         topic_name: None,
         project: None,

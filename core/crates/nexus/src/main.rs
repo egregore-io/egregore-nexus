@@ -257,6 +257,13 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
 
     // --- Store-backed ingress: producers submit command rows; the daemon executes them. ---
     state.wait_for_runtime_identity_ready().await?;
+    if let Err(error) = state.ensure_owner_identity().await {
+        tracing::warn!(
+            target: "nexus::boot",
+            %error,
+            "failed to ensure durable human owner identity on boot; will retry lazily"
+        );
+    }
     if state.is_startup_revive_degraded() {
         tracing::error!(
             target: "nexus::boot",

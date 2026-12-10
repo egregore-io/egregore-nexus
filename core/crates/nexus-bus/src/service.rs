@@ -640,7 +640,10 @@ impl Bus {
                     WsEvent::MessageCreated { message_id: id },
                 )
             }
-            Resolved::LocalOperatorDm(operator_name) => {
+            Resolved::LocalOperatorDm {
+                name: operator_name,
+                agent_id: operator_agent_id,
+            } => {
                 if use_legacy_duplicate_window {
                     if let Some(ack) = self
                         .ack_for_legacy_duplicate(
@@ -662,7 +665,7 @@ impl Bus {
                             sender_session: caller.session.clone(),
                             sender_agent_id: caller.agent_id.clone(),
                             target: ExplicitSendTarget::LocalDm {
-                                recipient_agent_id: None,
+                                recipient_agent_id: operator_agent_id.clone(),
                                 recipient_name: operator_name.clone(),
                             },
                             created_at_ms: created_at,
@@ -673,7 +676,7 @@ impl Bus {
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
-                        dm::local_operator_spec(operator_name, &recipients),
+                        dm::local_operator_spec(operator_name, operator_agent_id, &recipients),
                         req.summary.clone(),
                         req.body.clone(),
                         req.metadata.clone(),
@@ -867,6 +870,16 @@ impl Bus {
             Some(kind) => kind,
             None => self.sender_kind(caller).await?,
         };
+        let from_agent_id = match caller.agent_id.clone() {
+            Some(id) => Some(id),
+            None if sender_kind != Kind::Notification && is_human_owner_caller(caller) => self
+                .router
+                .identity()
+                .ensure_owner_identity(&caller.project, &caller.name)
+                .await
+                .map_err(NexusError::from)?,
+            None => None,
+        };
         let explicit_send_commit = (sender_kind != Kind::Notification)
             .then_some(explicit_send_commit)
             .flatten();
@@ -885,6 +898,7 @@ impl Bus {
             created_at,
             idempotency_key,
             sender_kind,
+            from_agent_id,
             explicit_send_commit,
         )
         .await;
@@ -996,6 +1010,9 @@ impl Bus {
     }
 
     async fn sender_kind(&self, caller: &Caller) -> Result<Kind, NexusError> {
+        if is_human_owner_caller(caller) {
+            return Ok(Kind::Human);
+        }
         if let Some(kind) = self
             .sender_kinds
             .lock()
@@ -1469,10 +1486,23 @@ fn notify_hook_target(target: &NotifyTarget, resolved: &Resolved) -> SendTarget 
     }
 }
 
+fn is_human_owner_caller(caller: &Caller) -> bool {
+    caller.agent_id.is_none()
+        && (caller.session.0 == "local-operator"
+            || (caller.tier == nexus_contracts::enums::Tier::Admin
+                && caller.access.as_deref() == Some("owner")
+                && caller.session.0.starts_with("dvs_")
+                && caller.session.0.len() > 4
+                && caller
+                    .principal_id
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("owner:") && p.len() > 6)))
+}
+
 fn resolved_agent_id(resolved: &Resolved) -> Option<nexus_contracts::AgentId> {
     match resolved {
         Resolved::Dm(recipient) => recipient.agent_id.clone(),
-        Resolved::LocalOperatorDm(_)
+        Resolved::LocalOperatorDm { .. }
         | Resolved::Thread(_, _)
         | Resolved::Topic(_, _)
         | Resolved::Group(_, _) => None,
@@ -1610,7 +1640,7 @@ impl BusPort for Bus {
                 .await
                 .map(|resolved| match resolved {
                     Resolved::Dm(recipient) => recipient.agent_id,
-                    Resolved::LocalOperatorDm(_)
+                    Resolved::LocalOperatorDm { .. }
                     | Resolved::Thread(_, _)
                     | Resolved::Topic(_, _)
                     | Resolved::Group(_, _) => None,

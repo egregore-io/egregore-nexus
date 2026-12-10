@@ -54,9 +54,12 @@ impl Recipient {
 pub(crate) enum Resolved {
     /// A private 2-party DM to exactly one recipient session (the sender is never a recipient).
     Dm(Recipient),
-    /// A private DM to the local web-console operator. It writes a durable DM row that the operator
-    /// pane can observe, but has no runtime session to enqueue.
-    LocalOperatorDm(String),
+    /// A private DM to the local web-console operator / durable human owner. It writes a durable
+    /// DM row that the operator pane can observe, with no runtime session to enqueue.
+    LocalOperatorDm {
+        name: String,
+        agent_id: Option<AgentId>,
+    },
     /// A thread fan-out: the thread id (hidden from agents) + every member session.
     Thread(ThreadId, Vec<Recipient>),
     /// A topic publish: the topic id + every current subscriber session.
@@ -76,6 +79,26 @@ impl Router {
     /// Build a router over the shared store + identity port.
     pub fn new(store: Arc<Store>, identity: Arc<dyn IdentityPort>) -> Self {
         Router { store, identity }
+    }
+
+    pub(crate) fn identity(&self) -> &Arc<dyn IdentityPort> {
+        &self.identity
+    }
+
+    async fn resolve_local_owner_identity(&self) -> Result<Option<(AgentId, Option<String>)>, NexusError> {
+        let local_op = SessionId("local-operator".into());
+        if let Some(row) = Sessions::new(&self.store)
+            .find_by_session_id(&local_op)
+            .await?
+        {
+            if let Some(agent_id) = row.agent_id {
+                return Ok(Some((AgentId(agent_id), row.name)));
+            }
+        }
+        Ok(Agents::new(&self.store)
+            .find_human_owner()
+            .await?
+            .map(|row| (AgentId(row.agent_id), row.name)))
     }
 
     /// Resolve a [`SendTarget`] for `caller` into a [`Resolved`] delivery set (backend §3).
@@ -132,7 +155,9 @@ impl Router {
             NotifyTarget::Name { name } => self.resolve_dm(caller, name).await,
             NotifyTarget::Group { group } => self.resolve_group(caller, group).await,
             NotifyTarget::Thread { thread } => self.resolve_thread(caller, thread).await,
-            NotifyTarget::Auto { value } if value.starts_with("a_") => {
+            NotifyTarget::Auto { value }
+                if value.starts_with("a_") || value.starts_with("h_") =>
+            {
                 self.resolve_dm_agent_id(caller, AgentId(value.clone()))
                     .await
             }
@@ -237,6 +262,12 @@ impl Router {
         match self.identity.resolve(&caller.project, name).await {
             Ok(recipient) => match recipient.agent_id {
                 Some(agent_id) => self.resolve_dm_agent_id(caller, agent_id).await,
+                None if recipient.session.0 == "local-operator" => {
+                    Ok(Resolved::LocalOperatorDm {
+                        name: recipient.name,
+                        agent_id: None,
+                    })
+                }
                 None => Ok(Resolved::Dm(Recipient::from_caller(recipient))),
             },
             Err(err)
@@ -246,7 +277,14 @@ impl Router {
                     return Ok(Resolved::Dm(recipient));
                 }
                 if is_local_operator_name(name) {
-                    return Ok(Resolved::LocalOperatorDm(name.to_string()));
+                    let owner_id = self
+                        .resolve_local_owner_identity()
+                        .await?
+                        .map(|(id, _)| id);
+                    return Ok(Resolved::LocalOperatorDm {
+                        name: name.to_string(),
+                        agent_id: owner_id,
+                    });
                 }
                 if is_remote_qualified_name(name) {
                     return Err(NexusError::Invalid(format!(
@@ -498,9 +536,42 @@ impl Router {
         caller: &Caller,
         agent_id: AgentId,
     ) -> Result<Resolved, NexusError> {
-        Ok(Resolved::Dm(
-            self.recipient_for_agent_id(caller, agent_id).await?,
-        ))
+        if agent_id.0.starts_with("h_") {
+            let name = match Agents::new(&self.store).find_by_id(&agent_id.0).await? {
+                Some(agent) => agent.name,
+                None => Sessions::new(&self.store)
+                    .find_by_agent_id(&agent_id.0)
+                    .await?
+                    .and_then(|s| s.name),
+            };
+            let display_name = name.unwrap_or_else(|| "operator".to_string());
+            return Ok(Resolved::LocalOperatorDm {
+                name: display_name,
+                agent_id: Some(agent_id),
+            });
+        }
+        let recipient = self.recipient_for_agent_id(caller, agent_id.clone()).await?;
+        if recipient.session.0 == "local-operator" {
+            return Ok(Resolved::LocalOperatorDm {
+                name: recipient.name.unwrap_or_else(|| "operator".to_string()),
+                agent_id: Some(agent_id),
+            });
+        }
+        if let Some(session_row) = Sessions::new(&self.store)
+            .find_by_session_id(&recipient.session)
+            .await?
+        {
+            if !session_row.is_agent() {
+                return Ok(Resolved::LocalOperatorDm {
+                    name: recipient
+                        .name
+                        .or(session_row.name)
+                        .unwrap_or_else(|| "operator".to_string()),
+                    agent_id: Some(agent_id),
+                });
+            }
+        }
+        Ok(Resolved::Dm(recipient))
     }
 
     async fn recipient_for_agent_id(

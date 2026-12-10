@@ -398,6 +398,17 @@ pub trait IdentityPort: Send + Sync {
     async fn set_resume_key(&self, _session: &SessionId, _resume_key: &str) -> PortResult<()> {
         Ok(())
     }
+
+    /// Ensure the node's durable human owner identity (`h_*`) exists in `nexus-identity`,
+    /// is bound to the `"local-operator"` human session, and has been projected to Gateway.
+    /// Default returns `Ok(None)` so minimal unit-test doubles need not implement it.
+    async fn ensure_owner_identity(
+        &self,
+        _project: &str,
+        _fallback_name: &str,
+    ) -> PortResult<Option<AgentId>> {
+        Ok(None)
+    }
 }
 
 /// Inbox + bell + per-agent loop (backend §2). Implemented by `nexus-dispatch`.

@@ -734,6 +734,8 @@ const HISTORY_REFETCH_MS = 2500;
 export interface HistoryBacklogRow {
   messageId: string;
   from: string;
+  fromAgentId?: string;
+  fromSelf?: boolean;
   fromKind?: string;
   when?: number;
   body: string;
@@ -746,12 +748,12 @@ export function historyRowsToPaneMessages(
   you?: { who: string; glyph: string },
 ): PaneMessage[] {
   return rows.map((row) => {
-    const isYou = !!you && row.from.toLowerCase() === you.who.toLowerCase();
-    const who = isYou ? you.who : row.from;
+    const isYou = row.fromSelf === true || (!!you && row.from.toLowerCase() === you.who.toLowerCase());
+    const who = isYou && you ? you.who : row.from;
     return {
       id: row.messageId,
       who,
-      glyph: isYou ? you.glyph : (who.trim()[0] ?? "?").toUpperCase(),
+      glyph: isYou && you ? you.glyph : (who.trim()[0] ?? "?").toUpperCase(),
       chip: isYou ? "you" : row.fromKind === "human" ? "human" : "agent",
       ...(isYou ? { isYou: true } : {}),
       ...(row.cursor ? { messageCursor: row.cursor } : {}),

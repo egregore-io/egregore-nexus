@@ -49,6 +49,8 @@ export interface CanonicalSearchRow {
 export interface CanonicalHistoryRow {
   messageId: string;
   from: string;
+  fromAgentId?: string;
+  fromSelf?: boolean;
   fromKind?: string;
   when: number;
   summary?: string;
@@ -149,9 +151,13 @@ export async function canonicalMemberByTarget(
   });
   const row = result.rows[0];
   if (row) {
-    const member = buildMemberRowFromDb(row, options.subagentsByRuntimeId);
-    if (options.includeOffline !== true && member.presence === "offline") return undefined;
-    return member;
+    const rowAgentId = String(row.agent_id);
+    const rowMeta = parseObject(row.metadata_json);
+    if (!isHumanIdentityRecord(rowAgentId, rowMeta)) {
+      const member = buildMemberRowFromDb(row, options.subagentsByRuntimeId);
+      if (options.includeOffline !== true && member.presence === "offline") return undefined;
+      return member;
+    }
   }
   const remoteAgents = await listProjectedRemoteAgents(db).catch(() => []);
   const remote = remoteAgents.find((r) =>
@@ -201,6 +207,7 @@ export async function canonicalMembers(
     const agentId = String(row.agent_id);
     if (members.has(agentId)) continue;
     const metadata = parseObject(row.metadata_json);
+    if (isHumanIdentityRecord(agentId, metadata)) continue;
     if (options.project && identityProject(metadata) !== options.project) continue;
     const member = buildMemberRowFromDb(row, options.subagentsByRuntimeId);
     if (options.includeOffline !== true && member.presence === "offline") continue;
@@ -228,6 +235,23 @@ export async function canonicalMembers(
     }
   }
   return [...members.values()];
+}
+
+function isHumanIdentityRecord(agentId: string, _metadata: Record<string, unknown>): boolean {
+  return agentId.startsWith("h_");
+}
+
+/** Look up the node's durable human owner identity (`h_*`, `role = 'owner'`) from projected identities. */
+export async function canonicalOwnerIdentity(db: Client): Promise<CanonicalIdentity | undefined> {
+  const result = await db.execute(`
+    SELECT agent_id, name, owner, tier, metadata_json
+    FROM identities
+    WHERE agent_id LIKE 'h_%' AND lower(COALESCE(role, '')) = 'owner'
+    ORDER BY updated_at DESC, agent_id ASC
+    LIMIT 1
+  `);
+  const row = result.rows[0];
+  return row ? canonicalIdentityFromRow(row) : undefined;
 }
 
 function isAgentMemberKind(kind: string): boolean {
@@ -978,12 +1002,24 @@ export async function canonicalDmHistory(
   db: Client,
   nameOrAgentId: string,
   callerName: string,
-  options: MessagePageOptions & { includeOperatorFailureNotices?: boolean },
+  options: MessagePageOptions & { includeOperatorFailureNotices?: boolean; callerAgentId?: string },
 ): Promise<CanonicalHistoryPage> {
-  const identity = await canonicalIdentity(db, nameOrAgentId);
+  let identity = await canonicalIdentity(db, nameOrAgentId);
+  if (!identity && nameOrAgentId.trim().toLowerCase() === "operator") {
+    identity = await canonicalOwnerIdentity(db);
+  }
   if (identity) {
     return mapHistory(
-      await pageCanonicalMessages(db, { dmAgentId: identity.agentId, callerName }, options),
+      await pageCanonicalMessages(
+        db,
+        {
+          dmAgentId: identity.agentId,
+          callerName,
+          ...(options.callerAgentId ? { callerAgentId: options.callerAgentId } : {}),
+        },
+        options,
+      ),
+      options.callerAgentId,
     );
   }
   const remote = await findProjectedRemoteAgent(db, nameOrAgentId);
@@ -996,9 +1032,15 @@ export async function canonicalDmHistory(
   return mapHistory(
     await pageCanonicalMessages(
       db,
-      { dmName, callerName, ...(operatorFailureTarget ? { operatorFailureTarget } : {}) },
+      {
+        dmName,
+        callerName,
+        ...(options.callerAgentId ? { callerAgentId: options.callerAgentId } : {}),
+        ...(operatorFailureTarget ? { operatorFailureTarget } : {}),
+      },
       options,
     ),
+    options.callerAgentId,
   );
 }
 
@@ -1006,6 +1048,7 @@ export async function canonicalHistory(
   db: Client,
   options: {
     caller?: string;
+    callerAgentId?: string;
     thread?: string;
     with?: string;
     topic?: string;
@@ -1023,12 +1066,42 @@ export async function canonicalHistory(
     filters.push("kind = 'thread' AND (to_name = ? OR thread_id = ?)");
     args.push(options.thread, options.thread);
   } else if (options.with) {
-    if (!options.caller) return [];
-    filters.push("kind = 'dm' AND ((from_name = ? AND to_name = ?) OR (from_name = ? AND to_name = ?))");
-    args.push(options.caller, options.with, options.with, options.caller);
+    if (!options.caller && !options.callerAgentId) return [];
+    let targetId = (await canonicalIdentity(db, options.with))?.agentId;
+    if (!targetId && options.with.trim().toLowerCase() === "operator") {
+      targetId = (await canonicalOwnerIdentity(db))?.agentId;
+    }
+    if (options.callerAgentId && targetId) {
+      filters.push(
+        `kind = 'dm' AND (
+          (to_agent_id = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
+          OR (from_agent_id = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
+        )`,
+      );
+      const callerName = options.caller ?? "";
+      args.push(targetId, options.callerAgentId, callerName, targetId, options.callerAgentId, callerName);
+    } else if (options.callerAgentId) {
+      filters.push(
+        `kind = 'dm' AND (
+          (to_name = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
+          OR (from_name = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
+        )`,
+      );
+      const callerName = options.caller ?? "";
+      args.push(options.with, options.callerAgentId, callerName, options.with, options.callerAgentId, callerName);
+    } else {
+      filters.push("kind = 'dm' AND ((from_name = ? AND to_name = ?) OR (from_name = ? AND to_name = ?))");
+      args.push(options.caller!, options.with, options.with, options.caller!);
+    }
   } else if (options.topic) {
     filters.push("kind = 'topic' AND topic = ?");
     args.push(options.topic);
+  } else if (options.callerAgentId) {
+    const callerName = options.caller ?? "";
+    filters.push(
+      "(kind != 'dm' OR from_agent_id = ? OR to_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?) OR (to_agent_id IS NULL AND to_name = ?))",
+    );
+    args.push(options.callerAgentId, options.callerAgentId, callerName, callerName);
   } else if (options.caller) {
     filters.push("(kind != 'dm' OR from_name = ? OR to_name = ?)");
     args.push(options.caller, options.caller);
@@ -1079,6 +1152,7 @@ export async function canonicalSearch(
     query: string;
     mode?: string;
     caller?: string;
+    callerAgentId?: string;
     thread?: string;
     topic?: string;
     with?: string;
@@ -1098,9 +1172,39 @@ export async function canonicalSearch(
     args.push(options.topic);
   }
   if (options.with) {
-    if (!options.caller) return [];
-    filters.push("kind = 'dm' AND ((from_name = ? AND to_name = ?) OR (from_name = ? AND to_name = ?))");
-    args.push(options.caller, options.with, options.with, options.caller);
+    if (!options.caller && !options.callerAgentId) return [];
+    let targetId = (await canonicalIdentity(db, options.with))?.agentId;
+    if (!targetId && options.with.trim().toLowerCase() === "operator") {
+      targetId = (await canonicalOwnerIdentity(db))?.agentId;
+    }
+    if (options.callerAgentId && targetId) {
+      filters.push(
+        `kind = 'dm' AND (
+          (to_agent_id = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
+          OR (from_agent_id = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
+        )`,
+      );
+      const callerName = options.caller ?? "";
+      args.push(targetId, options.callerAgentId, callerName, targetId, options.callerAgentId, callerName);
+    } else if (options.callerAgentId) {
+      filters.push(
+        `kind = 'dm' AND (
+          (to_name = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
+          OR (from_name = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
+        )`,
+      );
+      const callerName = options.caller ?? "";
+      args.push(options.with, options.callerAgentId, callerName, options.with, options.callerAgentId, callerName);
+    } else {
+      filters.push("kind = 'dm' AND ((from_name = ? AND to_name = ?) OR (from_name = ? AND to_name = ?))");
+      args.push(options.caller!, options.with, options.with, options.caller!);
+    }
+  } else if (options.callerAgentId) {
+    const callerName = options.caller ?? "";
+    filters.push(
+      "(kind != 'dm' OR from_agent_id = ? OR to_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?) OR (to_agent_id IS NULL AND to_name = ?))",
+    );
+    args.push(options.callerAgentId, options.callerAgentId, callerName, callerName);
   } else if (options.caller) {
     filters.push("(kind != 'dm' OR from_name = ? OR to_name = ?)");
     args.push(options.caller, options.caller);
@@ -1134,6 +1238,7 @@ export async function canonicalMessageById(
   db: Client,
   id: string,
   caller?: string,
+  callerAgentId?: string,
 ): Promise<Message | null> {
   const result = await db.execute({
     sql: "SELECT * FROM bus_messages WHERE message_id = ? LIMIT 1",
@@ -1142,10 +1247,13 @@ export async function canonicalMessageById(
   const row = result.rows[0];
   if (!row) return null;
   const kind = String(row.kind);
-  if (
-    kind === "dm" &&
-    (!caller || (optionalString(row.from_name) !== caller && optionalString(row.to_name) !== caller))
-  ) {
+  const matchesById =
+    Boolean(callerAgentId)
+    && (optionalString(row.from_agent_id) === callerAgentId || optionalString(row.to_agent_id) === callerAgentId);
+  const matchesByName =
+    Boolean(caller)
+    && (optionalString(row.from_name) === caller || optionalString(row.to_name) === caller);
+  if (kind === "dm" && !matchesById && !matchesByName) {
     return null;
   }
   const raw = parseObject(row.provenance_json);
@@ -1216,16 +1324,21 @@ export async function canonicalNotifications(
   return result.rows.map(mapNotification).reverse();
 }
 
-function mapHistory(page: {
-  messages: CanonicalGatewayMessage[];
-  before?: string;
-  after?: string;
-  rebased: boolean;
-}): CanonicalHistoryPage {
+function mapHistory(
+  page: {
+    messages: CanonicalGatewayMessage[];
+    before?: string;
+    after?: string;
+    rebased: boolean;
+  },
+  callerAgentId?: string,
+): CanonicalHistoryPage {
   return {
     rows: page.messages.map((message) => ({
       messageId: message.messageId,
       from: message.fromName ?? message.fromAgentId ?? "unknown",
+      ...(message.fromAgentId ? { fromAgentId: message.fromAgentId } : {}),
+      ...(callerAgentId && message.fromAgentId === callerAgentId ? { fromSelf: true } : {}),
       fromKind: optionalString(message.provenance.kind),
       when: message.createdAt,
       summary: message.summary,

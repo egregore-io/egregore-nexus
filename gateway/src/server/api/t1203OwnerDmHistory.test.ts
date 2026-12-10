@@ -12,9 +12,8 @@ import { canonicalMessagesForTargetAfter } from "../messagePost/readView";
 import { applyCanonicalProjection } from "../projection/apply";
 import { canonicalMembers } from "../read/canonical";
 import { migrateGatewayStore } from "../store/migrations";
-import type { GatewayCallerIdentity } from "../auth/principal";
 import { getDmHistory } from "./handlers";
-import type { ApiDeps, ApiRequest } from "./http";
+import type { ApiDeps, ApiRequest, GatewayCallerIdentity } from "./http";
 
 function makeOwnerPhoneCaller(name: string): GatewayCallerIdentity {
   return {
@@ -77,10 +76,19 @@ function makeNonOwnerDeviceCaller(agentId: string): GatewayCallerIdentity {
       sessionId: "dvs_tablet_1",
       keyEpoch: 1,
       policyRevision: 1,
+      grantRevision: 1,
+      operateExpiresAt: null,
       expiresAt: Date.now() + 60_000,
       idleTimeoutMs: 60_000,
       scopes: new Set(["read"]),
-      resources: { agentIds: [agentId], threadIds: [] },
+      resources: {
+        agentIds: [agentId],
+        threadIds: [],
+        projectIds: [],
+        operateActions: [],
+        denyAgentIds: [],
+        denyThreadIds: [],
+      },
     },
   };
 }
@@ -255,7 +263,15 @@ describe("T-1203: durable human identity for phone owner DM history and live tai
     expect(dbMembers.map((m) => m.agentId)).toEqual([trishaId]);
 
     const nowStore = createGatewayNowStore();
-    await nowStore.hydrate(db);
+    nowStore.upsertIdentity(
+      { agentId: trishaId, name: "trisha", kind: "local.agent", project: "default", tier: "agent" },
+      100,
+    );
+    nowStore.upsertIdentity(
+      { agentId: ownerId, name: "Earl", kind: "local.human", project: "default", role: "owner", tier: "admin" },
+      350,
+    );
+    nowStore.markHydrated(true);
     expect(nowStore.getMembers({ includeOffline: true }).map((m) => m.agentId)).toEqual([trishaId]);
 
     // 2. Phone owner passkey caller sees ALL 6 messages (legacy + durable + post-rename).

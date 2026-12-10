@@ -40,15 +40,17 @@ import {
   deviceScopeFailureResponse,
   extractDeviceTokenFromRequest,
   isDeviceResourceAllowed,
+  isOwnerPasskeyCaller,
 } from "@server/devices/auth";
 import { sharedDeviceSessionHub, type DeviceSessionHub } from "@server/devices/sessionHub";
 import type { GatewayCallerIdentity } from "@server/api/http";
 import { getConversationStore } from "@server/conversation/store";
 import { COMMAND_KINDS, submitCommandIntent } from "@server/command/ingress";
-import { Kind, Tier } from "@shared/types";
+import { Kind, Locality, Tier } from "@shared/types";
 import {
   canonicalAgentAccessGrantsByAgentId,
   canonicalAgentSessionTarget,
+  canonicalOwnerIdentity,
   canonicalSessionRuntimeId,
   type CanonicalAgentSessionTarget,
 } from "@server/read/canonical";
@@ -639,9 +641,28 @@ export async function observeScoped(
       { status: 403, headers: { "content-type": "application/json" } },
     );
   }
+  let selfAgentId: string | undefined = identity.agentId;
+  if (
+    !selfAgentId
+    && identity.kind === Kind.Human
+    && !identity.devicePrincipal
+    && !identity.clientKey
+    && (identity.locality === Locality.Local || isOwnerPasskeyCaller(identity))
+  ) {
+    try {
+      const ownerDb = streamDb ?? (await (deps.canonicalDb ?? getGatewayStore)());
+      selfAgentId = (await canonicalOwnerIdentity(ownerDb))?.agentId;
+    } catch {
+      // Leave selfAgentId undefined if canonical store is unavailable in isolated tests.
+    }
+  }
   const busRes = handleObserve(
     boundRequest,
-    { selfName: identity.name, project: identity.project },
+    {
+      selfName: identity.name,
+      ...(selfAgentId ? { selfAgentId } : {}),
+      project: identity.project,
+    },
   ); // dm/thread/topic
   return identity.devicePrincipal
     ? abortableSseResponse(busRes, boundRequest.signal)
