@@ -2877,6 +2877,10 @@ async fn t997_r1_incomplete_loaded_list_fails_closed_without_persisting_digest()
 #[cfg(unix)]
 #[tokio::test]
 async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_successor_turn() {
+    use nexus_contracts::{DispatchPort, Kind, Message, MessageId, ProjectId, Provenance, Scope};
+    use nexus_dispatch::{AgentRegistry, Bell, DispatchService, EventLoop, LoopDeps, ServiceDeps};
+    use std::time::Duration;
+
     let root = tempdir("t997-r2-deferred");
     let shared_dir = root.join("codex-app-server");
     let codex_home = root.join("codex-home");
@@ -2989,6 +2993,7 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
     std::fs::write(&req_log, "").unwrap();
     let bridge2 = CodexBridge::new();
     let s_bob = SessionId("s_t997_r2_bob".into());
+    let rec = Arc::new(RecSink::default());
     let unpublished = bridge2
         .adopt_unpublished_revive_with_timeout_base(
             t997_agent_opts(
@@ -3002,7 +3007,7 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
                 &s_bob.0,
                 "key-new",
             ),
-            Arc::new(RecSink::default()),
+            rec.clone(),
             BridgeLaunchOptions {
                 known_thread_id: Some(tid.into()),
                 runtime_store: Some(store.clone()),
@@ -3058,6 +3063,98 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
         .expect_err("active bus prompt must be refused while reconciliation is pending");
     assert!(queue_err.message.contains("reconciliation is pending"));
 
+    // T-1197: go through the real inbox/wake/dispatch loop, not just the Codex port.
+    // The active turn was adopted, not started by this dispatcher.
+    let project = "default";
+    let message = MessageId("m_t1197_deferred".into());
+    nexus_store::repos::Messages::new(&store)
+        .insert(&Message {
+            id: message.clone(),
+            project: ProjectId(project.into()),
+            from: "alex".into(),
+            scope: Scope::Dm,
+            thread: None,
+            topic: None,
+            body: "deliver only under the reconciled configuration".into(),
+            summary: None,
+            provenance: Provenance {
+                from: "alex".into(),
+                kind: Kind::Human,
+                locality: Default::default(),
+                access: None,
+                thread: None,
+                topic: None,
+                stamp: None,
+            },
+            created_at: 0,
+            auto_reply: false,
+        })
+        .await
+        .unwrap();
+    let bell = Bell::new();
+    let registry = AgentRegistry::new();
+    let service = DispatchService::new(ServiceDeps {
+        store: store.clone(),
+        bell: bell.clone(),
+        registry: registry.clone(),
+        project: project.into(),
+        drain_limit: 50,
+        preview_chars: 10_000,
+    });
+    let dispatch = EventLoop::spawn(
+        s_bob.clone(),
+        LoopDeps {
+            store: store.clone(),
+            bell,
+            registry,
+            turn_exec: Arc::new(bridge2.transport()),
+            events: rec.clone(),
+            project: project.into(),
+            drain_limit: 50,
+            preview_chars: 10_000,
+            completion_timeout: Duration::from_secs(10),
+            provider_limit_default_cooldown: Duration::from_millis(50),
+        },
+    );
+    service.enqueue(&s_bob, &message).await.unwrap();
+    let delivery_row = || async {
+        let mut rows = store
+            .conn
+            .query(
+                "SELECT state, attempt_count, error_code, error_reason FROM in_flight WHERE message_id = ?1",
+                [message.0.as_str()],
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        (
+            row.get::<String>(0).unwrap(),
+            row.get::<i64>(1).unwrap(),
+            row.get::<Option<String>>(2).unwrap(),
+            row.get::<Option<String>>(3).unwrap(),
+        )
+    };
+    // Keep the native turn open across a dispatcher boundary recheck. Fail fast on RED.
+    let held_until = tokio::time::Instant::now() + Duration::from_millis(1250);
+    let held = loop {
+        let row = delivery_row().await;
+        if row.0 == "error"
+            || (tokio::time::Instant::now() >= held_until && row.0 != "injecting")
+        {
+            break row;
+        }
+        assert!(tokio::time::Instant::now() < held_until + Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    // The dispatcher preserves claim attempts for audit; they are not native sends.
+    if held.0 != "notified" || held.2.is_some() || held.3.is_some() {
+        dispatch.abort();
+        bridge2.finalize_for_shutdown().await;
+        bridge1.finalize_for_shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+        panic!("T-1197: active adopted turn must retain the unsent delivery, got {held:?}");
+    }
+
     let methods_while_active: Vec<String> = read_json_lines(&req_log)
         .into_iter()
         .filter_map(|v| v["method"].as_str().map(str::to_owned))
@@ -3085,13 +3182,20 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 
-    // Request a successor prompt on the existing binding: reconciliation MUST run BEFORE turn/start.
-    std::fs::write(&req_log, "").unwrap();
-    bridge2
-        .transport()
-        .prompt(&s_bob, "successor prompt".into())
-        .await
-        .expect("successor prompt must reconcile config and start");
+    // The existing dispatcher recheck drains the same row at idle, with no new message/bell.
+    let delivered_until = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let row = delivery_row().await;
+        if row.0 == "delivered" {
+            assert!(row.1 > held.1 && row.2.is_none() && row.3.is_none(), "{row:?}");
+            break;
+        }
+        assert!(
+            row.0 != "error" && tokio::time::Instant::now() < delivered_until,
+            "T-1197: retained mail did not deliver after the native boundary: {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     let methods_on_successor: Vec<String> = read_json_lines(&req_log)
         .into_iter()
@@ -3110,6 +3214,9 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
         .position(|m| m == "turn/start")
         .expect("successor prompt must send turn/start after reconciliation");
     assert!(archive_pos < unarchive_pos && unarchive_pos < turn_start_pos);
+    assert!(!methods_on_successor
+        .iter()
+        .any(|m| matches!(m.as_str(), "turn/steer" | "turn/interrupt")));
 
     let turn_cfgs = read_json_lines(&turn_cfg_log);
     assert_eq!(turn_cfgs.len(), 1);
@@ -3145,6 +3252,7 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
         "already-reconciled continuation must not reload again: {methods_followup:?}"
     );
 
+    dispatch.abort();
     bridge2.finalize_for_shutdown().await;
     bridge1.finalize_for_shutdown().await;
     assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
