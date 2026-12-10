@@ -2770,10 +2770,16 @@ impl IdentityPort for Identity {
                     } else {
                         trimmed_name.to_string()
                     };
-                    // Never fail durable owner provisioning or hijack an existing agent's unique
-                    // display name: leave the durable human owner row unnamed when another
-                    // identity already owns that display label.
-                    let available_name = if agents.find_by_name(&candidate_name).await?.is_some() {
+                    // Never fail durable owner provisioning or hijack an existing agent's or app
+                    // session's unique display name: leave the durable human owner row unnamed
+                    // when another identity or session already owns that display label.
+                    let session_name_occupied = sessions
+                        .find_by_name_any_project(&candidate_name)
+                        .await?
+                        .is_some_and(|row| row.session_id != owner_session_id);
+                    let available_name = if agents.find_by_name(&candidate_name).await?.is_some()
+                        || session_name_occupied
+                    {
                         None
                     } else {
                         Some(candidate_name)
@@ -2800,6 +2806,21 @@ impl IdentityPort for Identity {
                 }
             };
 
+            let desired_session_name = match owner_row.name.as_deref() {
+                Some(name) => {
+                    let occupied = sessions
+                        .find_by_name_any_project(name)
+                        .await?
+                        .is_some_and(|row| row.session_id != owner_session_id);
+                    if occupied {
+                        None
+                    } else {
+                        Some(name.to_string())
+                    }
+                }
+                None => None,
+            };
+
             match sessions.find_by_session_id(&owner_session_id).await? {
                 Some(existing_session) => {
                     if existing_session.agent_id.as_deref() != Some(owner_row.agent_id.as_str()) {
@@ -2808,7 +2829,7 @@ impl IdentityPort for Identity {
                             .await?;
                         should_project = true;
                     }
-                    if let Some(name) = owner_row.name.as_deref() {
+                    if let Some(name) = desired_session_name.as_deref() {
                         if existing_session.name.as_deref() != Some(name) {
                             sessions.set_name(&owner_session_id, name).await?;
                         }
@@ -2818,7 +2839,7 @@ impl IdentityPort for Identity {
                     sessions
                         .create(NewSession {
                             session_id: owner_session_id.clone(),
-                            name: owner_row.name.clone(),
+                            name: desired_session_name,
                             agent: None,
                             kind: "local.human".into(),
                             role: Some("owner".into()),

@@ -419,7 +419,16 @@ async function materialize(
         await tx.execute({
           sql: `UPDATE bus_messages
                 SET to_agent_id = ?
-                WHERE kind = 'dm' AND to_agent_id IS NULL AND lower(to_name) = 'operator'`,
+                WHERE kind = 'dm' AND to_agent_id IS NULL
+                  AND (
+                    lower(to_name) = 'operator'
+                    OR (
+                      from_name = 'peer.delivery.failure'
+                      AND from_agent_id IS NULL
+                      AND json_extract(provenance_json, '$.kind') = 'notification'
+                      AND json_extract(provenance_json, '$.locality') = 'trusted'
+                    )
+                  )`,
           args: [agentId],
         });
         await tx.execute({
@@ -500,7 +509,16 @@ async function materialize(
         await tx.execute({
           sql: `UPDATE bus_messages
                 SET to_agent_id = ?
-                WHERE kind = 'dm' AND to_agent_id IS NULL AND lower(to_name) = 'operator'`,
+                WHERE kind = 'dm' AND to_agent_id IS NULL
+                  AND (
+                    lower(to_name) = 'operator'
+                    OR (
+                      from_name = 'peer.delivery.failure'
+                      AND from_agent_id IS NULL
+                      AND json_extract(provenance_json, '$.kind') = 'notification'
+                      AND json_extract(provenance_json, '$.locality') = 'trusted'
+                    )
+                  )`,
           args: [agentId],
         });
         await tx.execute({

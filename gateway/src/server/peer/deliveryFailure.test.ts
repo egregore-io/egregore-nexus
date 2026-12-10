@@ -245,7 +245,7 @@ describe("committed peer DM receiver failure", () => {
       },
     };
     const phone = await getDmHistory({
-      deps: { canonicalDb: async () => f.db } as ApiDeps,
+      deps: { canonicalDb: async () => f.db } as unknown as ApiDeps,
       params: { name: "receiver@remote" },
       req: { method: "GET", path: "/api/v1/dms/receiver@remote/history", query: {}, headers: {}, caller },
     });

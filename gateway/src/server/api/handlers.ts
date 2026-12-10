@@ -797,14 +797,19 @@ function isDmParticipant(
   allowed: boolean;
   matchesRecipient: boolean;
 } {
-  const callerAgentId = caller.agentId?.trim() || durableCallerAgentId?.trim() || undefined;
+  const directAgentId = caller.agentId?.trim() || undefined;
+  const resolvedDurableId = !directAgentId ? durableCallerAgentId?.trim() || undefined : undefined;
   const callerName = caller.name.trim();
-  const matchesRecipient = callerAgentId
-    ? parent.toAgentId === callerAgentId || (!parent.toAgentId && parent.toName === callerName)
-    : !parent.toAgentId && parent.toName === callerName;
-  const matchesSender = callerAgentId
-    ? parent.fromAgentId === callerAgentId || (!parent.fromAgentId && parent.fromName === callerName)
-    : !parent.fromAgentId && parent.fromName === callerName;
+  const matchesRecipient = directAgentId
+    ? parent.toAgentId === directAgentId
+    : resolvedDurableId
+      ? parent.toAgentId === resolvedDurableId || (!parent.toAgentId && parent.toName === callerName)
+      : !parent.toAgentId && parent.toName === callerName;
+  const matchesSender = directAgentId
+    ? parent.fromAgentId === directAgentId
+    : resolvedDurableId
+      ? parent.fromAgentId === resolvedDurableId || (!parent.fromAgentId && parent.fromName === callerName)
+      : !parent.fromAgentId && parent.fromName === callerName;
   if (isLocalOperatorCaller(caller)) {
     return { allowed: true, matchesRecipient: matchesRecipient || !matchesSender };
   }

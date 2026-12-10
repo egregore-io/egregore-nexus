@@ -328,6 +328,7 @@ export class PeerDeliveryFailureReporter {
       const messageId = `peer_failure_${report.reportId}`;
       const inserted = await insertCanonicalMessage(db, {
         messageId, kind: "dm", fromName: SOURCE, toName: this.deps.localOperatorName(),
+        ...(isHumanOwnerSender && rawAgentId ? { toAgentId: rawAgentId } : {}),
         body, summary: "Committed peer DM: receiver delivery failed",
         provenance: { from: SOURCE, kind: Kind.Notification, locality: Locality.Trusted },
         metadata: {
