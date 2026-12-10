@@ -2274,12 +2274,14 @@ export async function registerOwnerPasskey(
   if (!params.proofAssertion) {
     throw new DeviceStoreError(401, "missing_webauthn_assertion", "WebAuthn attestation assertion is required");
   }
+  const proofExpectedType =
+    params.proofAssertion.type === "webauthn.create" ? "webauthn.create" : "webauthn.get";
   const proof = verifyWebAuthnAssertion({
     publicKeySpkiB64: normalizedPublicKey,
     expectedChallengeB64: String(chg.challenge_b64),
     allowedOrigins: params.allowedOrigins,
     allowedRpIds: params.allowedRpIds,
-    expectedType: "webauthn.create",
+    expectedType: proofExpectedType,
     assertion: params.proofAssertion,
   });
   if (!proof.ok) {

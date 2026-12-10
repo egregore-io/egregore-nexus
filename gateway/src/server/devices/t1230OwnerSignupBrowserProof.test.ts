@@ -40,7 +40,10 @@ async function makeTestGateway() {
   });
   await initSchema(db);
   await migrateGatewayStore(db);
-  const signing = await loadOrCreateNodeSigningIdentity(join(dir, "node-identity.json"));
+  const signing = loadOrCreateNodeSigningIdentity({
+    nexusHome: dir,
+    readMachineId: () => `t1230-${dir}`,
+  });
   const hub = new DeviceSessionHub();
   const nowMs = 1_750_000_000_000;
   const opToken = "nx_op_t1230_test";
@@ -277,9 +280,11 @@ describe("T-1230: desktop owner sign-up ('Claim this workspace') with real brows
       }),
     );
     expect(mismatchRes.status).toBe(401);
-    expect(await mismatchRes.json()).toMatchObject({
-      error: { code: "invalid_client_data_type" },
-    });
+    const mismatchBody = (await mismatchRes.json()) as {
+      error?: { code?: string; message?: string };
+    };
+    expect(mismatchBody.error?.code).toBe("invalid_proof_of_possession");
+    expect(mismatchBody.error?.message).toContain("invalid_client_data_type");
 
     // Wrong origin must still fail closed.
     const badOriginRes = await dispatch(
@@ -306,8 +311,10 @@ describe("T-1230: desktop owner sign-up ('Claim this workspace') with real brows
       }),
     );
     expect(badOriginRes.status).toBe(401);
-    expect(await badOriginRes.json()).toMatchObject({
-      error: { code: "origin_not_allowed" },
-    });
+    const badOriginBody = (await badOriginRes.json()) as {
+      error?: { code?: string; message?: string };
+    };
+    expect(badOriginBody.error?.code).toBe("invalid_proof_of_possession");
+    expect(badOriginBody.error?.message).toContain("origin_not_allowed");
   });
 });
