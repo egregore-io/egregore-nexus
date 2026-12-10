@@ -78,6 +78,38 @@ impl TuiSubmitStrategy {
         }
     }
 
+    /// Inspect active footer rows strictly below a closed composer border for Claude's active-turn
+    /// interrupt hint (`esc to interrupt`). Returns `None` when no closed composer is visible
+    /// (mid-redraw or scrolled away), `Some(true)` while busy, and `Some(false)` when idle.
+    pub fn claude_footer_shows_interrupt_hint(self, pane: &str) -> Option<bool> {
+        if self != Self::Claude {
+            return None;
+        }
+        let located = self.locate_composer_region(pane)?;
+        if !located.closed {
+            return None;
+        }
+        let lines: Vec<&str> = pane.lines().collect();
+        let start = located.end_idx + 1;
+        if start >= lines.len() {
+            return Some(false);
+        }
+        let limit = (start + 4).min(lines.len());
+        for &line in &lines[start..limit] {
+            if is_agy_pure_rule_border(line) {
+                break;
+            }
+            if line
+                .replace('\u{a0}', " ")
+                .to_ascii_lowercase()
+                .contains("esc to interrupt")
+            {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
     /// Inspect active UI chrome (composer placeholder / footer / top detail header, never
     /// scrollback/body text) to determine whether the terminal is showing the agent's main
     /// conversation or a subagent's transcript / details view.

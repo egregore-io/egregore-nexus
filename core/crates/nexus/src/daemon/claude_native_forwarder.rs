@@ -194,6 +194,14 @@ struct ClaudeSubagentTracker {
     sink: HarnessSubagentSink,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeOpenTurnStopSnapshot {
+    pub(crate) end_offset: u64,
+    pub(crate) session_id: Option<String>,
+    pub(crate) prompt_id: Option<String>,
+    pub(crate) prompt: Option<String>,
+}
+
 pub(super) struct ClaudeActivity {
     model_switch: SwitchControl,
     model_switch_worker: bool,
@@ -1632,6 +1640,71 @@ impl ClaudeTurnCompletion {
     pub fn has_open_turn(&self) -> bool {
         let state = self.activity.lock().unwrap();
         state.valid_owner && state.open.is_some()
+    }
+    pub(crate) fn open_turn_snapshot_for_stop(&self) -> Option<ClaudeOpenTurnStopSnapshot> {
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner || state.ambiguous {
+            return None;
+        }
+        let open = state.open.as_ref()?;
+        Some(ClaudeOpenTurnStopSnapshot {
+            end_offset: open.end_offset,
+            session_id: open.session_id.clone(),
+            prompt_id: open.prompt_id.clone(),
+            prompt: open.prompt.clone(),
+        })
+    }
+    pub(crate) fn has_open_turn_at(&self, end_offset: u64) -> bool {
+        let state = self.activity.lock().unwrap();
+        state.valid_owner
+            && !state.ambiguous
+            && state
+                .open
+                .as_ref()
+                .is_some_and(|open| open.end_offset == end_offset)
+    }
+    /// Close an exact open foreground turn after an explicit Stop (`Esc`) aborted a pre-assistant
+    /// Claude turn (where Claude emits neither a `Stop` hook nor an `Interrupted` transcript row,
+    /// clears `esc to interrupt`, and returns the open turn's own prompt into the composer under
+    /// unchanged human keystrokes).
+    pub(crate) fn close_interrupted_open_turn_returned_to_composer(
+        &self,
+        snapshot: &ClaudeOpenTurnStopSnapshot,
+    ) -> bool {
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner || state.ambiguous {
+            return false;
+        }
+        let matches_open = state.open.as_ref().is_some_and(|open| {
+            open.end_offset == snapshot.end_offset
+                && open.session_id == snapshot.session_id
+                && open.prompt_id == snapshot.prompt_id
+        });
+        if !matches_open {
+            return false;
+        }
+        let Some(open) = state.open.take() else {
+            return false;
+        };
+        state.unknown = false;
+        state.ambiguous = false;
+        state.transcript_turn = ClaudeTurnAncestry::default();
+        state.revision = state.revision.saturating_add(1);
+        let inputs = self.accepted_inputs.lock().unwrap();
+        for pending in inputs.iter() {
+            if pending.receipt.as_ref().is_some_and(|receipt| {
+                receipt.session_id == open.session_id
+                    && receipt.prompt_id == open.prompt_id
+                    && receipt.end_offset <= open.end_offset
+            }) {
+                pending.terminal.store(true, Ordering::SeqCst);
+            }
+        }
+        drop(inputs);
+        drop(state);
+        self.signal();
+        self.submission_notify.notify_waiters();
+        true
     }
     pub fn is_unknown(&self) -> bool {
         self.activity.lock().unwrap().unknown
