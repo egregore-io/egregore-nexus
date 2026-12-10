@@ -13,6 +13,7 @@
 // insert, Escape closes. Every `@name` of a known member in the sent text is passed to
 // `onSend` as `mention`, so the Gateway receives real mentions instead of `[]`.
 import { useRef, useState } from "react";
+import { ArrowUp } from "lucide-react";
 
 import { cn } from "@shared/ui";
 
@@ -37,6 +38,11 @@ export interface ComposerProps {
   disabledReason?: string;
   /** Members offered for `@` autocomplete and recognised as mentions on send. */
   mentionCandidates?: MentionCandidate[];
+  /**
+   * Phone layout: one row (field + round send button) in normal flow above the home-indicator
+   * inset. Return inserts a new line; the button sends.
+   */
+  phone?: boolean;
 }
 
 const MAX_SUGGESTIONS = 8;
@@ -98,6 +104,7 @@ export function Composer({
   status,
   disabledReason,
   mentionCandidates = [],
+  phone = false,
 }: ComposerProps) {
   const editorRef = useRef<HTMLDivElement>(null);
   // Synchronous in-flight guard. `sending` (state) can't gate double-submits: two
@@ -179,7 +186,12 @@ export function Composer({
   return (
     <form
       aria-label={label}
-      className="relative mx-auto mb-[18px] mt-1 w-full max-w-chat px-6"
+      className={cn(
+        "relative mx-auto w-full max-w-chat",
+        phone
+          ? "border-t border-border-subtle px-3 pt-2 pb-[max(10px,env(safe-area-inset-bottom))]"
+          : "mb-[18px] mt-1 px-6",
+      )}
       onSubmit={(e) => {
         e.preventDefault();
         void submit();
@@ -227,6 +239,7 @@ export function Composer({
           ))}
         </ul>
       )}
+      <div className={phone ? "flex items-end gap-2" : undefined}>
       <div
         ref={editorRef}
         // Disabled (e.g. remote agent unreachable): not editable, but the draft is kept.
@@ -266,8 +279,9 @@ export function Composer({
               return;
             }
           }
-          // Enter sends; Shift+Enter inserts a newline (only when live).
-          if (onSend && !disabledReason && e.key === "Enter" && !e.shiftKey) {
+          // Enter sends; Shift+Enter inserts a newline (only when live). On the phone Return
+          // inserts a new line and the button sends.
+          if (!phone && onSend && !disabledReason && e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
             void submit();
           }
@@ -275,11 +289,29 @@ export function Composer({
         className={cn(
           "min-h-[44px] rounded-bubble border border-border-strong bg-surface-inset px-3.5 py-[11px]",
           "text-[15px] text-text-read outline-none",
+          phone && "max-h-[40vh] min-w-0 flex-1 overflow-y-auto rounded-[22px] text-[16px]",
           "focus:border-[color:var(--lens-focus-halo)]",
           "empty:before:text-text-faint empty:before:content-[attr(data-placeholder)]",
           disabledReason && "cursor-not-allowed opacity-60",
         )}
       />
+      {phone && (
+        <button
+          type="submit"
+          aria-label="Send"
+          disabled={!onSend || sending || !!disabledReason}
+          title={disabledReason}
+          className={cn(
+            "grid h-11 w-11 shrink-0 place-items-center rounded-full border border-white/[0.08] bg-bg-tertiary",
+            "text-text-normal outline-none transition-colors hover:bg-bg-hover focus-visible:ring-2 focus-visible:ring-white/20",
+            "disabled:cursor-not-allowed disabled:opacity-50",
+          )}
+        >
+          <ArrowUp aria-hidden="true" size={20} strokeWidth={2} />
+        </button>
+      )}
+      </div>
+      {!phone && (
       <div className="mt-2 flex justify-end">
         <button
           type="submit"
@@ -296,6 +328,7 @@ export function Composer({
           {sending ? "Sending…" : "Send"}
         </button>
       </div>
+      )}
     </form>
   );
 }

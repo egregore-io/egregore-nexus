@@ -12,6 +12,8 @@ import { cn } from "../cn";
 export type PresenceValue =
   | Presence
   | "online"
+  // Present but not working (the Gateway's `idle`). Shown as a hollow online-hued ring.
+  | "idle"
   | "busy"
   | "offline"
   | "needs_setup"
@@ -27,6 +29,7 @@ export interface PresenceDotProps extends HTMLAttributes<HTMLSpanElement> {
 
 const colorFor: Record<string, string> = {
   online: "bg-status-online",
+  idle: "bg-transparent shadow-[inset_0_0_0_1.5px_var(--lens-online)]",
   busy: "bg-status-busy",
   offline: "bg-status-offline",
   needs_setup: "bg-status-busy",
@@ -36,6 +39,7 @@ const colorFor: Record<string, string> = {
 
 const labelFor: Record<string, string> = {
   online: "Online",
+  idle: "Idle",
   busy: "Busy",
   offline: "Offline",
   needs_setup: "Needs setup",
@@ -59,7 +63,7 @@ export function PresenceDot({
         "inline-block shrink-0 rounded-full",
         // Ring the dot in the canvas color so it reads cleanly when overlaid on
         // an avatar; offline gets no ring to recede.
-        key !== "offline" && key !== "unreachable" && "ring-2 ring-black/80",
+        key !== "offline" && key !== "unreachable" && key !== "idle" && "ring-2 ring-black/80",
         colorFor[key] ?? "bg-status-offline",
         dim,
         className,

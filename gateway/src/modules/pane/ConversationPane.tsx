@@ -13,6 +13,9 @@
 import { hasDeviceScope } from "@app/deviceAuth";
 import { useCurrentIdentity, useIdentityName } from "@app/identity";
 import type { ReactNode } from "react";
+import { useNavigate } from "@tanstack/react-router";
+
+import { useIsPhone } from "@app/viewport";
 
 import { Composer, type MentionCandidate } from "./Composer";
 import { useMentionCandidates } from "./liveData";
@@ -62,8 +65,12 @@ export function ConversationPane({
   actions,
   mentionCandidates,
 }: ConversationPaneProps) {
+  const phone = useIsPhone();
   return (
     <section className="flex min-h-0 flex-1 flex-col">
+      {phone ? (
+        <PhonePaneHead view={view} actions={actions} />
+      ) : (
       <PaneHead
         title={view.title}
         topic={view.topic}
@@ -74,12 +81,15 @@ export function ConversationPane({
         faces={view.faces}
         actions={actions}
       />
+      )}
       <Thread
         items={items}
         aria-label={`Messages in ${view.title}`}
         textRenderer={textRenderer}
+        layout={phone ? "bubbles" : "rows"}
       />
       <Composer
+        phone={phone}
         status={composerStatus}
         placeholder={view.composerPlaceholder ?? `Message ${view.title}`}
         label={view.composerLabel ?? `Message ${view.title}`}
@@ -88,6 +98,23 @@ export function ConversationPane({
         mentionCandidates={mentionCandidates}
       />
     </section>
+  );
+}
+
+/** The pushed-screen header on the phone: Back returns to the tab the operator came from. */
+function PhonePaneHead({ view, actions }: { view: ConversationView; actions?: ReactNode }) {
+  const navigate = useNavigate();
+  return (
+    <PaneHead
+      title={view.title}
+      topic={view.topic}
+      subtitle={view.subtitle}
+      glyph={view.glyph}
+      presence={view.presence}
+      remoteNode={view.remoteNode}
+      actions={actions}
+      onBack={() => void navigate({ to: "/" })}
+    />
   );
 }
 

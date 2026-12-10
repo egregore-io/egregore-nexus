@@ -6,7 +6,7 @@
 // server-only module is pulled into the client bundle; only `fetch` + mappers
 // live here. When a source is empty the hooks return `[]` — callers render an
 // honest empty state, never a placeholder.
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import type {
   Source,
@@ -36,8 +36,10 @@ import {
   gatewayError,
   GatewayRequestError,
   isUnreachable,
+  memberPresence,
   normalizePresence,
   parseQualifiedName,
+  presenceLabel,
   remoteNodeOf,
   unreachableReason,
 } from "./remoteMember";
@@ -790,7 +792,14 @@ export function useDmView(agentReference: string): ConversationView {
       name: displayName,
       ...(m?.agentId ? { agentId: m.agentId } : {}),
     },
-    presence: presenceOf(m?.presence),
+    presence: m ? memberPresence(m.presence) : presenceOf(undefined),
+    ...(m
+      ? {
+          subtitle: [presenceLabel(memberPresence(m.presence)), m.currentWork?.trim()]
+            .filter(Boolean)
+            .join(" · "),
+        }
+      : {}),
     ...(node
       ? {
           remoteNode: node,
@@ -801,6 +810,123 @@ export function useDmView(agentReference: string): ConversationView {
     composerPlaceholder: `Message ${displayName}`,
     composerLabel: `Message ${displayName}`,
   };
+}
+
+// ── needs you: pending permission requests (owner sessions only) ─────────────
+
+/** One pending `session/request_permission` an agent is waiting on. */
+export interface PendingPermission {
+  agentId: string;
+  name: string;
+  sessionId: string;
+  runtimeId: string;
+  requestId: string;
+  /** What the agent asks to do (the tool call title). */
+  title: string;
+  allowOptionId?: string;
+  denyOptionId?: string;
+}
+
+interface AcpRequestOption {
+  optionId?: string;
+  kind?: string;
+}
+
+interface AcpRequestItem {
+  requestId?: string;
+  runtimeId?: string;
+  method?: string;
+  params?: {
+    toolCall?: { title?: string; kind?: string };
+    options?: AcpRequestOption[];
+  };
+}
+
+const NEEDS_YOU_REFETCH_MS = 15_000;
+
+/**
+ * Pending permission/approval requests across the local agents, read from the existing
+ * per-session `GET /api/v1/sessions/:id/acp-requests` (one call per present agent; the members
+ * row carries no pending count yet). Only an owner (passkey or local operator) may read them:
+ * the Gateway refuses scoped device keys, so pass `enabled = false` for those and nothing is sent.
+ * Agent questions (`elicitation/create`) are answered in the DM, so they are not listed here.
+ */
+export function useNeedsYou(enabled: boolean): PendingPermission[] {
+  const members = useMembers();
+  const agents = (members.data ?? []).filter(
+    (m) =>
+      isAgentMember(m) &&
+      !m.remote &&
+      typeof m.agentId === "string" &&
+      m.agentId.length > 0 &&
+      typeof m.sessionId === "string" &&
+      m.sessionId.length > 0 &&
+      normalizePresence(m.presence) !== "offline",
+  );
+  const results = useQueries({
+    queries: agents.map((m) => ({
+      queryKey: [...qk.members("all"), "acp-requests", m.sessionId],
+      enabled,
+      refetchInterval: () => (enabled ? visibleFallbackIntervalFor(NEEDS_YOU_REFETCH_MS) : false),
+      retry: false,
+      queryFn: async (): Promise<PendingPermission[]> => {
+        const res = await gatewayFetch(
+          `/api/v1/sessions/${encodeURIComponent(m.sessionId)}/acp-requests?agentId=${encodeURIComponent(m.agentId!)}`,
+          { headers: { accept: "application/json" } },
+        );
+        if (!res.ok) return [];
+        const body = (await res.json()) as { runtimeId?: string; items?: AcpRequestItem[] };
+        return (body.items ?? [])
+          .filter((item) => item.method === "session/request_permission" && item.requestId)
+          .map((item) => {
+            const options = item.params?.options ?? [];
+            const allow = options.find((o) => o.kind?.startsWith("allow"));
+            const deny = options.find((o) => o.kind?.startsWith("reject"));
+            return {
+              agentId: m.agentId!,
+              name: m.name,
+              sessionId: m.sessionId,
+              runtimeId: item.runtimeId ?? body.runtimeId ?? m.sessionId,
+              requestId: item.requestId!,
+              title: item.params?.toolCall?.title?.trim() || "Permission request",
+              ...(allow?.optionId ? { allowOptionId: allow.optionId } : {}),
+              ...(deny?.optionId ? { denyOptionId: deny.optionId } : {}),
+            };
+          });
+      },
+    })),
+  });
+  return enabled ? results.flatMap((r) => r.data ?? []) : [];
+}
+
+function visibleFallbackIntervalFor(ms: number): number | false {
+  return typeof document !== "undefined" && document.hidden ? false : ms;
+}
+
+/** Allow or deny a pending permission request (`POST …/acp-requests/:id/respond`). */
+export function useRespondPermission() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ request, allow }: { request: PendingPermission; allow: boolean }) => {
+      const optionId = allow ? request.allowOptionId : request.denyOptionId;
+      const outcome = optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" };
+      const res = await gatewayFetch(
+        `/api/v1/sessions/${encodeURIComponent(request.sessionId)}/acp-requests/${encodeURIComponent(request.requestId)}/respond?agentId=${encodeURIComponent(request.agentId)}`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ runtimeId: request.runtimeId, method: "session/request_permission", outcome }),
+        },
+      );
+      if (!res.ok) throw await gatewayError(res, `respond → HTTP ${res.status}`);
+      return res.json().catch(() => ({}));
+    },
+    onSuccess: (_data, { request }) => {
+      void queryClient.invalidateQueries({
+        queryKey: [...qk.members("all"), "acp-requests", request.sessionId],
+      });
+    },
+  });
 }
 
 /**

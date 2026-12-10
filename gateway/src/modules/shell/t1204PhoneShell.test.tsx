@@ -12,6 +12,7 @@ import {
 } from "@tanstack/react-router";
 
 import { AppProviders } from "@app/providers";
+import { ConversationPane } from "@modules/pane/ConversationPane";
 
 import { AppShell } from "./AppShell";
 
@@ -135,9 +136,17 @@ function renderShell(initialPath = "/") {
       path,
       component: () => <div data-testid={`view-${path}`}>{path}</div>,
     });
+  // The DM route renders the real conversation pane, whose phone header carries Back.
+  const dm = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/dm/$agent",
+    component: () => (
+      <ConversationPane view={{ key: "a_vega", title: "vega", presence: "busy" }} items={[]} />
+    ),
+  });
   const routeTree = rootRoute.addChildren([
     stub("/"), stub("/members"), stub("/admin"), stub("/pub"), stub("/search"),
-    stub("/c/$channel"), stub("/dm/$agent"),
+    stub("/c/$channel"), dm,
   ]);
   const router = createRouter({
     routeTree,
@@ -187,7 +196,9 @@ describe("AppShell phone layout", () => {
     fireEvent.click(within(list).getByText("vega").closest("a")!);
     await waitFor(() => expect(router.state.location.pathname).toBe("/dm/a_vega"));
     expect(screen.queryByRole("navigation", { name: "Sections" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Back" })).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Back" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+    expect(await screen.findByRole("navigation", { name: "Sections" })).toBeInTheDocument();
   });
 
   it("shows Needs you with Allow/Deny for an owner and answers the pending permission request", async () => {

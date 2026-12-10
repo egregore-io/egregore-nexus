@@ -2,7 +2,7 @@
 // operator's own message. `fromSelf: true` is the only Gateway mark for "mine"; a notification
 // (fromKind "notification", e.g. nexus or peer.delivery.failure) or a batch envelope is a system row
 // even when its `from` happens to equal the operator's display name.
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { historyRowsToPaneMessages, type GatewayHistoryRow } from "./messageHistory";
@@ -74,7 +74,7 @@ describe("T-1205 Thread rendering (phone bubbles)", () => {
   it("opens a batch row to list each message under its real sender", () => {
     render(<Thread items={historyRowsToPaneMessages(rows, you)} layout="bubbles" />);
     const toggle = screen.getByRole("button", { name: /3 messages delivered together/i });
-    toggle.click();
+    fireEvent.click(toggle);
     const region = screen.getByRole("list", { name: /3 messages delivered together/i });
     expect(within(region).getAllByRole("listitem").map((li) => li.getAttribute("data-sender"))).toEqual([
       "trisha",

@@ -5,7 +5,7 @@
 // primitives (Chip, Avatar, Streamdown markdown, code/mention/streaming/toolcall
 // parts) — not raw markup. Tokens only.
 import { useEffect, useRef, useState } from "react";
-import { ArrowDown } from "lucide-react";
+import { AlertTriangle, ArrowDown, Bell, ChevronDown, Layers } from "lucide-react";
 import { Streamdown } from "streamdown";
 
 import {
@@ -21,9 +21,16 @@ import {
 } from "@shared/ui";
 
 import { MEMBER_NAME_CLASS, NodeBadge } from "./remoteMember";
-import { isDaySep, type Block, type Inline, type PaneMessage, type ThreadItem } from "./types";
+import { isDaySep, type Block, type Inline, type PaneMessage, type SystemRow, type ThreadItem } from "./types";
 
 export type ThreadTextRenderer = "inline" | "streamdown";
+
+/**
+ * `rows` is the desktop log (avatar gutter + head for every message). `bubbles` is the phone
+ * layout: the operator's own messages sit in a right-aligned bubble, everyone else keeps the
+ * avatar + name head. System rows (notifications, delivered batches) look the same in both.
+ */
+export type ThreadLayout = "rows" | "bubbles";
 
 const AUTO_SCROLL_RESUME_THRESHOLD_PX = 8;
 
@@ -34,6 +41,7 @@ export interface ThreadProps {
   textRenderer?: ThreadTextRenderer;
   /** Keep the newest rendered message in view as live stream rows arrive. */
   autoScroll?: boolean;
+  layout?: ThreadLayout;
 }
 
 export function Thread({
@@ -41,6 +49,7 @@ export function Thread({
   "aria-label": ariaLabel = "Messages",
   textRenderer = "streamdown",
   autoScroll = true,
+  layout = "rows",
 }: ThreadProps) {
   const logRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
@@ -105,8 +114,12 @@ export function Thread({
         {items.map((item, i) =>
           isDaySep(item) ? (
             <DaySeparator key={`sep-${i}`} label={item.sep} />
+          ) : item.system ? (
+            <SystemRowView key={item.id} row={item.system} time={item.time} />
+          ) : layout === "bubbles" && item.isYou ? (
+            <SelfBubble key={item.id} msg={item} textRenderer={textRenderer} />
           ) : (
-            <MessageRow key={item.id} msg={item} textRenderer={textRenderer} />
+            <MessageRow key={item.id} msg={item} textRenderer={textRenderer} compact={layout === "bubbles"} />
           ),
         )}
       </div>
@@ -141,20 +154,101 @@ function DaySeparator({ label }: { label: string }) {
   );
 }
 
+/** A dashed, centred system row that opens to its contents (each under its real sender). */
+function SystemRowView({ row, time }: { row: SystemRow; time?: string }) {
+  const [open, setOpen] = useState(false);
+  const Icon = row.alert ? AlertTriangle : row.kind === "batch" ? Layers : Bell;
+  return (
+    <div data-system-row={row.kind} className="mx-auto flex max-w-chat flex-col items-center px-4 py-1.5 sm:px-6">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className={cn(
+          "flex min-h-[36px] max-w-full items-center gap-2 rounded-pill border border-dashed px-3.5 py-1.5",
+          "text-[13px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-white/20",
+          row.alert
+            ? "border-[color:var(--lens-alert)]/50 text-[color:var(--lens-alert)]"
+            : "border-border-strong text-text-muted hover:text-text-normal",
+        )}
+      >
+        <Icon aria-hidden="true" size={14} strokeWidth={1.8} className="shrink-0" />
+        <span className="min-w-0 truncate">{row.label}</span>
+        <ChevronDown
+          aria-hidden="true"
+          size={14}
+          strokeWidth={1.8}
+          className={cn("shrink-0 transition-transform", open && "rotate-180")}
+        />
+      </button>
+      {open && (
+        <ul
+          aria-label={row.label}
+          className="mt-1.5 w-full overflow-hidden rounded-btn border border-border-subtle bg-bg-tertiary"
+        >
+          {row.items.map((item, i) => (
+            <li
+              key={i}
+              data-sender={item.who}
+              className="flex items-start gap-2.5 border-b border-border-subtle px-3 py-2 text-[13px] last:border-b-0"
+            >
+              {row.kind === "batch" && (
+                <span className="grid h-6 w-6 shrink-0 place-items-center rounded-full border border-border-subtle text-[11px] font-semibold text-text-normal">
+                  {item.glyph}
+                </span>
+              )}
+              <p className="min-w-0 flex-1 break-words text-text-read">
+                {row.kind === "batch" && <span className="font-semibold text-text-normal">{item.who}</span>}
+                {row.kind === "batch" && item.where && <span className="text-text-faint"> {item.where}</span>}
+                {row.kind === "batch" && <span className="text-text-faint"> · </span>}
+                {item.body}
+              </p>
+              {i === 0 && time && <time className="shrink-0 font-mono text-[11px] text-text-faint">{time}</time>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/** The operator's own message on the phone: a right-aligned bubble with its time below. */
+function SelfBubble({ msg, textRenderer }: { msg: PaneMessage; textRenderer: ThreadTextRenderer }) {
+  return (
+    <article data-self-bubble="" aria-label="You" className="mx-auto flex max-w-chat flex-col items-end px-4 py-1.5">
+      <div className="max-w-[80%] rounded-[16px] border border-white/[0.08] bg-bg-tertiary px-3.5 py-2.5">
+        {msg.blocks.map((block, i) => (
+          <BlockView key={i} block={block} textRenderer={textRenderer} />
+        ))}
+      </div>
+      {msg.time && <time className="mt-1 font-mono text-[11px] text-text-faint">{msg.time}</time>}
+    </article>
+  );
+}
+
 const presenceRing: Record<string, string> = {
   online: "after:bg-online",
+  idle: "after:bg-bg-primary after:shadow-[inset_0_0_0_1.5px_var(--lens-online)]",
   busy: "after:bg-busy",
   offline: "after:bg-offline",
   unreachable: "after:bg-transparent after:shadow-[inset_0_0_0_1.5px_var(--lens-alert)]",
 };
 
-function MessageRow({ msg, textRenderer }: { msg: PaneMessage; textRenderer: ThreadTextRenderer }) {
+function MessageRow({
+  msg,
+  textRenderer,
+  compact = false,
+}: {
+  msg: PaneMessage;
+  textRenderer: ThreadTextRenderer;
+  compact?: boolean;
+}) {
   const presenceKey = String(msg.presence ?? "");
   return (
     <article
       className={cn(
-        "mx-auto grid max-w-chat px-6 py-[7px]",
-        "grid-cols-[52px_1fr] hover:bg-[color:var(--lens-fill-hover)]",
+        "mx-auto grid max-w-chat py-[7px]",
+        compact ? "grid-cols-[40px_1fr] px-4" : "grid-cols-[52px_1fr] px-6 hover:bg-[color:var(--lens-fill-hover)]",
       )}
     >
       {/* avatar gutter */}
@@ -184,7 +278,8 @@ function MessageRow({ msg, textRenderer }: { msg: PaneMessage; textRenderer: Thr
             {msg.who}
           </span>
           {msg.node && <NodeBadge node={msg.node} fullName={msg.who} className="self-center" />}
-          <Chip variant={msg.chip === "you" ? "you" : "default"}>{msg.chip}</Chip>
+          {!compact && <Chip variant={msg.chip === "you" ? "you" : "default"}>{msg.chip}</Chip>}
+          {msg.autoReply && <Chip variant="default">auto</Chip>}
           {msg.streaming ? (
             <StreamingIndicator />
           ) : (

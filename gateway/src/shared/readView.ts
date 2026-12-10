@@ -198,6 +198,8 @@ export interface WhoamiRow {
   entityKind?: string;
   role?: "owner" | "device";
   ownerName?: string | null;
+  /** `owner:<deviceId>` for an owner passkey session (marks "This phone"). */
+  principalId?: string;
   devicePrincipal?: DevicePrincipalSummary;
   tier: string;
   presence: string;
