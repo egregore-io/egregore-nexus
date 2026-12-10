@@ -1,0 +1,662 @@
+//! T-898 slice 1: SDK system identities (core registry, operator-only daemon IPC methods and
+//! credential-bound `app` registration).
+//!
+//! A system identity is a durable `agents` row owned by the local operator, role `system`, tier
+//! `agent`. It holds its OWN runtime credential (the identity's permission set) and acts as itself;
+//! the owner's authority is only the cap and is never presented at request time.
+
+// The composed daemon IPC future exceeds the default test crate layout depth.
+#![recursion_limit = "256"]
+
+use std::sync::Arc;
+
+use nexus::daemon::{daemon_ipc, AppState};
+use nexus_common::{hash_runtime_credential, Config};
+use nexus_contracts::{
+    codes, AgentId, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DaemonIpcResponse, Kind,
+    RegisterRequest, Tier, Whoami, DAEMON_IPC_PROTOCOL_VERSION,
+};
+use nexus_store::repos::{
+    AgentCredentials, Agents, Metadata, MetadataEntity, NewAgent, NewAgentCredential, Sessions,
+};
+use nexus_store::Store;
+use serde_json::{json, Value};
+
+const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+const METHODS: [&str; 5] = [
+    "local.system.ensure",
+    "local.system.list",
+    "local.system.show",
+    "local.system.revoke",
+    "local.system.restore",
+];
+
+async fn state() -> AppState {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::wire(store, &Config::default());
+    state
+        .wait_for_runtime_identity_ready()
+        .await
+        .expect("runtime identity ready");
+    state
+}
+
+fn hid(s: &str) -> nexus_contracts::HarnessId {
+    nexus_contracts::HarnessId::new(s).expect("valid harness id literal")
+}
+
+fn operator() -> DaemonIpcCaller {
+    DaemonIpcCaller {
+        name: Some("transport".into()),
+        project: "default".into(),
+        session_id: Some("local-operator".into()),
+        runtime_id: Some("local-operator".into()),
+        agent_id: None,
+        client_key: None,
+        kind: Kind::Human,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+        tier: Tier::Admin,
+        device_authority: None,
+    }
+}
+
+async fn call(
+    state: &AppState,
+    caller: Option<DaemonIpcCaller>,
+    method: &str,
+    params: Value,
+) -> DaemonIpcResponse {
+    daemon_ipc::handle_request(
+        state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: format!("rpc-{method}"),
+            caller,
+            call: DaemonIpcCall::Query {
+                method: method.into(),
+                params,
+            },
+        },
+    )
+    .await
+}
+
+async fn ok(state: &AppState, method: &str, params: Value) -> Value {
+    let response = call(state, Some(operator()), method, params).await;
+    assert!(
+        response.error.is_none(),
+        "{method} failed: {:?}",
+        response.error
+    );
+    response.result.expect("result")
+}
+
+fn ensure_params(name: &str, path: &str, sha: &str) -> Value {
+    json!({"name": name, "fingerprint": {"path": path, "sha256": sha}})
+}
+
+async fn ensure(state: &AppState, name: &str, sha: &str) -> Value {
+    ok(
+        state,
+        "local.system.ensure",
+        ensure_params(name, &format!("/opt/scripts/{name}.py"), sha),
+    )
+    .await
+}
+
+fn credential_of(value: &Value) -> Option<String> {
+    value
+        .get("credential")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn events(show: &Value) -> Vec<String> {
+    show["activity"]
+        .as_array()
+        .expect("activity array")
+        .iter()
+        .map(|entry| entry["event"].as_str().expect("event").to_string())
+        .collect()
+}
+
+fn app_register(name: &str, agent_id: &str, credential: Option<String>) -> RegisterRequest {
+    RegisterRequest {
+        agent_id: Some(AgentId(agent_id.into())),
+        name: Some(name.into()),
+        harness: hid("other"),
+        harness_session_id: format!("harness-{name}"),
+        project: "default".into(),
+        client_key: format!("client-{name}"),
+        runtime_credential: credential,
+        tier: Tier::Agent,
+        kind: Some(Kind::App),
+        locality: Default::default(),
+        access: None,
+        role: None,
+        cwd: None,
+    }
+}
+
+async fn registered_agent_caller(state: &AppState) -> DaemonIpcCaller {
+    let registered = state
+        .identity
+        .register(RegisterRequest {
+            agent_id: None,
+            name: Some("plain-agent".into()),
+            harness: hid("other"),
+            harness_session_id: "harness-plain-agent".into(),
+            project: "default".into(),
+            client_key: "client-plain-agent".into(),
+            runtime_credential: None,
+            tier: Tier::Agent,
+            kind: Some(Kind::Agent),
+            locality: Default::default(),
+            access: None,
+            role: None,
+            cwd: None,
+        })
+        .await
+        .unwrap();
+    DaemonIpcCaller {
+        name: Some("plain-agent".into()),
+        project: "default".into(),
+        session_id: Some(registered.session_id.0.clone()),
+        agent_id: registered.agent_id.as_ref().map(|id| id.0.clone()),
+        runtime_id: Some(registered.session_id.0.clone()),
+        client_key: Some("client-plain-agent".into()),
+        kind: Kind::Agent,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+        tier: Tier::Agent,
+        device_authority: None,
+    }
+}
+
+#[tokio::test]
+async fn ensure_creates_once_then_reuses_and_returns_the_credential_only_once() {
+    let state = state().await;
+    let first = ensure(&state, "buildbox-watch", SHA_A).await;
+    let agent_id = first["agentId"].as_str().expect("agentId").to_string();
+    assert!(agent_id.starts_with("a_"), "{first}");
+    assert_eq!(first["name"], "buildbox-watch");
+    let secret = credential_of(&first).expect("first ensure mints the credential");
+
+    let second = ensure(&state, "buildbox-watch", SHA_A).await;
+    assert_eq!(second["agentId"], agent_id.as_str());
+    assert_eq!(credential_of(&second), None, "{second}");
+
+    // A durable agent row owned by the local operator, tier agent (never admin), role system.
+    let row = Agents::new(&state.store)
+        .find_by_id(&agent_id)
+        .await
+        .unwrap()
+        .expect("identity row");
+    assert_eq!(row.name.as_deref(), Some("buildbox-watch"));
+    assert_eq!(row.tier, "agent");
+    assert_eq!(row.owner_session_id.as_deref(), Some("local-operator"));
+    let metadata = Metadata::new(&state.store)
+        .get("", MetadataEntity::Agent, &agent_id)
+        .await
+        .unwrap()
+        .metadata;
+    assert_eq!(metadata["role"], "system");
+
+    // The identity's own credential: stored hashed, scoped with runtime:register, exactly one.
+    let credentials = AgentCredentials::new(&state.store)
+        .find_active(&agent_id)
+        .await
+        .unwrap();
+    assert_eq!(credentials.len(), 1);
+    assert_eq!(credentials[0].secret_hash, hash_runtime_credential(&secret));
+    assert!(!credentials[0].secret_hash.contains(&secret));
+    let scopes: Vec<String> = serde_json::from_str(&credentials[0].scopes_json).unwrap();
+    assert!(scopes.iter().any(|scope| scope == "runtime:register"), "{scopes:?}");
+
+    let list = ok(&state, "local.system.list", Value::Null).await;
+    assert_eq!(list.as_array().expect("list array").len(), 1, "{list}");
+}
+
+#[tokio::test]
+async fn ensure_mints_a_fresh_credential_when_the_identity_has_none_active() {
+    let state = state().await;
+    let first = ensure(&state, "pm-notice", SHA_A).await;
+    let agent_id = first["agentId"].as_str().unwrap().to_string();
+    let credentials = AgentCredentials::new(&state.store);
+    for credential in credentials.find_active(&agent_id).await.unwrap() {
+        credentials.revoke(&credential.credential_id).await.unwrap();
+    }
+    let again = ensure(&state, "pm-notice", SHA_A).await;
+    assert_eq!(again["agentId"], agent_id.as_str());
+    let fresh = credential_of(&again).expect("missing credential is re-minted");
+    assert_ne!(Some(fresh), credential_of(&first));
+    assert_eq!(credentials.find_active(&agent_id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn fingerprint_change_is_recorded_and_never_rekeys() {
+    let state = state().await;
+    let first = ensure(&state, "stuck-watch", SHA_A).await;
+    let changed = ensure(&state, "stuck-watch", SHA_B).await;
+    assert_eq!(changed["agentId"], first["agentId"]);
+    assert_eq!(credential_of(&changed), None);
+
+    let show = ok(&state, "local.system.show", json!({"name": "stuck-watch"})).await;
+    assert_eq!(show["agentId"], first["agentId"]);
+    assert_eq!(show["fingerprint"]["sha256"], SHA_B);
+    assert_eq!(show["fingerprint"]["path"], "/opt/scripts/stuck-watch.py");
+    let recorded = events(&show);
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|event| *event == "fingerprint_changed")
+            .count(),
+        1,
+        "{recorded:?}"
+    );
+    let entry = show["activity"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["event"] == "fingerprint_changed")
+        .unwrap();
+    assert_eq!(entry["from"]["sha256"], SHA_A);
+    assert_eq!(entry["to"]["sha256"], SHA_B);
+
+    // An unchanged fingerprint records nothing new.
+    ensure(&state, "stuck-watch", SHA_B).await;
+    let show = ok(&state, "local.system.show", json!({"name": "stuck-watch"})).await;
+    assert_eq!(events(&show).len(), recorded.len());
+    assert_eq!(
+        Agents::new(&state.store)
+            .find_all_by_name("stuck-watch")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn list_show_revoke_restore_round_trip() {
+    let state = state().await;
+    let alpha = ensure(&state, "alpha", SHA_A).await;
+    ensure(&state, "beta", SHA_B).await;
+    let alpha_id = alpha["agentId"].as_str().unwrap().to_string();
+
+    let list = ok(&state, "local.system.list", Value::Null).await;
+    let list = list.as_array().expect("array");
+    assert_eq!(list.len(), 2);
+    for entry in list {
+        assert_eq!(entry["state"], "active", "{entry}");
+        assert!(entry["owner"].as_str().is_some_and(|o| !o.is_empty()), "{entry}");
+        assert!(entry["createdAt"].as_i64().is_some(), "{entry}");
+        assert!(entry["fingerprint"]["sha256"].is_string(), "{entry}");
+    }
+
+    let revoked = ok(&state, "local.system.revoke", json!({"name": "alpha"})).await;
+    assert_eq!(revoked["state"], "revoked");
+    assert!(AgentCredentials::new(&state.store)
+        .find_active(&alpha_id)
+        .await
+        .unwrap()
+        .is_empty());
+    let list = ok(&state, "local.system.list", Value::Null).await;
+    let states: Vec<(String, String)> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["name"].as_str().unwrap().to_string(),
+                entry["state"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert!(states.contains(&("alpha".into(), "revoked".into())), "{states:?}");
+    assert!(states.contains(&("beta".into(), "active".into())), "{states:?}");
+
+    let restored = ok(&state, "local.system.restore", json!({"name": "alpha"})).await;
+    assert_eq!(restored["state"], "active");
+    let again = ensure(&state, "alpha", SHA_A).await;
+    assert_eq!(again["agentId"], alpha_id.as_str());
+    assert!(
+        credential_of(&again).is_some(),
+        "restore then ensure mints a new credential: {again}"
+    );
+
+    let show = ok(&state, "local.system.show", json!({"name": "alpha"})).await;
+    assert_eq!(show["state"], "active");
+    assert_eq!(
+        events(&show),
+        vec![
+            "created",
+            "credential_minted",
+            "revoked",
+            "restored",
+            "credential_minted"
+        ]
+    );
+
+    let missing = call(
+        &state,
+        Some(operator()),
+        "local.system.show",
+        json!({"name": "nope"}),
+    )
+    .await;
+    assert_eq!(missing.error.expect("not found").code, codes::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn revoked_identity_is_refused_and_not_recreated_by_ensure() {
+    let state = state().await;
+    let first = ensure(&state, "cron-job", SHA_A).await;
+    ok(&state, "local.system.revoke", json!({"name": "cron-job"})).await;
+
+    let refused = call(
+        &state,
+        Some(operator()),
+        "local.system.ensure",
+        ensure_params("cron-job", "/opt/scripts/cron-job.py", SHA_A),
+    )
+    .await;
+    let error = refused.error.expect("revoked identity refuses ensure");
+    assert!(error.message.contains("revoked"), "{error:?}");
+    assert!(refused.result.is_none());
+
+    let rows = Agents::new(&state.store)
+        .find_all_by_name("cron-job")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].agent_id, first["agentId"].as_str().unwrap());
+    assert!(AgentCredentials::new(&state.store)
+        .find_active(&rows[0].agent_id)
+        .await
+        .unwrap()
+        .is_empty());
+    let show = ok(&state, "local.system.show", json!({"name": "cron-job"})).await;
+    assert_eq!(show["state"], "revoked");
+}
+
+#[tokio::test]
+async fn every_method_is_forbidden_without_operator_proof() {
+    let state = state().await;
+    ensure(&state, "guarded", SHA_A).await;
+    let agent = registered_agent_caller(&state).await;
+    let mut gateway_shaped = operator();
+    gateway_shaped.client_key = Some("not-the-operator".into());
+    for method in METHODS {
+        let params = match method {
+            "local.system.ensure" => ensure_params("guarded", "/opt/g.py", SHA_B),
+            "local.system.list" => Value::Null,
+            _ => json!({"name": "guarded"}),
+        };
+        for caller in [None, Some(agent.clone()), Some(gateway_shaped.clone())] {
+            let response = call(&state, caller.clone(), method, params.clone()).await;
+            let error = response
+                .error
+                .unwrap_or_else(|| panic!("{method} must be refused for {caller:?}"));
+            assert_eq!(error.code, codes::FORBIDDEN, "{method}: {error:?}");
+        }
+    }
+    // Nothing changed: still active with its original fingerprint and no extra activity.
+    let show = ok(&state, "local.system.show", json!({"name": "guarded"})).await;
+    assert_eq!(show["state"], "active");
+    assert_eq!(show["fingerprint"]["sha256"], SHA_A);
+    assert_eq!(events(&show), vec!["created", "credential_minted"]);
+}
+
+#[tokio::test]
+async fn invalid_inputs_are_rejected_before_touching_the_store() {
+    let state = state().await;
+    let long = "x".repeat(300);
+    for params in [
+        json!({}),
+        json!({"name": "", "fingerprint": {"path": "/a.py", "sha256": SHA_A}}),
+        json!({"name": "  ", "fingerprint": {"path": "/a.py", "sha256": SHA_A}}),
+        json!({"name": "bad\nname", "fingerprint": {"path": "/a.py", "sha256": SHA_A}}),
+        json!({"name": long, "fingerprint": {"path": "/a.py", "sha256": SHA_A}}),
+        json!({"name": "ok", "fingerprint": {"path": "relative.py", "sha256": SHA_A}}),
+        json!({"name": "ok", "fingerprint": {"path": "", "sha256": SHA_A}}),
+        json!({"name": "ok", "fingerprint": {"path": "/a.py", "sha256": SHA_A.to_uppercase()}}),
+        json!({"name": "ok", "fingerprint": {"path": "/a.py", "sha256": "abc"}}),
+        json!({"name": "ok", "fingerprint": {"path": "/a.py", "sha256": format!("{}g", &SHA_A[1..])}}),
+        json!({"name": "ok"}),
+    ] {
+        let response = call(&state, Some(operator()), "local.system.ensure", params.clone()).await;
+        let error = response
+            .error
+            .unwrap_or_else(|| panic!("accepted invalid ensure {params}"));
+        assert_eq!(error.code, codes::INVALID_PARAMS, "{params}: {error:?}");
+    }
+    for method in ["local.system.show", "local.system.revoke", "local.system.restore"] {
+        let response = call(
+            &state,
+            Some(operator()),
+            method,
+            json!({"name": "bad\u{7}name"}),
+        )
+        .await;
+        assert_eq!(
+            response.error.expect("invalid name").code,
+            codes::INVALID_PARAMS,
+            "{method}"
+        );
+    }
+    let list = ok(&state, "local.system.list", Value::Null).await;
+    assert!(list.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn activity_ledger_is_bounded_to_the_last_fifty_entries() {
+    let state = state().await;
+    ensure(&state, "churn", SHA_A).await;
+    for index in 0..60u32 {
+        let sha = format!("{index:064x}");
+        ensure(&state, "churn", &sha).await;
+    }
+    let show = ok(&state, "local.system.show", json!({"name": "churn"})).await;
+    let activity = show["activity"].as_array().unwrap();
+    assert_eq!(activity.len(), 50);
+    let last = activity.last().unwrap();
+    assert_eq!(last["event"], "fingerprint_changed");
+    assert_eq!(last["to"]["sha256"], format!("{:064x}", 59));
+}
+
+#[tokio::test]
+async fn minted_credential_lets_an_app_registration_act_as_the_system_identity() {
+    let state = state().await;
+    let ensured = ensure(&state, "buildbox-watch", SHA_A).await;
+    let agent_id = ensured["agentId"].as_str().unwrap().to_string();
+    let secret = credential_of(&ensured).unwrap();
+
+    let registered = state
+        .identity
+        .register(app_register("buildbox-watch", &agent_id, Some(secret)))
+        .await
+        .expect("credential-bound app registration");
+    let session = Sessions::new(&state.store)
+        .find_by_session_id(&registered.session_id)
+        .await
+        .unwrap()
+        .expect("app session");
+    assert_eq!(session.kind, "local.app");
+    assert_eq!(session.tier, "agent");
+    assert_eq!(session.agent_id.as_deref(), Some(agent_id.as_str()));
+
+    let app_caller = DaemonIpcCaller {
+        name: Some("buildbox-watch".into()),
+        project: "default".into(),
+        session_id: Some(registered.session_id.0.clone()),
+        agent_id: None,
+        runtime_id: Some(registered.session_id.0.clone()),
+        client_key: Some("client-buildbox-watch".into()),
+        kind: Kind::App,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+        tier: Tier::Agent,
+        device_authority: None,
+    };
+    let response = call(&state, Some(app_caller.clone()), "whoami", Value::Null).await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let whoami: Whoami = serde_json::from_value(response.result.unwrap()).unwrap();
+    assert_eq!(whoami.name.as_deref(), Some("buildbox-watch"));
+    assert_eq!(whoami.session_id, registered.session_id);
+    assert_eq!(whoami.tier, Tier::Agent);
+    assert_ne!(whoami.session_id.0, "local-operator");
+
+    // It acts as itself, not as its owner: operator-only methods stay closed to it.
+    for method in ["local.operator.token", "local.system.list"] {
+        let response = call(&state, Some(app_caller.clone()), method, Value::Null).await;
+        assert_eq!(
+            response.error.expect("system identity is not the owner").code,
+            codes::FORBIDDEN,
+            "{method}"
+        );
+    }
+
+    let list = ok(&state, "local.system.list", Value::Null).await;
+    assert!(
+        list[0]["lastSeenAt"].as_i64().is_some(),
+        "registration stamps last seen: {list}"
+    );
+}
+
+#[tokio::test]
+async fn app_registration_cannot_bind_an_id_without_a_verified_credential() {
+    let state = state().await;
+    let ensured = ensure(&state, "no-cred", SHA_A).await;
+    let agent_id = ensured["agentId"].as_str().unwrap().to_string();
+    let secret = credential_of(&ensured).unwrap();
+
+    let missing = state
+        .identity
+        .register(app_register("no-cred", &agent_id, None))
+        .await
+        .expect_err("app without credential cannot bind an agent_id");
+    assert!(
+        missing.message.contains("only agent registrations may bind an agent_id"),
+        "{missing:?}"
+    );
+
+    let wrong = state
+        .identity
+        .register(app_register("no-cred", &agent_id, Some("nexus_rt_wrong".into())))
+        .await
+        .expect_err("app with a wrong credential cannot bind");
+    assert_eq!(wrong.code, codes::UNAUTHORIZED, "{wrong:?}");
+
+    // A valid credential does not let a human registration bind an id.
+    let mut human = app_register("no-cred", &agent_id, Some(secret.clone()));
+    human.kind = Some(Kind::Human);
+    let human = state
+        .identity
+        .register(human)
+        .await
+        .expect_err("human cannot bind an agent_id");
+    assert!(
+        human.message.contains("only agent registrations may bind an agent_id"),
+        "{human:?}"
+    );
+
+    // A system identity never registers as admin.
+    let mut admin = app_register("no-cred", &agent_id, Some(secret));
+    admin.tier = Tier::Admin;
+    state
+        .identity
+        .register(admin)
+        .await
+        .expect_err("system identity cannot claim admin tier");
+
+    // A credential of an ordinary (non-system) agent does not let an app bind that agent.
+    Agents::new(&state.store)
+        .create(NewAgent {
+            agent_id: "a_ordinary".into(),
+            project: "default".into(),
+            name: Some("ordinary".into()),
+            default_harness: None,
+            role: None,
+            tier: Some("agent".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    AgentCredentials::new(&state.store)
+        .create_hash(NewAgentCredential {
+            credential_id: "cred_ordinary".into(),
+            agent_id: "a_ordinary".into(),
+            secret_hash: hash_runtime_credential("nexus_rt_ordinary"),
+            purpose: None,
+            label: None,
+            scopes_json: r#"["runtime:register"]"#.into(),
+            metadata_json: None,
+        })
+        .await
+        .unwrap();
+    state
+        .identity
+        .register(app_register(
+            "ordinary",
+            "a_ordinary",
+            Some("nexus_rt_ordinary".into()),
+        ))
+        .await
+        .expect_err("app cannot bind a non-system agent");
+
+    for name in ["no-cred", "ordinary"] {
+        assert!(Sessions::new(&state.store)
+            .find_by_client_key_any_project(&format!("client-{name}"))
+            .await
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn revoked_identity_credential_can_no_longer_register() {
+    let state = state().await;
+    let ensured = ensure(&state, "revoked-app", SHA_A).await;
+    let agent_id = ensured["agentId"].as_str().unwrap().to_string();
+    let secret = credential_of(&ensured).unwrap();
+    ok(&state, "local.system.revoke", json!({"name": "revoked-app"})).await;
+    let error = state
+        .identity
+        .register(app_register("revoked-app", &agent_id, Some(secret)))
+        .await
+        .expect_err("revoked credential cannot register");
+    assert_eq!(error.code, codes::UNAUTHORIZED, "{error:?}");
+}
+
+#[tokio::test]
+async fn revoke_cuts_off_a_live_registered_system_session() {
+    let state = state().await;
+    let ensured = ensure(&state, "live-app", SHA_A).await;
+    let agent_id = ensured["agentId"].as_str().unwrap().to_string();
+    let secret = credential_of(&ensured).unwrap();
+    let registered = state
+        .identity
+        .register(app_register("live-app", &agent_id, Some(secret)))
+        .await
+        .unwrap();
+    ok(&state, "local.system.revoke", json!({"name": "live-app"})).await;
+    let session = Sessions::new(&state.store)
+        .find_by_session_id(&registered.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        session.client_key, None,
+        "revoke invalidates the live session's client key"
+    );
+}
