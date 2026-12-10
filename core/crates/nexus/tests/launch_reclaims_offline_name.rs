@@ -2108,6 +2108,8 @@ fn fresh_request(name: &str) -> SpawnRequest {
         harness_args: Vec::new(),
         headless: true,
         backend: None,
+        auto_reply: None,
+        launch_config: None,
     }
 }
 
