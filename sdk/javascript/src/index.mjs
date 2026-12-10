@@ -34,7 +34,7 @@ async function gatewayErrorFrom(response) {
   if (!reader) return new GatewayError(response.status);
   const parts = []; let size = 0;
   let timer;
-  const expired = new Promise(resolve => { timer = setTimeout(() => resolve(null), ERROR_BODY_DEADLINE_MS); timer.unref?.(); });
+  const expired = new Promise(resolve => { timer = setTimeout(() => resolve(null), ERROR_BODY_DEADLINE_MS); });
   try {
     for (;;) {
       const next = await Promise.race([reader.read(), expired]);
