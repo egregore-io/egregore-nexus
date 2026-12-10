@@ -1735,9 +1735,17 @@ impl IdentityPort for Identity {
                     "only agent registrations may bind an agent_id".into(),
                 ));
             }
-            if app_binding && req.tier != Tier::Agent {
+            // Tier `system` (Earl 12-10) belongs only to system identities: an app proving one may
+            // ask for `system` (or `agent`, as SDKs before the system tier do) and always lands as
+            // `system`; it never registers as admin. No other registration may claim `system`.
+            if app_binding && req.tier == Tier::Admin {
                 return Err(NexusError::Invalid(
-                    "a system identity registers with tier agent only".into(),
+                    "a system identity never registers as admin".into(),
+                ));
+            }
+            if !app_binding && req.tier == Tier::System {
+                return Err(NexusError::Invalid(
+                    "tier system belongs only to system identities".into(),
                 ));
             }
             let transition = Arc::new(self.store.lock_presence_transition().await);
@@ -1748,6 +1756,9 @@ impl IdentityPort for Identity {
                 })
             {
                 return Err(NexusError::Unauthorized);
+            }
+            if app_binding {
+                req.tier = Tier::System;
             }
             if let Some(canonical_name) = prepared_agent
                 .as_ref()

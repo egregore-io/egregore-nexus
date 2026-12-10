@@ -125,9 +125,6 @@ pub enum Command {
     /// Manage the separately installed Nexus REST/WebSocket gateway.
     #[command(subcommand)]
     Gateway(commands::gateway::GatewayCmd),
-    /// Control the SDK system identities you own (list, show, revoke, restore).
-    #[command(subcommand)]
-    System(commands::system::SystemCmd),
     /// Manage peer links with other Nexus nodes.
     #[command(subcommand)]
     Link(commands::link::LinkCmd),
@@ -306,6 +303,11 @@ pub async fn run(cli: Cli) -> ExitCode {
         Command::Search(a) => run_msg(MsgCmd::Search(a), json).await,
         Command::History(a) => run_msg(MsgCmd::History(a), json).await,
         Command::Read(a) => run_msg(MsgCmd::Read(a), json).await,
+        // Script management is operator-only and talks to the daemon as the local operator, so
+        // it never resolves an agent store client.
+        Command::Admin(commands::admin::AdminCmd::Scripts { cmd }) => {
+            commands::admin_scripts::run(cmd, json).await
+        }
         Command::Admin(c) => match resolve_store_client().await {
             Ok(store) => commands::admin::run(&store, c, json).await,
             Err(e) => render::finish::<serde_json::Value>(Err(e), json),
@@ -322,7 +324,6 @@ pub async fn run(cli: Cli) -> ExitCode {
             commands::agents::run(&store, &read, c, json).await
         }
         Command::Gateway(c) => commands::gateway::run(c, json).await,
-        Command::System(c) => commands::system::run(c, json).await,
         Command::Link(c) => commands::link::run(c, json).await,
         Command::Device(c) => commands::device::run(c, json).await,
         Command::RemoteAccess(c) => commands::remote_access::run(c, json).await,

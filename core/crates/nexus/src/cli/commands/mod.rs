@@ -9,6 +9,7 @@
 //! to, not a closed list.
 
 pub mod admin;
+pub mod admin_scripts;
 pub mod agents;
 pub mod attach;
 pub mod desktop;
@@ -31,7 +32,6 @@ pub mod resume;
 pub mod send;
 pub mod source;
 pub mod switch;
-pub mod system;
 pub mod terminal_client;
 pub(crate) mod terminal_viewport;
 pub mod threads;

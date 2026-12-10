@@ -1,5 +1,6 @@
-//! T-898 slice 2: `nexus system list|show|revoke|restore` (thin operator CLI over the slice-1
-//! daemon IPC methods).
+//! T-898: `nexus admin scripts list|show|revoke|restore` (thin operator CLI over the slice-1
+//! daemon IPC methods). Slice 2 shipped it as `nexus system`; Earl 12-10 moved it under
+//! `nexus admin scripts` with no alias.
 
 #![recursion_limit = "256"]
 
@@ -7,7 +8,8 @@ use std::sync::Arc;
 
 use clap::Parser;
 use nexus::cli::ambient::with_test_env_vars;
-use nexus::cli::commands::system::{self, SystemCmd, SystemNameArgs};
+use nexus::cli::commands::admin::AdminCmd;
+use nexus::cli::commands::admin_scripts::{self as scripts, ScriptNameArgs, ScriptsCmd};
 use nexus::cli::{Cli, Command};
 use nexus::daemon::{daemon_ipc, AppState};
 use nexus::operator_provenance::{ProcessProvenanceProbe, ProcessSnapshot};
@@ -25,44 +27,44 @@ fn parse(args: &[&str]) -> Cli {
     Cli::try_parse_from(std::iter::once("nexus").chain(args.iter().copied())).unwrap()
 }
 
-fn system_cmd(args: &[&str]) -> SystemCmd {
+fn scripts_cmd(args: &[&str]) -> ScriptsCmd {
     match parse(args).command {
-        Command::System(cmd) => cmd,
-        _ => panic!("not a system command"),
+        Command::Admin(AdminCmd::Scripts { cmd }) => cmd,
+        _ => panic!("not an admin scripts command"),
     }
 }
 
-fn name_args(name: &str) -> SystemNameArgs {
-    SystemNameArgs { name: name.into() }
+fn name_args(name: &str) -> ScriptNameArgs {
+    ScriptNameArgs { name: name.into() }
 }
 
 #[test]
-fn system_verbs_parse_with_json_in_either_position() {
-    assert_eq!(system_cmd(&["system", "list"]), SystemCmd::List);
+fn scripts_verbs_parse_with_json_in_either_position() {
+    assert_eq!(scripts_cmd(&["admin", "scripts", "list"]), ScriptsCmd::List);
     assert_eq!(
-        system_cmd(&["system", "show", "backup-job"]),
-        SystemCmd::Show(name_args("backup-job"))
+        scripts_cmd(&["admin", "scripts", "show", "backup-job"]),
+        ScriptsCmd::Show(name_args("backup-job"))
     );
     assert_eq!(
-        system_cmd(&["system", "revoke", "backup-job"]),
-        SystemCmd::Revoke(name_args("backup-job"))
+        scripts_cmd(&["admin", "scripts", "revoke", "backup-job"]),
+        ScriptsCmd::Revoke(name_args("backup-job"))
     );
     assert_eq!(
-        system_cmd(&["system", "restore", "backup-job"]),
-        SystemCmd::Restore(name_args("backup-job"))
+        scripts_cmd(&["admin", "scripts", "restore", "backup-job"]),
+        ScriptsCmd::Restore(name_args("backup-job"))
     );
-    assert!(parse(&["--json", "system", "list"]).global.json);
-    assert!(parse(&["system", "list", "--json"]).global.json);
+    assert!(parse(&["--json", "admin", "scripts", "list"]).global.json);
+    assert!(parse(&["admin", "scripts", "list", "--json"]).global.json);
 }
 
 #[test]
 fn deferred_subcommands_and_missing_names_are_rejected() {
     for args in [
-        &["system", "scope", "backup-job"][..],
-        &["system", "export", "backup-job"][..],
-        &["system", "ensure", "backup-job"][..],
-        &["system", "show"][..],
-        &["system", "revoke"][..],
+        &["admin", "scripts", "scope", "backup-job"][..],
+        &["admin", "scripts", "export", "backup-job"][..],
+        &["admin", "scripts", "ensure", "backup-job"][..],
+        &["admin", "scripts", "show"][..],
+        &["admin", "scripts", "revoke"][..],
     ] {
         assert!(
             Cli::try_parse_from(std::iter::once("nexus").chain(args.iter().copied())).is_err(),
@@ -74,19 +76,19 @@ fn deferred_subcommands_and_missing_names_are_rejected() {
 #[test]
 fn requests_map_to_the_slice_one_daemon_methods() {
     assert_eq!(
-        system::method_and_params(&SystemCmd::List),
+        scripts::method_and_params(&ScriptsCmd::List),
         ("local.system.list", Value::Null)
     );
     assert_eq!(
-        system::method_and_params(&SystemCmd::Show(name_args("a"))),
+        scripts::method_and_params(&ScriptsCmd::Show(name_args("a"))),
         ("local.system.show", json!({"name": "a"}))
     );
     assert_eq!(
-        system::method_and_params(&SystemCmd::Revoke(name_args("a"))),
+        scripts::method_and_params(&ScriptsCmd::Revoke(name_args("a"))),
         ("local.system.revoke", json!({"name": "a"}))
     );
     assert_eq!(
-        system::method_and_params(&SystemCmd::Restore(name_args("a"))),
+        scripts::method_and_params(&ScriptsCmd::Restore(name_args("a"))),
         ("local.system.restore", json!({"name": "a"}))
     );
 }
@@ -98,12 +100,12 @@ fn human_rendering_is_concise_and_names_the_essentials() {
         "fingerprint": {"path": "/opt/backup.py", "sha256": SHA},
         "lastSeenAt": null, "createdAt": 1
     }]);
-    let text = system::render(&SystemCmd::List, &list);
+    let text = scripts::render(&ScriptsCmd::List, &list);
     assert!(text.contains("backup-job"), "{text}");
     assert!(text.contains("active"), "{text}");
     assert!(text.contains("NAME"), "header row: {text}");
     assert_eq!(
-        system::render(&SystemCmd::List, &json!([])),
+        scripts::render(&ScriptsCmd::List, &json!([])),
         "no system identities"
     );
 
@@ -113,17 +115,17 @@ fn human_rendering_is_concise_and_names_the_essentials() {
         "lastSeenAt": null, "createdAt": 1,
         "activity": [{"event": "created", "at": 1}, {"event": "revoked", "at": 2}]
     });
-    let text = system::render(&SystemCmd::Show(name_args("backup-job")), &show);
+    let text = scripts::render(&ScriptsCmd::Show(name_args("backup-job")), &show);
     assert!(text.contains("backup-job") && text.contains("revoked"), "{text}");
     assert!(text.contains("/opt/backup.py"), "{text}");
     assert!(text.contains("created") && text.contains("revoked"), "{text}");
 
     let revoked = json!({"agentId": "a_1", "name": "backup-job", "state": "revoked", "revokedCredentials": 2});
-    let text = system::render(&SystemCmd::Revoke(name_args("backup-job")), &revoked);
+    let text = scripts::render(&ScriptsCmd::Revoke(name_args("backup-job")), &revoked);
     assert!(text.contains("backup-job") && text.contains("revoked"), "{text}");
     assert!(text.contains('2'), "{text}");
     let restored = json!({"agentId": "a_1", "name": "backup-job", "state": "active"});
-    let text = system::render(&SystemCmd::Restore(name_args("backup-job")), &restored);
+    let text = scripts::render(&ScriptsCmd::Restore(name_args("backup-job")), &restored);
     assert!(text.contains("backup-job") && text.contains("active"), "{text}");
 }
 
@@ -150,7 +152,7 @@ fn agent_shells_are_refused_before_any_daemon_call() {
                 .enable_all()
                 .build()
                 .unwrap();
-            rt.block_on(system::execute(&home_path, &SystemCmd::List))
+            rt.block_on(scripts::execute(&home_path, &ScriptsCmd::List))
         })
         .expect_err("agent shell must be refused");
         assert_eq!(error.code, codes::UNAUTHORIZED, "{}", error.message);
@@ -173,7 +175,7 @@ impl ProcessProvenanceProbe for CleanProbe {
                 pid,
                 ppid: Some(1),
                 comm: Some("nexus".into()),
-                cmdline: vec!["nexus".into(), "system".into()],
+                cmdline: vec!["nexus".into(), "admin".into(), "scripts".into()],
                 cgroup_text: Some(
                     "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-kitty-1.scope\n"
                         .into(),
@@ -248,37 +250,37 @@ async fn cli_round_trips_against_a_live_daemon_ipc() {
     .unwrap();
     assert!(ensured.error.is_none(), "{:?}", ensured.error);
 
-    let list = system::execute_as_operator(home.path(), &SystemCmd::List)
+    let list = scripts::execute_as_operator(home.path(), &ScriptsCmd::List)
         .await
         .unwrap();
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(list[0]["name"], "backup-job");
     assert_eq!(list[0]["state"], "active");
 
-    let show = system::execute_as_operator(home.path(), &SystemCmd::Show(name_args("backup-job")))
+    let show = scripts::execute_as_operator(home.path(), &ScriptsCmd::Show(name_args("backup-job")))
         .await
         .unwrap();
     assert_eq!(show["fingerprint"]["path"], "/opt/backup.py");
     assert!(show["activity"].as_array().unwrap().len() >= 1);
 
     let revoked =
-        system::execute_as_operator(home.path(), &SystemCmd::Revoke(name_args("backup-job")))
+        scripts::execute_as_operator(home.path(), &ScriptsCmd::Revoke(name_args("backup-job")))
             .await
             .unwrap();
     assert_eq!(revoked["state"], "revoked");
-    let show = system::execute_as_operator(home.path(), &SystemCmd::Show(name_args("backup-job")))
+    let show = scripts::execute_as_operator(home.path(), &ScriptsCmd::Show(name_args("backup-job")))
         .await
         .unwrap();
     assert_eq!(show["state"], "revoked");
 
     let restored =
-        system::execute_as_operator(home.path(), &SystemCmd::Restore(name_args("backup-job")))
+        scripts::execute_as_operator(home.path(), &ScriptsCmd::Restore(name_args("backup-job")))
             .await
             .unwrap();
     assert_eq!(restored["state"], "active");
 
     let missing =
-        system::execute_as_operator(home.path(), &SystemCmd::Show(name_args("no-such-job")))
+        scripts::execute_as_operator(home.path(), &ScriptsCmd::Show(name_args("no-such-job")))
             .await
             .expect_err("unknown identity is an error");
     assert!(!missing.message.is_empty());

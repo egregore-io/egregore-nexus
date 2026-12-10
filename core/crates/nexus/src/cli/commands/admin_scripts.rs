@@ -1,4 +1,5 @@
-//! `nexus system list|show|revoke|restore`: operator control over SDK system identities.
+//! `nexus admin scripts list|show|revoke|restore`: operator control over the SDK system
+//! identities of your scripts (Earl 12-10: script management lives under `nexus admin scripts`).
 //!
 //! A thin expression of the slice-1 daemon IPC methods (`local.system.*`); the Gateway routes
 //! under `/api/v1/system-identities` call the very same methods. `ensure` belongs to the SDK and
@@ -17,30 +18,30 @@ use serde_json::{json, Value};
 use crate::cli::render;
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
-pub enum SystemCmd {
+pub enum ScriptsCmd {
     /// List the system identities you own.
     List,
     /// Show one system identity with its recent activity.
-    Show(SystemNameArgs),
+    Show(ScriptNameArgs),
     /// Revoke a system identity's credentials (its script stops being able to act).
-    Revoke(SystemNameArgs),
+    Revoke(ScriptNameArgs),
     /// Restore a revoked system identity (its script re-registers on next run).
-    Restore(SystemNameArgs),
+    Restore(ScriptNameArgs),
 }
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
-pub struct SystemNameArgs {
+pub struct ScriptNameArgs {
     /// System identity name.
     pub name: String,
 }
 
 /// The daemon IPC method and params a command maps to.
-pub fn method_and_params(cmd: &SystemCmd) -> (&'static str, Value) {
+pub fn method_and_params(cmd: &ScriptsCmd) -> (&'static str, Value) {
     match cmd {
-        SystemCmd::List => ("local.system.list", Value::Null),
-        SystemCmd::Show(a) => ("local.system.show", json!({"name": a.name})),
-        SystemCmd::Revoke(a) => ("local.system.revoke", json!({"name": a.name})),
-        SystemCmd::Restore(a) => ("local.system.restore", json!({"name": a.name})),
+        ScriptsCmd::List => ("local.system.list", Value::Null),
+        ScriptsCmd::Show(a) => ("local.system.show", json!({"name": a.name})),
+        ScriptsCmd::Revoke(a) => ("local.system.revoke", json!({"name": a.name})),
+        ScriptsCmd::Restore(a) => ("local.system.restore", json!({"name": a.name})),
     }
 }
 
@@ -59,7 +60,7 @@ pub fn require_operator_shell() -> Result<(), ContractError> {
         Ok(None) => {}
         Ok(Some(_)) => {
             return Err(refuse(
-                "nexus system is operator-only; run it from your own terminal, not an agent session",
+                "nexus admin scripts is operator-only; run it from your own terminal, not an agent session",
             ))
         }
         Err(error) => return Err(error),
@@ -71,7 +72,7 @@ pub fn require_operator_shell() -> Result<(), ContractError> {
 /// Call the daemon as the local operator without re-checking the shell (the daemon still
 /// verifies the caller). Public for tests; the CLI path is [`execute`].
 #[doc(hidden)]
-pub async fn execute_as_operator(home: &Path, cmd: &SystemCmd) -> Result<Value, ContractError> {
+pub async fn execute_as_operator(home: &Path, cmd: &ScriptsCmd) -> Result<Value, ContractError> {
     let (method, params) = method_and_params(cmd);
     let response = crate::daemon::daemon_ipc::call_daemon_ipc(
         home,
@@ -102,7 +103,7 @@ pub async fn execute_as_operator(home: &Path, cmd: &SystemCmd) -> Result<Value, 
 }
 
 /// Operator-gated daemon call.
-pub async fn execute(home: &Path, cmd: &SystemCmd) -> Result<Value, ContractError> {
+pub async fn execute(home: &Path, cmd: &ScriptsCmd) -> Result<Value, ContractError> {
     require_operator_shell()?;
     execute_as_operator(home, cmd).await
 }
@@ -146,9 +147,9 @@ fn when(value: &Value, key: &str) -> String {
 }
 
 /// Concise human rendering of a daemon result (`--json` prints the raw result instead).
-pub fn render(cmd: &SystemCmd, value: &Value) -> String {
+pub fn render(cmd: &ScriptsCmd, value: &Value) -> String {
     match cmd {
-        SystemCmd::List => {
+        ScriptsCmd::List => {
             let rows = value.as_array().cloned().unwrap_or_default();
             if rows.is_empty() {
                 return "no system identities".into();
@@ -175,7 +176,7 @@ pub fn render(cmd: &SystemCmd, value: &Value) -> String {
             }
             out
         }
-        SystemCmd::Show(_) => {
+        ScriptsCmd::Show(_) => {
             let fingerprint = value.get("fingerprint").cloned().unwrap_or(Value::Null);
             let mut out = format!(
                 "{}  [{}]\nowner:     {}\nscript:    {}\nsha256:    {}\ncreated:   {}\nlast seen: {}",
@@ -200,7 +201,7 @@ pub fn render(cmd: &SystemCmd, value: &Value) -> String {
             }
             out
         }
-        SystemCmd::Revoke(_) => {
+        ScriptsCmd::Revoke(_) => {
             let count = value
                 .get("revokedCredentials")
                 .and_then(Value::as_u64)
@@ -212,7 +213,7 @@ pub fn render(cmd: &SystemCmd, value: &Value) -> String {
                 count
             )
         }
-        SystemCmd::Restore(_) => format!(
+        ScriptsCmd::Restore(_) => format!(
             "{} is now {}",
             text(value, "name"),
             text(value, "state")
@@ -220,7 +221,7 @@ pub fn render(cmd: &SystemCmd, value: &Value) -> String {
     }
 }
 
-pub async fn run(cmd: SystemCmd, json: bool) -> ExitCode {
+pub async fn run(cmd: ScriptsCmd, json: bool) -> ExitCode {
     let home = crate::daemon::lifecycle::nexus_home();
     let result = execute(&home, &cmd).await;
     render::finish_with(result, json, |value| render(&cmd, value))

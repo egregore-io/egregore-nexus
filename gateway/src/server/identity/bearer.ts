@@ -6,7 +6,7 @@ import type {
   GatewayCallerIdentity,
   PrincipalScope,
 } from "@server/api/http";
-import { principalHasScope } from "@server/auth/principal";
+import { principalHasScope, tierFromToken } from "@server/auth/principal";
 import { localOperatorCaller } from "@server/auth/webAuthMode";
 import { dottedEntityKind, parseEntityKind } from "@server/identity/entityKind";
 
@@ -345,7 +345,7 @@ function parseScopes(raw: string): PrincipalScope[] {
 }
 
 function parseTier(value: string): Tier {
-  return value === Tier.Admin ? Tier.Admin : Tier.Agent;
+  return tierFromToken(value);
 }
 
 function positive(value: number | undefined, fallback: number): number {

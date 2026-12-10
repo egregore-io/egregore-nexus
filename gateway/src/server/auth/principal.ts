@@ -100,6 +100,22 @@ export function principalHasScope(
   return false;
 }
 
+/**
+ * Parse a stored or wire tier token. `system` is a system identity's own tier (Earl 12-10): it
+ * ranks with `agent` for admin gates but is carried through unchanged, because the daemon checks
+ * the forwarded tier against the registered session. Unknown values fall back to `agent`.
+ */
+export function tierFromToken(value: unknown): Tier {
+  switch (value) {
+    case Tier.Admin:
+      return Tier.Admin;
+    case Tier.System:
+      return Tier.System;
+    default:
+      return Tier.Agent;
+  }
+}
+
 export function principalMeetsTier(
   principal: GatewayCallerIdentity | undefined,
   required: Tier = Tier.Agent,

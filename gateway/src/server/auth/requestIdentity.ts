@@ -11,6 +11,7 @@ import { verifyGatewayLocalBusToken } from "../gateway/discovery";
 import { currentHuman } from "../identity/human";
 import { currentBearer } from "../identity/bearer";
 import { parseCookies } from "../http/cookies";
+import { tierFromToken } from "./principal";
 import {
   extractDeviceTokenFromRequest,
   resolveDeviceCallerFromToken,
@@ -349,7 +350,7 @@ async function resolveLocalIpcCaller(
         project: resolved.project?.trim() || "default",
         kind: parseLocalCallerKind(resolved.kind),
         locality: parseLocalCallerLocality(resolved.locality),
-        tier: resolved.tier === "admin" ? Tier.Admin : Tier.Agent,
+        tier: tierFromToken(resolved.tier),
         credentialFacet: "machine",
         scopes: [...LOCAL_IPC_BUS_SCOPES],
         ...(agentId ? { agentId } : {}),

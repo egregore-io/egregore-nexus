@@ -24,6 +24,7 @@ import {
   type McpAclDocumentBody,
 } from "@server/api/schemas";
 import { Kind, Locality, Tier } from "@shared/types";
+import { tierFromToken } from "@server/auth/principal";
 
 export type McpAclAction = "list" | "call" | "provide";
 export const MCP_ACL_ACTIONS: readonly McpAclAction[] = ["list", "call", "provide"];
@@ -702,7 +703,7 @@ export function createDbMcpAclStore(
         return {
           agentId: String(row.agent_id),
           ...(row.name ? { name: String(row.name) } : {}),
-          tier: String(row.tier) === Tier.Admin ? Tier.Admin : Tier.Agent,
+          tier: tierFromToken(String(row.tier)),
           ...(role ? { role } : {}),
         };
       });

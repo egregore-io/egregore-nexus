@@ -13,7 +13,7 @@ const ENDPOINT_MANIFEST = "daemon-ipc-endpoint.json";
 
 export type DaemonCallerKind = "agent" | "human" | "app" | "notification";
 export type DaemonCallerLocality = "local" | "external" | "trusted";
-export type DaemonCallerTier = "agent" | "admin";
+export type DaemonCallerTier = "agent" | "admin" | "system";
 
 export interface DeviceCallerAuthority {
   deviceId: string;

@@ -5,7 +5,8 @@
 //! table:
 //!
 //! - **Identity**: an `agents` row owned by the local operator (`owner_session_id =
-//!   local-operator`, the same owner model as `agent:transferOwner`), tier `agent` (never admin),
+//!   local-operator`, the same owner model as `agent:transferOwner`), tier `system` (its own tier:
+//!   every messaging path and the user's abilities, never the admin commands; Earl 12-10),
 //!   metadata `role = system`. Its stable key is `(owner, name)`; agent names are globally unique,
 //!   so the name addresses it directly.
 //! - **Record**: the daemon-owned agent-metadata key [`AGENT_SYSTEM_IDENTITY_METADATA_KEY`]
@@ -16,7 +17,7 @@
 //!   permission (`*`) capped by the owner's authority, plus `runtime:register`; there are no
 //!   per-scope grants. The owner's token is never stored, forwarded or presented: the program
 //!   registers as kind `app` with this credential and every later request is authorized as that
-//!   registered session (tier `agent`), not as the owner.
+//!   registered session (tier `system`), not as the owner.
 //!
 //! The only control is revoke/restore of the whole identity. A revoked identity keeps its row and
 //! ledger, loses all credentials, and is never recreated by `ensure`; only restore brings it back.
@@ -25,7 +26,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use nexus_common::{hash_runtime_credential, now, NexusError};
-use nexus_contracts::{codes, ContractError, SessionId};
+use nexus_contracts::{codes, ContractError, SessionId, Tier};
 use nexus_store::repos::{
     agent_metadata_is_system_identity, AgentCredentials, AgentOwner, Agents, Metadata,
     MetadataEntity, NewAgent, NewAgentCredential, Sessions, AGENT_ROLE_METADATA_KEY,
@@ -411,7 +412,7 @@ async fn ensure(
                     name: Some(key.clone()),
                     default_harness: None,
                     role: Some(AGENT_SYSTEM_ROLE.into()),
-                    tier: Some("agent".into()),
+                    tier: Some(Tier::System.token().into()),
                     owner: Some(AgentOwner {
                         name: owner_name.clone(),
                         project: project.to_string(),
@@ -439,6 +440,18 @@ async fn ensure(
         return Err(NexusError::Forbidden(format!(
             "system identity {name:?} is revoked; only local.system.restore brings it back"
         )));
+    }
+    // Identities created before the system tier carry tier `agent`: move them onto their own tier.
+    // Their live sessions follow on the next registration.
+    if let Some(row) = agents.find_by_id(&agent_id).await? {
+        if row.tier != Tier::System.token() {
+            agents.set_tier(&agent_id, Tier::System.token()).await?;
+            record.record(
+                "tier_set",
+                json!({"from": row.tier, "to": Tier::System.token()}),
+            );
+            changed = true;
+        }
     }
     if record.fingerprint != params.fingerprint {
         let from = std::mem::replace(&mut record.fingerprint, params.fingerprint.clone());
