@@ -10,9 +10,9 @@
 
 ### Fixed
 
-- Keep ordinary mail queued for a busy adopted Codex turn when launch configuration
-  needs reconciliation. Deliver after the turn settles and the thread has been
-  reconciled, instead of reporting the unsent mail as a terminal error (T-1197).
+- Keep ordinary mail queued while an adopted Codex turn or unresolved archive
+  restoration blocks launch-config reconciliation. Deliver after reconciliation,
+  instead of reporting known-unsent mail as a terminal error (T-1197).
 
 - Restore headed Antigravity (`agy`) MCP Hub `nexus-bus` tool loading (`T-1135`):
   - Launch-local `agy` plugins now connect to Nexus MCP Hub via stdio `nexus mcp-proxy --url <hub_url>`

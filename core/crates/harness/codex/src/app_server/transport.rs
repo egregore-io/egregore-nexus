@@ -234,29 +234,54 @@ impl CapturedSharedBinding {
 #[async_trait]
 pub(super) trait ConfigReconcileGate: Send + Sync {
     fn is_ready(&self) -> bool;
-    async fn ensure_ready(&self, tracker: &CodexTurnTracker) -> PortResult<()>;
+    async fn ensure_ready(&self, tracker: &CodexTurnTracker) -> Result<(), PreStartError>;
 }
 
 const CONFIG_RECONCILE_PENDING: &str = "codex launch-config reconciliation is pending until the active turn settles; refusing dispatch on stale thread configuration";
 
-pub(super) fn config_reconcile_pending_error() -> ContractError {
+fn config_reconcile_pending_error() -> ContractError {
     ContractError {
         code: -32004,
         message: CONFIG_RECONCILE_PENDING.into(),
     }
 }
 
-fn is_config_reconcile_pending(error: &ContractError) -> bool {
-    error.code == -32004 && error.message == CONFIG_RECONCILE_PENDING
+/// A local refusal before native input is admitted. Only a positively identified
+/// pending reconciliation can return mail to dispatch; ordinary errors must not
+/// become deferrals based on their code or message text.
+pub(super) enum PreStartError {
+    Deferred(ContractError),
+    Contract(ContractError),
 }
 
-// Only convert the local pre-submission gate refusal. Neither an arbitrary -32004
-// nor an error from a native start/steer proves that nothing was submitted.
-fn defer_bus_queue_config_reconcile(mut error: ContractError) -> ContractError {
-    if is_config_reconcile_pending(&error) {
-        error.message = format!("headed_pre_entry_deferred: {}", error.message);
+impl PreStartError {
+    pub(super) fn active_config_reconcile() -> Self {
+        Self::Deferred(config_reconcile_pending_error())
     }
-    error
+
+    fn into_bus_queue_error(self) -> ContractError {
+        match self {
+            Self::Deferred(mut error) => {
+                error.message = format!("headed_pre_entry_deferred: {}", error.message);
+                error
+            }
+            Self::Contract(error) => error,
+        }
+    }
+}
+
+impl From<ContractError> for PreStartError {
+    fn from(error: ContractError) -> Self {
+        Self::Contract(error)
+    }
+}
+
+impl From<PreStartError> for ContractError {
+    fn from(error: PreStartError) -> Self {
+        match error {
+            PreStartError::Deferred(error) | PreStartError::Contract(error) => error,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -308,7 +333,7 @@ impl Binding {
             .is_some_and(|gate| !gate.is_ready())
     }
 
-    async fn ensure_config_ready(&self) -> PortResult<()> {
+    async fn ensure_config_ready(&self) -> Result<(), PreStartError> {
         if let Some(gate) = &self.config_reconcile {
             if !gate.is_ready() {
                 gate.ensure_ready(&self.tracker).await?;
@@ -1373,16 +1398,13 @@ impl CodexAppServerTransport {
         let _turn_start_guard = self
             .lock_idle_start(&binding, false)
             .await
-            .map_err(|error| {
-                if is_config_reconcile_pending(&error) {
-                    InjectError::Deferred {
-                        session: recipient.clone(),
-                        reason: error.message,
-                        retry_after_ms: None,
-                    }
-                } else {
-                    InjectError::Contract(error)
-                }
+            .map_err(|error| match error {
+                PreStartError::Deferred(error) => InjectError::Deferred {
+                    session: recipient.clone(),
+                    reason: error.message,
+                    retry_after_ms: None,
+                },
+                PreStartError::Contract(error) => InjectError::Contract(error),
             })?;
         client
             .check_raw_start_settled()
@@ -1533,7 +1555,7 @@ impl CodexAppServerTransport {
         &self,
         binding: &Binding,
         operator: bool,
-    ) -> PortResult<tokio::sync::OwnedMutexGuard<()>> {
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, PreStartError> {
         loop {
             // A turn can open after dispatch chose the idle route. Before claiming any native
             // input, give that bus delivery back to the existing queue rather than holding an
@@ -1544,24 +1566,24 @@ impl CodexAppServerTransport {
                 && binding.config_reconcile_pending()
                 && binding.tracker.active_turn_id(&binding.thread_id).is_some()
             {
-                return Err(config_reconcile_pending_error());
+                return Err(PreStartError::active_config_reconcile());
             }
             self.wait_for_prior_turn_boundary(&binding.tracker, &binding.thread_id)
                 .await?;
             let guard = binding.lock_start(operator).await;
             if binding.tracker.is_revoked() {
-                return Err(binding_revoked());
+                return Err(binding_revoked().into());
             }
             if binding.is_teardown_fenced() {
-                return Err(teardown_fenced_error());
+                return Err(teardown_fenced_error().into());
             }
             if binding.tracker.active_turn_id(&binding.thread_id).is_none() {
                 binding.ensure_config_ready().await?;
                 if binding.tracker.is_revoked() {
-                    return Err(binding_revoked());
+                    return Err(binding_revoked().into());
                 }
                 if binding.is_teardown_fenced() {
-                    return Err(teardown_fenced_error());
+                    return Err(teardown_fenced_error().into());
                 }
                 if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
                     drop(guard);
@@ -1934,9 +1956,7 @@ impl CodexAppServerTransport {
             }
             if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
                 if binding.config_reconcile_pending() {
-                    return Err(defer_bus_queue_config_reconcile(
-                        config_reconcile_pending_error(),
-                    ));
+                    return Err(PreStartError::active_config_reconcile().into_bus_queue_error());
                 }
                 match self
                     .steer_awaiting_echo(
@@ -1976,7 +1996,7 @@ impl CodexAppServerTransport {
             binding
                 .ensure_config_ready()
                 .await
-                .map_err(defer_bus_queue_config_reconcile)?;
+                .map_err(PreStartError::into_bus_queue_error)?;
             if binding.tracker.is_revoked() {
                 return Err(binding_revoked());
             }

@@ -221,7 +221,7 @@ uniquely identifies the pending input. Unconfirmed writes stay at their last kno
 status in Lens and are recorded for daemon review.
 See [composer delivery](docs/composer-delivery.md#headed-composer-delivery-t-539).
 Ordinary mail to an adopted Codex turn with stale launch configuration waits in
-Nexus until the [native turn boundary](docs/contracts/busy-input-delivery.md).
+Nexus until the [turn ends and any pending archive restoration clears](docs/contracts/busy-input-delivery.md).
 
 ## Core Concepts
 

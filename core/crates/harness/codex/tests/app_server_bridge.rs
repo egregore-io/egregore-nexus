@@ -2918,7 +2918,10 @@ async fn t1197_deferred_mail_case(hold_archive_reply: bool) {
     let turn_cfg_log = root.join("turn_start_configs.jsonl");
     let archive_entered = root.join("archive-entered");
     let archive_release = root.join("archive-release");
-    if !hold_archive_reply {
+    let unarchive_fail = root.join("unarchive-fail");
+    if hold_archive_reply {
+        std::fs::write(&unarchive_fail, b"fail").unwrap();
+    } else {
         std::fs::write(&archive_release, "").unwrap();
     }
     let completed = serde_json::json!({
@@ -2996,6 +2999,10 @@ async fn t1197_deferred_mail_case(hold_archive_reply: bool) {
                     (
                         "FAKE_CODEX_ARCHIVE_RELEASE",
                         archive_release.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_UNARCHIVE_FAIL_FILE",
+                        unarchive_fail.to_str().unwrap(),
                     ),
                 ],
                 "anchor",
@@ -3285,7 +3292,9 @@ async fn t1197_deferred_mail_case(hold_archive_reply: bool) {
         let after_rpc_deadline = tokio::time::Instant::now() + Duration::from_secs(33);
         let after_timeout = loop {
             let row = delivery_row().await;
-            if row.0 == "error" || tokio::time::Instant::now() >= after_rpc_deadline {
+            if matches!(row.0.as_str(), "error" | "notified")
+                || tokio::time::Instant::now() >= after_rpc_deadline
+            {
                 break row;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -3295,16 +3304,39 @@ async fn t1197_deferred_mail_case(hold_archive_reply: bool) {
             .filter(|event| matches!(event["method"].as_str(), Some("turn/start" | "turn/steer")))
             .count();
         std::fs::write(&archive_release, "").unwrap();
-        if after_timeout.0 == "error" {
+        if after_timeout.0 != "notified" {
             dispatch.abort();
             bridge2.finalize_for_shutdown().await;
             bridge1.finalize_for_shutdown().await;
             let _ = std::fs::remove_dir_all(&root);
         }
         assert!(
-            after_timeout.0 != "error" && outbound_input == 0,
-            "T-1197: archive RPC timeout dead-lettered known-unsent mail: in_flight={after_timeout:?}; native start/steer count={outbound_input}"
+            after_timeout.0 == "notified" && after_timeout.2.is_none()
+                && after_timeout.3.is_none() && outbound_input == 0,
+            "T-1197: archive RPC timeout must retain known-unsent mail: in_flight={after_timeout:?}; native start/steer count={outbound_input}"
         );
+
+        // A definite unarchive refusal still leaves the exact-thread archive
+        // obligation unresolved. It must hold the same delivery a second time.
+        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let row = delivery_row().await;
+            assert!(
+                matches!(row.0.as_str(), "notified" | "injecting")
+                    && row.2.is_none()
+                    && row.3.is_none()
+                    && tokio::time::Instant::now() < retry_deadline,
+                "T-1197: a failed unarchive must leave mail retryable: {row:?}"
+            );
+            if row.0 == "notified" && row.1 > after_timeout.1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!read_json_lines(&req_log)
+            .iter()
+            .any(|event| matches!(event["method"].as_str(), Some("turn/start" | "turn/steer"))));
+        std::fs::remove_file(&unarchive_fail).unwrap();
     }
 
     // The existing dispatcher recheck drains the same row at idle, with no new message/bell.
@@ -3340,6 +3372,24 @@ async fn t1197_deferred_mail_case(hold_archive_reply: bool) {
         .position(|m| m == "turn/start")
         .expect("successor prompt must send turn/start after reconciliation");
     assert!(archive_pos < unarchive_pos && unarchive_pos < turn_start_pos);
+    assert_eq!(
+        methods_on_successor
+            .iter()
+            .filter(|m| *m == "thread/archive")
+            .count(),
+        1,
+        "retry must restore the original archive, not archive again"
+    );
+    if hold_archive_reply {
+        assert!(
+            methods_on_successor
+                .iter()
+                .filter(|m| *m == "thread/unarchive")
+                .count()
+                >= 2,
+            "the failed unarchive and its retry must both precede delivery"
+        );
+    }
     assert!(successor_requests[turn_start_pos]["params"]["input"][0]["text"]
         .as_str()
         .unwrap()

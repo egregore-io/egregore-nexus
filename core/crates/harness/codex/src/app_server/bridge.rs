@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use nexus_common::RuntimeProcessIds;
 use nexus_contracts::ids::SessionId;
-use nexus_contracts::ports::{ContractError, EventSink, PortResult};
+use nexus_contracts::ports::{ContractError, EventSink};
 use nexus_harness_core::{HookDecisionPort, HookRecordPort};
 use nexus_store::Store;
 use serde_json::Value;
@@ -51,9 +51,7 @@ use super::supervisor::{
     resolve_machine_codex_home_from_env, thread_launch_config_from_opts, CodexAppServer,
     SupervisorOpts,
 };
-use super::transport::{
-    config_reconcile_pending_error, CodexAppServerTransport, ConfigReconcileGate,
-};
+use super::transport::{CodexAppServerTransport, ConfigReconcileGate, PreStartError};
 use super::turn_completion::CodexTurnTracker;
 use crate::storage::{CodexRuntimeLaunch, CodexRuntimeStateRepo};
 
@@ -1430,6 +1428,7 @@ impl CodexBridge {
                     verified_digest,
                     thread_guard,
                 } => (resume, verified_digest, None, Some(thread_guard)),
+                ReconcileOutcome::ArchiveRestorationPending(error) => return Err(error),
                 ReconcileOutcome::DeferredActiveTurn { resume } => {
                     let gate = Arc::new(DeferredConfigReconcile::new(
                         None,
@@ -2592,6 +2591,16 @@ enum ReconcileOutcome {
     DeferredActiveTurn {
         resume: Value,
     },
+    /// This exact server/thread still has a retained restoration obligation.
+    /// A retry may complete it, but must not archive again or submit user input.
+    ArchiveRestorationPending(CodexRpcError),
+}
+
+fn deferred_reconcile_failure(error: CodexRpcError) -> ContractError {
+    ContractError {
+        code: -32004,
+        message: format!("codex deferred launch-config reconciliation failed: {error}"),
+    }
 }
 
 /// Fenced deferred launch-config reconciliation attached to a binding whose reload was deferred
@@ -2684,7 +2693,7 @@ impl ConfigReconcileGate for DeferredConfigReconcile {
         self.ready.load(Ordering::Acquire)
     }
 
-    async fn ensure_ready(&self, tracker: &CodexTurnTracker) -> PortResult<()> {
+    async fn ensure_ready(&self, tracker: &CodexTurnTracker) -> Result<(), PreStartError> {
         if self.is_ready() {
             return Ok(());
         }
@@ -2698,10 +2707,11 @@ impl ConfigReconcileGate for DeferredConfigReconcile {
                 code: -32004,
                 message: "codex session binding was revoked or superseded before config reconciliation completed"
                     .into(),
-            });
+            }
+            .into());
         }
         if tracker.active_turn_id(&self.thread_id).is_some() {
-            return Err(config_reconcile_pending_error());
+            return Err(PreStartError::active_config_reconcile());
         }
         let before = tracker.native_revision();
         let reconcile_fut = resume_with_config_reconciliation(
@@ -2727,19 +2737,16 @@ impl ConfigReconcileGate for DeferredConfigReconcile {
                     code: -32004,
                     message: "codex session binding was revoked during deferred config reconciliation"
                         .into(),
-                });
+                }.into());
             }
             _ = wait_until_superseded(&self.transport, session.as_ref(), tracker) => {
                 return Err(ContractError {
                     code: -32004,
                     message: "codex session binding was superseded by a replacement binding during deferred config reconciliation"
                         .into(),
-                });
+                }.into());
             }
-            res = reconcile_fut => res.map_err(|err| ContractError {
-                code: -32004,
-                message: format!("codex deferred launch-config reconciliation failed: {err}"),
-            })?,
+            res = reconcile_fut => res.map_err(deferred_reconcile_failure)?,
         };
         match outcome {
             ReconcileOutcome::Ready {
@@ -2763,7 +2770,8 @@ impl ConfigReconcileGate for DeferredConfigReconcile {
                         code: -32004,
                         message: "codex session binding was revoked or superseded before config reconciliation settled"
                             .into(),
-                    });
+                    }
+                    .into());
                 }
                 seed_resumed_owner(tracker, &self.thread_id, &resume, before).map_err(|err| {
                     ContractError {
@@ -2784,7 +2792,12 @@ impl ConfigReconcileGate for DeferredConfigReconcile {
             }
             ReconcileOutcome::DeferredActiveTurn { resume } => {
                 let _ = seed_resumed_owner(tracker, &self.thread_id, &resume, before);
-                Err(config_reconcile_pending_error())
+                Err(PreStartError::active_config_reconcile())
+            }
+            ReconcileOutcome::ArchiveRestorationPending(error) => {
+                // No turn/start or turn/steer took place. Keep the inbox row
+                // eligible for the existing recheck, behind this same fence.
+                Err(PreStartError::Deferred(deferred_reconcile_failure(error)))
             }
         }
     }
@@ -2872,9 +2885,11 @@ async fn resume_with_config_reconciliation(
                 });
             }
             RestorationResult::Unresolved(err) => {
-                return Err(CodexRpcError::Connect(format!(
-                    "codex thread {thread_id} has unresolved archive restoration obligation: {err}"
-                )));
+                return Ok(ReconcileOutcome::ArchiveRestorationPending(
+                    CodexRpcError::Connect(format!(
+                        "codex thread {thread_id} has unresolved archive restoration obligation: {err}"
+                    )),
+                ));
             }
         }
     }
@@ -3065,9 +3080,11 @@ async fn resume_with_config_reconciliation(
                 data: None,
             })
         }
-        RestorationResult::Unresolved(err) => Err(CodexRpcError::Connect(format!(
-            "codex thread {thread_id} archive restoration unresolved: {err}"
-        ))),
+        RestorationResult::Unresolved(err) => Ok(ReconcileOutcome::ArchiveRestorationPending(
+            CodexRpcError::Connect(format!(
+                "codex thread {thread_id} archive restoration unresolved: {err}"
+            )),
+        )),
     }
 }
 
@@ -3347,6 +3364,7 @@ async fn bind_thread(
             verified_digest,
             thread_guard,
         } => (resume, verified_digest, None, Some(thread_guard)),
+        ReconcileOutcome::ArchiveRestorationPending(error) => return Err(error),
         ReconcileOutcome::DeferredActiveTurn { resume } => {
             let gate = Arc::new(DeferredConfigReconcile::new(
                 Some(discovery_session.clone()),
