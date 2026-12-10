@@ -96,6 +96,10 @@ def _bounded_decoder(content_encoding: str):
     return feed
 
 
+#: The encodings the SDK accepts: exactly what _bounded_decoder decodes.
+ACCEPT_ENCODING = 'gzip, deflate'
+
+
 #: An error body is read for at most this long; a stalled body adds no detail.
 ERROR_BODY_DEADLINE_S = 1.0
 
@@ -179,6 +183,9 @@ class _Rest:
         # call that did not opt in; an explicit key (extra_headers) still wins.
         if 'Idempotency-Key' not in (extra_headers or {}):
             request.headers.pop('Idempotency-Key', None)
+        # Advertise only what the bounded error reader decodes (gzip, deflate), whatever
+        # optional decoders (br, zstd) httpx or a caller-owned client would otherwise offer.
+        request.headers['Accept-Encoding'] = ACCEPT_ENCODING
         response = None
         try:
             response = await client._http.send(request, stream=True, follow_redirects=False, auth=None)
