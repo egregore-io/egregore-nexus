@@ -4,6 +4,10 @@
 //! on Windows) under service [`SERVICE`] and account `<short sha256 of nexus_home>/<purpose>`.
 //! When no OS store is reachable (headless, no D-Bus) the secret is held in process memory only.
 //! It is never written to disk.
+//!
+//! For long-lived credentials (SDK script credentials, CLI tokens). Never the daemon's per-boot
+//! operator secret: a Secret Service entry is readable by every process in the user's session,
+//! agents included, so that secret stays in the isolated `@s` session keyring (T-1108).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -13,9 +17,6 @@ use sha2::{Digest, Sha256};
 
 /// Service name every Nexus secret is stored under.
 pub const SERVICE: &str = "egregore-nexus";
-
-/// Purpose label for the daemon's per-boot operator secret.
-pub const PURPOSE_OPERATOR: &str = "operator";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SecretStoreError {
@@ -153,26 +154,4 @@ impl SecretStore {
     pub fn is_memory_only(&self, purpose: &str) -> bool {
         self.memory.lock().unwrap().contains_key(&self.memory_key(purpose))
     }
-}
-
-/// Publish the per-boot operator secret to the secret store. Returns `true` when an OS store
-/// holds it, `false` when it is memory-only (same-process readers only).
-pub fn publish_operator_secret(nexus_home: &Path, secret: &str) -> Result<bool, SecretStoreError> {
-    let store = SecretStore::os(nexus_home);
-    store.set(PURPOSE_OPERATOR, secret)?;
-    Ok(!store.is_memory_only(PURPOSE_OPERATOR))
-}
-
-/// Read the operator secret: the secret store first, then the legacy `@s` session keyring
-/// (read-only, kept for one release so a running older daemon's secret is still found).
-pub fn read_operator_secret(store: &SecretStore, nexus_home: &Path) -> Option<String> {
-    if let Ok(Some(secret)) = store.get(PURPOSE_OPERATOR) {
-        return Some(secret);
-    }
-    crate::keyring::read_session_operator_secret(nexus_home)
-}
-
-/// [`read_operator_secret`] against the real OS store.
-pub fn read_operator_secret_os(nexus_home: &Path) -> Option<String> {
-    read_operator_secret(&SecretStore::os(nexus_home), nexus_home)
 }
