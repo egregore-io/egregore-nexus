@@ -659,3 +659,152 @@ fn t1130_deferred_attach_fails_closed_on_conflicting_session_starts_before_onlin
         "T-1130: conflicting fresh SessionStart IDs before deferred attach must still fail closed"
     );
 }
+
+#[test]
+fn t1255_reused_prompt_id_on_queued_submit_closes_on_fresh_stop_and_rejects_stale_stop() {
+    let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+    let submit = |pid: &str, offset: u64, at: u64| {
+        nexus_harness_claude::native::transcript::parse_hook_record(
+            &json!({
+                "event": "UserPromptSubmit",
+                "at": at,
+                "payload": {"session_id": "native", "prompt_id": pid, "prompt": "hello"}
+            }),
+            offset,
+        )
+    };
+    let stop = |pid: &str, offset: u64, at: u64| {
+        nexus_harness_claude::native::transcript::parse_hook_record(
+            &json!({
+                "event": "Stop",
+                "at": at,
+                "payload": {"session_id": "native", "prompt_id": pid, "stop_hook_active": false}
+            }),
+            offset,
+        )
+    };
+
+    // Exact PA 8.2 live hooks.jsonl sequence (00:00:34 -> 00:01:03):
+    // Turn 1 opens and closes with prompt_id `13d6773d`.
+    owner.observe_hooks(&[submit("13d6773d", 100, 1_000)], Some(100), true);
+    assert!(owner.has_open_turn());
+    owner.observe_hooks(&[stop("13d6773d", 200, 2_000)], Some(200), true);
+    assert!(!owner.has_open_turn());
+
+    // Turn 2 (queued mid-turn) fires UserPromptSubmit reusing prior closed prompt_id `13d6773d`,
+    // then finishes with Stop carrying a fresh prompt_id `a17fa1b1`.
+    owner.observe_hooks(&[submit("13d6773d", 300, 2_014)], Some(300), true);
+    assert!(owner.has_open_turn());
+    owner.observe_hooks(&[stop("a17fa1b1", 400, 10_000)], Some(400), true);
+    assert!(
+        !owner.has_open_turn(),
+        "T-1255: Stop with fresh prompt_id must close sole open turn whose UserPromptSubmit reused a prior closed prompt_id"
+    );
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
+
+    // Negative control 1: a late/duplicate Stop carrying an ALREADY-CLOSED prompt_id (`13d6773d`)
+    // must NEVER close a newer turn opened with a fresh prompt_id (`fresh-3`).
+    owner.observe_hooks(&[submit("fresh-3", 500, 11_000)], Some(500), true);
+    assert!(owner.has_open_turn());
+    owner.observe_hooks(&[stop("13d6773d", 600, 11_500)], Some(600), true);
+    assert!(
+        owner.has_open_turn(),
+        "stale Stop for already-closed prompt_id must not close fresh open turn"
+    );
+    owner.observe_hooks(&[stop("fresh-3", 700, 12_000)], Some(700), true);
+    assert!(!owner.has_open_turn());
+
+    // Negative control 2: overlapping submits (ambiguous) with mismatched Stop must stay open.
+    owner.observe_hooks(&[submit("13d6773d", 800, 13_000)], Some(800), true);
+    owner.observe_hooks(&[submit("13d6773d", 900, 13_100)], Some(900), true);
+    owner.observe_hooks(&[stop("brand-new-overlap", 1000, 14_000)], Some(1000), true);
+    assert!(
+        owner.has_open_turn(),
+        "ambiguous overlapping turns must not close on mismatched Stop"
+    );
+}
+
+#[test]
+fn t1255_session_start_compact_clears_open_turn_while_startup_stays_fail_closed() {
+    let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+    let submit = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "UserPromptSubmit",
+            "at": 1_000,
+            "payload": {"session_id": "native", "prompt_id": "p1", "prompt": "hello"}
+        }),
+        100,
+    );
+    owner.observe_hooks(&[submit], Some(100), true);
+    assert!(owner.has_open_turn());
+
+    // SessionStart(source="startup") on same session while open stays fail-closed.
+    let startup = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "SessionStart",
+            "at": 1_500,
+            "payload": {"session_id": "native", "source": "startup"}
+        }),
+        150,
+    );
+    owner.observe_hooks(&[startup], Some(150), true);
+    assert!(
+        owner.has_open_turn(),
+        "SessionStart(startup) must not close an open turn"
+    );
+
+    // SessionStart(source="compact") proves compaction completed between turns and clears open.
+    let compact = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "SessionStart",
+            "at": 2_000,
+            "payload": {"session_id": "native", "source": "compact"}
+        }),
+        200,
+    );
+    owner.observe_hooks(&[compact], Some(200), true);
+    assert!(
+        !owner.has_open_turn(),
+        "T-1255: SessionStart(source=compact) must clear stuck open turn"
+    );
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
+}
+
+struct T1255NoopObserver;
+#[async_trait::async_trait]
+impl nexus_pty::TurnAcceptanceObserver for T1255NoopObserver {
+    async fn accepted(&self) {}
+}
+
+#[tokio::test]
+async fn t1255_pre_compact_hook_credits_pending_slash_compact_prompt_only() {
+    let owner = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let compact_obs = Arc::new(T1255NoopObserver);
+    let normal_obs = Arc::new(T1255NoopObserver);
+    let reg_compact = owner.register_accepted_input("/compact", compact_obs);
+    let reg_normal = owner.register_accepted_input("hello world", normal_obs);
+
+    let pre_compact = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "PreCompact",
+            "at": 5_000,
+            "payload": {"session_id": "native", "prompt_id": "pc1", "trigger": "manual"}
+        }),
+        200,
+    );
+    owner.observe_hooks(&[pre_compact], Some(200), true);
+    assert!(
+        reg_compact.has_bound_receipt() && reg_compact.was_accepted(),
+        "T-1255: PreCompact hook must credit a pending verbatim /compact prompt immediately"
+    );
+    assert!(
+        !reg_normal.has_bound_receipt() && !reg_normal.was_accepted(),
+        "PreCompact must never credit an ordinary non-compact prompt"
+    );
+}
