@@ -2039,8 +2039,8 @@ async fn registered_human_command_caller_does_not_resolve_through_same_name_agen
     );
     assert_eq!(row.caller_agent_id, None);
     assert_eq!(
-        row.caller_client_key.as_deref(),
-        Some("gateway-human-client")
+        row.caller_client_key,
+        Some(nexus_store::client_key::hash("gateway-human-client"))
     );
     assert_eq!(row.caller_principal_id.as_deref(), Some("h_gateway_human"));
     assert_eq!(row.caller_kind.as_deref(), Some("local.human"));
