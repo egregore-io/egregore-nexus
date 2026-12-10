@@ -18,6 +18,7 @@ export type TransientStorageErrorClass =
 export type SafeStatusErrorClass =
   | TransientStorageErrorClass
   | "projection_error"
+  | "projection_stalled"
   | "store_unavailable"
   | "hook_processing_error"
   | "hook_receipt_error"
@@ -42,6 +43,7 @@ const SAFE_EXPLICIT_CODES = new Set<SafeStatusErrorClass>([
   "storage_io_error",
   "storage_oom",
   "projection_error",
+  "projection_stalled",
   "store_unavailable",
   "hook_processing_error",
   "hook_receipt_error",
