@@ -2893,6 +2893,13 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
     }
     let tid = "019f4d4b-r2-active";
     write_rollout(&root, tid);
+    // Adoption pins a concrete rollout path. Seed it at the same path where the
+    // fake app-server will append the native user-input record on turn/start.
+    std::fs::rename(
+        codex_home.join("sessions/2026/06/rollout-test.jsonl"),
+        codex_home.join(format!("sessions/rollout-{tid}.jsonl")),
+    )
+    .unwrap();
     let req_log = root.join("requests.jsonl");
     let effective_probe = root.join("effective.json");
     let resume_file = root.join("resume_response.json");
