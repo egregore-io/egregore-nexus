@@ -130,6 +130,23 @@ class AgentsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await agents.stop('a_ben', 's' * 256, idempotency_key='k' * 256), receipt)
         self.assertEqual(self.requests[0].headers['idempotency-key'], 'k' * 256)
 
+    async def test_t898_lifecycle_key_requires_per_call_opt_in(self):
+        requests = []
+        receipt = next(case['result'] for case in FIXTURE['cases'] if case['call'] == 'stop')
+
+        async def handle(request):
+            requests.append(request)
+            return self.json_response(202, receipt)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handle), headers={'Idempotency-Key': 'unrelated-default'},
+        ) as http:
+            async with Client(GATEWAY, TOKEN, http_client=http) as client:
+                await client.agents.stop('a_ben', 's_ben')
+                await client.agents.stop('a_ben', 's_ben', idempotency_key='chosen-key')
+
+        self.assertEqual([request.headers.get('idempotency-key') for request in requests], [None, 'chosen-key'])
+
     async def test_launch_config_is_not_exposed(self):
         _, agents = self.make()
         with self.assertRaises(TypeError):

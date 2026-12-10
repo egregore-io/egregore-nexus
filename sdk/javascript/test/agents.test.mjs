@@ -154,6 +154,45 @@ test('acp is the existing bound connect and keeps bind', async () => {
   await assert.rejects(nexus.agents.acp('a_ben', 's_ben'), /closed/u, 'same owned connect: refused after close');
 });
 
+test('T-898: the existing agents.bind can still be passed as a callback', async () => {
+  const nexus = client(() => assert.fail('bind must not perform I/O'));
+  try {
+    const { bind } = nexus.agents;
+    assert.equal(typeof bind('a_ben', 's_ben').acp.connect, 'function');
+  } finally { await nexus.close(); }
+});
+
+test('T-898: the README restarts the new session under the matching owner', async () => {
+  const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
+  const [, example] = /## Agents\n[\s\S]*?```js\n([\s\S]*?)\n```/u.exec(readme);
+  const launch = { sessionId: 's_worker' };
+  const worker = { agentId: 'a_worker_1', name: 'worker-1' };
+  const ben = fixture.cases[0].result;
+  const { fetch } = fake((url, init) => {
+    const path = url.pathname;
+    if (path === '/api/v1/agents/a_ben') return respond(200, ben);
+    if (path === '/api/v1/agents/worker-1') return respond(200, { agent: worker, runtimes: [{ ...launch, runtimeId: launch.sessionId, agentId: worker.agentId }] });
+    if (path === '/api/v1/agents/a_ben/runtimes' || path === '/api/v1/runtimes') return respond(200, { runtimes: ben.runtimes });
+    if (path === '/api/v1/agents' && init.method === 'POST') return respond(201, launch);
+    if (path.endsWith('/lifecycle') && init.method === 'POST') {
+      const { sessionId } = JSON.parse(init.body);
+      if (path !== '/api/v1/agents/a_worker_1/lifecycle' || sessionId !== launch.sessionId) {
+        return respond(404, { error: 'runtime not found for this agent/session pair' });
+      }
+      return respond(202, { ...launch, commandId: 'c_worker', status: 'pending', createdAt: 1, revision: 1, seq: 1 });
+    }
+    if (path === '/api/v1/agents/a_worker_1/lifecycle/c_worker' && url.searchParams.get('sessionId') === launch.sessionId) {
+      return respond(200, { ...launch, agentId: worker.agentId, commandId: 'c_worker', action: 'restart', phase: 'queued', revision: 1 });
+    }
+    assert.fail(`unmodelled README call: ${init.method} ${path}`);
+  });
+  const nexus = client(fetch);
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  try {
+    await new AsyncFunction('client', example)(nexus);
+  } finally { await nexus.close(); }
+});
+
 test('the token is not reachable from the agents surface', () => {
   const nexus = client(async () => respond(200, {}));
   assert.ok(nexus.agents instanceof Agents);
