@@ -64,7 +64,7 @@ describe("system identity routes proxy the daemon unchanged", () => {
     expect(res.status).toBe(200);
     expect(res.body).toEqual(LIST);
     expect(daemonQuery).toHaveBeenCalledTimes(1);
-    expect(daemonQuery).toHaveBeenCalledWith("local.system.list", {});
+    expect(daemonQuery).toHaveBeenCalledWith("local.system.list", {}, LOCAL_OPERATOR);
   });
 
   it("GET /system-identities/:name calls local.system.show with the decoded name", async () => {
@@ -75,7 +75,7 @@ describe("system identity routes proxy the daemon unchanged", () => {
     );
     expect(res.status).toBe(200);
     expect(res.body).toEqual(SHOW);
-    expect(daemonQuery).toHaveBeenCalledWith("local.system.show", { name: "backup job" });
+    expect(daemonQuery).toHaveBeenCalledWith("local.system.show", { name: "backup job" }, LOCAL_OPERATOR);
   });
 
   it("POST revoke and restore call the matching daemon methods", async () => {
@@ -174,7 +174,7 @@ describe("system identity routes are operator-only", () => {
 
 describe("system identity routes validate and map errors", () => {
   it("accepts a path name of 4096 bytes but rejects one beyond it, and long non-paths", async () => {
-    const edge = `/${"d".repeat(4094)}`;
+    const edge = `/${"d".repeat(4095)}`;
     const ok = vi.fn(async () => ({ name: edge }));
     const accepted = await handle(
       req({ path: `/api/v1/system-identities/${encodeURIComponent(edge)}` }), depsWith(ok),
