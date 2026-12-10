@@ -557,5 +557,11 @@ it("resolves a local-IPC system identity caller with tier system", async () => {
   expect("caller" in res).toBe(true);
   if (!("caller" in res)) return;
   expect(res.caller).toMatchObject({ agentId: "a_reminder", kind: "app", tier: "system" });
+  // List A (Earl 12-10): observe and control agents, manage threads; never admin.
+  for (const scope of ["message:send", "message:read", "thread:read", "thread:write", "agent:read", "agent:configure"]) {
+    expect(res.caller?.scopes).toContain(scope);
+  }
   expect(res.caller?.scopes).not.toContain("admin:*");
+  expect(res.caller?.scopes).not.toContain("agent:lifecycle");
+  expect(res.caller?.scopes).not.toContain("agent:launch");
 });
