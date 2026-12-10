@@ -127,4 +127,16 @@ describe("T-1204 r4: a literal tag line never changes how later lines parse", ()
     expect(screen.getByRole("button", { name: /example\.com/ })).toBeInTheDocument();
     expect(screen.getByRole("log")).toHaveTextContent("next line");
   });
+
+  it("preserves a tag inside an inline code span that wraps to a second line", () => {
+    renderMarkdown("Example: `first line\n<nexus-batch>`");
+    expect(screen.getByRole("log").querySelector("code")?.textContent).toBe("first line <nexus-batch>");
+  });
+
+  it("does not let a literal tag in a Markdown quote swallow the next quoted link", () => {
+    renderMarkdown("> <nexus-batch>\n> [Guide](<https://example.com/guide>)");
+    const quote = screen.getByRole("log").querySelector("blockquote");
+    expect(quote).toHaveTextContent("<nexus-batch>");
+    expect(screen.getByRole("button", { name: "Guide" })).toBeInTheDocument();
+  });
 });
