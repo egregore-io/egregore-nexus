@@ -1073,7 +1073,7 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
     }
   });
 
-  it("T-1202: authorized device continues receiving exact-session refreshes after global events 403, then fails fatally when its grant is revoked", async () => {
+  it.each([false, true])("T-1202: authorized device continues exact refreshes after global events 403 (first poll unavailable: %s)", async (firstPollUnavailable) => {
     const env = await setupNode();
     const enabled = await env.dispatch(new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
       method: "PUT",
@@ -1094,7 +1094,12 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
     const headers = { authorization: `Bearer ${token}` };
     const readQueue = (request: Request) => {
       const url = new URL(request.url);
-      if (url.searchParams.has("eventsAfter")) globalPollCalls += 1;
+      if (url.searchParams.has("eventsAfter")) {
+        globalPollCalls += 1;
+        if (firstPollUnavailable && globalPollCalls === 1) {
+          return Promise.resolve(Response.json({ error: "queue store loading" }, { status: 503 }));
+        }
+      }
       return handleConversationQueueGet(request, {
         getIdentityDb: async () => env.db,
         canonicalDb: () => env.db,
@@ -1115,6 +1120,11 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
 
     const snapshots: Array<Record<string, unknown>> = [];
     const errors: Array<{ error: string; phase: unknown; fatal: unknown }> = [];
+    const restored: number[] = [];
+    const expectedPolls = firstPollUnavailable ? 2 : 1;
+    const transientErrors = firstPollUnavailable
+      ? [{ error: "queue store loading", phase: "events", fatal: false }]
+      : [];
     const hub = new CommandQueueHub({
       commandQueueEventPollMs: 25,
       commandQueueObservationConnector: null,
@@ -1127,7 +1137,7 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
       {
         onSnapshot: (snapshot: unknown) => snapshots.push(snapshot as Record<string, unknown>),
         onTransition: () => {},
-        onRestored: () => {},
+        onRestored: (seq: number) => restored.push(seq),
         onError: (error: string, details: Record<string, unknown>) => errors.push({
           error, phase: details.phase, fatal: details.fatal,
         }),
@@ -1135,16 +1145,18 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
     );
     try {
       await vi.waitFor(() => expect(snapshots).toHaveLength(1));
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(globalPollCalls).toBe(1);
-      expect(errors).toEqual([]);
+      await vi.waitFor(() => expect(globalPollCalls).toBe(expectedPolls));
+      expect(errors).toEqual(transientErrors);
 
       // Exact-session queue updates keep arriving via refresh without retrying global events.
       seq = 2;
       hub.requestRefresh?.(target);
       await vi.waitFor(() => expect(snapshots.at(-1)?.seq).toBe(2));
-      expect(globalPollCalls).toBe(1);
-      expect(errors).toEqual([]);
+      expect(globalPollCalls).toBe(expectedPolls);
+      expect(errors).toEqual(transientErrors);
+      // After a typed nonfatal queue.err, Lens keeps queue authority disabled
+      // until it receives the explicit restore signal, even with fresh snapshots.
+      await vi.waitFor(() => expect(restored).toHaveLength(firstPollUnavailable ? 1 : 0));
 
       // Revoking the device's grant for a_trisha causes the next exact-session refresh to fail fatally.
       const revoked = await env.dispatch(new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/grants`, {
@@ -1157,6 +1169,7 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
       hub.requestRefresh?.(target);
       await vi.waitFor(() =>
         expect(errors).toEqual([
+          ...transientErrors,
           expect.objectContaining({ phase: "refresh", fatal: true }),
         ]),
       );
