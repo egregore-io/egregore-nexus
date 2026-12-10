@@ -255,7 +255,9 @@ describe("committed peer DM receiver failure", () => {
       .toEqual(["m-original", receipt.messageId]);
   });
 
-  it.each(["desktop", "phone"] as const)("T-1203 r3: a new peer DM from the verified %s owner has a phone-visible failure notice", async (source) => {
+  it.each([
+    ["desktop", false], ["phone", false], ["phone (destination committed; ACK lost)", true],
+  ] as const)("T-1203: a new peer DM from the verified %s owner has a phone-visible failure notice", async (source, ackLost) => {
     const f = await fixture("origin");
     await applyCanonicalProjection(f.db, {
       version: 1, daemonEpoch: "owner-before-send", seq: 1, eventId: "owner-before-send",
@@ -278,8 +280,12 @@ describe("committed peer DM receiver failure", () => {
       tier: Tier.Admin, sessionId: "local-operator", runtimeId: "local-operator", scopes: ["message:read", "message:send"],
     };
     vi.spyOn(f.manager, "isPeerConnected").mockReturnValue(true);
+    if (ackLost) vi.spyOn(f.manager, "ensurePeerHealthyOrRecover").mockResolvedValue(false);
     const outgoing = vi.spyOn(f.manager, "callRpcForGeneration")
-      .mockImplementation(async <T>() => ({ ok: true, messageId: "m-committed-at-receiver" }) as T);
+      .mockImplementation(async <T>() => {
+        if (ackLost) throw new PeerLinkError("peer_timeout", "fixture lost the destination ACK", 504);
+        return { ok: true, messageId: "m-committed-at-receiver" } as T;
+      });
     const bridge = new PeerBusBridge({
       db: () => f.db, manager: f.manager, localOperatorName: () => "operator",
       commands: { async submit() { throw new Error("confirmed peer send must not submit locally"); } },
@@ -288,17 +294,28 @@ describe("committed peer DM receiver failure", () => {
     const sent = await postMessage({
       deps, params: {},
       req: { method: "POST", path: "/api/v1/messages", query: {}, headers: {},
-        caller: source === "phone" ? phone : desktop,
+        caller: source === "desktop" ? desktop : phone,
         body: { to: { verb: "dm", name: "receiver@remote" }, body: "fixture message" },
       },
     });
-    expect(sent.status).toBe(201);
+    expect(sent.status).toBe(ackLost ? 504 : 201);
+    if (ackLost) {
+      expect(sent.body).toMatchObject({ error: { code: "peer_delivery_uncertain" } });
+      const bindings = await f.db.execute("SELECT sender_agent_id, remote_message_id FROM peer_dm_deliveries");
+      expect(bindings.rows).toHaveLength(1);
+      expect(bindings.rows[0]).toMatchObject({ sender_agent_id: "h_owner", remote_message_id: null });
+      expect((await f.db.execute("SELECT message_id FROM bus_messages")).rows).toHaveLength(0);
+    }
     expect(outgoing).toHaveBeenCalledTimes(1);
     const { deliveryId } = outgoing.mock.calls[0]![3] as { deliveryId: string };
     expect(deliveryId).toBeTruthy();
     const fields = { ...report(f.link.generation), deliveryId };
     const receipt = await f.reporter.receive({ ...fields, reportId: failureReportId(fields) }, f.ctx);
     expect(receipt.ok).toBe(true);
+    if (ackLost) {
+      expect(await f.reporter.receive({ ...fields, reportId: failureReportId(fields) }, f.ctx)).toEqual(receipt);
+      expect(outgoing).toHaveBeenCalledTimes(1);
+    }
     const result = await getDmHistory({
       deps, params: { name: "receiver@remote" },
       req: { method: "GET", path: "/api/v1/dms/receiver@remote/history", query: {}, headers: {}, caller: phone },
