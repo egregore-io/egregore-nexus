@@ -2444,75 +2444,87 @@ export class CommandQueueHub {
     const requestCursor = group.cursor;
     let caughtUp = true;
     try {
-      const url = new URL(group.request.url);
-    url.pathname = "/api/conversation/prompt";
-      url.search = "";
-      url.searchParams.set("eventsAfter", String(requestCursor));
-      const response = await routeThroughFetchHandler(
-        this.#deps,
-        new Request(url, { method: "GET", headers: group.request.headers }),
-      );
-      if (!response.ok) throw await httpStatusError(response);
-      const body = await response.json();
-      if (
-        this.#groups.get(authKey) !== group
-        || group.generation !== generation
-        || !group.ready
-        || group.cursor !== requestCursor
-      ) return;
-      if (body?.gap === true) {
-        group.generation += 1;
-        group.ready = false;
-        group.pendingRefreshes.clear();
-        const affected = [...this.#subscribers].filter(
-          (entry) =>
-          entry.authKey === authKey && !entry.closed && !entry.failed,
+      if (!group.globalEventsForbidden) {
+        const url = new URL(group.request.url);
+        url.pathname = "/api/conversation/prompt";
+        url.search = "";
+        url.searchParams.set("eventsAfter", String(requestCursor));
+        const response = await routeThroughFetchHandler(
+          this.#deps,
+          new Request(url, { method: "GET", headers: group.request.headers }),
         );
-        for (const subscriber of affected) {
-          subscriber.ready = false;
-          subscriber.buffered = [];
-          subscriber.lastEmittedSnapshotKey = null;
-          subscriber.hydrationGeneration += 1;
-          void this.#hydrate(
-            subscriber,
-            group,
-            "hydrate",
-            subscriber.hydrationGeneration,
-          );
-        }
-        return;
-      }
-      const events = Array.isArray(body?.events) ? body.events : [];
-      for (const event of events) {
-        const seq = nonNegativeInteger(event?.seq);
-        if (seq === undefined || seq <= group.cursor) continue;
-        group.cursor = seq;
-        for (const subscriber of this.#subscribers) {
-          if (subscriber.authKey !== authKey || subscriber.closed || subscriber.failed) continue;
-          if (stringField(event?.sessionId) !== subscriber.sessionId) continue;
-          if (seq <= subscriber.cursor) continue;
-          if (subscriber.ready) {
-            subscriber.cursor = seq;
-            applyTransitionWorkState(subscriber, event);
-            subscriber.handlers.onTransition(event);
-            // Queued or failed transitions can require text or terminal recovery. The
-            // transition remains the lifecycle fact; one coalesced snapshot supplies text/order
-            // that intentionally do not bloat every event row.
-            if (["queued", "failed"].includes(commandQueueState(event?.state))) {
-              this.#markSubscriberDirty(subscriber, group);
-            }
+        if (!response.ok) {
+          const statusError = await httpStatusError(response);
+          if (isGlobalQueueEventsForbiddenForDevice(statusError)) {
+            // Scoped paired devices are intentionally denied the unscoped global event feed while
+            // remaining authorized for exact-session snapshots. Stop polling the global feed and
+            // keep servicing exact-session refreshes and observation updates for this group.
+            group.globalEventsForbidden = true;
           } else {
-            subscriber.buffered.push(event);
+            throw statusError;
           }
+        } else {
+          const body = await response.json();
+          if (
+            this.#groups.get(authKey) !== group
+            || group.generation !== generation
+            || !group.ready
+            || group.cursor !== requestCursor
+          ) return;
+          if (body?.gap === true) {
+            group.generation += 1;
+            group.ready = false;
+            group.pendingRefreshes.clear();
+            const affected = [...this.#subscribers].filter(
+              (entry) =>
+                entry.authKey === authKey && !entry.closed && !entry.failed,
+            );
+            for (const subscriber of affected) {
+              subscriber.ready = false;
+              subscriber.buffered = [];
+              subscriber.lastEmittedSnapshotKey = null;
+              subscriber.hydrationGeneration += 1;
+              void this.#hydrate(
+                subscriber,
+                group,
+                "hydrate",
+                subscriber.hydrationGeneration,
+              );
+            }
+            return;
+          }
+          const events = Array.isArray(body?.events) ? body.events : [];
+          for (const event of events) {
+            const seq = nonNegativeInteger(event?.seq);
+            if (seq === undefined || seq <= group.cursor) continue;
+            group.cursor = seq;
+            for (const subscriber of this.#subscribers) {
+              if (subscriber.authKey !== authKey || subscriber.closed || subscriber.failed) continue;
+              if (stringField(event?.sessionId) !== subscriber.sessionId) continue;
+              if (seq <= subscriber.cursor) continue;
+              if (subscriber.ready) {
+                subscriber.cursor = seq;
+                applyTransitionWorkState(subscriber, event);
+                subscriber.handlers.onTransition(event);
+                // Queued or failed transitions can require text or terminal recovery. The
+                // transition remains the lifecycle fact; one coalesced snapshot supplies text/order
+                // that intentionally do not bloat every event row.
+                if (["queued", "failed"].includes(commandQueueState(event?.state))) {
+                  this.#markSubscriberDirty(subscriber, group);
+                }
+              } else {
+                subscriber.buffered.push(event);
+              }
+            }
+          }
+          const latest = nonNegativeInteger(body?.latestSeq) ?? group.cursor;
+          const scanned = nonNegativeInteger(body?.nextSeq);
+          if (scanned !== undefined && scanned > 0)
+            group.cursor = Math.max(group.cursor, scanned);
+          else if (events.length === 0) group.cursor = Math.max(group.cursor, latest);
+          if (group.cursor < latest) caughtUp = false;
         }
       }
-      const latest = nonNegativeInteger(body?.latestSeq) ?? group.cursor;
-      const scanned = nonNegativeInteger(body?.nextSeq);
-      if (scanned !== undefined && scanned > 0)
-        group.cursor = Math.max(group.cursor, scanned);
-      else
-      if (events.length === 0) group.cursor = Math.max(group.cursor, latest);
-      if (group.cursor < latest) caughtUp = false;
 
       // Native facts can change without a journal transition when a turn or queued command is
       // active. Idle subscribers never poll full snapshots at 1 Hz; they refresh on events,
@@ -2562,9 +2574,11 @@ export class CommandQueueHub {
         // immediate catch-up iteration. Existing event refresh retries are unchanged.
         if (result === "done" || observationOnly.has(key)) group.pendingRefreshes.delete(key);
       }
-      for (const subscriber of this.#subscribers) {
-        if (subscriber.authKey !== authKey || subscriber.closed || subscriber.failed) continue;
-        this.#queueRestored(subscriber, "events", group.cursor);
+      if (!group.globalEventsForbidden) {
+        for (const subscriber of this.#subscribers) {
+          if (subscriber.authKey !== authKey || subscriber.closed || subscriber.failed) continue;
+          this.#queueRestored(subscriber, "events", group.cursor);
+        }
       }
     } catch (error) {
       if (
@@ -2729,13 +2743,33 @@ function queueTargetsMatch(subscriberTarget, refreshTarget) {
 }
 
 async function httpStatusError(response) {
-  const err = new Error(await errorReason(response));
+  let code;
+  let reason;
+  try {
+    const body = await response.clone().json();
+    const error = body?.error;
+    if (typeof error === "string") {
+      reason = error;
+    } else if (error && typeof error === "object") {
+      if (typeof error.message === "string") reason = error.message;
+      if (typeof error.code === "string") code = error.code;
+    }
+    if (!code && typeof body?.code === "string") code = body.code;
+  } catch {
+    // Fall through to status text.
+  }
+  const err = new Error(reason || response.statusText || `HTTP ${response.status}`);
   err.status = response.status;
+  if (code) err.code = code;
   return err;
 }
 
 function isQueueAuthFailure(error) {
   return error?.status === 401 || error?.status === 403;
+}
+
+function isGlobalQueueEventsForbiddenForDevice(error) {
+  return error?.status === 403 && error?.code === "resource_not_granted";
 }
 
 function commandQueueAuthKey(request) {
