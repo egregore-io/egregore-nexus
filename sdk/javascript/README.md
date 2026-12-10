@@ -180,6 +180,46 @@ deadline or cannot reach the Gateway throws `TransportError`: a send may still h
 accepted, so pass `idempotencyKey` before retrying one. `client.close()` aborts calls in
 flight. Wire cases shared with the Python SDK live in `../fixtures/messaging.v1.json`.
 
+## Agents
+
+`client.agents` is the harness side through the Gateway's `/api/v1` REST routes, the same
+calls as the Python SDK's `Agents`:
+
+```js
+const agents = client.agents;
+const shown = await agents.get('a_ben');                     // { agent, runtimes }; id or name
+const rows = await agents.runtimes({ agentId: 'a_ben' });    // { agentId, runtimes }; includeStopped: true for all
+const fleet = await agents.runtimes();                       // { runtimes } across every visible agent
+const { sessionId } = await agents.launch('claude', { name: 'worker-1', cwd: '/work/repo', headless: true,
+  initialPrompt: 'Read the plan.', autoReply: 'humans' });
+const receipt = await agents.restart('a_ben', sessionId, { idempotencyKey: 'restart-1' });
+const status = await agents.lifecycleStatus('a_ben', receipt.commandId, sessionId);
+```
+
+`stop`, `restart` and `resume` queue one durable command and return its receipt
+(`commandId`, `status`, `createdAt`, `revision`, `seq`, `sessionId`); the Gateway allows them
+for operators only. `lifecycleStatus` returns `commandId`, `agentId`, `sessionId`, `action`,
+`revision` and `phase` (`queued`, `stopping`, `resuming`, `stopped`, `resumed`, `failed`,
+`cancelled` or `unknown`), plus a typed `reason` when a failure has one. `autoReply` is
+`'off'`, `'humans'` or `'all'`; omitted launch fields take the Gateway's defaults. The
+owner-operator `launchConfig` is not exposed and throws `TypeError` if passed.
+
+Prompting, cancelling and permissions are ACP, not REST. Both helpers reuse the existing
+ACP surfaces on the same client: `agents.config(agentId, sessionId)` is the `SessionAcp`
+described below (`state`, `models`, `setConfigOption`, `setMode`, `cancel`), and
+`await agents.acp(agentId, sessionId, options)` is the owned live channel above (the same as
+`agents.bind(agentId, sessionId).acp.connect(options)`, which is unchanged).
+
+Every REST call takes `{signal}` and is one request, never retried. Bad arguments throw
+`TypeError` before anything is sent: ids are nonempty bounded strings without controls, and
+session ids, command ids and `idempotencyKey` follow the Gateway's exact-id rule (1 to 256
+characters, not `.` or `..`, no whitespace, slashes or controls). Errors are the same as
+Messaging: `GatewayError` with `statusCode` for non-2xx, `ProtocolError` for a wrong shape,
+over 8 MiB, not UTF-8 or duplicate keys, and `TransportError` for a missed 35 s deadline or
+an unreachable Gateway, after which a lifecycle command may still have been accepted.
+`client.close()` aborts calls in flight. Wire cases shared with the Python SDK live in
+`../fixtures/agents.v1.json`.
+
 ## MCP tools
 
 `client.mcp` calls MCP tools through the Gateway and publishes tools of your own. Identity

@@ -437,6 +437,52 @@ source/file-bound strings, not event-stream checkpoints. Stored records remain
 opaque JSON to this package. Their interpretation and durable-commit guarantees
 belong to the recording integration, not to the transport SDK.
 
+## Agents
+
+`nexus.agents` (or `Agents(client)`) is the harness side through the Gateway's `/api/v1`
+REST routes: read agents and runtimes, launch, stop, restart and resume, and reach a running
+session over ACP. The same calls exist in the JavaScript SDK as `client.agents`.
+
+```python
+agents = nexus.agents
+shown = await agents.get('a_ben')                 # {'agent': {...}, 'runtimes': [...]}; id or name
+rows = await agents.runtimes('a_ben')             # {'agentId', 'runtimes'}; include_stopped=True for all
+fleet = await agents.runtimes()                   # {'runtimes': [...]} across every visible agent
+ack = await agents.launch('claude', name='worker-1', cwd='/work/repo', headless=True,
+                          initial_prompt='Read the plan.', auto_reply='humans')   # {'sessionId': ...}
+receipt = await agents.restart('a_ben', ack['sessionId'], idempotency_key='restart-1')
+status = await agents.lifecycle_status('a_ben', receipt['commandId'], ack['sessionId'])
+```
+
+`stop`, `restart` and `resume` queue one durable command and return its receipt
+(`commandId`, `status`, `createdAt`, `revision`, `seq`, `sessionId`); the Gateway allows them
+for operators only. `lifecycle_status` returns `commandId`, `agentId`, `sessionId`, `action`,
+`revision` and `phase` (`queued`, `stopping`, `resuming`, `stopped`, `resumed`, `failed`,
+`cancelled` or `unknown`), plus a typed `reason` when a failure has one. `auto_reply` is
+`'off'`, `'humans'` or `'all'`; omitted launch fields take the Gateway's defaults. The
+owner-operator `launchConfig` is not exposed.
+
+Prompting, cancelling and permissions are ACP, not REST. Both helpers reuse the SDK's
+existing ACP surfaces on the same Gateway client and token:
+
+```python
+config = agents.config('a_ben', session_id)       # SessionAcp: state, models, set_config_option, set_mode, cancel
+await config.set_mode('code')
+async with agents.acp('a_ben', session_id, on_permission=decide) as channel:
+    session = channel.attach_existing()           # the owned raw ACP channel described above
+```
+
+Every REST call is one request, never retried. Bad arguments raise `ValueError` before
+anything is sent: ids are nonempty bounded strings without controls, and session ids,
+command ids and idempotency keys follow the Gateway's exact-id rule (1 to 256 characters,
+not `.` or `..`, no whitespace, slashes or controls). A non-2xx reply raises `GatewayError`
+with `status_code`; a reply of the wrong shape, over 8 MiB, not UTF-8 or with duplicate JSON
+keys raises `ProtocolError`. A call that misses its 35 s deadline or cannot reach the
+Gateway raises `TransportError`: a lifecycle command may still have been accepted, so pass
+`idempotency_key` before retrying one. `await nexus.close()` cancels calls in flight and
+closes ACP channels opened through `acp()`. Wire cases shared with the JavaScript SDK live in
+`../fixtures/agents.v1.json`.
+
 ## MCP tools
 
 `nexus.mcp` (or `Mcp(client)`) calls MCP tools through the Gateway and publishes tools of
