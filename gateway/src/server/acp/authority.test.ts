@@ -45,11 +45,11 @@ it("bootstrap needs canonical admin plus all control scopes and explicit creatio
   }
   const admitted=await f.authorize(await request(all),selector,'bootstrap-create');
   expect(admitted.caller.tier).toBe(Tier.Admin);
-  await f.db.execute("UPDATE rest_bearer_token SET scopes_json='[\"agent:read\",\"message:send\",\"agent:configure\",\"agent:attach\"]'");
+  await f.db.execute("UPDATE credentials SET scopes_json='[\"agent:read\",\"message:send\",\"agent:configure\",\"agent:attach\"]' WHERE kind='bearer'");
   // Every check rereads the current token row, not the earlier admitted caller object.
   const current=await request(all);
   await f.authorize(current,selector,'bootstrap');
-  await f.db.execute("UPDATE rest_bearer_token SET scopes_json='[\"agent:read\"]'");
+  await f.db.execute("UPDATE credentials SET scopes_json='[\"agent:read\"]' WHERE kind='bearer'");
   await expect(f.authorize(current,selector,'bootstrap')).rejects.toMatchObject({status:403});
 });
 

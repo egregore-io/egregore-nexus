@@ -4,6 +4,12 @@ import type { Client, InStatement, Row } from "@libsql/client";
 import type { DevicePrincipal } from "../api/http";
 import type { DeviceAuthoritySync } from "./coreSync";
 import {
+  lookupCredential,
+  mintCredential,
+  revokeCredential,
+  touchCredential,
+} from "../identity/credentials";
+import {
   ALLOWED_DEVICE_SCOPES,
   DEVICE_AUTH_KINDS,
   DEVICE_KINDS,
@@ -2351,6 +2357,15 @@ export async function registerOwnerPasskey(
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       args: [sessionId, tokenHash, deviceId, params.keyEpoch, policy.policyRevision, expiresAt, now, now, now],
     });
+    await mintCredential(tx, {
+      kind: "device",
+      principalId: deviceId,
+      ttlMs: expiresAt - now,
+      now,
+      credentialId: sessionId,
+      metadata: { device_id: deviceId },
+      token,
+    });
 
     await recordAccessAudit(tx, {
       occurredAt: now,
@@ -2736,6 +2751,15 @@ export async function verifyDeviceAuthChallenge(
         now,
       ],
     });
+    await mintCredential(tx, {
+      kind: "device",
+      principalId: resolvedDeviceId,
+      ttlMs: expiresAt - now,
+      now,
+      credentialId: sessionId,
+      metadata: { device_id: resolvedDeviceId },
+      token,
+    });
     await tx.execute({
       sql: "UPDATE owner_devices SET last_seen_at = ? WHERE device_id = ?",
       args: [now, resolvedDeviceId],
@@ -2808,7 +2832,12 @@ export async function resolveActiveDeviceSession(
     return { ok: false, reason: "invalid_session" };
   }
 
-  const tokenHash = sha256Hex(token);
+  // One verifier: the credential row says whether this token is a live device credential; the
+  // device-only columns (key epoch, policy revision, idle clock) stay in device_sessions.
+  const credential = await lookupCredential(db, token);
+  if (!credential || credential.kind !== "device") {
+    return { ok: false, reason: "invalid_session" };
+  }
   const res = await db.execute({
     sql: `SELECT s.session_id, s.device_id, s.key_epoch AS session_key_epoch,
                  s.policy_revision, s.expires_at, s.revoked_at, s.created_at, s.last_seen_at, s.last_activity_at,
@@ -2817,15 +2846,16 @@ export async function resolveActiveDeviceSession(
                  d.grant_revision, d.resources_json, d.operate_expires_at
           FROM device_sessions s
           JOIN owner_devices d ON d.device_id = s.device_id
-          WHERE s.token_hash = ?
+          WHERE s.session_id = ?
           LIMIT 1`,
-    args: [tokenHash],
+    args: [credential.credentialId],
   });
   const row = res.rows[0];
   if (!row) {
     return { ok: false, reason: "invalid_session" };
   }
   if (
+    credential.revokedAt !== null ||
     (row.revoked_at !== null && row.revoked_at !== undefined) ||
     String(row.status) !== "active" ||
     Number(row.session_key_epoch) !== Number(row.device_key_epoch) ||
@@ -2833,7 +2863,7 @@ export async function resolveActiveDeviceSession(
   ) {
     return { ok: false, reason: "invalid_session" };
   }
-  if (Number(row.expires_at) <= now) {
+  if (Number(row.expires_at) <= now || (credential.expiresAt !== null && credential.expiresAt <= now)) {
     return { ok: false, reason: "device_session_expired" };
   }
   const lastActivity =
@@ -2873,6 +2903,7 @@ export async function resolveActiveDeviceSession(
       sql: "UPDATE owner_devices SET last_seen_at = ? WHERE device_id = ?",
       args: [now, deviceId],
     }).catch(() => undefined),
+    touchCredential(db, credential.credentialId, now).catch(() => undefined),
   ]);
 
   return {
@@ -3001,10 +3032,11 @@ export async function logoutDeviceSession(
   const now = params.now ?? Date.now();
   const token = params.token.trim();
   if (!token.startsWith("nx_dev_")) return { revoked: false };
-  const tokenHash = sha256Hex(token);
+  const credential = await lookupCredential(db, token);
+  if (!credential || credential.kind !== "device") return { revoked: false };
   const existing = await db.execute({
-    sql: "SELECT session_id, device_id, revoked_at FROM device_sessions WHERE token_hash = ? LIMIT 1",
-    args: [tokenHash],
+    sql: "SELECT session_id, device_id, revoked_at FROM device_sessions WHERE session_id = ? LIMIT 1",
+    args: [credential.credentialId],
   });
   const row = existing.rows[0];
   if (!row) return { revoked: false };
@@ -3015,6 +3047,7 @@ export async function logoutDeviceSession(
     sql: "UPDATE device_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE session_id = ?",
     args: [now, sessionId],
   });
+  await revokeCredential(db, sessionId, now);
   await recordAccessAudit(db, {
     occurredAt: now,
     eventType: "device.session_logout",

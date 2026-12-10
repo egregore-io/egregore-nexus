@@ -67,7 +67,7 @@ it("preserves dotted bearer locality through the stored caller evidence", async 
     kind: Kind.Human,
     locality: Locality.External,
   });
-  expect((await db.execute("SELECT actor_kind FROM rest_bearer_token")).rows[0]?.actor_kind)
+  expect((await db.execute("SELECT json_extract(metadata_json, '$.actor_kind') AS actor_kind FROM credentials WHERE kind = 'bearer'")).rows[0]?.actor_kind)
     .toBe("external.human");
   db.close();
 });
@@ -501,7 +501,7 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
       db,
       commands: seedCommands,
       genId: () => `id_${++idSeq}`,
-      now: () => 1_000_000,
+      now: () => Date.now(),
     });
 
     const dispatch = makeDispatch({
@@ -557,7 +557,7 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
       db,
       commands: seedCommands,
       genId: () => `rebind_id_${++idSeq}`,
-      now: () => 1_000_000,
+      now: () => Date.now(),
     });
     const calls: Array<{ kind: string; request: unknown; caller: unknown }> = [];
 

@@ -38,7 +38,7 @@ describe("GET /api/projects", () => {
         {
           db,
           genId: () => `proj_${++seq}`,
-          now: () => 1_000_000,
+          now: () => Date.now(),
           commands: {
             submit: async () => ({ sessionId: "s_proj" }),
           } as unknown as CommandIntentSender,

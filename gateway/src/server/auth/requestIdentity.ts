@@ -429,7 +429,7 @@ function remoteAccessDisabledRejection(): GatewayIdentityResult {
 }
 
 async function identityFromToken(token: string, deps: GatewayIdentityDeps): Promise<GatewayCallerIdentity | null> {
-  try { return await currentHuman(token, { db: await deps.db() }); } catch { return null; }
+  try { return await currentHuman(token, { db: await deps.db(), now: deps.now }); } catch { return null; }
 }
 
 export async function identityFromBearer(token: string, deps: GatewayIdentityDeps): Promise<GatewayCallerIdentity | null> {

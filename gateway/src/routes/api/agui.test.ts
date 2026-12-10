@@ -110,7 +110,7 @@ describe("/api/agui route wiring", () => {
         db: webDb,
         commands,
         genId: () => `id_${++idSeq}`,
-        now: () => 1_000_000,
+        now: () => Date.now(),
       },
     );
 

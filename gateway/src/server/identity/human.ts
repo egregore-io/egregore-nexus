@@ -26,6 +26,13 @@ import {
 } from "@shared/types";
 import type { CommandIntentSender, GatewayCallerIdentity } from "@server/api/http";
 import { humanPrincipalAttributes } from "@server/auth/principal";
+import {
+  HUMAN_SESSION_TTL_MS,
+  mintCredential,
+  revokeCredential,
+  touchCredential,
+  verifyCredential,
+} from "@server/identity/credentials";
 import { COMMAND_KINDS } from "@server/command/ingress";
 import {
   bindHumanPrincipal,
@@ -114,8 +121,8 @@ export interface HumanDeps {
   /** Store-backed command sender for daemon-owned identity registration. */
   commands: CommandIntentSender;
   /**
-   * Random id generator — called twice per `registerHuman`: once for
-   * `clientKey`, once for `cookieToken`.  Inject a deterministic mock in tests.
+   * Random id generator — called once per new account for `clientKey`. The login cookie is a
+   * random credential minted by the credentials module, not from this.
    */
   genId: () => string;
   /** Epoch-ms clock.  Inject in tests to avoid non-determinism. */
@@ -129,6 +136,8 @@ export interface HumanDeps {
 /** Deps for read-only `currentHuman` (no RPC needed). */
 export interface ReadHumanDeps {
   db: Client;
+  /** Epoch-ms clock for expiry checks; defaults to `Date.now`. */
+  now?: () => number;
 }
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -143,7 +152,7 @@ export interface RegisterHumanInput {
 }
 
 export interface RegisterHumanResult {
-  /** Opaque token to set as an HTTP-only cookie (`human_session.cookie_token`). */
+  /** Opaque `human` credential token to set as an HTTP-only cookie (only its hash is stored). */
   cookieToken: string;
   name: string;
   project: string;
@@ -244,8 +253,8 @@ export async function registerHuman(
 
   const principalId = principalIdForHumanUserId(humanUserId);
 
-  // Generate a fresh browser-login cookie, while keeping the daemon client key stable.
-  const cookieToken = genId();
+  // The browser-login cookie is minted below as a `human` credential (only its hash is stored);
+  // the daemon client key stays stable across logins.
 
   // Register with the daemon as a human operator through command ingress. The
   // daemon worker remains the identity gatekeeper; the gateway only enqueues.
@@ -324,24 +333,27 @@ export async function registerHuman(
     });
   }
 
-  // Persist the session row.
+  // Persist the session: one `human` credential (hashed, expiring, revocable) plus the
+  // human_session row that carries the daemon session binding. The row is keyed by the credential
+  // id; neither the cookie nor the client key is stored in it.
+  const minted = await mintCredential(db, {
+    kind: "human",
+    principalId: principal.principalId,
+    ttlMs: HUMAN_SESSION_TTL_MS,
+    now: at,
+    metadata: { human_user_id: humanUserId },
+  });
+  const cookieToken = minted.token;
+  const credentialId = minted.credential.credentialId;
   try {
     await db.execute({
       sql: `INSERT INTO human_session
               (cookie_token, name, client_key, project, daemon_session_id, created_at,
                human_user_id, principal_id, session_locality)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(cookie_token) DO UPDATE SET
-              name = excluded.name,
-              project = excluded.project,
-              daemon_session_id = excluded.daemon_session_id,
-              human_user_id = excluded.human_user_id,
-              principal_id = excluded.principal_id,
-              session_locality = excluded.session_locality`,
+            VALUES (?, ?, '', ?, ?, ?, ?, ?, ?)`,
       args: [
-        cookieToken,
+        credentialId,
         displayName,
-        clientKey,
         project,
         sessionId,
         at,
@@ -356,17 +368,10 @@ export async function registerHuman(
       sql: `INSERT INTO human_session
               (cookie_token, name, client_key, project, daemon_session_id, created_at,
                human_user_id, principal_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(cookie_token) DO UPDATE SET
-              name = excluded.name,
-              project = excluded.project,
-              daemon_session_id = excluded.daemon_session_id,
-              human_user_id = excluded.human_user_id,
-              principal_id = excluded.principal_id`,
+            VALUES (?, ?, '', ?, ?, ?, ?, ?)`,
       args: [
-        cookieToken,
+        credentialId,
         displayName,
-        clientKey,
         project,
         sessionId,
         at,
@@ -398,36 +403,38 @@ export async function currentHuman(
   deps: ReadHumanDeps,
 ): Promise<HumanIdentity | null> {
   const { db } = deps;
+  const now = (deps.now ?? Date.now)();
+  const credential = await verifyCredential(db, cookieToken, { now, kind: "human" });
+  if (!credential) return null;
   let res;
   let hasSessionLocality = true;
   try {
     res = await db.execute({
-      sql: `SELECT s.name, s.project, s.daemon_session_id, s.client_key,
+      sql: `SELECT s.name, s.project, s.daemon_session_id, u.client_key,
                    s.human_user_id, s.principal_id, s.session_locality
             FROM human_session AS s
-            JOIN human_user AS u
-              ON u.client_key = s.client_key AND u.human_user_id = s.human_user_id
+            JOIN human_user AS u ON u.human_user_id = s.human_user_id
             WHERE s.cookie_token = ?
             LIMIT 1`,
-      args: [cookieToken],
+      args: [credential.credentialId],
     });
   } catch (err) {
     if (!isMissingSessionLocalityColumnError(err)) throw err;
     hasSessionLocality = false;
     res = await db.execute({
-      sql: `SELECT s.name, s.project, s.daemon_session_id, s.client_key,
+      sql: `SELECT s.name, s.project, s.daemon_session_id, u.client_key,
                    s.human_user_id, s.principal_id
             FROM human_session AS s
-            JOIN human_user AS u
-              ON u.client_key = s.client_key AND u.human_user_id = s.human_user_id
+            JOIN human_user AS u ON u.human_user_id = s.human_user_id
             WHERE s.cookie_token = ?
             LIMIT 1`,
-      args: [cookieToken],
+      args: [credential.credentialId],
     });
   }
 
   const row = res.rows[0];
   if (!row) return null;
+  await touchCredential(db, credential.credentialId, now).catch(() => undefined);
 
   const sessionLocality =
     hasSessionLocality && row.session_locality === "local" ? "local" : "remote";
@@ -443,6 +450,17 @@ export async function currentHuman(
     humanUserId: String(row.human_user_id),
     principalId: String(row.principal_id),
   };
+}
+
+/** Logout: the cookie stops verifying immediately. Returns whether a live session was revoked. */
+export async function revokeHumanSession(
+  cookieToken: string,
+  deps: ReadHumanDeps,
+): Promise<boolean> {
+  const now = (deps.now ?? Date.now)();
+  const credential = await verifyCredential(deps.db, cookieToken, { now, kind: "human" });
+  if (!credential) return false;
+  return revokeCredential(deps.db, credential.credentialId, now);
 }
 
 function isMissingSessionLocalityColumnError(err: unknown): boolean {

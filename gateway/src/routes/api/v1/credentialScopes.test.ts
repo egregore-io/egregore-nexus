@@ -14,7 +14,7 @@ describe("credential management scope", () => {
     const reader = await issueOperatorBearerToken({ name: "recorder", scopes: ["message:read", "agent:read"] }, deps);
     const admin = await issueOperatorBearerToken({ name: "admin", scopes: ["admin:*"] }, deps);
     const dispatch = makeDispatch({ db: async () => db, canonicalDb: () => db, authMode: "remote", now: deps.now });
-    const before = (await db.execute("SELECT * FROM rest_bearer_token ORDER BY token_id")).rows;
+    const before = (await db.execute("SELECT * FROM credentials ORDER BY credential_id")).rows;
     const responses: { status: number; body: unknown }[] = [];
     for (const [method, path, body] of [
       ["POST", "/api/v1/auth/tokens", { scopes: ["message:read"] }],
@@ -39,7 +39,7 @@ describe("credential management scope", () => {
     }));
     expect(refreshWithoutSecret.status).toBe(400);
     // Authentication usage timestamps may advance; credential authority cannot.
-    const after = (await db.execute("SELECT * FROM rest_bearer_token ORDER BY token_id")).rows;
+    const after = (await db.execute("SELECT * FROM credentials ORDER BY credential_id")).rows;
     expect(after.map(({ last_used_at: _, ...row }) => row)).toEqual(before.map(({ last_used_at: _, ...row }) => row));
     db.close();
   });

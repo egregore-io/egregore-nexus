@@ -121,7 +121,7 @@ asyncio.run(main())
     expect(afterRestart.records).toHaveLength(7);
     await manager.stop();
     await vi.waitFor(() => expect(sourceClose).toHaveBeenCalledTimes(2));
-    expect((await db.execute("SELECT COUNT(*) AS n FROM rest_bearer_token WHERE revoked_at IS NOT NULL")).rows[0]!.n).toBeGreaterThan(0);
+    expect((await db.execute("SELECT COUNT(*) AS n FROM credentials WHERE kind = 'bearer' AND revoked_at IS NOT NULL")).rows[0]!.n).toBeGreaterThan(0);
   } finally {
     clearTimeout(watchdog); child?.kill();
     await manager?.stop();

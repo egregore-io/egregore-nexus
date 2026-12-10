@@ -253,7 +253,7 @@ describe("Gateway-owned recording manager", () => {
       ], "write");
       const issued = await issueBearerToken({ actor: { ...localOperatorCaller(), name: "reader", agentId: actor, kind: Kind.Agent }, scopes: [...scopes] }, { db, now: Date.now });
       // Retain the non-admin actor tier: only exact owner/grant ACL may admit this token.
-      await db.execute({ sql: "UPDATE rest_bearer_token SET actor_tier = ? WHERE token_id = ?", args: [Tier.Agent, issued.tokenId] });
+      await db.execute({ sql: "UPDATE credentials SET metadata_json = json_set(metadata_json, '$.actor_tier', ?) WHERE credential_id = ?", args: [Tier.Agent, issued.tokenId] });
       await writeFile(tokenFile, issued.accessToken, { mode: 0o600 });
       const createWorker = vi.fn(() => ({ exited: false, closed: Promise.resolve(), close: async () => {},
         request: async () => ({ version: 1, binding, recordingId: "nexus_fake", state: "recording", error: null, receipt: null }),
@@ -266,7 +266,7 @@ describe("Gateway-owned recording manager", () => {
       expect(await manager.status(binding)).toMatchObject({ state: expected ? "recording" : "error" });
       await manager.stop();
       expect(await currentBearer(issued.accessToken, { db, now: Date.now })).not.toBeNull();
-      expect((await db.execute("SELECT COUNT(*) AS n FROM rest_bearer_token")).rows[0]!.n).toBe(1);
+      expect((await db.execute("SELECT COUNT(*) AS n FROM credentials WHERE kind = 'bearer'")).rows[0]!.n).toBe(1);
       db.close();
     }
   });

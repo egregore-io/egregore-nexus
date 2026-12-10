@@ -98,7 +98,7 @@ it("rereads bearer revocation and expiry on every invocation", async () => {
   f.setClock(f.bearer.expiresAt);
   expect(await resolveGatewayCaller(request, f.deps, strict)).toHaveProperty("rejection");
   f.setClock(10_000);
-  await f.db.execute({ sql: "UPDATE rest_bearer_token SET revoked_at=1 WHERE token_id=?", args: [f.bearer.tokenId] });
+  await f.db.execute({ sql: "UPDATE credentials SET revoked_at=1 WHERE credential_id=?", args: [f.bearer.tokenId] });
   expect(await resolveGatewayCaller(request, f.deps, strict)).toHaveProperty("rejection");
 });
 

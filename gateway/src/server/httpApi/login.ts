@@ -427,7 +427,7 @@ export function makeGetLoginHandler(deps: GetLoginHandlerDeps) {
 
     const identity =
       humanToken && (deps.db || storeDb)
-        ? await currentHuman(humanToken, { db: deps.db ? await deps.db() : storeDb! }).catch(() => null)
+        ? await currentHuman(humanToken, { db: deps.db ? await deps.db() : storeDb!, now: deps.now }).catch(() => null)
         : null;
     if (!identity) {
       return json({ error: "not logged in", directLoopback, ...meta, principalType: null }, 401);

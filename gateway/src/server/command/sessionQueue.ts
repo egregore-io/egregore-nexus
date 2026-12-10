@@ -217,7 +217,7 @@ export async function authorizedProject(
   const identityDb = deps.getIdentityDb ?? deps.getWriteDb ?? getIdentityDbLazy;
   if (token) {
     const db = await identityDb();
-    const cookieIdentity = await currentHuman(token, { db }).catch(() => null);
+    const cookieIdentity = await currentHuman(token, { db, now: deps.now }).catch(() => null);
     if (cookieIdentity) {
       // A cookie row cannot choose a different account principal or project.
       const account = await db.execute({

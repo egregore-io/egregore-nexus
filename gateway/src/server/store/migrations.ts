@@ -2,6 +2,11 @@ import { randomUUID } from "node:crypto";
 import type { Client, InStatement } from "@libsql/client";
 
 import { GATEWAY_CANONICAL_TABLES } from "./schema";
+import {
+  CREDENTIALS_SCHEMA,
+  DEVICE_SESSION_REVOKE_TRIGGER,
+  migrateLegacyCredentials,
+} from "../identity/credentials";
 import { readStoredModelReport } from "../projection/modelReport";
 import { readStoredSupervisionReport } from "../projection/supervisionReport";
 
@@ -1094,6 +1099,7 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
   await ensureDeliveryOutcomesLastEventIdColumn(db);
   await ensureHookReceiptMergeAttemptsColumn(db);
   await ensureHumanSessionLocalityColumn(db);
+  await ensureCredentialsTable(db);
   await ensureRuntimeDescriptorStartedAtColumn(db);
   await validateModelReportColumns(db);
   await validateProcessingColumns(db);
@@ -2147,6 +2153,19 @@ async function ensureHookReceiptMergeAttemptsColumn(db: Client): Promise<void> {
   if (!column) {
     throw new Error("invalid hook receipt schema column hook_receipt_completion.merge_attempts");
   }
+}
+
+/**
+ * T-1234: one credential type. Creates `credentials`, copies every pre-existing bearer, device and
+ * human-cookie row into it (hashing plaintext cookies, scrubbing human_session), and installs the
+ * trigger that mirrors device-session revocation. Idempotent; runs on every open.
+ */
+async function ensureCredentialsTable(db: Client): Promise<void> {
+  for (const statement of CREDENTIALS_SCHEMA) {
+    await db.execute(statement);
+  }
+  await db.execute(DEVICE_SESSION_REVOKE_TRIGGER);
+  await migrateLegacyCredentials(db, Date.now());
 }
 
 async function ensureHumanSessionLocalityColumn(db: Client): Promise<void> {
