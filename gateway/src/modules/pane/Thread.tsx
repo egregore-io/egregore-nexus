@@ -403,10 +403,40 @@ function markdownFromRuns(runs: Inline[]): string {
   return runs.map(markdownFromRun).join("");
 }
 
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/;
+/** A line that would open a CommonMark HTML block (a tag name, then space, `/`, `>` or the end). */
+const TAG_LINE = /^( {0,3})(<\/?[A-Za-z][A-Za-z0-9-]*(?=[\s/>]|$))/;
+
+/**
+ * A line starting with a literal tag opens an HTML block, which swallows the lines after it (a
+ * following link becomes inert text). Escape only that leading `<`, outside fenced code, so the
+ * tag shows as typed and later lines parse as usual. Autolinks (`<https://…>`) are not tag names
+ * and are left alone; inline tags are handled by `remarkHtmlAsText`.
+ */
+export function escapeTagLines(markdown: string): string {
+  let fence: string | null = null;
+  return markdown
+    .split("\n")
+    .map((line) => {
+      if (fence) {
+        const close = new RegExp(`^ {0,3}${fence[0] === "`" ? "`" : "~"}{${fence.length},}\\s*$`);
+        if (close.test(line)) fence = null;
+        return line;
+      }
+      const open = FENCE_OPEN.exec(line);
+      if (open) {
+        fence = open[1]!;
+        return line;
+      }
+      return line.replace(TAG_LINE, "$1\\$2");
+    })
+    .join("\n");
+}
+
 function markdownFromRun(run: Inline): string {
   switch (run.t) {
     case "text":
-      return run.v;
+      return escapeTagLines(run.v);
     case "code":
       return inlineCodeMarkdown(run.v);
     case "mention":

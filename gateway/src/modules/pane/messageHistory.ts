@@ -67,7 +67,8 @@ export function historyPath(
 
 /** A whole delivered envelope: opening tag first, closing tag last. A quoted tag in prose is not one. */
 const BATCH_ENVELOPE = /^\s*<nexus-batch(?:\s[^>]*)?>[\s\S]*<\/nexus-batch>\s*$/;
-const BATCH_ITEM = /<nexus\s+([^>]*)>([\s\S]*?)<\/nexus>/g;
+// Every `<nexus>` entry, bare ones included: a bare entry has no sender, so the envelope stays text.
+const BATCH_ITEM = /<nexus(?:\s+([^>]*))?>([\s\S]*?)<\/nexus>/g;
 const ATTR = /([a-z_]+)="([^"]*)"/g;
 
 /**
@@ -79,9 +80,10 @@ export function parseNexusBatch(body: string): SystemItem[] | null {
   const items: SystemItem[] = [];
   for (const match of body.matchAll(BATCH_ITEM)) {
     const attrs: Record<string, string> = {};
-    for (const [, key, value] of match[1]!.matchAll(ATTR)) attrs[key!] = value!;
+    for (const [, key, value] of (match[1] ?? "").matchAll(ATTR)) attrs[key!] = value!;
     const who = attrs.from?.trim();
-    // An entry without a sender is not a delivered message: the envelope stays ordinary text.
+    // One rule: if any entry has no sender, nothing in the envelope is a delivered message and the
+    // whole envelope stays ordinary text (so a bare entry is never dropped).
     if (!who) return null;
     const where = attrs.thread ? `#${attrs.thread}` : attrs.topic ? `topic ${attrs.topic}` : undefined;
     items.push({
