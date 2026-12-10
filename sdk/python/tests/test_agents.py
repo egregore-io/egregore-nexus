@@ -142,8 +142,9 @@ class AgentsTests(unittest.IsolatedAsyncioTestCase):
             transport=httpx.MockTransport(handle), headers={'Idempotency-Key': 'unrelated-default'},
         ) as http:
             async with Client(GATEWAY, TOKEN, http_client=http) as client:
-                await client.agents.stop('a_ben', 's_ben')
-                await client.agents.stop('a_ben', 's_ben', idempotency_key='chosen-key')
+                agents = Agents(client)
+                await agents.stop('a_ben', 's_ben')
+                await agents.stop('a_ben', 's_ben', idempotency_key='chosen-key')
 
         self.assertEqual([request.headers.get('idempotency-key') for request in requests], [None, 'chosen-key'])
 
