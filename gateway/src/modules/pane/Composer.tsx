@@ -78,14 +78,26 @@ const BLOCK_TAGS = new Set(["DIV", "P", "LI"]);
  */
 export function editorText(root: Node): string {
   let out = "";
+  // Set after a block ends: the next inline content starts on its own line.
+  let afterBlock = false;
+  const breakLine = () => {
+    if (out.length > 0 && !out.endsWith("\n")) out += "\n";
+  };
   const walk = (node: Node) => {
     for (const child of Array.from(node.childNodes)) {
       if (child.nodeType === Node.TEXT_NODE) {
-        out += child.textContent ?? "";
+        const text = child.textContent ?? "";
+        if (text && afterBlock) breakLine();
+        if (text) afterBlock = false;
+        out += text;
       } else if (child.nodeName === "BR") {
         out += "\n";
+        afterBlock = false;
+      } else if (BLOCK_TAGS.has(child.nodeName)) {
+        breakLine();
+        walk(child);
+        afterBlock = true;
       } else {
-        if (BLOCK_TAGS.has(child.nodeName) && out.length > 0 && !out.endsWith("\n")) out += "\n";
         walk(child);
       }
     }

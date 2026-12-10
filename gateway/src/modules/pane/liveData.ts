@@ -827,18 +827,23 @@ export interface PendingPermission {
   allowOptionId?: string;
   /** The only allow option the request offers is permanent: the button must say so. */
   allowAlways?: boolean;
+  /** The one-time reject option, or the request's only reject option (then `denyAlways`). */
   denyOptionId?: string;
+  /** The only reject option the request offers is permanent: the button must say "Always deny". */
+  denyAlways?: boolean;
 }
 
 /**
  * Pick the answer a plain Allow / Deny sends: always the one-time option (`allow_once`,
  * `reject_once`) when the request offers it. A permanent option is used only when it is the
- * request's sole allow option, and is then flagged so the button reads "Always allow".
+ * request's sole allow (or reject) option, and is then flagged so its button reads "Always allow"
+ * (or "Always deny"). A plain Deny with no one-time reject cancels the request instead.
  */
 export function permissionChoices(options: Array<{ optionId?: string; kind?: string }>): {
   allowOptionId?: string;
   allowAlways?: boolean;
   denyOptionId?: string;
+  denyAlways?: boolean;
 } {
   const pick = (kinds: string[]) => {
     for (const kind of kinds) {
@@ -853,6 +858,7 @@ export function permissionChoices(options: Array<{ optionId?: string; kind?: str
     ...(allow?.optionId ? { allowOptionId: allow.optionId } : {}),
     ...(allow?.kind === "allow_always" ? { allowAlways: true } : {}),
     ...(deny?.optionId ? { denyOptionId: deny.optionId } : {}),
+    ...(deny?.kind === "reject_always" ? { denyAlways: true } : {}),
   };
 }
 

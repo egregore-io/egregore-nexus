@@ -86,7 +86,7 @@ function NeedsYouRow({ request, agent }: { request: PendingPermission; agent?: D
           disabled={respond.isPending}
           onClick={() => answer(false)}
         >
-          Deny
+          {request.denyAlways ? "Always deny" : "Deny"}
         </button>
         {request.allowOptionId && (
           <Button

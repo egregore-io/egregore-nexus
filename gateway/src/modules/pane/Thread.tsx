@@ -6,7 +6,8 @@
 // parts) — not raw markup. Tokens only.
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, ArrowDown, Bell, ChevronDown, Layers } from "lucide-react";
-import { Streamdown } from "streamdown";
+import { Streamdown, defaultRemarkPlugins } from "streamdown";
+import type { ComponentProps } from "react";
 
 import {
   Caret,
@@ -24,6 +25,37 @@ import { MEMBER_NAME_CLASS, NodeBadge } from "./remoteMember";
 import { isDaySep, type Block, type Inline, type PaneMessage, type SystemRow, type ThreadItem } from "./types";
 
 export type ThreadTextRenderer = "inline" | "streamdown";
+
+/** Minimal mdast shape the plugin below touches. */
+interface MdNode {
+  type: string;
+  value?: string;
+  children?: MdNode[];
+}
+
+/**
+ * HTML stays disabled (`skipHtml`), but raw HTML in a message is shown as the text it is rather
+ * than dropped: a literal `<nexus-batch>` in prose stays visible (T-1205). Only mdast `html`
+ * nodes change; links, autolinks, code spans and fenced code are other node types and render
+ * exactly as before.
+ */
+function remarkHtmlAsText() {
+  return (tree: MdNode) => {
+    const walk = (node: MdNode) => {
+      if (node.type === "html") {
+        node.type = "text";
+        return;
+      }
+      node.children?.forEach(walk);
+    };
+    walk(tree);
+  };
+}
+
+const THREAD_REMARK_PLUGINS = [
+  ...Object.values(defaultRemarkPlugins),
+  remarkHtmlAsText,
+] as NonNullable<ComponentProps<typeof Streamdown>["remarkPlugins"]>;
 
 /**
  * `rows` is the desktop log (avatar gutter + head for every message). `bubbles` is the phone
@@ -322,6 +354,7 @@ function BlockView({
               mode={streaming ? "streaming" : "static"}
               parseIncompleteMarkdown={streaming}
               skipHtml
+              remarkPlugins={THREAD_REMARK_PLUGINS}
               controls={false}
               lineNumbers={false}
             >
@@ -370,52 +403,10 @@ function markdownFromRuns(runs: Inline[]): string {
   return runs.map(markdownFromRun).join("");
 }
 
-/**
- * Streamdown runs with `skipHtml`, so a literal tag in prose (`<nexus-batch> is the wrapper`) would
- * vanish. Escape `<` outside code so it shows as typed; code spans and fenced blocks are left
- * untouched (an escape there would print the backslash).
- */
-export function escapeTagsOutsideCode(markdown: string): string {
-  let out = "";
-  let i = 0;
-  let atLineStart = true;
-  while (i < markdown.length) {
-    const fence = atLineStart ? /^( {0,3})(`{3,}|~{3,})/.exec(markdown.slice(i)) : null;
-    if (fence) {
-      const marker = fence[2]!;
-      const close = markdown.indexOf("\n" + marker, i + fence[0].length);
-      const end = close < 0 ? markdown.length : (markdown.indexOf("\n", close + 1 + marker.length) + 1 || markdown.length);
-      out += markdown.slice(i, end);
-      i = end;
-      atLineStart = true;
-      continue;
-    }
-    const ch = markdown[i]!;
-    if (ch === "`") {
-      const run = /^`+/.exec(markdown.slice(i))![0];
-      const close = markdown.indexOf(run, i + run.length);
-      if (close > 0) {
-        out += markdown.slice(i, close + run.length);
-        i = close + run.length;
-        atLineStart = false;
-        continue;
-      }
-      out += run;
-      i += run.length;
-      atLineStart = false;
-      continue;
-    }
-    out += ch === "<" ? "\\<" : ch;
-    atLineStart = ch === "\n";
-    i += 1;
-  }
-  return out;
-}
-
 function markdownFromRun(run: Inline): string {
   switch (run.t) {
     case "text":
-      return escapeTagsOutsideCode(run.v);
+      return run.v;
     case "code":
       return inlineCodeMarkdown(run.v);
     case "mention":

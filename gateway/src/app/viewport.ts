@@ -29,3 +29,25 @@ export function useIsPhone(): boolean {
     () => false,
   );
 }
+
+/**
+ * The phone's stack base: the history index of the list screen a conversation was pushed from.
+ * Back returns there in one step, so a rename (a new URL for the same conversation) or any other
+ * in-conversation navigation never leaves an old conversation entry to land on. Unset for a
+ * direct link, where Back replaces the entry with the list instead.
+ */
+let phoneListIndex: number | null = null;
+
+export function setPhoneListIndex(index: number | null): void {
+  phoneListIndex = index;
+}
+
+export function phoneListHistoryIndex(): number | null {
+  return phoneListIndex;
+}
+
+/** The TanStack history index of the current entry (0 when unknown). */
+export function historyIndexOf(state: unknown): number {
+  const raw = (state as { __TSR_index?: unknown } | null)?.__TSR_index;
+  return typeof raw === "number" ? raw : 0;
+}

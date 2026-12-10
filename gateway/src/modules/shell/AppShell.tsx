@@ -23,7 +23,7 @@ import { logoutDeviceSession } from "@app/deviceAuth";
 import { useCurrentIdentity } from "@app/identity";
 import { useProjectGroups } from "@app/projects";
 import { useCollapsed, useTogglePanel } from "@app/uiPrefs";
-import { useIsPhone } from "@app/viewport";
+import { historyIndexOf, setPhoneListIndex, useIsPhone } from "@app/viewport";
 import { useNeedsYou } from "@modules/pane/liveData";
 
 import { ContextPanelHost } from "./ContextPanelHost";
@@ -78,6 +78,15 @@ function PhoneShell({
   const needsYou = useNeedsYou(canApprove).length;
   const waitingDevices = useWaitingDeviceCount();
   const pushed = PUSHED_ROUTE.test(pathname);
+  const historyIndex = useRouterState({ select: (state) => historyIndexOf(state.location.state) });
+  // While a list screen is showing, it is the base a pushed conversation returns to.
+  useEffect(() => {
+    if (!pushed) setPhoneListIndex(historyIndex);
+  }, [pushed, historyIndex]);
+  // A direct link into a conversation has no list underneath it.
+  useEffect(() => {
+    if (pushed && historyIndex === 0) setPhoneListIndex(null);
+  }, [pushed, historyIndex]);
 
   return (
     <div

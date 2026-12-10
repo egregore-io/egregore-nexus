@@ -13,9 +13,9 @@
 import { hasDeviceScope } from "@app/deviceAuth";
 import { useCurrentIdentity, useIdentityName } from "@app/identity";
 import type { ReactNode } from "react";
-import { useCanGoBack, useNavigate, useRouter } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 
-import { useIsPhone } from "@app/viewport";
+import { historyIndexOf, phoneListHistoryIndex, useIsPhone } from "@app/viewport";
 
 import { Composer, type MentionCandidate } from "./Composer";
 import { useMentionCandidates } from "./liveData";
@@ -102,14 +102,14 @@ export function ConversationPane({
 }
 
 /**
- * The pushed-screen header on the phone. Back pops the stack (the list the operator came from), so
- * browser Back afterwards does not reopen the conversation. A direct link has nothing to pop: it
- * replaces itself with the list instead.
+ * The pushed-screen header on the phone. Back returns to the list entry the conversation was pushed
+ * from (keyed on that history entry, not on the conversation's name or URL), so browser Back
+ * afterwards does not reopen it, even after a rename. A direct link has nothing to pop: it replaces
+ * itself with the list instead.
  */
 function PhonePaneHead({ view, actions }: { view: ConversationView; actions?: ReactNode }) {
   const navigate = useNavigate();
   const router = useRouter();
-  const canGoBack = useCanGoBack();
   return (
     <PaneHead
       title={view.title}
@@ -120,7 +120,9 @@ function PhonePaneHead({ view, actions }: { view: ConversationView; actions?: Re
       remoteNode={view.remoteNode}
       actions={actions}
       onBack={() => {
-        if (canGoBack) router.history.back();
+        const base = phoneListHistoryIndex();
+        const current = historyIndexOf(router.history.location.state);
+        if (base !== null && base < current) router.history.go(base - current);
         else void navigate({ to: "/", replace: true });
       }}
     />

@@ -48,7 +48,8 @@ function ChannelRoute() {
 
   async function renameChannel(newName: string) {
     const renamed = await renameThread.mutateAsync({ thread: channel, name: newName });
-    await navigate({ to: "/c/$channel", params: { channel: renamed.name } });
+    // Same conversation, new name: replace the entry so history never holds the old route.
+    await navigate({ to: "/c/$channel", params: { channel: renamed.name }, replace: true });
   }
 
   async function closeThread(op: "archive" | "delete") {

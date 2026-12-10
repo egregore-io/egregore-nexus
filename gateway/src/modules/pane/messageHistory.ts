@@ -80,7 +80,9 @@ export function parseNexusBatch(body: string): SystemItem[] | null {
   for (const match of body.matchAll(BATCH_ITEM)) {
     const attrs: Record<string, string> = {};
     for (const [, key, value] of match[1]!.matchAll(ATTR)) attrs[key!] = value!;
-    const who = attrs.from?.trim() || "unknown";
+    const who = attrs.from?.trim();
+    // An entry without a sender is not a delivered message: the envelope stays ordinary text.
+    if (!who) return null;
     const where = attrs.thread ? `#${attrs.thread}` : attrs.topic ? `topic ${attrs.topic}` : undefined;
     items.push({
       who,
