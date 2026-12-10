@@ -698,3 +698,55 @@ async fn revoke_cuts_off_a_live_registered_system_session() {
         "revoke invalidates the live session's client key"
     );
 }
+
+/// Creating the row and writing its system record are two writes. A crash between them leaves a
+/// row with role `system` and the local-operator owner but no record. The next ensure must
+/// complete that identity, not block its name forever.
+#[tokio::test]
+async fn ensure_completes_a_half_created_identity_instead_of_blocking_its_name() {
+    let state = state().await;
+    let sha = "a".repeat(64);
+    Agents::new(&state.store)
+        .create(NewAgent {
+            agent_id: "a_halfmade".into(),
+            project: "default".into(),
+            name: Some("half-made".into()),
+            default_harness: None,
+            role: Some("system".into()),
+            tier: Some("agent".into()),
+            owner: Some(nexus_store::repos::AgentOwner {
+                name: "Local Operator".into(),
+                project: "default".into(),
+                session_id: Some("local-operator".into()),
+                agent_id: None,
+            }),
+        })
+        .await
+        .unwrap();
+    let ensured = ensure(&state, "half-made", &sha).await;
+    assert_eq!(ensured["agentId"], "a_halfmade", "{ensured}");
+    assert!(credential_of(&ensured).is_some(), "the completed identity gets its credential: {ensured}");
+    let shown = ok(&state, "local.system.show", json!({"name": "half-made"})).await;
+    assert_eq!(shown["state"], "active", "{shown}");
+}
+
+/// A row that merely shares the name, without role `system` and the operator owner, still
+/// refuses: completion never adopts someone else's identity.
+#[tokio::test]
+async fn ensure_never_adopts_a_same_named_non_system_row() {
+    let state = state().await;
+    Agents::new(&state.store)
+        .create(NewAgent {
+            agent_id: "a_someone".into(),
+            project: "default".into(),
+            name: Some("taken".into()),
+            default_harness: None,
+            role: None,
+            tier: Some("agent".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    let response = call(&state, Some(operator()), "local.system.ensure", ensure_params("taken", "/opt/scripts/taken.py", &"b".repeat(64))).await;
+    assert!(response.error.is_some(), "a non-system row with the same name must not be adopted");
+}
