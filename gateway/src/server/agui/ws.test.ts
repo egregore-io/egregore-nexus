@@ -5961,4 +5961,207 @@ describe("AG-UI ACP lane bridge integration", () => {
       vi.useRealTimers();
     }
   });
+
+  it("T-1202: CommandQueueHub emits fatal:true on 401 invalid bearer token during events poll, stops dead polling, and reconnect with rotated bearer resyncs queue", async () => {
+    vi.useFakeTimers();
+    const { CommandQueueHub } = await loadWs();
+    let validBearer = "Bearer bt_old";
+    let eventPollCountOld = 0;
+    let commands: Array<Record<string, unknown>> = [
+      { commandId: "cmd_1", text: "hello", state: "queued", revision: 1, seq: 1 },
+    ];
+    let seq = 1;
+
+    const hub = new CommandQueueHub({
+      commandQueueEventPollMs: 100,
+      commandQueueObservationPollMs: 60_000,
+      commandQueueIdleObservationPollMs: 0,
+      commandQueueObservationConnector: null,
+      fetchHandler: async (request: Request) => {
+        const url = new URL(request.url);
+        const auth = request.headers.get("authorization");
+        if (auth !== validBearer) {
+          if (url.searchParams.has("eventsAfter") && auth === "Bearer bt_old") {
+            eventPollCountOld += 1;
+          }
+          return new Response(JSON.stringify({ error: "invalid bearer token" }), {
+            status: 401,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.searchParams.has("eventsAfter")) {
+          return new Response(
+            JSON.stringify({ events: [], nextSeq: seq, latestSeq: seq, gap: false }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            sessionId: "s_trisha",
+            seq,
+            revision: seq,
+            commands,
+            turnActive: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const oldSnapshots: Array<Record<string, unknown>> = [];
+    const oldErrors: Array<{ error: string; details: Record<string, unknown> }> = [];
+    const oldReq = new Request("http://127.0.0.1/api/agui/ws?session=trisha", {
+      headers: { authorization: "Bearer bt_old" },
+    });
+    const offOld = hub.subscribe(
+      oldReq,
+      { name: "trisha", agentId: "a_trisha", expectedSessionId: "s_trisha" },
+      {
+        onSnapshot: (snap: Record<string, unknown>) => oldSnapshots.push(snap),
+        onTransition: () => {},
+        onError: (error: string, details: Record<string, unknown>) =>
+          oldErrors.push({ error, details }),
+        onRestored: () => {},
+      },
+    );
+
+    try {
+      await vi.advanceTimersByTimeAsync(10);
+      expect(oldSnapshots).toHaveLength(1);
+      expect(oldSnapshots[0]?.commands).toHaveLength(1);
+      expect(oldErrors).toHaveLength(0);
+
+      // Routine 15-minute token rotation revokes bt_old and activates bt_new; cmd_1 settles.
+      validBearer = "Bearer bt_new";
+      seq = 2;
+      commands = [];
+
+      await vi.advanceTimersByTimeAsync(120);
+      expect(oldErrors).toEqual([
+        {
+          error: "invalid bearer token",
+          details: { phase: "events", fatal: true },
+        },
+      ]);
+      const pollsAfterFatal = eventPollCountOld;
+      expect(pollsAfterFatal).toBe(1);
+
+      // Dead auth group must NOT keep spinning 401 polls every 100ms.
+      await vi.advanceTimersByTimeAsync(500);
+      expect(eventPollCountOld).toBe(pollsAfterFatal);
+
+      // Client tears down stale socket and reconnects with rotated bearer bt_new.
+      offOld();
+      const newSnapshots: Array<Record<string, unknown>> = [];
+      const newErrors: Array<{ error: string; details: Record<string, unknown> }> = [];
+      const newReq = new Request("http://127.0.0.1/api/agui/ws?session=trisha", {
+        headers: { authorization: "Bearer bt_new" },
+      });
+      const offNew = hub.subscribe(
+        newReq,
+        { name: "trisha", agentId: "a_trisha", expectedSessionId: "s_trisha" },
+        {
+          onSnapshot: (snap: Record<string, unknown>) => newSnapshots.push(snap),
+          onTransition: () => {},
+          onError: (error: string, details: Record<string, unknown>) =>
+            newErrors.push({ error, details }),
+          onRestored: () => {},
+        },
+      );
+      try {
+        await vi.advanceTimersByTimeAsync(150);
+        expect(newErrors).toHaveLength(0);
+        expect(newSnapshots).toHaveLength(1);
+        expect(newSnapshots[0]?.commands).toEqual([]);
+        expect(newSnapshots[0]?.seq).toBe(2);
+      } finally {
+        offNew();
+      }
+    } finally {
+      offOld();
+      vi.useRealTimers();
+    }
+  });
+
+  it("T-1202: CommandQueueHub treats 401 snapshot refresh as fatal:true while keeping transient 503 recoverable", async () => {
+    vi.useFakeTimers();
+    const { CommandQueueHub } = await loadWs();
+    let mode: "ok" | "503-events" | "401-refresh" = "ok";
+
+    const hub = new CommandQueueHub({
+      commandQueueEventPollMs: 100,
+      commandQueueObservationPollMs: 60_000,
+      commandQueueIdleObservationPollMs: 0,
+      commandQueueObservationConnector: null,
+      fetchHandler: async (request: Request) => {
+        const url = new URL(request.url);
+        if (url.searchParams.has("eventsAfter")) {
+          if (mode === "503-events") {
+            return new Response(JSON.stringify({ error: "temporary upstream unavailable" }), {
+              status: 503,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({ events: [], nextSeq: 1, latestSeq: 1, gap: false }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (mode === "401-refresh") {
+          return new Response(JSON.stringify({ error: "invalid bearer token" }), {
+            status: 401,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({ sessionId: "s_trisha", seq: 1, revision: 1, commands: [], turnActive: false }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const errors: Array<{ error: string; details: Record<string, unknown> }> = [];
+    const restored: number[] = [];
+    const req = new Request("http://127.0.0.1/api/agui/ws?session=trisha", {
+      headers: { authorization: "Bearer bt_1" },
+    });
+    const off = hub.subscribe(
+      req,
+      { name: "trisha", agentId: "a_trisha", expectedSessionId: "s_trisha" },
+      {
+        onSnapshot: () => {},
+        onTransition: () => {},
+        onError: (error: string, details: Record<string, unknown>) => errors.push({ error, details }),
+        onRestored: (seq: number) => restored.push(seq),
+      },
+    );
+
+    try {
+      await vi.advanceTimersByTimeAsync(10);
+      expect(errors).toHaveLength(0);
+
+      // Transient 503 remains fatal:false and recovers via onRestored.
+      mode = "503-events";
+      await vi.advanceTimersByTimeAsync(110);
+      expect(errors.at(-1)).toEqual({
+        error: "temporary upstream unavailable",
+        details: { phase: "events", fatal: false },
+      });
+      mode = "ok";
+      await vi.advanceTimersByTimeAsync(110);
+      expect(restored).toEqual([1]);
+
+      // 401 during snapshot refresh is fatal:true (forces reconnect/re-auth).
+      mode = "401-refresh";
+      hub.requestRefresh({ name: "trisha", agentId: "a_trisha", expectedSessionId: "s_trisha" });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(errors.at(-1)).toEqual({
+        error: "invalid bearer token",
+        details: { phase: "refresh", fatal: true },
+      });
+    } finally {
+      off();
+      vi.useRealTimers();
+    }
+  });
 });
