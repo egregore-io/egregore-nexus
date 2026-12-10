@@ -6,6 +6,7 @@ nothing is retried. Argument helpers raise ``ValueError`` before any request is 
 from __future__ import annotations
 
 import asyncio
+import zlib
 from typing import Any
 from urllib.parse import quote
 
@@ -58,6 +59,43 @@ def _close_later(client, response) -> None:
     task.add_done_callback(lambda done: (client._error_cleanups.discard(done), done.cancelled() or done.exception()))
 
 
+def _bounded_decoder(content_encoding: str):
+    """A ``feed(raw, chunk) -> bool`` that appends decoded bytes to ``raw`` and returns False
+    once ``raw`` would exceed MAX_ERROR_BODY_BYTES (``chunk=None`` flushes). Identity, gzip and
+    deflate only; anything else returns None (no detail)."""
+    encoding = content_encoding.strip().lower()
+    limit = MAX_ERROR_BODY_BYTES
+    if encoding in ('', 'identity'):
+        def feed(raw, chunk):
+            if chunk:
+                raw.extend(chunk)
+            return len(raw) <= limit
+        return feed
+    if encoding in ('gzip', 'x-gzip'):
+        state = {'d': zlib.decompressobj(16 + zlib.MAX_WBITS)}
+    elif encoding == 'deflate':
+        state = {'d': zlib.decompressobj()}
+    else:
+        return None
+
+    def feed(raw, chunk):
+        d = state['d']
+        data = chunk if chunk is not None else b''
+        while True:
+            room = limit + 1 - len(raw)
+            if room <= 0:
+                return False
+            out = d.decompress(data, room) if data else (d.flush(room) if chunk is None else b'')
+            raw.extend(out)
+            if len(raw) > limit:
+                return False
+            data = d.unconsumed_tail
+            if not data:
+                return True
+
+    return feed
+
+
 #: An error body is read for at most this long; a stalled body adds no detail.
 ERROR_BODY_DEADLINE_S = 1.0
 
@@ -74,24 +112,25 @@ async def _error(response) -> GatewayError:
             buffered = None
         if buffered is not None:
             return bytearray(buffered) if len(buffered) <= MAX_ERROR_BODY_BYTES else None
-        # Otherwise read the raw stream and decode it with httpx's own content decoder (gzip,
-        # deflate, br, ... as negotiated), not aiter_bytes(): httpx closes the stream at EOF
+        # Otherwise read the raw stream, not aiter_bytes(): httpx closes the stream at EOF
         # inside its iterators, and a slow close must not cost a complete body its detail.
-        # Retiring the response is separate (_close_later). The cap applies to decoded bytes.
-        decoder = response._get_content_decoder()
+        # Retiring the response is separate (_close_later). gzip and deflate are decoded here
+        # with a hard output bound, so no more than the cap (plus one byte) is ever produced,
+        # however small the compressed input. Other encodings add no detail.
+        decoder = _bounded_decoder(response.headers.get('content-encoding', ''))
+        if decoder is None:
+            return None
         raw = bytearray()
         async for chunk in response.stream:
-            raw.extend(decoder.decode(chunk))
-            if len(raw) > MAX_ERROR_BODY_BYTES:
+            if not decoder(raw, chunk):
                 return None
-        raw.extend(decoder.flush())
-        return raw if len(raw) <= MAX_ERROR_BODY_BYTES else None
+        return raw if decoder(raw, None) else None
     try:
         raw = await asyncio.wait_for(read(), ERROR_BODY_DEADLINE_S)
         if raw is None:
             return GatewayError(response.status_code)
         return GatewayError.from_body(response.status_code, _json(raw.decode('utf-8')) if raw else None)
-    except (UnicodeError, ProtocolError, httpx.HTTPError, asyncio.TimeoutError, TimeoutError, AttributeError):
+    except (UnicodeError, ProtocolError, httpx.HTTPError, asyncio.TimeoutError, TimeoutError, zlib.error):
         return GatewayError(response.status_code)
 
 
