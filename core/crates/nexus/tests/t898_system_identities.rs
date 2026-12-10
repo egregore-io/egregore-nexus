@@ -543,6 +543,93 @@ async fn activity_ledger_is_bounded_to_the_last_fifty_entries() {
 }
 
 #[tokio::test]
+async fn upgrading_a_legacy_identity_preserves_its_issued_credential_after_activity_churn() {
+    let state = state().await;
+    let name = "legacy-churn";
+    let original = ensure(&state, name, SHA_A).await;
+    let agent_id = original["agentId"].as_str().unwrap();
+    state
+        .identity
+        .register(app_register(name, agent_id, credential_of(&original)))
+        .await
+        .expect("the app was issued a working credential before upgrade");
+    let credentials = AgentCredentials::new(&state.store);
+    let before = credentials.find_active(agent_id).await.unwrap();
+    assert_eq!(before.len(), 1);
+    assert!(before[0].last_used_at.is_some());
+
+    const CHANGES: u32 = 50;
+    for index in 1..=CHANGES {
+        ensure(&state, name, &format!("{index:064x}")).await;
+    }
+    // Keep the legitimate bounded activity history, but store it in the pre-upgrade shape.
+    let legacy = Metadata::new(&state.store)
+        .merge_patch(
+            "",
+            MetadataEntity::Agent,
+            agent_id,
+            &json!({"nexusSystem": {"credentialIds": null, "lastSeenAt": null}}),
+            None,
+        )
+        .await
+        .unwrap();
+    let record = &legacy.metadata["nexusSystem"];
+    assert!(record.get("credentialIds").is_none());
+    let activity = record["activity"].as_array().unwrap();
+    assert_eq!(activity.len(), CHANGES as usize);
+    assert!(activity
+        .iter()
+        .all(|entry| entry["event"] == "fingerprint_changed"));
+
+    let after_upgrade = ensure(&state, name, &format!("{CHANGES:064x}")).await;
+    assert_eq!(after_upgrade["agentId"], agent_id);
+    assert!(
+        credential_of(&after_upgrade).is_none(),
+        "an ordinary ensure after upgrading must not rotate a delivered credential"
+    );
+    let after = credentials.find_active(agent_id).await.unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].credential_id, before[0].credential_id);
+}
+
+#[tokio::test]
+async fn ensure_preserves_an_independently_issued_credential_for_the_same_identity() {
+    let state = state().await;
+    let name = "separately-provisioned-worker";
+    let original = ensure(&state, name, SHA_A).await;
+    let agent_id = original["agentId"].as_str().unwrap();
+    let credentials = AgentCredentials::new(&state.store);
+    // The existing authorized admin issuer uses this row shape, with no system-mint metadata.
+    let admin_issued_id = "cred_admin_provisioned_fixture";
+    credentials
+        .create_hash(NewAgentCredential {
+            credential_id: admin_issued_id.into(),
+            agent_id: agent_id.into(),
+            secret_hash: hash_runtime_credential("in-memory-admin-credential-fixture"),
+            purpose: Some("provisioned-worker".into()),
+            label: Some("worker credential".into()),
+            scopes_json: r#"["runtime:register"]"#.into(),
+            metadata_json: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(credentials.find_active(agent_id).await.unwrap().len(), 2);
+
+    let again = ensure(&state, name, SHA_B).await;
+    assert_eq!(again["agentId"], agent_id);
+    assert!(credential_of(&again).is_none(), "fingerprint refresh is not a rotation");
+    assert!(
+        credentials
+            .find_active(agent_id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|credential| credential.credential_id == admin_issued_id),
+        "ensure must not revoke an independently issued credential"
+    );
+}
+
+#[tokio::test]
 async fn default_script_name_can_be_a_normal_nested_absolute_path() {
     let state = state().await;
     let path = "/home/worker/projects/egregore/labs/automation/fixtures/integration/desktop-platform/observability/presence-and-runtime/reporting/scripts/watch-status.py";
