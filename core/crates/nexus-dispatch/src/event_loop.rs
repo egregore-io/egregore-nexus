@@ -1249,6 +1249,35 @@ enum QueueBatchOutcome {
     },
 }
 
+async fn restore_rejected_steer_batch(
+    session: &SessionId,
+    inbox: &Inbox<'_>,
+    batch: &NexusBatch,
+) -> Vec<MessageId> {
+    let mut failed_ids = Vec::new();
+    for id in &batch.message_ids {
+        match inbox.restore_rejected_steer(id, session).await {
+            Ok(1) => {}
+            Ok(affected) => tracing::error!(
+                %session,
+                message = %id,
+                affected,
+                "rejected steer claim was not restored exactly once (stale or already settled); releasing restore obligation"
+            ),
+            Err(restore_error) => {
+                tracing::error!(
+                    error = %restore_error,
+                    %session,
+                    message = %id,
+                    "rejected steer claim restore failed; retaining supervised restore obligation"
+                );
+                failed_ids.push(id.clone());
+            }
+        }
+    }
+    failed_ids
+}
+
 async fn restore_deferred_batch(
     session: &SessionId,
     inbox: &Inbox<'_>,
@@ -1401,11 +1430,12 @@ async fn queue_claimed_batch(
         }
         Ok(Err(error)) if native_steer_was_not_admitted(&error) => {
             // The ordinary queue port may implement a non-cancelling native steer. A rejected
-            // precondition proves this input was not admitted; retain it for the main boundary.
+            // precondition proves this input was not admitted; retain it for the main boundary
+            // while keeping the RPC-boundary attempt count via `restore_rejected_steer`.
             QueueBatchOutcome::Deferred {
                 delay: BOUNDARY_RECHECK_DELAY,
                 reason: error.message,
-                failed_restore_ids: restore_deferred_batch(session, inbox, batch).await,
+                failed_restore_ids: restore_rejected_steer_batch(session, inbox, batch).await,
             }
         }
         Ok(Err(error)) if parse_pre_entry_deferred_contract(&error).is_some() => {

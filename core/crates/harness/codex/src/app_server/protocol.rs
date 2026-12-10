@@ -92,6 +92,11 @@ pub mod method {
     pub const COMMAND_OUTPUT_DELTA: &str = "item/commandExecution/outputDelta";
     pub const TOKEN_USAGE_UPDATED: &str = "thread/tokenUsage/updated";
     pub const THREAD_COMPACTED: &str = "thread/compacted";
+    pub const THREAD_STATUS_CHANGED: &str = "thread/status/changed";
+    pub const THREAD_ARCHIVED: &str = "thread/archived";
+    pub const THREAD_CLOSED: &str = "thread/closed";
+    pub const LEGACY_TASK_COMPLETE: &str = "codex/event/task_complete";
+    pub const LEGACY_TURN_ABORTED: &str = "codex/event/turn_aborted";
 
     // server → client requests (ServerRequest.json, approval methods)
     pub const CMD_REQUEST_APPROVAL: &str = "item/commandExecution/requestApproval";
@@ -239,6 +244,11 @@ fn apply_policy(params: &mut Value, policy: CodexPolicy) {
 /// not attach to the thread and intentionally carries no permission or configuration overrides.
 pub fn thread_read_saved_params(thread_id: &str) -> Value {
     json!({ "threadId": thread_id, "includeTurns": true })
+}
+
+/// Read lightweight thread metadata (`status`, `id`) without hydrating full rollout turns.
+pub fn thread_read_metadata_params(thread_id: &str) -> Value {
+    json!({ "threadId": thread_id, "includeTurns": false })
 }
 
 /// Build params for `thread/loaded/list`.

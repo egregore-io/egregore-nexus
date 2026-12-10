@@ -524,14 +524,35 @@ impl<'a> Inbox<'a> {
     }
 
     /// Return an `injecting` row to `notified` ONLY when pre-entry delivery was explicitly
-    /// deferred before any payload was submitted to the harness (for example, active human typing
-    /// or an uncertain/unreadable headed composer). Post-submit errors must NEVER call this.
+    /// deferred before any payload was submitted to the harness (for example, active human typing,
+    /// an uncertain/unreadable headed composer, or pending Codex launch-config reconciliation).
+    /// Post-submit errors must NEVER call this. Undoes the pre-entry claim attempt increment so
+    /// deferred retries do not inflate `attempt_count`.
     pub async fn restore_deferred_pre_entry(
         &self,
         message: &MessageId,
         recipient: &SessionId,
     ) -> Result<u64, NexusError> {
-        self.restore_rejected_steer(message, recipient).await
+        let agent_id = self.agent_id_for_runtime(recipient).await?;
+        if self.store.has_split_authority() {
+            DeliveryObligations::new(self.store)
+                .restore_deferred_pre_entry(&message.0, &recipient.0)
+                .await?;
+        }
+        self.store
+            .conn
+            .execute(
+                "UPDATE in_flight SET state = 'notified', \
+                 attempt_count = CASE WHEN attempt_count > 0 THEN attempt_count - 1 ELSE 0 END, \
+                 attempt_started_at = NULL, delivered_at = NULL, acked_at = NULL, \
+                 failed_at = NULL, error_code = NULL, error_reason = NULL, \
+                 error_details_json = NULL \
+                 WHERE message_id = ?1 AND state = 'injecting' \
+                 AND (recipient_session = ?2 OR (?3 IS NOT NULL AND recipient_agent_id = ?3))",
+                params![message.0.clone(), recipient.0.clone(), agent_id],
+            )
+            .await
+            .map_err(store_err)
     }
 
     /// Mark a successful model turn delivered after a durable `injecting` claim.

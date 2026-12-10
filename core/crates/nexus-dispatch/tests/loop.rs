@@ -2168,9 +2168,9 @@ async fn no_interrupt_boundary_case(
         .await
         .unwrap();
 
-    // The queue port can record one pre-entry attempt when its advertised binding changes.
+    // A pre-entry deferred refusal from the queue port does not inflate attempt_count (T-1249).
     // The original main turn still owns the boundary: no cancellation, injection or acceptance.
-    let queue_port_attempts = i64::from(native_steer_binding_changes);
+    let queue_port_attempts = 0i64;
     wait_for_boundary_queue_probe(&turn_exec).await;
     wait_for_delivery_state(&store, "m_interrupt_failure_replacement", "notified").await;
     assert_eq!(turn_exec.interrupts.load(Ordering::SeqCst), 0);
@@ -2187,7 +2187,7 @@ async fn no_interrupt_boundary_case(
     assert_eq!(
         row.get::<i64>(0).unwrap(),
         queue_port_attempts,
-        "only a raced queue-port request contributes an attempt before boundary delivery"
+        "pre-entry deferred queue-port refusal must not inflate attempt_count before boundary delivery"
     );
     assert_ne!(
         row.get::<String>(1).unwrap(),
@@ -2253,7 +2253,7 @@ async fn no_interrupt_boundary_case(
     assert_eq!(
         rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
         queue_port_attempts + 1,
-        "boundary delivery records one more attempt and retains any rejected queue-port attempt"
+        "boundary delivery records exactly one attempt after pre-entry deferral"
     );
     let replacement_accepts = events
         .events()

@@ -3242,8 +3242,8 @@ async fn t1197_deferred_mail_case(hold_archive_reply: bool) {
         assert!(tokio::time::Instant::now() < held_until + Duration::from_secs(5));
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    // The dispatcher preserves claim attempts for audit; they are not native sends.
-    if held.0 != "notified" || held.1 == 0 || held.2.is_some() || held.3.is_some() {
+    // Deferred pre-entry retries undo the claim increment so attempt_count stays 0 while held.
+    if held.0 != "notified" || held.1 != 0 || held.2.is_some() || held.3.is_some() {
         dispatch.abort();
         bridge2.finalize_for_shutdown().await;
         bridge1.finalize_for_shutdown().await;
@@ -3318,6 +3318,10 @@ async fn t1197_deferred_mail_case(hold_archive_reply: bool) {
 
         // A definite unarchive refusal still leaves the exact-thread archive
         // obligation unresolved. It must hold the same delivery a second time.
+        let unarchive_before = read_json_lines(&req_log)
+            .iter()
+            .filter(|event| event["method"].as_str() == Some("thread/unarchive"))
+            .count();
         let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let row = delivery_row().await;
@@ -3328,7 +3332,12 @@ async fn t1197_deferred_mail_case(hold_archive_reply: bool) {
                     && tokio::time::Instant::now() < retry_deadline,
                 "T-1197: a failed unarchive must leave mail retryable: {row:?}"
             );
-            if row.0 == "notified" && row.1 > after_timeout.1 {
+            let unarchive_now = read_json_lines(&req_log)
+                .iter()
+                .filter(|event| event["method"].as_str() == Some("thread/unarchive"))
+                .count();
+            if row.0 == "notified" && unarchive_now > unarchive_before {
+                assert_eq!(row.1, 0, "T-1249: deferred archive retry must not inflate attempt_count");
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;

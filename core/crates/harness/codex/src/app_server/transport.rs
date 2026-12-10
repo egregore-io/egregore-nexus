@@ -1566,7 +1566,8 @@ impl CodexAppServerTransport {
                 && binding.config_reconcile_pending()
                 && binding.tracker.active_turn_id(&binding.thread_id).is_some()
             {
-                return Err(PreStartError::active_config_reconcile());
+                binding.ensure_config_ready().await?;
+                continue;
             }
             self.wait_for_prior_turn_boundary(&binding.tracker, &binding.thread_id)
                 .await?;
@@ -1679,7 +1680,8 @@ impl CodexAppServerTransport {
             }
             if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
                 if binding.config_reconcile_pending() {
-                    return Err(config_reconcile_pending_error());
+                    binding.ensure_config_ready().await?;
+                    continue;
                 }
                 match self
                     .steer_until_echo(
@@ -1956,7 +1958,11 @@ impl CodexAppServerTransport {
             }
             if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
                 if binding.config_reconcile_pending() {
-                    return Err(PreStartError::active_config_reconcile().into_bus_queue_error());
+                    binding
+                        .ensure_config_ready()
+                        .await
+                        .map_err(PreStartError::into_bus_queue_error)?;
+                    continue;
                 }
                 match self
                     .steer_awaiting_echo(
