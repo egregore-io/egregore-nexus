@@ -1,0 +1,175 @@
+// T-898 slice 2: operator-only Gateway routes that are thin proxies to the slice-1 daemon IPC
+// `local.system.*` query methods.
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { seedDb } from "@drizzle/__mocks__/seedDb";
+import type { ReadDb } from "@drizzle/client";
+import { Kind, Tier } from "@shared/types";
+import { handle, restCapabilityRoutes, type ApiDeps, type ApiRequest } from "./router";
+import { GatewayError, type GatewayCallerIdentity } from "./http";
+
+const OPERATOR: GatewayCallerIdentity = {
+  name: "operator",
+  project: "default",
+  sessionId: "s_op",
+  runtimeId: "s_op",
+  clientKey: "ck_op",
+  kind: Kind.Human,
+  tier: Tier.Admin,
+  credentialFacet: "human",
+  scopes: ["admin:*"],
+};
+const AGENT: GatewayCallerIdentity = { ...OPERATOR, kind: Kind.Agent, agentId: "a_agent" };
+const DEVICE: GatewayCallerIdentity = { ...OPERATOR, devicePrincipal: "device:phone" } as GatewayCallerIdentity;
+const NON_ADMIN: GatewayCallerIdentity = { ...OPERATOR, tier: Tier.Agent };
+
+let db: ReadDb;
+beforeEach(async () => {
+  db = await seedDb();
+});
+
+function req(overrides: Partial<ApiRequest>): ApiRequest {
+  return {
+    method: "GET",
+    path: "/api/v1/system-identities",
+    query: {},
+    headers: {},
+    caller: OPERATOR,
+    body: undefined,
+    ...overrides,
+  };
+}
+
+function depsWith(daemonQuery?: unknown): ApiDeps {
+  return {
+    db: () => db,
+    commands: { submit: vi.fn(async () => ({})) } as never,
+    ...(daemonQuery ? { daemonQuery: daemonQuery as ApiDeps["daemonQuery"] } : {}),
+  };
+}
+
+const LIST = [{ agentId: "a_1", name: "backup-job", state: "active", extra: { keep: true } }];
+const SHOW = { agentId: "a_1", name: "backup-job", state: "active", activity: [{ event: "created", at: 1 }] };
+
+describe("system identity routes proxy the daemon unchanged", () => {
+  it("GET /system-identities calls local.system.list and returns the result as-is", async () => {
+    const daemonQuery = vi.fn(async () => LIST);
+    const res = await handle(req({}), depsWith(daemonQuery));
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(LIST);
+    expect(daemonQuery).toHaveBeenCalledTimes(1);
+    expect(daemonQuery).toHaveBeenCalledWith("local.system.list", {});
+  });
+
+  it("GET /system-identities/:name calls local.system.show with the decoded name", async () => {
+    const daemonQuery = vi.fn(async () => SHOW);
+    const res = await handle(
+      req({ path: "/api/v1/system-identities/backup%20job" }),
+      depsWith(daemonQuery),
+    );
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(SHOW);
+    expect(daemonQuery).toHaveBeenCalledWith("local.system.show", { name: "backup job" });
+  });
+
+  it("POST revoke and restore call the matching daemon methods", async () => {
+    const revoked = { agentId: "a_1", name: "backup-job", state: "revoked", revokedCredentials: 1 };
+    const restored = { agentId: "a_1", name: "backup-job", state: "active" };
+    const daemonQuery = vi.fn(async (method: string) =>
+      method === "local.system.revoke" ? revoked : restored);
+    const r1 = await handle(
+      req({ method: "POST", path: "/api/v1/system-identities/backup-job/revoke" }),
+      depsWith(daemonQuery),
+    );
+    expect(r1.status).toBe(200);
+    expect(r1.body).toEqual(revoked);
+    expect(daemonQuery).toHaveBeenLastCalledWith("local.system.revoke", { name: "backup-job" });
+    const r2 = await handle(
+      req({ method: "POST", path: "/api/v1/system-identities/backup-job/restore" }),
+      depsWith(daemonQuery),
+    );
+    expect(r2.status).toBe(200);
+    expect(r2.body).toEqual(restored);
+    expect(daemonQuery).toHaveBeenLastCalledWith("local.system.restore", { name: "backup-job" });
+  });
+
+  it("registers the four routes in the capability projection", () => {
+    const routes = restCapabilityRoutes();
+    for (const [method, path] of [
+      ["GET", "/api/v1/system-identities"],
+      ["GET", "/api/v1/system-identities/{name}"],
+      ["POST", "/api/v1/system-identities/{name}/revoke"],
+      ["POST", "/api/v1/system-identities/{name}/restore"],
+    ] as const) {
+      expect(routes.some((r) => r.method === method && r.path === path), `${method} ${path}`).toBe(true);
+    }
+  });
+});
+
+describe("system identity routes are operator-only", () => {
+  const targets: Array<Partial<ApiRequest>> = [
+    { path: "/api/v1/system-identities" },
+    { path: "/api/v1/system-identities/backup-job" },
+    { method: "POST", path: "/api/v1/system-identities/backup-job/revoke" },
+    { method: "POST", path: "/api/v1/system-identities/backup-job/restore" },
+  ];
+
+  it("refuses an unauthenticated request without calling the daemon", async () => {
+    for (const target of targets) {
+      const daemonQuery = vi.fn(async () => ({}));
+      const res = await handle(req({ ...target, caller: undefined }), depsWith(daemonQuery));
+      expect(res.status, JSON.stringify(target)).toBe(401);
+      expect(daemonQuery).not.toHaveBeenCalled();
+    }
+  });
+
+  it("refuses agents, device principals and non-admins without calling the daemon", async () => {
+    for (const caller of [AGENT, DEVICE, NON_ADMIN]) {
+      for (const target of targets) {
+        const daemonQuery = vi.fn(async () => ({}));
+        const res = await handle(req({ ...target, caller }), depsWith(daemonQuery));
+        expect(res.status, JSON.stringify(target)).toBe(403);
+        expect(daemonQuery).not.toHaveBeenCalled();
+      }
+    }
+  });
+});
+
+describe("system identity routes validate and map errors", () => {
+  it("rejects an invalid name with 400 before calling the daemon", async () => {
+    const bad = ["%20", "a%0Ab", "a%00b", "x".repeat(129), "%20padded", "padded%20"];
+    for (const name of bad) {
+      for (const [method, suffix] of [["GET", ""], ["POST", "/revoke"], ["POST", "/restore"]] as const) {
+        const daemonQuery = vi.fn(async () => ({}));
+        const res = await handle(
+          req({ method, path: `/api/v1/system-identities/${name}${suffix}` }),
+          depsWith(daemonQuery),
+        );
+        expect(res.status, `${method} ${name}${suffix}`).toBe(400);
+        expect(daemonQuery).not.toHaveBeenCalled();
+      }
+    }
+  });
+
+  it("is 503 when the daemon query transport is unavailable", async () => {
+    const res = await handle(req({}), depsWith(undefined));
+    expect(res.status).toBe(503);
+  });
+
+  it("maps daemon errors like the other daemonQuery handlers", async () => {
+    for (const [code, status] of [[-32003, 404], [404, 404], [-32602, 400], [-32000, 502], [503, 503]] as const) {
+      const daemonQuery = vi.fn(async () => { throw new GatewayError(code, "upstream fixture"); });
+      const res = await handle(
+        req({ method: "POST", path: "/api/v1/system-identities/backup-job/revoke" }),
+        depsWith(daemonQuery),
+      );
+      expect(res.status, String(code)).toBe(status);
+      if (status >= 500) expect(JSON.stringify(res.body)).not.toContain("upstream fixture");
+    }
+    const plain = await handle(
+      req({ path: "/api/v1/system-identities/backup-job" }),
+      depsWith(async () => { throw new Error("private transport detail"); }),
+    );
+    expect(plain.status).toBe(502);
+    expect(JSON.stringify(plain.body)).not.toContain("private transport detail");
+  });
+});

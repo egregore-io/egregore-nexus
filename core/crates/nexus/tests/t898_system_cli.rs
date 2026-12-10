@@ -1,0 +1,287 @@
+//! T-898 slice 2: `nexus system list|show|revoke|restore` (thin operator CLI over the slice-1
+//! daemon IPC methods).
+
+#![recursion_limit = "256"]
+
+use std::sync::Arc;
+
+use clap::Parser;
+use nexus::cli::ambient::with_test_env_vars;
+use nexus::cli::commands::system::{self, SystemCmd, SystemNameArgs};
+use nexus::cli::{Cli, Command};
+use nexus::daemon::{daemon_ipc, AppState};
+use nexus::operator_provenance::{ProcessProvenanceProbe, ProcessSnapshot};
+use nexus_common::Config;
+use nexus_contracts::{
+    codes, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, Kind, Locality, Tier,
+    DAEMON_IPC_PROTOCOL_VERSION,
+};
+use nexus_store::Store;
+use serde_json::{json, Value};
+
+const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn parse(args: &[&str]) -> Cli {
+    Cli::try_parse_from(std::iter::once("nexus").chain(args.iter().copied())).unwrap()
+}
+
+fn system_cmd(args: &[&str]) -> SystemCmd {
+    match parse(args).command {
+        Command::System(cmd) => cmd,
+        _ => panic!("not a system command"),
+    }
+}
+
+fn name_args(name: &str) -> SystemNameArgs {
+    SystemNameArgs { name: name.into() }
+}
+
+#[test]
+fn system_verbs_parse_with_json_in_either_position() {
+    assert_eq!(system_cmd(&["system", "list"]), SystemCmd::List);
+    assert_eq!(
+        system_cmd(&["system", "show", "backup-job"]),
+        SystemCmd::Show(name_args("backup-job"))
+    );
+    assert_eq!(
+        system_cmd(&["system", "revoke", "backup-job"]),
+        SystemCmd::Revoke(name_args("backup-job"))
+    );
+    assert_eq!(
+        system_cmd(&["system", "restore", "backup-job"]),
+        SystemCmd::Restore(name_args("backup-job"))
+    );
+    assert!(parse(&["--json", "system", "list"]).global.json);
+    assert!(parse(&["system", "list", "--json"]).global.json);
+}
+
+#[test]
+fn deferred_subcommands_and_missing_names_are_rejected() {
+    for args in [
+        &["system", "scope", "backup-job"][..],
+        &["system", "export", "backup-job"][..],
+        &["system", "ensure", "backup-job"][..],
+        &["system", "show"][..],
+        &["system", "revoke"][..],
+    ] {
+        assert!(
+            Cli::try_parse_from(std::iter::once("nexus").chain(args.iter().copied())).is_err(),
+            "{args:?} must not parse"
+        );
+    }
+}
+
+#[test]
+fn requests_map_to_the_slice_one_daemon_methods() {
+    assert_eq!(
+        system::method_and_params(&SystemCmd::List),
+        ("local.system.list", Value::Null)
+    );
+    assert_eq!(
+        system::method_and_params(&SystemCmd::Show(name_args("a"))),
+        ("local.system.show", json!({"name": "a"}))
+    );
+    assert_eq!(
+        system::method_and_params(&SystemCmd::Revoke(name_args("a"))),
+        ("local.system.revoke", json!({"name": "a"}))
+    );
+    assert_eq!(
+        system::method_and_params(&SystemCmd::Restore(name_args("a"))),
+        ("local.system.restore", json!({"name": "a"}))
+    );
+}
+
+#[test]
+fn human_rendering_is_concise_and_names_the_essentials() {
+    let list = json!([{
+        "agentId": "a_1", "name": "backup-job", "owner": "Earl", "state": "active",
+        "fingerprint": {"path": "/opt/backup.py", "sha256": SHA},
+        "lastSeenAt": null, "createdAt": 1
+    }]);
+    let text = system::render(&SystemCmd::List, &list);
+    assert!(text.contains("backup-job"), "{text}");
+    assert!(text.contains("active"), "{text}");
+    assert!(text.contains("NAME"), "header row: {text}");
+    assert_eq!(
+        system::render(&SystemCmd::List, &json!([])),
+        "no system identities"
+    );
+
+    let show = json!({
+        "agentId": "a_1", "name": "backup-job", "owner": "Earl", "state": "revoked",
+        "fingerprint": {"path": "/opt/backup.py", "sha256": SHA},
+        "lastSeenAt": null, "createdAt": 1,
+        "activity": [{"event": "created", "at": 1}, {"event": "revoked", "at": 2}]
+    });
+    let text = system::render(&SystemCmd::Show(name_args("backup-job")), &show);
+    assert!(text.contains("backup-job") && text.contains("revoked"), "{text}");
+    assert!(text.contains("/opt/backup.py"), "{text}");
+    assert!(text.contains("created") && text.contains("revoked"), "{text}");
+
+    let revoked = json!({"agentId": "a_1", "name": "backup-job", "state": "revoked", "revokedCredentials": 2});
+    let text = system::render(&SystemCmd::Revoke(name_args("backup-job")), &revoked);
+    assert!(text.contains("backup-job") && text.contains("revoked"), "{text}");
+    assert!(text.contains('2'), "{text}");
+    let restored = json!({"agentId": "a_1", "name": "backup-job", "state": "active"});
+    let text = system::render(&SystemCmd::Restore(name_args("backup-job")), &restored);
+    assert!(text.contains("backup-job") && text.contains("active"), "{text}");
+}
+
+#[test]
+fn agent_shells_are_refused_before_any_daemon_call() {
+    // A full agent identity, a bare agent-shell marker, and a half identity must all refuse.
+    for vars in [
+        vec![("NEXUS_NAME", Some("clara")), ("NEXUS_CLIENT_KEY", Some("ck_clara"))],
+        vec![("NEXUS_NAME", None), ("NEXUS_CLIENT_KEY", None), ("CLAUDECODE", Some("1"))],
+        vec![("NEXUS_NAME", Some("clara")), ("NEXUS_CLIENT_KEY", None)],
+    ] {
+        let mut env = vec![
+            ("NEXUS_AGENT_ID", None),
+            ("NEXUS_SESSION_ID", None),
+            ("NEXUS_AGENT", None),
+            ("NEXUS_MCP_TOKEN", None),
+            ("CLAUDECODE", None),
+        ];
+        env.extend(vars);
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_path_buf();
+        let error = with_test_env_vars(&env, || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(system::execute(&home_path, &SystemCmd::List))
+        })
+        .expect_err("agent shell must be refused");
+        assert_eq!(error.code, codes::UNAUTHORIZED, "{}", error.message);
+    }
+}
+
+struct CleanProbe {
+    pid: u32,
+    euid: u32,
+}
+
+impl ProcessProvenanceProbe for CleanProbe {
+    fn current_euid(&self) -> Option<u32> {
+        Some(self.euid)
+    }
+
+    fn inspect_process(&self, pid: u32) -> Result<ProcessSnapshot, String> {
+        if pid == self.pid {
+            return Ok(ProcessSnapshot {
+                pid,
+                ppid: Some(1),
+                comm: Some("nexus".into()),
+                cmdline: vec!["nexus".into(), "system".into()],
+                cgroup_text: Some(
+                    "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-kitty-1.scope\n"
+                        .into(),
+                ),
+            });
+        }
+        if pid == 1 {
+            return Ok(ProcessSnapshot {
+                pid,
+                ppid: None,
+                comm: Some("systemd".into()),
+                cmdline: vec!["/sbin/init".into()],
+                cgroup_text: Some("0::/init.scope\n".into()),
+            });
+        }
+        Err(format!("unknown pid {pid}"))
+    }
+}
+
+fn operator() -> DaemonIpcCaller {
+    DaemonIpcCaller {
+        name: Some("Earl".into()),
+        project: "default".into(),
+        session_id: Some("local-operator".into()),
+        runtime_id: Some("local-operator".into()),
+        agent_id: None,
+        client_key: None,
+        kind: Kind::Human,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+        tier: Tier::Admin,
+        device_authority: None,
+    }
+}
+
+#[tokio::test]
+async fn cli_round_trips_against_a_live_daemon_ipc() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::wire(store, &Config::default());
+    state.wait_for_runtime_identity_ready().await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
+        state,
+        "boot-t898-cli".into(),
+        home.path(),
+        Arc::new(CleanProbe {
+            pid: std::process::id(),
+            euid: unsafe { libc::geteuid() },
+        }),
+    )
+    .unwrap();
+
+    // The SDK side (not the CLI) creates the identity.
+    let ensured = daemon_ipc::call_daemon_ipc(
+        home.path(),
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: String::new(),
+            request_id: "ensure".into(),
+            caller: Some(operator()),
+            call: DaemonIpcCall::Query {
+                method: "local.system.ensure".into(),
+                params: json!({"name": "backup-job",
+                    "fingerprint": {"path": "/opt/backup.py", "sha256": SHA}}),
+            },
+        },
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(ensured.error.is_none(), "{:?}", ensured.error);
+
+    let list = system::execute_as_operator(home.path(), &SystemCmd::List)
+        .await
+        .unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["name"], "backup-job");
+    assert_eq!(list[0]["state"], "active");
+
+    let show = system::execute_as_operator(home.path(), &SystemCmd::Show(name_args("backup-job")))
+        .await
+        .unwrap();
+    assert_eq!(show["fingerprint"]["path"], "/opt/backup.py");
+    assert!(show["activity"].as_array().unwrap().len() >= 1);
+
+    let revoked =
+        system::execute_as_operator(home.path(), &SystemCmd::Revoke(name_args("backup-job")))
+            .await
+            .unwrap();
+    assert_eq!(revoked["state"], "revoked");
+    let show = system::execute_as_operator(home.path(), &SystemCmd::Show(name_args("backup-job")))
+        .await
+        .unwrap();
+    assert_eq!(show["state"], "revoked");
+
+    let restored =
+        system::execute_as_operator(home.path(), &SystemCmd::Restore(name_args("backup-job")))
+            .await
+            .unwrap();
+    assert_eq!(restored["state"], "active");
+
+    let missing =
+        system::execute_as_operator(home.path(), &SystemCmd::Show(name_args("no-such-job")))
+            .await
+            .expect_err("unknown identity is an error");
+    assert!(!missing.message.is_empty());
+
+    ipc.shutdown().await;
+}
