@@ -1709,7 +1709,9 @@ fn metadata_with_access(
         .map_err(|error| NexusError::Internal(format!("encode session metadata: {error}")))
 }
 
-fn scopes_allow_runtime_register(scopes_json: &str) -> bool {
+/// Whether a runtime credential's scopes let it register (`runtime:register`). Shared with the
+/// daemon's system-identity registry so both decide "usable" the same way.
+pub fn scopes_allow_runtime_register(scopes_json: &str) -> bool {
     serde_json::from_str::<Vec<String>>(scopes_json)
         .map(|scopes| scopes.iter().any(|scope| scope == "runtime:register"))
         .unwrap_or(false)

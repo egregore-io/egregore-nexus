@@ -460,11 +460,13 @@ async fn ensure(
                 json!({"revokedCredentialId": credential.credential_id}),
             );
             changed = true;
-        } else {
+        } else if nexus_identity::service::scopes_allow_runtime_register(&credential.scopes_json) {
             // Recorded system credentials, independently issued ones and migrated legacy ones
             // are all valid and never replaced here.
             usable = true;
         }
+        // An active credential that cannot register (independently scoped) is preserved but does
+        // not count as usable, so ensure still mints a registration-capable one.
     }
     if record.pending_mint.take().is_some() {
         changed = true;
