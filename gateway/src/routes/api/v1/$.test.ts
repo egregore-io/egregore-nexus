@@ -8,6 +8,7 @@ import { createHmac } from "node:crypto";
 import { createClient, type Client } from "@libsql/client";
 
 import { initSchema } from "@server/conversation/store";
+import { hashClientKey } from "@server/identity/clientKeyHandle";
 import { seedDb } from "@drizzle/__mocks__/seedDb";
 import { registerHuman } from "@server/identity/human";
 import { currentBearer, issueBearerToken } from "@server/identity/bearer";
@@ -541,7 +542,11 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
       caller_tier: "admin",
       idempotency_key: "web:post:backend:client-1",
     });
-    expect(String(row.caller_client_key)).toMatch(/^id_/);
+    // T-1234: intents carry the hashed session handle, never the plaintext key.
+    const human = await db.execute({ sql: "SELECT client_key FROM human_user WHERE name = ?", args: ["alice"] });
+    const aliceKey = String(human.rows[0]?.client_key);
+    expect(aliceKey).toMatch(/^id_/);
+    expect(row.caller_client_key).toBe(hashClientKey(aliceKey));
     expect(JSON.parse(String(row.request_json))).toEqual({
       to: { verb: "post", thread: "backend" },
       body: "hello",
