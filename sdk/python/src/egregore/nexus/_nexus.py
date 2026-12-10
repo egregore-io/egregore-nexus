@@ -66,6 +66,16 @@ class Nexus:
         return Messaging(lambda: self.client)
 
     @property
+    def agents(self):
+        """The harness side: agent and runtime reads, launch, stop/restart/resume with
+        lifecycle status, and ACP to one exact session (``acp()``, ``config()``).
+
+        Reading the attribute resolves nothing; configuration is resolved on the first call.
+        """
+        from .agents import Agents
+        return Agents(lambda: self.client)
+
+    @property
     def mcp(self):
         """MCP through the Gateway: ``tools()`` and ``call()``, and ``@nexus.mcp.tool`` with
         ``await nexus.mcp.serve(provider_id)`` to provide tools.

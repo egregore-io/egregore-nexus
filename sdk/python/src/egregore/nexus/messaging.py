@@ -10,24 +10,12 @@ membership and thread commands return whatever the Gateway acknowledges (usually
 """
 from __future__ import annotations
 
-import asyncio
 from typing import Any
-from urllib.parse import quote
 
-import httpx
+from ._rest import MAX_RESPONSE_BYTES, _Rest, _name, _segment
+from .reader import ProtocolError
 
-from .reader import GatewayError, ProtocolError, TransportError, _json
-
-MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_WAIT_MS = 30_000
-_DEADLINE_S = 35
-_OK = (200, 201, 202)
-
-
-def _name(value: Any, what: str) -> str:
-    if type(value) is not str or not value.strip() or len(value.encode('utf-8')) > 4096 or any(ord(c) < 32 for c in value):
-        raise ValueError(f'{what} must be a nonempty bounded string')
-    return value
 
 
 def _cursor(value: Any, what: str) -> str:
@@ -38,83 +26,12 @@ def _cursor(value: Any, what: str) -> str:
     raise ValueError(f'{what} must be a nonnegative integer or a nonempty cursor string')
 
 
-def _segment(value: Any, what: str) -> str:
-    return quote(_name(value, what), safe='')
-
-
-class Messaging:
+class Messaging(_Rest):
     """The broker side of Nexus for one Gateway caller.
 
     Construct with a ``Client``, or with a zero-argument callable returning one (how
     ``Nexus.messaging`` defers configuration until the first call).
     """
-
-    def __init__(self, client: Any):
-        self._source = client
-
-    def _client(self):
-        source = self._source
-        return source() if callable(source) else source
-
-    async def _request(self, method: str, path: str, *, params: dict | None = None, body: dict | None = None) -> Any:
-        client = self._client()
-        if client._closed:
-            raise RuntimeError('client is closed')
-        # Enrolled like ACP requests, so Client.close() cancels calls in flight.
-        task = asyncio.create_task(self._http(client, method, path, params, body))
-        client._acp_requests.add(task)
-        try:
-            return await asyncio.wait_for(task, timeout=_DEADLINE_S)
-        except (TimeoutError, asyncio.TimeoutError) as error:
-            raise TransportError('Gateway deadline exceeded; a send may still have been accepted; not retried') from error
-        except asyncio.CancelledError:
-            current = asyncio.current_task()
-            if client._closed and task.cancelled() and not (current and current.cancelling()):
-                raise RuntimeError('client is closed; a send may still have been accepted') from None
-            raise
-        finally:
-            client._acp_requests.discard(task)
-
-    @staticmethod
-    async def _http(client, method, path, params, body):
-        headers = {'Authorization': 'Bearer ' + client._token, 'Accept': 'application/json'}
-        request = client._http.build_request(
-            method, client._gateway + '/api/v1' + path, params=params or None, headers=headers,
-            **({} if body is None else {'json': body}), timeout=httpx.Timeout(_DEADLINE_S))
-        request.headers.pop('cookie', None)
-        response = None
-        try:
-            response = await client._http.send(request, stream=True, follow_redirects=False, auth=None)
-            if response.status_code not in _OK:
-                raise GatewayError(response.status_code)
-            raw = bytearray()
-            async for chunk in response.aiter_bytes():
-                if len(raw) + len(chunk) > MAX_RESPONSE_BYTES:
-                    raise ProtocolError('Gateway response exceeds byte limit')
-                raw.extend(chunk)
-            if not raw:
-                return None
-            try:
-                return _json(raw.decode('utf-8'))
-            except UnicodeError as error:
-                raise ProtocolError('Gateway response is not UTF-8') from error
-        except httpx.TransportError as error:
-            raise TransportError('Gateway transport failed; a send may still have been accepted; not retried') from error
-        finally:
-            if response is not None:
-                await response.aclose()
-
-    @staticmethod
-    def _list(value: Any) -> list:
-        if type(value) is not list or any(type(item) is not dict for item in value):
-            raise ProtocolError('unexpected Gateway response shape')
-        return value
-
-    @staticmethod
-    def _object(value: Any, key: str | None = None, kind: type | None = None) -> dict:
-        if type(value) is not dict or (key is not None and type(value.get(key)) is not kind):
-            raise ProtocolError('unexpected Gateway response shape')
-        return value
 
     # --- send -----------------------------------------------------------------------------
 

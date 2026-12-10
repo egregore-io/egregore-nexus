@@ -11,7 +11,8 @@ export class AcpError extends Error { code: number; data?: Json }
 export class Client {
   constructor(gateway: string, token: string, options?: { fetch?: typeof globalThis.fetch });
   readonly sessions: { bind(agentId: string, sessionId: string): { acp: SessionAcp } };
-  readonly agents: { bind(agentId: string, expectedSessionId: string): { readonly acp: { connect(options?: AcpConnectOptions): Promise<AcpChannel> } } };
+  /** Harness side: agent/runtime reads, launch and lifecycle, plus ACP to one exact session. */
+  readonly agents: Agents;
   /** Typed bus calls through `/api/v1`; `close()` aborts calls in flight. */
   readonly messaging: Messaging;
   /** MCP through the Gateway: call tools (/api/mcp) and provide tools (/api/v1/mcp/providers). */
@@ -178,6 +179,48 @@ export class Messaging {
   leave(thread: string, options?: RequestOptions): Promise<Json>;
   members(options?: RequestOptions & { includeOffline?: boolean }): Promise<JsonObject[]>;
   whoami(options?: RequestOptions): Promise<JsonObject>;
+}
+export type AutoReplyMode = 'off' | 'humans' | 'all';
+export const AUTO_REPLY_MODES: readonly AutoReplyMode[];
+export interface AgentRuntime extends JsonObject { runtimeId: string }
+/** `GET /agents/:id`: the durable agent (agentId, name, disabled, and when present defaultHarness, tier,
+ * autoReply, activeRuntime) plus its runtimes, stopped ones included. */
+export interface AgentShow extends JsonObject { agent: JsonObject & { agentId: string; name: string; disabled: boolean }; runtimes: AgentRuntime[] }
+/** `{agentId, runtimes}` for one agent, `{runtimes}` for the fleet. */
+export interface RuntimeList extends JsonObject { agentId?: string; runtimes: AgentRuntime[] }
+export interface LaunchOptions extends RequestOptions {
+  name?: string; cwd?: string; headless?: boolean; initialPrompt?: string; autoReply?: AutoReplyMode;
+}
+export interface LaunchAck extends JsonObject { sessionId: string }
+export interface LifecycleOptions extends RequestOptions {
+  /** Exact id (1..256, no spaces, slashes or controls); set it when the caller may retry. */
+  idempotencyKey?: string;
+}
+/** Durable command receipt returned as soon as the lifecycle command is queued. */
+export interface LifecycleReceipt extends JsonObject { commandId: string; status: string; createdAt: number; revision: number; seq: number; sessionId: string }
+export type LifecyclePhase = 'queued' | 'stopping' | 'resuming' | 'stopped' | 'resumed' | 'failed' | 'cancelled' | 'unknown';
+export interface LifecycleStatus extends JsonObject {
+  commandId: string; agentId: string; sessionId: string; action: 'stop' | 'restart' | 'resume'; phase: LifecyclePhase;
+  /** Typed failure reason: busy, draft_present, subagents, approval_pending, not_running, wait_timed_out. */
+  reason?: string; revision: number;
+}
+/** Gateway `/api/v1` agents (harness side). Every REST call is one request, never retried; argument errors throw
+ * TypeError before sending, non-2xx throws GatewayError, a wrong response shape throws ProtocolError.
+ * Prompting, cancelling and permissions are ACP: `acp()` and `config()`. */
+export class Agents {
+  private constructor();
+  get(agentId: string, options?: RequestOptions): Promise<AgentShow>;
+  runtimes(options?: RequestOptions & { agentId?: string; includeStopped?: boolean }): Promise<RuntimeList>;
+  launch(kind: string, options?: LaunchOptions): Promise<LaunchAck>;
+  stop(agentId: string, sessionId: string, options?: LifecycleOptions): Promise<LifecycleReceipt>;
+  restart(agentId: string, sessionId: string, options?: LifecycleOptions): Promise<LifecycleReceipt>;
+  resume(agentId: string, sessionId: string, options?: LifecycleOptions): Promise<LifecycleReceipt>;
+  lifecycleStatus(agentId: string, commandId: string, sessionId: string, options?: RequestOptions): Promise<LifecycleStatus>;
+  /** Native ACP configuration of one exact session; sends nothing until called. */
+  config(agentId: string, sessionId: string): SessionAcp;
+  /** The owned ACP duplex channel to one exact running session; `client.close()` closes it. */
+  acp(agentId: string, expectedSessionId: string, options?: AcpConnectOptions): Promise<AcpChannel>;
+  bind(agentId: string, expectedSessionId: string): { readonly acp: { connect(options?: AcpConnectOptions): Promise<AcpChannel> } };
 }
 /** One tool as MCP tools/list describes it. */
 export interface McpTool {

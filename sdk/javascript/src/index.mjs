@@ -5,6 +5,8 @@ import { randomUUID } from 'node:crypto';
 import { AcpChannel } from './acp-channel.mjs';
 import { Messaging, DEADLINE_MS, readGatewayJson } from './messaging.mjs';
 export { Messaging } from './messaging.mjs';
+import { Agents } from './agents.mjs';
+export { Agents, AUTO_REPLY_MODES } from './agents.mjs';
 import { Mcp } from './mcp.mjs';
 export { AcpChannel, AcpChannelError, AcpRemoteError } from './acp-channel.mjs';
 export { NEXUS_SESSION_METHODS, nexusExtensions, nexusSessionEvent } from './acp-extensions.mjs';
@@ -47,18 +49,24 @@ export class Client {
       identifier(agentId, 'agentId'); identifier(sessionId, 'sessionId');
       return Object.freeze({ acp: new SessionAcp(this, agentId, sessionId) });
     } });
-    this.agents = Object.freeze({ bind: (agentId, sessionId) => {
-      identifier(agentId, 'agentId'); identifier(sessionId, 'expectedSessionId');
-      return Object.freeze({ acp: Object.freeze({ connect: options => this.#connect(agentId, sessionId, options) }) });
-    } });
+    // Harness side: agent/runtime reads, launch and lifecycle over the same request closure, plus the
+    // existing exact duplex bind and SessionAcp for ACP.
+    this.agents = new Agents({
+      request: (method, path, options) => this.#request(method, path, options),
+      bind: (agentId, sessionId) => {
+        identifier(agentId, 'agentId'); identifier(sessionId, 'expectedSessionId');
+        return Object.freeze({ acp: Object.freeze({ connect: options => this.#connect(agentId, sessionId, options) }) });
+      },
+      session: (agentId, sessionId) => this.sessions.bind(agentId, sessionId).acp,
+    });
     // Provider requests and serve() lifetimes go through Client-private closures, as Messaging does.
     this.mcp = new Mcp({ gateway: this.#gateway, token: this.#token, fetch: this.#fetch, isClosed: () => this.#closed, active: this.#active,
       provider: Object.freeze({ request: (method, path, options) => this.#providerRequest(method, path, options), own: () => this.#own() }) });
     // Typed bus calls; the request closure keeps the token private to this Client.
     this.messaging = new Messaging((method, path, options) => this.#request(method, path, options));
   }
-  /** One `/api/v1` request for Messaging: bearer only, no cookies or redirects, 8 MiB cap, 35 s deadline, never retried. */
-  async #request(method, path, { query, body, signal } = {}) {
+  /** One `/api/v1` request for Messaging and Agents: bearer only, no cookies or redirects, 8 MiB cap, 35 s deadline, never retried. */
+  async #request(method, path, { query, body, headers, signal } = {}) {
     if (this.#closed) throw new Error('client is closed');
     const controller = new AbortController(); this.#active.add(controller);
     let timedOut = false;
@@ -68,7 +76,7 @@ export class Client {
     for (const [key, value] of Object.entries(query ?? {})) url.searchParams.set(key, value);
     try {
       const response = await this.#fetch(url, { method, credentials: 'omit', redirect: 'manual', signal: combined,
-        headers: { Authorization: `Bearer ${this.#token}`, Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+        headers: { ...headers, Authorization: `Bearer ${this.#token}`, Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
       if (!MESSAGING_OK.includes(response.status)) { await response.body?.cancel(); throw new GatewayError(response.status); }
       return await readGatewayJson(response);
