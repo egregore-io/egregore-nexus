@@ -2,6 +2,7 @@ import asyncio
 import gzip
 import json
 import os
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -233,6 +234,30 @@ class MessagingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((refused.exception.code, refused.exception.remote_message), ('forbidden', 'fixture refusal'),
                          f'advertised encodings: {requests!r}')
         self.assertEqual(len(requests), 1)
+
+    async def test_t898_oversized_gzip_error_detail_does_not_materialize_the_body(self):
+        # The small, ordinary fixture models a verbose over-cap diagnostic, not a socket.
+        # Build it before tracing so only allocations made by reading the response count.
+        payload = gzip.compress(json.dumps({
+            "error": {"code": "forbidden", "message": "fixture diagnostic " * 100_000},
+        }).encode("utf-8"))
+        _, messaging = self.make(httpx.Response(
+            403, stream=Chunks([payload]), headers={"content-encoding": "gzip"},
+        ))
+        tracemalloc.start()
+        try:
+            before, _ = tracemalloc.get_traced_memory()
+            with self.assertRaises(GatewayError) as refused:
+                await messaging.whoami()
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(refused.exception.status_code, 403)
+        self.assertIsNone(refused.exception.code)
+        self.assertLess(
+            peak - before, 1024 * 1024,
+            "rejecting detail over the 64 KiB cap must not materialize the entire decoded body",
+        )
 
     # --- transport behaviour ---------------------------------------------------------------
 
