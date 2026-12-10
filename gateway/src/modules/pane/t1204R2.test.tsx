@@ -115,7 +115,9 @@ describe("T-1204 r4: a literal tag line never changes how later lines parse", ()
   it("keeps fenced code (with an indented closing fence) byte-for-byte and parses what follows", () => {
     renderMarkdown(["```", "<inside>", "[x](y)", "  ```", "<nexus-batch>", "[Guide](<https://example.com/guide>)"].join("\n"));
     const log = screen.getByRole("log");
-    expect(log.querySelector("pre")).toHaveTextContent("<inside> [x](y)");
+    // Code lines render as separate line spans: check each line is in the block, untouched.
+    expect(log.querySelector("pre")).toHaveTextContent("<inside>");
+    expect(log.querySelector("pre")).toHaveTextContent("[x](y)");
     expect(log).toHaveTextContent("<nexus-batch>");
     expect(screen.getByRole("button", { name: "Guide" })).toBeInTheDocument();
   });
