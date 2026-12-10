@@ -106,7 +106,8 @@ struct SystemRecord {
     last_seen_at: Option<i64>,
     /// Id of a credential mint that began but was not yet finalized into `credential_ids`. It is
     /// written before the hash is stored, so an unfinished system mint is positively identified.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Serialized as null when clear: the record is applied as a merge patch, where null deletes.
+    #[serde(default)]
     pending_mint: Option<String>,
 }
 
