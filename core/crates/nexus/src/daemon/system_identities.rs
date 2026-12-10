@@ -451,7 +451,7 @@ async fn ensure(
     let credentials = AgentCredentials::new(store);
     let mut usable = false;
     for credential in credentials.find_active(&agent_id).await? {
-        if is_unfinished_system_mint(&record, &agent_id, &credential) {
+        if is_unfinished_system_mint(&record, &credential) {
             // A system mint that never finished: its plaintext was never delivered. Revoke only
             // this one and issue a fresh credential.
             credentials.revoke(&credential.credential_id).await?;
@@ -485,26 +485,12 @@ async fn ensure(
     Ok(response)
 }
 
-/// Whether `credential` is positively an unfinished system mint of this identity: it is the
-/// recorded pending mint, or it carries this identity's system-mint marker but was never
-/// finalized into the record. Anything else is not ours to retire.
-fn is_unfinished_system_mint(
-    record: &SystemRecord,
-    agent_id: &str,
-    credential: &AgentCredentialRow,
-) -> bool {
-    if record.pending_mint.as_deref() == Some(credential.credential_id.as_str()) {
-        return true;
-    }
-    let marked = credential
-        .metadata_json
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .is_some_and(|meta| {
-            meta["systemMint"]["agentId"] == agent_id
-                && meta["systemMint"]["mintId"] == credential.credential_id
-        });
-    marked && !record.knows_credential(&credential.credential_id)
+/// Whether `credential` is positively an unfinished system mint: it is the mint id the record
+/// durably marked as pending before the hash was stored. The record clears that marker only when
+/// the mint is finalized, so a credential that is merely absent from the registry's id list or
+/// the bounded activity log (independent, migrated, or rolled-off) is never matched.
+fn is_unfinished_system_mint(record: &SystemRecord, credential: &AgentCredentialRow) -> bool {
+    record.pending_mint.as_deref() == Some(credential.credential_id.as_str())
 }
 
 async fn active_last_seen(store: &Store, agent_id: &str) -> Result<Option<i64>, NexusError> {
