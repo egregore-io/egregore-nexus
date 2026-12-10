@@ -520,3 +520,42 @@ it("detects arbitrary x-forwarded-* proxy headers in addition to standard forwar
   expect(hasForwardedProxyHeaders({ "X-Forwarded-Server": "traefik" })).toBe(true);
   expect(hasForwardedProxyHeaders(new Headers({ host: "127.0.0.1:4100" }))).toBe(false);
 });
+
+// Earl 12-10: a system identity (an SDK script) has its own tier. The Gateway must carry it as
+// `system`, never downgrade it to `agent`: the daemon checks the forwarded tier against the
+// registered session and refuses a mismatch.
+it("resolves a local-IPC system identity caller with tier system", async () => {
+  const f = await fixture("local");
+  const deps: GatewayIdentityDeps = {
+    ...f.deps,
+    verifyLocalIpcToken: async token => token === "boot-secret-1",
+    resolveLocalClientKey: async key =>
+      key === "ck_reminder"
+        ? {
+            agentId: "a_reminder",
+            name: "daily-reminder",
+            project: "default",
+            sessionId: "s_reminder",
+            kind: "app",
+            locality: "local",
+            tier: "system",
+          }
+        : null,
+  };
+  const req = new Request("http://localhost/api/v1/messages", {
+    method: "POST",
+    headers: {
+      [LOCAL_IPC_TOKEN_HEADER]: "boot-secret-1",
+      [LOCAL_CLIENT_KEY_HEADER]: "ck_reminder",
+    },
+  });
+  const res = await resolveGatewayCaller(req, deps, {
+    rejectInvalidExplicit: false,
+    requireIdentity: false,
+    allowLocalIpc: true,
+  });
+  expect("caller" in res).toBe(true);
+  if (!("caller" in res)) return;
+  expect(res.caller).toMatchObject({ agentId: "a_reminder", kind: "app", tier: "system" });
+  expect(res.caller?.scopes).not.toContain("admin:*");
+});
