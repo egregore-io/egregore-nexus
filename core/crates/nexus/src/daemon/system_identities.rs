@@ -235,6 +235,14 @@ fn owned_record(row: &AgentRow) -> Result<Option<SystemRecord>, NexusError> {
     Ok((record.owner == LOCAL_OPERATOR_SESSION_ID).then_some(record))
 }
 
+/// Our own system row whose record was never written: role `system`, owned by the local
+/// operator, and no system record in its metadata. Anything else is never adopted.
+fn half_created(row: &AgentRow) -> bool {
+    row.role.as_deref() == Some(AGENT_SYSTEM_ROLE)
+        && row.owner_session_id.as_deref() == Some(LOCAL_OPERATOR_SESSION_ID)
+        && !agent_metadata_is_system_identity(row.metadata_json.as_deref())
+}
+
 async fn find_owned(store: &Store, name: &str) -> Result<(AgentRow, SystemRecord), NexusError> {
     let not_found = || NexusError::NotFound(format!("system identity {name:?}"));
     let row = Agents::new(store)
@@ -299,14 +307,28 @@ async fn ensure(store: &Store, params: EnsureParams, project: &str) -> Result<Va
     let agents = Agents::new(store);
     let name = params.name;
     let (agent_id, mut record, mut changed) = match agents.find_by_name(&name).await? {
-        Some(row) => {
-            let Some(record) = owned_record(&row)? else {
+        Some(row) => match owned_record(&row)? {
+            Some(record) => (row.agent_id, record, false),
+            // The row is written before its system record. A crash between the two leaves our own
+            // system row without a record: finish creating it instead of blocking the name.
+            None if half_created(&row) => {
+                let mut record = SystemRecord {
+                    owner: LOCAL_OPERATOR_SESSION_ID.into(),
+                    owner_name: row.owner_name.clone().unwrap_or_else(local_operator_display_name),
+                    name: name.clone(),
+                    state: STATE_ACTIVE.into(),
+                    fingerprint: params.fingerprint.clone(),
+                    activity: Vec::new(),
+                };
+                record.record("created", json!({"fingerprint": params.fingerprint, "completed": true}));
+                (row.agent_id, record, true)
+            }
+            None => {
                 return Err(NexusError::Conflict(format!(
                     "name {name:?} already belongs to an identity that is not your system identity"
                 )));
-            };
-            (row.agent_id, record, false)
-        }
+            }
+        },
         None => {
             let agent_id = format!("a_{}", Uuid::new_v4().simple());
             let owner_name = local_operator_display_name();
