@@ -35,6 +35,7 @@ use nexus_store::types::AgentRow;
 use nexus_store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::local_operator::{
@@ -95,6 +96,14 @@ struct SystemRecord {
     fingerprint: Fingerprint,
     #[serde(default)]
     activity: Vec<Value>,
+    /// Every credential id this record issued. An active credential of the identity that is not
+    /// listed here was minted but never recorded (a stranded mint) and is replaced on ensure.
+    #[serde(default)]
+    credential_ids: Vec<String>,
+    /// Latest observed credential use, kept after revoke so history never depends on whether a
+    /// credential is still active.
+    #[serde(default)]
+    last_seen_at: Option<i64>,
 }
 
 impl SystemRecord {
@@ -110,6 +119,14 @@ impl SystemRecord {
             let excess = self.activity.len() - ACTIVITY_CAP;
             self.activity.drain(..excess);
         }
+    }
+
+    /// Whether this record issued `credential_id` (including slice-1 records that only logged it).
+    fn knows_credential(&self, credential_id: &str) -> bool {
+        self.credential_ids.iter().any(|id| id == credential_id)
+            || self.activity.iter().any(|entry| {
+                entry["event"] == "credential_minted" && entry["credentialId"] == credential_id
+            })
     }
 
     fn revoked(&self) -> bool {
@@ -128,9 +145,9 @@ pub(crate) async fn handle(
     let result = match method {
         "local.system.ensure" => {
             let params: EnsureParams = parse(params)?;
-            validate_name(&params.name)?;
+            let key = storage_name(&params.name)?;
             validate_fingerprint(&params.fingerprint)?;
-            ensure(store, params, project).await
+            ensure(store, params, key, project).await
         }
         "local.system.list" => {
             if !(params.is_null() || params.as_object().is_some_and(|map| map.is_empty())) {
@@ -140,18 +157,18 @@ pub(crate) async fn handle(
         }
         "local.system.show" => {
             let params: NameParams = parse(params)?;
-            validate_name(&params.name)?;
-            show(store, &params.name).await
+            let key = storage_name(&params.name)?;
+            show(store, &key).await
         }
         "local.system.revoke" => {
             let params: NameParams = parse(params)?;
-            validate_name(&params.name)?;
-            revoke(store, &params.name).await
+            let key = storage_name(&params.name)?;
+            revoke(store, &key).await
         }
         "local.system.restore" => {
             let params: NameParams = parse(params)?;
-            validate_name(&params.name)?;
-            restore(store, &params.name).await
+            let key = storage_name(&params.name)?;
+            restore(store, &key).await
         }
         other => {
             return Err(ContractError {
@@ -194,6 +211,30 @@ fn validate_name(name: &str) -> Result<(), ContractError> {
         ));
     }
     Ok(())
+}
+
+/// The registry key (the agent row name) for a requested system identity name. Names within the
+/// limit are their own key. A default name is the script's absolute path, which can exceed the
+/// limit; it maps to a stable, collision-safe key `<basename>#<first 16 hex of sha256(path)>`:
+/// the same path always yields the same key and different paths yield different keys. An explicit
+/// over-limit name that is not an absolute path is still rejected.
+fn storage_name(name: &str) -> Result<String, ContractError> {
+    if name.chars().count() > MAX_NAME_CHARS
+        && name.len() <= MAX_PATH_BYTES
+        && Path::new(name).is_absolute()
+        && name.trim() == name
+        && !name.chars().any(char::is_control)
+    {
+        let digest = Sha256::digest(name.as_bytes());
+        let hex: String = digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect();
+        let base: String = Path::new(name)
+            .file_name()
+            .map(|base| base.to_string_lossy().chars().take(64).collect())
+            .unwrap_or_default();
+        return Ok(format!("{base}#{hex}"));
+    }
+    validate_name(name)?;
+    Ok(name.to_string())
 }
 
 fn validate_fingerprint(fingerprint: &Fingerprint) -> Result<(), ContractError> {
@@ -298,15 +339,27 @@ async fn mint_credential(
             ),
         })
         .await?;
+    record.credential_ids.push(credential_id.clone());
+    if record.credential_ids.len() > ACTIVITY_CAP {
+        let excess = record.credential_ids.len() - ACTIVITY_CAP;
+        record.credential_ids.drain(..excess);
+    }
     record.record("credential_minted", json!({"credentialId": credential_id}));
     Ok(secret)
 }
 
-async fn ensure(store: &Store, params: EnsureParams, project: &str) -> Result<Value, NexusError> {
+async fn ensure(
+    store: &Store,
+    params: EnsureParams,
+    key: String,
+    project: &str,
+) -> Result<Value, NexusError> {
     let _guard = registry_lock().lock().await;
     let agents = Agents::new(store);
+    // `key` addresses the agent row; `name` is the caller's display name (equal unless a long
+    // default path was mapped to its stable key).
     let name = params.name;
-    let (agent_id, mut record, mut changed) = match agents.find_by_name(&name).await? {
+    let (agent_id, mut record, mut changed) = match agents.find_by_name(&key).await? {
         Some(row) => match owned_record(&row)? {
             Some(record) => (row.agent_id, record, false),
             // The row is written before its system record. A crash between the two leaves our own
@@ -319,6 +372,8 @@ async fn ensure(store: &Store, params: EnsureParams, project: &str) -> Result<Va
                     state: STATE_ACTIVE.into(),
                     fingerprint: params.fingerprint.clone(),
                     activity: Vec::new(),
+                    credential_ids: Vec::new(),
+                    last_seen_at: None,
                 };
                 record.record("created", json!({"fingerprint": params.fingerprint, "completed": true}));
                 (row.agent_id, record, true)
@@ -336,7 +391,7 @@ async fn ensure(store: &Store, params: EnsureParams, project: &str) -> Result<Va
                 .create(NewAgent {
                     agent_id: agent_id.clone(),
                     project: project.to_string(),
-                    name: Some(name.clone()),
+                    name: Some(key.clone()),
                     default_harness: None,
                     role: Some(AGENT_SYSTEM_ROLE.into()),
                     tier: Some("agent".into()),
@@ -355,6 +410,8 @@ async fn ensure(store: &Store, params: EnsureParams, project: &str) -> Result<Va
                 state: STATE_ACTIVE.into(),
                 fingerprint: params.fingerprint.clone(),
                 activity: Vec::new(),
+                credential_ids: Vec::new(),
+                last_seen_at: None,
             };
             record.record("created", json!({"fingerprint": params.fingerprint}));
             (agent_id, record, true)
@@ -373,11 +430,23 @@ async fn ensure(store: &Store, params: EnsureParams, project: &str) -> Result<Va
         );
         changed = true;
     }
-    let credential = if AgentCredentials::new(store)
-        .find_active(&agent_id)
-        .await?
-        .is_empty()
-    {
+    let credentials = AgentCredentials::new(store);
+    let mut usable = false;
+    for credential in credentials.find_active(&agent_id).await? {
+        if record.knows_credential(&credential.credential_id) {
+            usable = true;
+        } else {
+            // Minted but never recorded (the record write failed after the hash persisted): its
+            // plaintext was never delivered. Revoke only this one and issue a fresh credential.
+            credentials.revoke(&credential.credential_id).await?;
+            record.record(
+                "credential_recovered",
+                json!({"revokedCredentialId": credential.credential_id}),
+            );
+            changed = true;
+        }
+    }
+    let credential = if !usable {
         changed = true;
         Some(mint_credential(store, &agent_id, &mut record).await?)
     } else {
@@ -393,16 +462,24 @@ async fn ensure(store: &Store, params: EnsureParams, project: &str) -> Result<Va
     Ok(response)
 }
 
+async fn active_last_seen(store: &Store, agent_id: &str) -> Result<Option<i64>, NexusError> {
+    Ok(AgentCredentials::new(store)
+        .find_active(agent_id)
+        .await?
+        .iter()
+        .filter_map(|credential| credential.last_used_at)
+        .max())
+}
+
 async fn summary(
     store: &Store,
     row: &AgentRow,
     record: &SystemRecord,
 ) -> Result<Value, NexusError> {
-    let last_seen_at = AgentCredentials::new(store)
-        .find_active(&row.agent_id)
+    let last_seen_at = active_last_seen(store, &row.agent_id)
         .await?
-        .iter()
-        .filter_map(|credential| credential.last_used_at)
+        .into_iter()
+        .chain(record.last_seen_at)
         .max();
     Ok(json!({
         "agentId": row.agent_id,
@@ -437,6 +514,11 @@ async fn revoke(store: &Store, name: &str) -> Result<Value, NexusError> {
     let (row, mut record) = find_owned(store, name).await?;
     let credentials = AgentCredentials::new(store);
     let active = credentials.find_active(&row.agent_id).await?;
+    record.last_seen_at = active
+        .iter()
+        .filter_map(|credential| credential.last_used_at)
+        .chain(record.last_seen_at)
+        .max();
     for credential in &active {
         credentials.revoke(&credential.credential_id).await?;
     }

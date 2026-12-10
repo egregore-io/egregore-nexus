@@ -528,10 +528,13 @@ impl Identity {
         &self,
         row: &SessionRow,
         req: &RegisterRequest,
+        keep_agent_id: bool,
     ) -> Result<(), NexusError> {
         let canonical_name = req.agent_id.as_ref().and(req.name.as_deref());
         let requested_kind = kind_str(req.locality, req.kind);
         let requested_is_agent = req.kind.unwrap_or(Kind::Agent) == Kind::Agent;
+        // A verified system-identity app keeps its stable binding across same-key re-registration.
+        let keep_agent_id = requested_is_agent || keep_agent_id;
         let metadata_json =
             metadata_with_access(row.metadata_json.as_deref(), req.access.as_deref())?;
         // Stage metadata without announcing liveness before canonical runtime ownership exists.
@@ -555,7 +558,7 @@ impl Identity {
                     tier_str(req.tier).to_string(),
                     requested_kind,
                     metadata_json,
-                    i64::from(requested_is_agent),
+                    i64::from(keep_agent_id),
                     canonical_name
                 ],
             )
@@ -1829,7 +1832,7 @@ impl IdentityPort for Identity {
                         }
                     }
                     let publish = row.presence.as_deref() != Some("online");
-                    self.rebind_resume(&row, &req).await?;
+                    self.rebind_resume(&row, &req, app_binding).await?;
                     if app_binding && row.agent_id.is_none() {
                         let requested = &prepared_agent.as_ref().expect("app binding preflighted").agent.agent_id;
                         Sessions::new(&self.store).set_agent_id(&row.session_id, requested).await?;
@@ -1877,6 +1880,13 @@ impl IdentityPort for Identity {
             } else {
                 (None, None)
             };
+            // A verified system-identity app reports its established stable id in the receipt; it
+            // is never an agent runtime, so the runtime binding above stays untouched.
+            let response_agent_id = agent_id.clone().or_else(|| {
+                app_binding
+                    .then(|| prepared_agent.as_ref().map(|p| AgentId(p.agent.agent_id.clone())))
+                    .flatten()
+            });
             let mut should_project_binding = false;
             if let Some((pre_row, pre_runtime, has_active_siblings)) = resumed_pre_state.as_ref() {
                 // The exact stable binding is committed before either representation becomes
@@ -1980,7 +1990,7 @@ impl IdentityPort for Identity {
             }
             Ok((
                 RegisterResponse {
-                    agent_id,
+                    agent_id: response_agent_id,
                     session_id,
                     directive: startup_directive(),
                 },
@@ -2072,6 +2082,15 @@ impl IdentityPort for Identity {
             let mut who = whoami_from_row(&row);
             if !row.is_agent() {
                 who.agent_id = None;
+                // Only a verified system identity's app binding is echoed; unbound and legacy app
+                // rows stay anonymous.
+                if let Some(stored) = row.agent_id.as_deref() {
+                    if let Some(agent) = Agents::new(&self.store).find_by_id(stored).await? {
+                        if agent_metadata_is_system_identity(agent.metadata_json.as_deref()) {
+                            who.agent_id = Some(AgentId(agent.agent_id));
+                        }
+                    }
+                }
                 return Ok(who);
             }
             who.agent_id = caller

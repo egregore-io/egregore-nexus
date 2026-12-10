@@ -554,6 +554,46 @@ async fn default_script_name_can_be_a_normal_nested_absolute_path() {
 }
 
 #[tokio::test]
+async fn long_default_names_map_to_stable_distinct_keys_and_explicit_long_names_are_rejected() {
+    let state = state().await;
+    let dir = "/home/worker/projects/egregore/labs/automation/fixtures/integration/desktop-platform/observability/presence-and-runtime/reporting/scripts";
+    let (a, b) = (format!("{dir}/a/watch.py"), format!("{dir}/b/watch.py"));
+    let first = ok(&state, "local.system.ensure", ensure_params(&a, &a, SHA_A)).await;
+    let again = ok(&state, "local.system.ensure", ensure_params(&a, &a, SHA_A)).await;
+    let other = ok(&state, "local.system.ensure", ensure_params(&b, &b, SHA_A)).await;
+    assert_eq!(first["agentId"], again["agentId"], "same path, same identity");
+    assert_ne!(first["agentId"], other["agentId"], "different paths never collide");
+    let show = ok(&state, "local.system.show", json!({"name": a})).await;
+    assert_eq!(show["agentId"], first["agentId"]);
+    ok(&state, "local.system.revoke", json!({"name": a})).await;
+    let long = "x".repeat(129);
+    let rejected = call(&state, Some(operator()), "local.system.ensure",
+        ensure_params(&long, "/opt/scripts/x.py", SHA_A)).await;
+    assert!(rejected.error.is_some(), "explicit over-limit names stay rejected");
+}
+
+#[tokio::test]
+async fn stranded_credential_recovery_leaves_other_identities_credentials_alone() {
+    let state = state().await;
+    let other = ensure(&state, "bystander", SHA_A).await;
+    let other_id = other["agentId"].as_str().unwrap();
+    state.store.conn.execute_batch(r#"
+        CREATE TRIGGER fixture_reject_stranded
+        BEFORE UPDATE OF metadata_json ON agents
+        WHEN NEW.name = 'stranded-app' AND json_type(NEW.metadata_json, '$.nexusSystem') = 'object'
+        BEGIN SELECT RAISE(ABORT, 'fixture'); END;
+    "#).await.unwrap();
+    let params = ensure_params("stranded-app", "/opt/scripts/stranded-app.py", SHA_A);
+    assert!(call(&state, Some(operator()), "local.system.ensure", params.clone()).await.error.is_some());
+    state.store.conn.execute_batch("DROP TRIGGER fixture_reject_stranded").await.unwrap();
+    let retry = ok(&state, "local.system.ensure", params.clone()).await;
+    assert!(credential_of(&retry).is_some());
+    let next = ok(&state, "local.system.ensure", params).await;
+    assert!(credential_of(&next).is_none(), "a recorded credential is never replaced");
+    assert_eq!(AgentCredentials::new(&state.store).find_active(other_id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn minted_credential_lets_an_app_registration_act_as_the_system_identity() {
     let state = state().await;
     let ensured = ensure(&state, "buildbox-watch", SHA_A).await;
