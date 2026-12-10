@@ -119,7 +119,7 @@ async function seedHistoryDb() {
   });
 
   const deps: ApiDeps = {
-    db: async () => db,
+    db: async () => db as unknown as Awaited<ReturnType<ApiDeps["db"]>>,
     canonicalDb: async () => db,
   };
 
