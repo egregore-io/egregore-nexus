@@ -13,7 +13,7 @@
 import { hasDeviceScope } from "@app/deviceAuth";
 import { useCurrentIdentity, useIdentityName } from "@app/identity";
 import type { ReactNode } from "react";
-import { useNavigate } from "@tanstack/react-router";
+import { useCanGoBack, useNavigate, useRouter } from "@tanstack/react-router";
 
 import { useIsPhone } from "@app/viewport";
 
@@ -101,9 +101,15 @@ export function ConversationPane({
   );
 }
 
-/** The pushed-screen header on the phone: Back returns to the tab the operator came from. */
+/**
+ * The pushed-screen header on the phone. Back pops the stack (the list the operator came from), so
+ * browser Back afterwards does not reopen the conversation. A direct link has nothing to pop: it
+ * replaces itself with the list instead.
+ */
 function PhonePaneHead({ view, actions }: { view: ConversationView; actions?: ReactNode }) {
   const navigate = useNavigate();
+  const router = useRouter();
+  const canGoBack = useCanGoBack();
   return (
     <PaneHead
       title={view.title}
@@ -113,7 +119,10 @@ function PhonePaneHead({ view, actions }: { view: ConversationView; actions?: Re
       presence={view.presence}
       remoteNode={view.remoteNode}
       actions={actions}
-      onBack={() => void navigate({ to: "/" })}
+      onBack={() => {
+        if (canGoBack) router.history.back();
+        else void navigate({ to: "/", replace: true });
+      }}
     />
   );
 }

@@ -50,3 +50,11 @@ describe("T-1204 r2", () => {
     expect(row?.isYou).toBeFalsy();
   });
 });
+
+describe("T-1204 r2: literal tags in prose", () => {
+  it("escapes < in prose but never inside code spans or fenced blocks", async () => {
+    const { escapeTagsOutsideCode } = await import("./Thread");
+    expect(escapeTagsOutsideCode("a <b> `c<d>` x")).toBe("a \\<b> `c<d>` x");
+    expect(escapeTagsOutsideCode("```\n<x>\n```\n<y>")).toBe("```\n<x>\n```\n\\<y>");
+  });
+});

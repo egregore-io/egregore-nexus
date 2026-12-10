@@ -823,8 +823,37 @@ export interface PendingPermission {
   requestId: string;
   /** What the agent asks to do (the tool call title). */
   title: string;
+  /** The one-time allow option, or the request's only allow option (then `allowAlways`). */
   allowOptionId?: string;
+  /** The only allow option the request offers is permanent: the button must say so. */
+  allowAlways?: boolean;
   denyOptionId?: string;
+}
+
+/**
+ * Pick the answer a plain Allow / Deny sends: always the one-time option (`allow_once`,
+ * `reject_once`) when the request offers it. A permanent option is used only when it is the
+ * request's sole allow option, and is then flagged so the button reads "Always allow".
+ */
+export function permissionChoices(options: Array<{ optionId?: string; kind?: string }>): {
+  allowOptionId?: string;
+  allowAlways?: boolean;
+  denyOptionId?: string;
+} {
+  const pick = (kinds: string[]) => {
+    for (const kind of kinds) {
+      const found = options.find((o) => o.kind === kind && o.optionId);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  const allow = pick(["allow_once", "allow_always"]);
+  const deny = pick(["reject_once", "reject_always"]);
+  return {
+    ...(allow?.optionId ? { allowOptionId: allow.optionId } : {}),
+    ...(allow?.kind === "allow_always" ? { allowAlways: true } : {}),
+    ...(deny?.optionId ? { denyOptionId: deny.optionId } : {}),
+  };
 }
 
 interface AcpRequestOption {
@@ -879,9 +908,7 @@ export function useNeedsYou(enabled: boolean): PendingPermission[] {
         return (body.items ?? [])
           .filter((item) => item.method === "session/request_permission" && item.requestId)
           .map((item) => {
-            const options = item.params?.options ?? [];
-            const allow = options.find((o) => o.kind?.startsWith("allow"));
-            const deny = options.find((o) => o.kind?.startsWith("reject"));
+            const choices = permissionChoices(item.params?.options ?? []);
             return {
               agentId: m.agentId!,
               name: m.name,
@@ -889,8 +916,7 @@ export function useNeedsYou(enabled: boolean): PendingPermission[] {
               runtimeId: item.runtimeId ?? body.runtimeId ?? m.sessionId,
               requestId: item.requestId!,
               title: item.params?.toolCall?.title?.trim() || "Permission request",
-              ...(allow?.optionId ? { allowOptionId: allow.optionId } : {}),
-              ...(deny?.optionId ? { denyOptionId: deny.optionId } : {}),
+              ...choices,
             };
           });
       },
@@ -909,6 +935,9 @@ export function useRespondPermission() {
   return useMutation({
     mutationFn: async ({ request, allow }: { request: PendingPermission; allow: boolean }) => {
       const optionId = allow ? request.allowOptionId : request.denyOptionId;
+      // Allow only ever sends an allow option the request offered. Deny without a reject option
+      // cancels the request, which the agent treats as not allowed.
+      if (allow && !optionId) throw new Error("This request has no allow option.");
       const outcome = optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" };
       const res = await gatewayFetch(
         `/api/v1/sessions/${encodeURIComponent(request.sessionId)}/acp-requests/${encodeURIComponent(request.requestId)}/respond?agentId=${encodeURIComponent(request.agentId)}`,

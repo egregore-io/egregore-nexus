@@ -198,13 +198,27 @@ export function PhoneDevices() {
     }
   }
 
-  if (access.ready && !access.allowed) {
+  if (!access.ready) {
+    // Identity not resolved yet: show nothing owner-only, not even a cached list.
     return (
       <section aria-label="Devices" className="flex min-h-0 flex-1 flex-col">
         <PhoneScreenHeader title="Devices" />
-        <p className="px-6 py-10 text-center text-[14px] text-text-muted">
+      </section>
+    );
+  }
+
+  if (!access.allowed) {
+    return (
+      <section aria-label="Devices" className="flex min-h-0 flex-1 flex-col">
+        <PhoneScreenHeader title="Devices" />
+        <p className="px-6 pt-10 text-center text-[14px] text-text-muted">
           Device management needs the owner passkey. Sign in with it to see and manage devices.
         </p>
+        <div className="mx-4 mt-6">
+          <Button className={cn(PHONE_BUTTON, "w-full")} onClick={() => { void handleSignOut(); }}>
+            Sign out
+          </Button>
+        </div>
       </section>
     );
   }
@@ -391,7 +405,10 @@ export function PhoneDevices() {
 /** Pending enrollments waiting for the owner (the Devices tab badge). */
 export function useWaitingDeviceCount(): number {
   const access = useCanManageDevices();
-  const overview = useDevicesOverview(access.ready && access.allowed);
+  const allowed = access.ready && access.allowed;
+  const overview = useDevicesOverview(allowed);
+  // Never count from a cached owner list before (or without) verified owner access.
+  if (!allowed) return 0;
   return (overview.data?.enrollments ?? []).filter((e) => e.status === "claimed").length;
 }
 

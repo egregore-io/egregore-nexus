@@ -69,16 +69,41 @@ export function extractMentions(text: string, candidates: MentionCandidate[]): s
   return found;
 }
 
+const BLOCK_TAGS = new Set(["DIV", "P", "LI"]);
+
+/**
+ * The editor's text with its line breaks. A contenteditable records Return as `<div>`/`<br>`
+ * (or a literal "\n" after a mention edit), which `textContent` drops; this keeps each as "\n",
+ * on the phone and on desktop alike.
+ */
+export function editorText(root: Node): string {
+  let out = "";
+  const walk = (node: Node) => {
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        out += child.textContent ?? "";
+      } else if (child.nodeName === "BR") {
+        out += "\n";
+      } else {
+        if (BLOCK_TAGS.has(child.nodeName) && out.length > 0 && !out.endsWith("\n")) out += "\n";
+        walk(child);
+      }
+    }
+  };
+  walk(root);
+  return out;
+}
+
 /** Text from the editor start to the caret (whole text when the caret is elsewhere). */
 function textBeforeCaret(el: HTMLElement): string {
   const selection = typeof window !== "undefined" ? window.getSelection() : null;
-  if (!selection || selection.rangeCount === 0) return el.textContent ?? "";
+  if (!selection || selection.rangeCount === 0) return editorText(el);
   const range = selection.getRangeAt(0);
-  if (!el.contains(range.endContainer)) return el.textContent ?? "";
+  if (!el.contains(range.endContainer)) return editorText(el);
   const before = document.createRange();
   before.selectNodeContents(el);
   before.setEnd(range.endContainer, range.endOffset);
-  return before.toString();
+  return editorText(before.cloneContents());
 }
 
 function placeCaretAt(el: HTMLElement, offset: number) {
@@ -135,7 +160,7 @@ export function Composer({
   function insertMention(candidate: MentionCandidate) {
     const el = editorRef.current;
     if (!el) return;
-    const full = el.textContent ?? "";
+    const full = editorText(el);
     const before = textBeforeCaret(el);
     const after = full.slice(before.length);
     const replaced = before.replace(
@@ -152,7 +177,7 @@ export function Composer({
     if (!onSend || disabledReason || inFlightRef.current) return;
     const el = editorRef.current;
     // Inserted mention gaps are non-breaking spaces; send plain spaces.
-    const text = (el?.textContent ?? "").replace(/\u00a0/g, " ").trim();
+    const text = (el ? editorText(el) : "").replace(/\u00a0/g, " ").trim();
     if (!text) return;
     inFlightRef.current = true;
     setMentionQuery(null);
@@ -288,7 +313,7 @@ export function Composer({
         }}
         className={cn(
           "min-h-[44px] rounded-bubble border border-border-strong bg-surface-inset px-3.5 py-[11px]",
-          "text-[15px] text-text-read outline-none",
+          "whitespace-pre-wrap text-[15px] text-text-read outline-none",
           phone && "max-h-[40vh] min-w-0 flex-1 overflow-y-auto rounded-[22px] text-[16px]",
           "focus:border-[color:var(--lens-focus-halo)]",
           "empty:before:text-text-faint empty:before:content-[attr(data-placeholder)]",

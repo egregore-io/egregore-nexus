@@ -370,10 +370,52 @@ function markdownFromRuns(runs: Inline[]): string {
   return runs.map(markdownFromRun).join("");
 }
 
+/**
+ * Streamdown runs with `skipHtml`, so a literal tag in prose (`<nexus-batch> is the wrapper`) would
+ * vanish. Escape `<` outside code so it shows as typed; code spans and fenced blocks are left
+ * untouched (an escape there would print the backslash).
+ */
+export function escapeTagsOutsideCode(markdown: string): string {
+  let out = "";
+  let i = 0;
+  let atLineStart = true;
+  while (i < markdown.length) {
+    const fence = atLineStart ? /^( {0,3})(`{3,}|~{3,})/.exec(markdown.slice(i)) : null;
+    if (fence) {
+      const marker = fence[2]!;
+      const close = markdown.indexOf("\n" + marker, i + fence[0].length);
+      const end = close < 0 ? markdown.length : (markdown.indexOf("\n", close + 1 + marker.length) + 1 || markdown.length);
+      out += markdown.slice(i, end);
+      i = end;
+      atLineStart = true;
+      continue;
+    }
+    const ch = markdown[i]!;
+    if (ch === "`") {
+      const run = /^`+/.exec(markdown.slice(i))![0];
+      const close = markdown.indexOf(run, i + run.length);
+      if (close > 0) {
+        out += markdown.slice(i, close + run.length);
+        i = close + run.length;
+        atLineStart = false;
+        continue;
+      }
+      out += run;
+      i += run.length;
+      atLineStart = false;
+      continue;
+    }
+    out += ch === "<" ? "\\<" : ch;
+    atLineStart = ch === "\n";
+    i += 1;
+  }
+  return out;
+}
+
 function markdownFromRun(run: Inline): string {
   switch (run.t) {
     case "text":
-      return run.v;
+      return escapeTagsOutsideCode(run.v);
     case "code":
       return inlineCodeMarkdown(run.v);
     case "mention":

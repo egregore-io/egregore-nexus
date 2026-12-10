@@ -22,6 +22,7 @@ import {
   gatewayWebSocketProtocols,
 } from "@app/gatewayClient";
 
+import { systemRowFor } from "./messageHistory";
 import type { Block, ChipLabel, Inline, PaneMessage } from "./types";
 
 type PendingEcho = {
@@ -333,6 +334,31 @@ function insertUserRow(
   return { ...state, messages, openIndex: state.openIndex + 1 };
 }
 
+/**
+ * Insert a closed system row (a delivered `<nexus-batch>` or a notification) at the same place a
+ * user row would go. Never the operator's own row, whoever the stream says sent it (T-1205).
+ */
+function insertSystemRow(
+  state: AguiConversationState,
+  id: string,
+  system: NonNullable<PaneMessage["system"]>,
+  opts: { durableId?: boolean; name?: string } = {},
+): AguiConversationState {
+  const who = opts.name || (system.kind === "batch" ? "nexus" : system.items[0]?.who ?? "nexus");
+  const row: PaneMessage = {
+    id: opts.durableId ? id : `agui-user:${id}`,
+    who,
+    glyph: (who.trim()[0] ?? "?").toUpperCase(),
+    chip: "notification",
+    system,
+    blocks: [],
+  };
+  if (state.openIndex < 0) return { ...state, messages: [...state.messages, row] };
+  const messages = state.messages.slice();
+  messages.splice(state.openIndex, 0, row);
+  return { ...state, messages, openIndex: state.openIndex + 1 };
+}
+
 /** Compare committed Message Post echoes until that lane returns a daemon id at send-time. */
 function normalizedEchoText(text: string): string {
   return text.trim().replace(/\s+/g, " ");
@@ -528,6 +554,26 @@ export function reduceAguiEvents(
       const messageId = str(field(ev, "messageId"));
       if (state.openUserMessageId && messageId === state.openUserMessageId) {
         const text = state.userBuffer;
+        // A daemon-injected bus batch or a notification is a system row, never "you" (T-1205).
+        const system = systemRowFor({
+          from: state.openUserName ?? "",
+          fromKind: state.openUserKind ?? undefined,
+          body: text,
+        });
+        if (system) {
+          const committed = state.openUserCommittedMessageId;
+          return {
+            ...insertSystemRow(state, committed ?? messageId, system, {
+              durableId: !!committed,
+              name: state.openUserName ?? undefined,
+            }),
+            openUserMessageId: null,
+            openUserCommittedMessageId: null,
+            openUserName: null,
+            openUserKind: null,
+            userBuffer: "",
+          };
+        }
         const normalizedText = normalizedEchoText(text);
         const streamedIsSelf =
           !state.openUserKind ||
@@ -746,6 +792,18 @@ export function historyRowsToPaneMessages(
   you?: { who: string; glyph: string },
 ): PaneMessage[] {
   return rows.map((row) => {
+    const system = systemRowFor(row);
+    if (system) {
+      return {
+        id: row.messageId,
+        who: row.from,
+        glyph: (row.from.trim()[0] ?? "?").toUpperCase(),
+        chip: "notification",
+        system,
+        ...(row.cursor ? { messageCursor: row.cursor } : {}),
+        blocks: [],
+      } satisfies PaneMessage;
+    }
     const isYou = !!you && row.from.toLowerCase() === you.who.toLowerCase();
     const who = isYou ? you.who : row.from;
     return {

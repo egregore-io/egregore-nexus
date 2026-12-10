@@ -88,14 +88,16 @@ function NeedsYouRow({ request, agent }: { request: PendingPermission; agent?: D
         >
           Deny
         </button>
-        <Button
-          variant="secondary"
-          className={cn(PHONE_BUTTON, "flex-1")}
-          disabled={respond.isPending}
-          onClick={() => answer(true)}
-        >
-          Allow
-        </Button>
+        {request.allowOptionId && (
+          <Button
+            variant="secondary"
+            className={cn(PHONE_BUTTON, "flex-1")}
+            disabled={respond.isPending}
+            onClick={() => answer(true)}
+          >
+            {request.allowAlways ? "Always allow" : "Allow"}
+          </Button>
+        )}
       </div>
       {error && <p role="alert" className="pl-[52px] text-[12px] text-[color:var(--lens-alert)]">{error}</p>}
     </li>
@@ -125,7 +127,9 @@ export function PhoneAgents() {
     { id: "online", label: <PresenceDot presence="online" />, count: groups.online.length, name: "Online" },
     { id: "offline", label: <PresenceDot presence="offline" />, count: groups.offline.length, name: "Offline" },
   ];
-  const show = (f: Filter) => filter === "all" || filter === f;
+  // The Needs you chip disappears with the last request: fall back to everyone, never an empty list.
+  const activeFilter: Filter = filter === "needs" && !(canApprove && needs.length > 0) ? "all" : filter;
+  const show = (f: Filter) => activeFilter === "all" || activeFilter === f;
 
   return (
     <section aria-label="Agents" className="flex min-h-0 flex-1 flex-col">
@@ -136,12 +140,12 @@ export function PhoneAgents() {
             <button
               key={chip.id}
               type="button"
-              aria-pressed={filter === chip.id}
+              aria-pressed={activeFilter === chip.id}
               aria-label={`${chip.name} ${chip.count}`}
               onClick={() => setFilter(chip.id)}
               className={cn(
                 "flex h-9 shrink-0 items-center gap-1.5 rounded-pill border px-3 font-mono text-[13px] outline-none",
-                filter === chip.id
+                activeFilter === chip.id
                   ? "border-white/[0.14] bg-bg-tertiary text-text-normal"
                   : "border-border-subtle text-text-muted",
               )}
@@ -176,11 +180,11 @@ export function PhoneAgents() {
               {groups.online.map((a) => <AgentRow key={a.agentId} agent={a} />)}
             </>
           )}
-          {groups.offline.length > 0 && (filter === "offline" || (filter === "all" && showOffline)) &&
+          {groups.offline.length > 0 && (activeFilter === "offline" || (activeFilter === "all" && showOffline)) &&
             groups.offline.map((a) => <AgentRow key={a.agentId} agent={a} />)}
         </div>
 
-        {filter === "all" && groups.offline.length > 0 && (
+        {activeFilter === "all" && groups.offline.length > 0 && (
           <button
             type="button"
             aria-expanded={showOffline}
