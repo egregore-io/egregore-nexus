@@ -134,7 +134,7 @@ class Agents(_Rest):
                 + _segment(_exact_id(command_id, 'command_id'), 'command_id'))
         params = {'sessionId': _exact_id(session_id, 'session_id')}
         value = self._object(await self._request('GET', path, params=params), 'commandId', str)
-        if not (value['commandId'] == command_id and _nonempty(value.get('agentId'))
+        if not (value['commandId'] == command_id and value.get('agentId') == agent_id
                 and value.get('sessionId') == params['sessionId'] and value.get('action') in _LIFECYCLE_ACTIONS
                 and value.get('phase') in _LIFECYCLE_PHASES and _count(value.get('revision'))
                 and ('reason' not in value or _nonempty(value['reason']))):

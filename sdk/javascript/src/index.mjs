@@ -1,3 +1,4 @@
+import { parseGatewayJson } from './gateway-rest.mjs';
 /** Exact-session native ACP configuration over the Nexus Gateway.
  * No model inventory, credential bootstrap, alternate agent or mutation replay.
  */
@@ -47,13 +48,15 @@ async function gatewayErrorFrom(response) {
     }
     const bytes = new Uint8Array(size); let at = 0;
     for (const part of parts) { bytes.set(part, at); at += part.byteLength; }
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    return GatewayError.fromBody(response.status, text ? JSON.parse(text) : undefined);
+    // The same strict decoder as success bodies: duplicate keys, bad UTF-8 or bad JSON add no detail.
+    return GatewayError.fromBody(response.status, parseGatewayJson(bytes) ?? undefined);
   } catch {
     return new GatewayError(response.status);
   } finally {
     clearTimeout(timer);
-    try { await reader.cancel(); } catch { /* already closed */ } finally { reader.releaseLock(); }
+    // The status is known: closing the body must not extend the error budget.
+    reader.cancel().catch(() => {});
+    try { reader.releaseLock(); } catch { /* a read is still pending; cancel settles it */ }
   }
 }
 export class ProtocolError extends Error { constructor(message) { super(message); this.name = 'ProtocolError'; } }

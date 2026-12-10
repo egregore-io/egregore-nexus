@@ -43,6 +43,16 @@ def _bool(value: Any, what: str) -> bool:
     return value
 
 
+_closing: set = set()
+
+
+def _close_later(response) -> None:
+    """Close a response in the background; the caller already has its answer."""
+    task = asyncio.ensure_future(response.aclose())
+    _closing.add(task)
+    task.add_done_callback(lambda done: (_closing.discard(done), done.cancelled() or done.exception()))
+
+
 #: An error body is read for at most this long; a stalled body adds no detail.
 ERROR_BODY_DEADLINE_S = 1.0
 
@@ -116,7 +126,11 @@ class _Rest:
         try:
             response = await client._http.send(request, stream=True, follow_redirects=False, auth=None)
             if response.status_code not in _OK:
-                raise await _error(response)
+                error = await _error(response)
+                # The status is known: closing the body must not extend the error budget.
+                closing, response = response, None
+                _close_later(closing)
+                raise error
             raw = bytearray()
             async for chunk in response.aiter_bytes():
                 if len(raw) + len(chunk) > MAX_RESPONSE_BYTES:

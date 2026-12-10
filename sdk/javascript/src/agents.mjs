@@ -115,7 +115,7 @@ export class Agents {
     const path = '/agents/' + segment(agentId, 'agentId') + '/lifecycle/' + segment(exactId(commandId, 'commandId'), 'commandId');
     const query = { sessionId: exactId(sessionId, 'sessionId') };
     return objectOf(await this.#request('GET', path, { query, signal }), status =>
-      status.commandId === commandId && nonEmpty(status.agentId) && status.sessionId === query.sessionId
+      status.commandId === commandId && status.agentId === agentId && status.sessionId === query.sessionId
       && LIFECYCLE_ACTIONS.includes(status.action) && LIFECYCLE_PHASES.includes(status.phase) && count(status.revision)
       && (status.reason === undefined || nonEmpty(status.reason)));
   }
