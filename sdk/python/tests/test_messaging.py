@@ -12,6 +12,7 @@ from egregore.nexus import (
     Client, GatewayError, Messaging, Nexus, NexusConfigError, ProtocolError, TransportError,
 )
 from egregore.nexus import messaging as messaging_module
+from egregore.nexus import _rest as rest_module
 
 FIXTURE = json.loads((Path(__file__).parents[2] / 'fixtures' / 'messaging.v1.json').read_text('utf-8'))
 GATEWAY = FIXTURE['gateway']
@@ -158,6 +159,30 @@ class MessagingTests(unittest.IsolatedAsyncioTestCase):
         finally:
             release.set()
             await asyncio.wait_for(exited.wait(), timeout=1)
+
+    async def test_t898_complete_error_detail_does_not_wait_for_eof_cleanup(self):
+        release, closed = asyncio.Event(), asyncio.Event()
+
+        class HeldEofClose(Chunks):
+            async def aclose(self):
+                await release.wait()
+                await super().aclose()
+                closed.set()
+
+        error_body = b'{"error":{"code":"forbidden","message":"fixture refusal"}}'
+        _, messaging = self.make(httpx.Response(403, stream=HeldEofClose([error_body])))
+        try:
+            with patch.object(rest_module, 'ERROR_BODY_DEADLINE_S', 0.15):
+                with self.assertRaises(GatewayError) as refused:
+                    await asyncio.wait_for(messaging.whoami(), timeout=1.5)
+            self.assertEqual(refused.exception.status_code, 403)
+            self.assertEqual((refused.exception.code, refused.exception.remote_message),
+                             ('forbidden', 'fixture refusal'))
+            release.set()
+            await asyncio.wait_for(closed.wait(), timeout=1)
+            self.assertEqual(len(self.requests), 1)
+        finally:
+            release.set()
 
     # --- transport behaviour ---------------------------------------------------------------
 
