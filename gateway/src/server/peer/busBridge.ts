@@ -5,7 +5,9 @@ import type { CommandIntentSender, GatewayCallerIdentity } from "@server/api/htt
 import { GatewayError } from "@server/api/http";
 import { resolveLocalOperatorName } from "@server/auth/webAuthMode";
 import { COMMAND_KINDS } from "@server/command/ingress";
+import { isOwnerPasskeyCaller } from "@server/devices/auth";
 import type { CanonicalProjectionEvent } from "@server/projection/apply";
+import { canonicalOwnerIdentity } from "@server/read/canonical";
 import { gatewayChangeBus, type GatewayChangeBus } from "@server/store/changeBus";
 import { insertCanonicalMessage, publishCanonicalMessageKeys, type CanonicalGatewayMessage } from "@server/store/repos/messages";
 import { Kind, Locality, type Ack, type SendRequest } from "@shared/types";
@@ -618,6 +620,14 @@ export class PeerBusBridge {
     if (!lookup) return null;
 
     const callerKey = caller.agentId ?? caller.sessionId ?? caller.id ?? caller.name;
+    const isVerifiedHumanOwner =
+      caller.kind === Kind.Human
+      && (caller.locality === Locality.Local || isOwnerPasskeyCaller(caller))
+      && !caller.agentId
+      && !caller.devicePrincipal
+      && !caller.clientKey;
+    const effectiveSenderAgentId = caller.agentId
+      ?? (isVerifiedHumanOwner ? (await canonicalOwnerIdentity(db))?.agentId : undefined);
     const cleanIdempotencyKey = idempotencyKey?.trim();
     const deliveryId = cleanIdempotencyKey
       ? `dm_${createHash("sha256")
@@ -643,6 +653,7 @@ export class PeerBusBridge {
           deliveryId,
           existingLink,
           caller,
+          existing.senderAgentId ?? effectiveSenderAgentId,
           effectiveRequest.summary,
           effectiveRequest.body,
           request.autoReply,
@@ -803,7 +814,7 @@ export class PeerBusBridge {
       peerLinkId: peerLink.linkId,
       peerNodeId: peerLink.remoteNodeId,
       peerLinkGeneration: peerLink.generation,
-      senderAgentId: caller.agentId,
+      senderAgentId: effectiveSenderAgentId,
       senderName: caller.name,
       senderKind: caller.kind ?? Kind.Human,
       senderLocality: caller.locality ?? Locality.Local,
@@ -827,6 +838,7 @@ export class PeerBusBridge {
         deliveryId,
         peerLink,
         caller,
+        bound.senderAgentId ?? effectiveSenderAgentId,
         effectiveRequest.summary,
         effectiveRequest.body,
         request.autoReply,
@@ -909,6 +921,7 @@ export class PeerBusBridge {
       targetName: target.remoteName,
       targetAgentId: pinnedTargetAgentId,
       caller,
+      senderAgentId: effectiveSenderAgentId,
       summary: effectiveRequest.summary,
       body: effectiveRequest.body,
       createdAt,
@@ -1078,6 +1091,7 @@ export class PeerBusBridge {
     targetName: string;
     targetAgentId?: string;
     caller: GatewayCallerIdentity;
+    senderAgentId?: string;
     summary?: string;
     body: string;
     createdAt: number;
@@ -1087,7 +1101,7 @@ export class PeerBusBridge {
       messageId: input.localMessageId,
       kind: "dm",
       fromName: input.caller.name,
-      fromAgentId: input.caller.agentId,
+      fromAgentId: input.senderAgentId ?? input.caller.agentId,
       toName: formatQualifiedRemoteName(input.targetName, input.peerNode),
       toAgentId: isOperatorBindingMarker(input.targetAgentId) ? undefined : input.targetAgentId,
       summary: input.summary,
@@ -1096,6 +1110,7 @@ export class PeerBusBridge {
         from: input.caller.name,
         kind: input.caller.kind ?? Kind.Human,
         locality: input.caller.locality ?? Locality.Local,
+        ...(isOwnerPasskeyCaller(input.caller) ? { access: "owner" } : {}),
         peer: {
           originNode: this.manager.localNodeName,
           via: [this.manager.localNodeName],
@@ -1117,6 +1132,7 @@ export class PeerBusBridge {
     deliveryId: string,
     fallbackLink: PeerLinkRow | undefined,
     caller: GatewayCallerIdentity,
+    senderAgentId: string | undefined,
     summary: string | undefined,
     body: string,
     autoReply: boolean | undefined,
@@ -1133,6 +1149,7 @@ export class PeerBusBridge {
       targetName: binding.targetName,
       targetAgentId: binding.targetAgentId,
       caller,
+      senderAgentId,
       summary,
       body,
       createdAt: binding.createdAt,
@@ -1153,6 +1170,7 @@ export class PeerBusBridge {
       targetName: string;
       targetAgentId?: string;
       caller: GatewayCallerIdentity;
+      senderAgentId?: string;
       summary?: string;
       body: string;
       createdAt: number;
