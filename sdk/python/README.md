@@ -458,8 +458,9 @@ rows = await agents.runtimes('a_ben')             # {'agentId', 'runtimes'}; inc
 fleet = await agents.runtimes()                   # {'runtimes': [...]} across every visible agent
 ack = await agents.launch('claude', name='worker-1', cwd='/work/repo', headless=True,
                           initial_prompt='Read the plan.', auto_reply='humans')   # {'sessionId': ...}
-receipt = await agents.restart('a_ben', ack['sessionId'], idempotency_key='restart-1')
-status = await agents.lifecycle_status('a_ben', receipt['commandId'], ack['sessionId'])
+worker = (await agents.get('worker-1'))['agent']      # the new worker's own agent id
+receipt = await agents.restart(worker['agentId'], ack['sessionId'], idempotency_key='restart-1')
+status = await agents.lifecycle_status(worker['agentId'], receipt['commandId'], ack['sessionId'])
 ```
 
 `stop`, `restart` and `resume` queue one durable command and return its receipt

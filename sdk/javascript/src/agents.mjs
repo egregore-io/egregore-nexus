@@ -28,6 +28,11 @@ function bool(value, what) {
 }
 
 /** Agents and their runtimes for one Gateway caller. Obtain it as `client.agents`. */
+const LIFECYCLE_ACTIONS = ['stop', 'restart', 'resume'];
+const LIFECYCLE_PHASES = ['queued', 'stopping', 'resuming', 'stopped', 'resumed', 'failed', 'cancelled', 'unknown'];
+const nonEmpty = value => typeof value === 'string' && value !== '';
+const count = value => Number.isSafeInteger(value) && value >= 0;
+
 export class Agents {
   #request; #bind; #session;
   /** @param hooks `{request, bind, session}` bound by Client: the `/api/v1` request closure, the exact
@@ -92,8 +97,9 @@ export class Agents {
     const body = { sessionId: exactId(sessionId, 'sessionId'), action };
     const { idempotencyKey } = options;
     const headers = idempotencyKey == null ? undefined : { 'Idempotency-Key': exactId(idempotencyKey, 'idempotencyKey') };
-    return objectOf(await this.#request('POST', path, { body, headers, signal }),
-      receipt => typeof receipt.commandId === 'string' && receipt.commandId !== '');
+    return objectOf(await this.#request('POST', path, { body, headers, signal }), receipt =>
+      nonEmpty(receipt.commandId) && nonEmpty(receipt.status) && count(receipt.createdAt) && count(receipt.revision)
+      && count(receipt.seq) && receipt.sessionId === body.sessionId);
   }
   /** Queue a stop of one runtime. Returns the durable command receipt
    * `{commandId, status, createdAt, revision, seq, sessionId}`; follow it with `lifecycleStatus`. */
@@ -108,8 +114,10 @@ export class Agents {
     const signal = signalOf(options);
     const path = '/agents/' + segment(agentId, 'agentId') + '/lifecycle/' + segment(exactId(commandId, 'commandId'), 'commandId');
     const query = { sessionId: exactId(sessionId, 'sessionId') };
-    return objectOf(await this.#request('GET', path, { query, signal }),
-      status => typeof status.commandId === 'string' && typeof status.phase === 'string');
+    return objectOf(await this.#request('GET', path, { query, signal }), status =>
+      status.commandId === commandId && nonEmpty(status.agentId) && status.sessionId === query.sessionId
+      && LIFECYCLE_ACTIONS.includes(status.action) && LIFECYCLE_PHASES.includes(status.phase) && count(status.revision)
+      && (status.reason === undefined || nonEmpty(status.reason)));
   }
 
   // --- ACP -------------------------------------------------------------------------------
@@ -119,6 +127,7 @@ export class Agents {
   /** The owned ACP duplex channel to one exact running session: `bind(agentId, sessionId).acp.connect(options)`.
    * `client.close()` closes it. */
   async acp(agentId, sessionId, options) { return this.#bind(agentId, sessionId).acp.connect(options); }
-  /** Exact existing-runtime duplex binding, unchanged: `bind(agentId, expectedSessionId).acp.connect(options)`. */
-  bind(agentId, expectedSessionId) { return this.#bind(agentId, expectedSessionId); }
+  /** Exact existing-runtime duplex binding, unchanged: `bind(agentId, expectedSessionId).acp.connect(options)`.
+   * Receiver-independent, as before: `const { bind } = client.agents` still works. */
+  bind = (agentId, expectedSessionId) => this.#bind(agentId, expectedSessionId);
 }

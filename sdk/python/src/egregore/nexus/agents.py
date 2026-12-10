@@ -28,6 +28,18 @@ def _harness(value: Any) -> str:
     return value
 
 
+_LIFECYCLE_ACTIONS = ('stop', 'restart', 'resume')
+_LIFECYCLE_PHASES = ('queued', 'stopping', 'resuming', 'stopped', 'resumed', 'failed', 'cancelled', 'unknown')
+
+
+def _nonempty(value) -> bool:
+    return type(value) is str and value != ''
+
+
+def _count(value) -> bool:
+    return type(value) is int and 0 <= value <= 2**53 - 1
+
+
 class Agents(_Rest):
     """Agents and their runtimes for one Gateway caller.
 
@@ -93,7 +105,9 @@ class Agents(_Rest):
         body = {'sessionId': _exact_id(session_id, 'session_id'), 'action': action}
         headers = None if idempotency_key is None else {'Idempotency-Key': _exact_id(idempotency_key, 'idempotency_key')}
         receipt = self._object(await self._request('POST', path, body=body, headers=headers), 'commandId', str)
-        if not receipt['commandId']:
+        if not (_nonempty(receipt['commandId']) and _nonempty(receipt.get('status'))
+                and _count(receipt.get('createdAt')) and _count(receipt.get('revision'))
+                and _count(receipt.get('seq')) and receipt.get('sessionId') == body['sessionId']):
             raise ProtocolError('unexpected Gateway response shape')
         return receipt
 
@@ -120,7 +134,10 @@ class Agents(_Rest):
                 + _segment(_exact_id(command_id, 'command_id'), 'command_id'))
         params = {'sessionId': _exact_id(session_id, 'session_id')}
         value = self._object(await self._request('GET', path, params=params), 'commandId', str)
-        if type(value.get('phase')) is not str:
+        if not (value['commandId'] == command_id and _nonempty(value.get('agentId'))
+                and value.get('sessionId') == params['sessionId'] and value.get('action') in _LIFECYCLE_ACTIONS
+                and value.get('phase') in _LIFECYCLE_PHASES and _count(value.get('revision'))
+                and ('reason' not in value or _nonempty(value['reason']))):
             raise ProtocolError('unexpected Gateway response shape')
         return value
 

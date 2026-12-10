@@ -200,8 +200,9 @@ const rows = await agents.runtimes({ agentId: 'a_ben' });    // { agentId, runti
 const fleet = await agents.runtimes();                       // { runtimes } across every visible agent
 const { sessionId } = await agents.launch('claude', { name: 'worker-1', cwd: '/work/repo', headless: true,
   initialPrompt: 'Read the plan.', autoReply: 'humans' });
-const receipt = await agents.restart('a_ben', sessionId, { idempotencyKey: 'restart-1' });
-const status = await agents.lifecycleStatus('a_ben', receipt.commandId, sessionId);
+const { agent: worker } = await agents.get('worker-1');      // the new worker's own agent id
+const receipt = await agents.restart(worker.agentId, sessionId, { idempotencyKey: 'restart-1' });
+const status = await agents.lifecycleStatus(worker.agentId, receipt.commandId, sessionId);
 ```
 
 `stop`, `restart` and `resume` queue one durable command and return its receipt

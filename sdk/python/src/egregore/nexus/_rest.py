@@ -108,6 +108,10 @@ class _Rest:
             method, client._gateway + '/api/v1' + path, params=params or None, headers=headers,
             **({} if body is None else {'json': body}), timeout=httpx.Timeout(_DEADLINE_S))
         request.headers.pop('cookie', None)
+        # Operation-scoped: a caller-owned client's default Idempotency-Key never leaks into a
+        # call that did not opt in; an explicit key (extra_headers) still wins.
+        if 'Idempotency-Key' not in (extra_headers or {}):
+            request.headers.pop('Idempotency-Key', None)
         response = None
         try:
             response = await client._http.send(request, stream=True, follow_redirects=False, auth=None)

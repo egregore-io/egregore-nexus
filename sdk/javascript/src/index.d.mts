@@ -187,7 +187,7 @@ export interface AgentRuntime extends JsonObject { runtimeId: string }
  * autoReply, activeRuntime) plus its runtimes, stopped ones included. */
 export interface AgentShow extends JsonObject { agent: JsonObject & { agentId: string; name: string; disabled: boolean }; runtimes: AgentRuntime[] }
 /** `{agentId, runtimes}` for one agent, `{runtimes}` for the fleet. */
-export interface RuntimeList extends JsonObject { agentId?: string; runtimes: AgentRuntime[] }
+export interface RuntimeList { agentId?: string; runtimes: AgentRuntime[]; [key: string]: Json | undefined }
 export interface LaunchOptions extends RequestOptions {
   name?: string; cwd?: string; headless?: boolean; initialPrompt?: string; autoReply?: AutoReplyMode;
 }
@@ -199,7 +199,8 @@ export interface LifecycleOptions extends RequestOptions {
 /** Durable command receipt returned as soon as the lifecycle command is queued. */
 export interface LifecycleReceipt extends JsonObject { commandId: string; status: string; createdAt: number; revision: number; seq: number; sessionId: string }
 export type LifecyclePhase = 'queued' | 'stopping' | 'resuming' | 'stopped' | 'resumed' | 'failed' | 'cancelled' | 'unknown';
-export interface LifecycleStatus extends JsonObject {
+export interface LifecycleStatus {
+  [key: string]: Json | undefined;
   commandId: string; agentId: string; sessionId: string; action: 'stop' | 'restart' | 'resume'; phase: LifecyclePhase;
   /** Typed failure reason: busy, draft_present, subagents, approval_pending, not_running, wait_timed_out. */
   reason?: string; revision: number;
