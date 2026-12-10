@@ -819,6 +819,24 @@ async fn revoke_cuts_off_a_live_registered_system_session() {
     );
 }
 
+#[tokio::test]
+async fn owner_restored_app_can_register_again_with_its_fresh_credential() {
+    let state = state().await;
+    let name = "owner-restored-app";
+    let ensured = ensure(&state, name, SHA_A).await;
+    let agent_id = ensured["agentId"].as_str().unwrap();
+    state.identity.register(app_register(name, agent_id, credential_of(&ensured)))
+        .await.expect("first legitimate registration");
+
+    ok(&state, "local.system.revoke", json!({"name": name})).await;
+    ok(&state, "local.system.restore", json!({"name": name})).await;
+    let restored = ensure(&state, name, SHA_A).await;
+    assert_eq!(restored["agentId"], agent_id);
+    let secret = credential_of(&restored).expect("owner restore gives the app its next credential");
+    let response = state.identity.register(app_register(name, agent_id, Some(secret))).await;
+    assert!(response.is_ok(), "restored identity could not reconnect: {:?}", response.err());
+}
+
 /// Creating the row and writing its system record are two writes. A crash between them leaves a
 /// row with role `system` and the local-operator owner but no record. The next ensure must
 /// complete that identity, not block its name forever.
