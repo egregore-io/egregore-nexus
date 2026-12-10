@@ -31,7 +31,7 @@ use nexus_store::repos::{
     MetadataEntity, NewAgent, NewAgentCredential, Sessions, AGENT_ROLE_METADATA_KEY,
     AGENT_SYSTEM_IDENTITY_METADATA_KEY, AGENT_SYSTEM_ROLE,
 };
-use nexus_store::types::AgentRow;
+use nexus_store::types::{AgentCredentialRow, AgentRow};
 use nexus_store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -104,6 +104,10 @@ struct SystemRecord {
     /// credential is still active.
     #[serde(default)]
     last_seen_at: Option<i64>,
+    /// Id of a credential mint that began but was not yet finalized into `credential_ids`. It is
+    /// written before the hash is stored, so an unfinished system mint is positively identified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_mint: Option<String>,
 }
 
 impl SystemRecord {
@@ -324,6 +328,10 @@ async fn mint_credential(
 ) -> Result<String, NexusError> {
     let credential_id = format!("cred_{}", Uuid::new_v4().simple());
     let secret = format!("nexus_rt_{}", Uuid::new_v4().simple());
+    // Record the pending mint id durably before the hash exists, so a crash between the hash
+    // insert and the final record write leaves a positively identified unfinished mint.
+    record.pending_mint = Some(credential_id.clone());
+    write_record(store, agent_id, record).await?;
     let scopes_json = serde_json::to_string(&SYSTEM_IDENTITY_SCOPES)
         .map_err(|error| NexusError::Internal(format!("encode credential scopes: {error}")))?;
     AgentCredentials::new(store)
@@ -335,10 +343,17 @@ async fn mint_credential(
             label: Some(format!("system:{}", record.name)),
             scopes_json,
             metadata_json: Some(
-                json!({"grant": "all", "cap": "owner", "owner": record.owner}).to_string(),
+                json!({
+                    "grant": "all",
+                    "cap": "owner",
+                    "owner": record.owner,
+                    "systemMint": {"agentId": agent_id, "mintId": credential_id},
+                })
+                .to_string(),
             ),
         })
         .await?;
+    record.pending_mint = None;
     record.credential_ids.push(credential_id.clone());
     if record.credential_ids.len() > ACTIVITY_CAP {
         let excess = record.credential_ids.len() - ACTIVITY_CAP;
@@ -374,6 +389,7 @@ async fn ensure(
                     activity: Vec::new(),
                     credential_ids: Vec::new(),
                     last_seen_at: None,
+                    pending_mint: None,
                 };
                 record.record("created", json!({"fingerprint": params.fingerprint, "completed": true}));
                 (row.agent_id, record, true)
@@ -412,6 +428,7 @@ async fn ensure(
                 activity: Vec::new(),
                 credential_ids: Vec::new(),
                 last_seen_at: None,
+                pending_mint: None,
             };
             record.record("created", json!({"fingerprint": params.fingerprint}));
             (agent_id, record, true)
@@ -433,18 +450,23 @@ async fn ensure(
     let credentials = AgentCredentials::new(store);
     let mut usable = false;
     for credential in credentials.find_active(&agent_id).await? {
-        if record.knows_credential(&credential.credential_id) {
-            usable = true;
-        } else {
-            // Minted but never recorded (the record write failed after the hash persisted): its
-            // plaintext was never delivered. Revoke only this one and issue a fresh credential.
+        if is_unfinished_system_mint(&record, &agent_id, &credential) {
+            // A system mint that never finished: its plaintext was never delivered. Revoke only
+            // this one and issue a fresh credential.
             credentials.revoke(&credential.credential_id).await?;
             record.record(
                 "credential_recovered",
                 json!({"revokedCredentialId": credential.credential_id}),
             );
             changed = true;
+        } else {
+            // Recorded system credentials, independently issued ones and migrated legacy ones
+            // are all valid and never replaced here.
+            usable = true;
         }
+    }
+    if record.pending_mint.take().is_some() {
+        changed = true;
     }
     let credential = if !usable {
         changed = true;
@@ -460,6 +482,28 @@ async fn ensure(
         response["credential"] = Value::String(secret);
     }
     Ok(response)
+}
+
+/// Whether `credential` is positively an unfinished system mint of this identity: it is the
+/// recorded pending mint, or it carries this identity's system-mint marker but was never
+/// finalized into the record. Anything else is not ours to retire.
+fn is_unfinished_system_mint(
+    record: &SystemRecord,
+    agent_id: &str,
+    credential: &AgentCredentialRow,
+) -> bool {
+    if record.pending_mint.as_deref() == Some(credential.credential_id.as_str()) {
+        return true;
+    }
+    let marked = credential
+        .metadata_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .is_some_and(|meta| {
+            meta["systemMint"]["agentId"] == agent_id
+                && meta["systemMint"]["mintId"] == credential.credential_id
+        });
+    marked && !record.knows_credential(&credential.credential_id)
 }
 
 async fn active_last_seen(store: &Store, agent_id: &str) -> Result<Option<i64>, NexusError> {

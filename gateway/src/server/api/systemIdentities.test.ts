@@ -40,7 +40,7 @@ function req(overrides: Partial<ApiRequest>): ApiRequest {
     path: "/api/v1/system-identities",
     query: {},
     headers: {},
-    caller: OPERATOR,
+    caller: LOCAL_OPERATOR,
     body: undefined,
     ...overrides,
   };
@@ -161,7 +161,7 @@ describe("system identity routes are operator-only", () => {
   });
 
   it("refuses agents, device principals and non-admins without calling the daemon", async () => {
-    for (const caller of [AGENT, DEVICE, NON_ADMIN]) {
+    for (const caller of [OPERATOR, AGENT, DEVICE, NON_ADMIN]) {
       for (const target of targets) {
         const daemonQuery = vi.fn(async () => ({}));
         const res = await handle(req({ ...target, caller }), depsWith(daemonQuery));
@@ -173,6 +173,23 @@ describe("system identity routes are operator-only", () => {
 });
 
 describe("system identity routes validate and map errors", () => {
+  it("accepts a path name of 4096 bytes but rejects one beyond it, and long non-paths", async () => {
+    const edge = `/${"d".repeat(4094)}`;
+    const ok = vi.fn(async () => ({ name: edge }));
+    const accepted = await handle(
+      req({ path: `/api/v1/system-identities/${encodeURIComponent(edge)}` }), depsWith(ok),
+    );
+    expect(accepted.status).toBe(200);
+    for (const bad of [`${edge}d`, `${"r".repeat(129)}/x`, `/a\u0007b${"p".repeat(200)}`, ` /${"p".repeat(200)}`]) {
+      const daemonQuery = vi.fn(async () => ({}));
+      const res = await handle(
+        req({ path: `/api/v1/system-identities/${encodeURIComponent(bad)}` }), depsWith(daemonQuery),
+      );
+      expect(res.status, bad.slice(0, 20)).toBe(400);
+      expect(daemonQuery).not.toHaveBeenCalled();
+    }
+  });
+
   it("rejects an invalid name with 400 before calling the daemon", async () => {
     const bad = ["%20", "a%0Ab", "a%00b", "x".repeat(129), "%20padded", "padded%20"];
     for (const name of bad) {
