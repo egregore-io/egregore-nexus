@@ -3121,3 +3121,134 @@ async fn local_session_queue_read_reports_structured_session_not_retained_error(
 fn hid(s: &str) -> nexus_contracts::HarnessId {
     nexus_contracts::HarnessId::new(s).expect("valid harness id literal")
 }
+
+// --- T-1234 session handles: bound to the process tree Nexus launched -----------------------
+
+struct HandleTreeProbe {
+    parents: std::collections::HashMap<u32, u32>,
+}
+
+impl nexus::operator_provenance::ProcessProvenanceProbe for HandleTreeProbe {
+    fn current_euid(&self) -> Option<u32> {
+        Some(1000)
+    }
+    fn inspect_process(
+        &self,
+        pid: u32,
+    ) -> Result<nexus::operator_provenance::ProcessSnapshot, String> {
+        let ppid = *self
+            .parents
+            .get(&pid)
+            .ok_or_else(|| format!("no such process {pid}"))?;
+        Ok(nexus::operator_provenance::ProcessSnapshot {
+            pid,
+            ppid: Some(ppid),
+            comm: Some("bash".into()),
+            cmdline: Vec::new(),
+            cgroup_text: None,
+        })
+    }
+}
+
+fn handle_whoami_request(session: &SessionId, agent_id: Option<&AgentId>) -> DaemonIpcRequest {
+    DaemonIpcRequest {
+        version: DAEMON_IPC_PROTOCOL_VERSION,
+        token: "boot-token".into(),
+        request_id: "rpc-handle-binding".into(),
+        caller: Some(DaemonIpcCaller {
+            name: None,
+            project: "metadata-only".into(),
+            session_id: Some(session.0.clone()),
+            agent_id: agent_id.map(|id| id.0.clone()),
+            runtime_id: Some(session.0.clone()),
+            client_key: Some("client-ipc-agent".into()),
+            kind: Kind::Agent,
+            locality: Default::default(),
+            access: None,
+            principal_id: None,
+            tier: Tier::Agent,
+            device_authority: None,
+        }),
+        call: DaemonIpcCall::Query {
+            method: "whoami".into(),
+            params: serde_json::Value::Null,
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_bound_handle_is_refused_from_a_process_outside_the_launched_tree() {
+    use nexus::operator_provenance::PeerProvenance;
+    let state = state().await;
+    let registered = state.identity.register(register_request()).await.unwrap();
+    // The daemon recorded the root it spawned for this runtime (the existing process ledger).
+    nexus_store::repos::AgentRuntimes::new(&state.store)
+        .set_process_ids(
+            &registered.session_id.0,
+            nexus_common::RuntimeProcessIds {
+                os_pid: 4000,
+                os_pgid: 4000,
+            },
+        )
+        .await
+        .unwrap();
+    let probe = HandleTreeProbe {
+        parents: [(1, 0), (4000, 1), (4050, 4000), (4100, 4050), (9000, 1)].into(),
+    };
+    let peer = |pid: u32| PeerProvenance::UnixSocket {
+        pid: Some(pid),
+        uid: Some(1000),
+    };
+    let call = |pid: u32| {
+        let state = &state;
+        let registered = &registered;
+        let probe = &probe;
+        async move {
+            daemon_ipc::handle_request_with_provenance(
+                state,
+                "boot-token",
+                handle_whoami_request(&registered.session_id, registered.agent_id.as_ref()),
+                &peer(pid),
+                probe,
+            )
+            .await
+        }
+    };
+
+    let inside = call(4100).await;
+    assert!(inside.error.is_none(), "descendant refused: {:?}", inside.error);
+    let root = call(4000).await;
+    assert!(root.error.is_none(), "root refused: {:?}", root.error);
+
+    let outside = call(9000).await;
+    let error = outside
+        .error
+        .expect("a handle replayed from an unrelated process must be refused");
+    assert!(
+        error.message.contains("session handle refused"),
+        "{}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn a_handle_with_no_bound_root_keeps_todays_checks() {
+    use nexus::operator_provenance::PeerProvenance;
+    let state = state().await;
+    let registered = state.identity.register(register_request()).await.unwrap();
+    let probe = HandleTreeProbe {
+        parents: [(1, 0), (9000, 1)].into(),
+    };
+    let response = daemon_ipc::handle_request_with_provenance(
+        &state,
+        "boot-token",
+        handle_whoami_request(&registered.session_id, registered.agent_id.as_ref()),
+        &PeerProvenance::UnixSocket {
+            pid: Some(9000),
+            uid: Some(1000),
+        },
+        &probe,
+    )
+    .await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+}
