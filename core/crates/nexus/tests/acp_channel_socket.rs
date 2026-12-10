@@ -2568,11 +2568,16 @@ async fn wrong_direction_requests_are_correlated_without_native_effects() {
 }
 
 #[tokio::test]
-async fn unsupported_and_unowned_cancel_notifications_close_without_answer_or_effect() {
+async fn unsupported_and_malformed_cancel_notifications_close_without_answer_or_effect() {
     use tokio::io::AsyncReadExt;
+    // T-1214: a well-formed unowned `session/cancel` is now a no-op that keeps the channel open
+    // (idle_and_after_turn_cancel_notifications_are_noops_that_keep_the_channel_open). Unsupported
+    // notifications and malformed cancels still fail-close.
     for raw in [
         r#"{"jsonrpc":"2.0","method":"_unsupported_notice"}"#,
-        r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"primary"}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/cancel","params":{}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":""}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":7}}"#,
     ] {
         let (state, driver, _incoming, mut observed) = live().await;
         let (mut client, server) = tokio::io::duplex(1024);
@@ -2603,6 +2608,66 @@ async fn unsupported_and_unowned_cancel_notifications_close_without_answer_or_ef
         assert!(observed.try_recv().is_err());
         assert_eq!(driver.closed.load(Ordering::SeqCst), 1);
     }
+}
+
+/// T-1214 (Earl 12-10): ACP `session/cancel` is a notification. With nothing of ours in flight (an
+/// idle attachment, or a turn that has already ended: a Stop racing the turn end) it is a no-op:
+/// never forwarded to native, never answered, and the channel stays open for the next prompt.
+#[tokio::test]
+async fn idle_and_after_turn_cancel_notifications_are_noops_that_keep_the_channel_open() {
+    let (state, driver, incoming, mut observed) = live().await;
+    let (mut client, server) = tokio::io::duplex(1024);
+    let task = tokio::spawn(serve_connection(server, state, "boot".into()));
+    daemon_ipc::write_request_frame(&mut client, &request())
+        .await
+        .unwrap();
+    assert!(daemon_ipc::read_response_frame(&mut client)
+        .await
+        .unwrap()
+        .error
+        .is_none());
+    let cancel = r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"primary"}}"#;
+    // Round 1: cancel while idle. Round 2: cancel right after round 1's turn ended.
+    for (round, text) in [(1, "after idle cancel"), (2, "after post-turn cancel")] {
+        write_raw(&mut client, cancel).await;
+        write_raw(&mut client, &format!(r#"{{"jsonrpc":"2.0","id":"p{round}","method":"session/prompt","params":{{"sessionId":"primary","prompt":[{{"type":"text","text":"{text}"}}]}}}}"#)).await;
+        let forwarded = tokio::time::timeout(std::time::Duration::from_secs(2), observed.recv())
+            .await
+            .expect("the channel must stay open and admit the next prompt")
+            .unwrap();
+        assert_eq!(
+            forwarded.method(),
+            Some("session/prompt"),
+            "an unowned cancel must never reach native (round {round})"
+        );
+        incoming
+            .send(AcpDriverMessage::Message(
+                AcpMessage::parse(
+                    1,
+                    &format!(
+                        r#"{{"jsonrpc":"2.0","id":{},"result":{{"stopReason":"end_turn"}}}}"#,
+                        forwarded.id().unwrap()
+                    ),
+                )
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), read_raw(&mut client))
+            .await
+            .expect("prompt result, never a reply to the cancel notification");
+        assert_eq!(result.id(), Some(&json!(format!("p{round}"))), "{}", result.raw_json());
+        assert_eq!(result.value()["result"]["stopReason"], "end_turn");
+    }
+    assert!(observed.try_recv().is_err(), "no native effect from either cancel");
+    assert_eq!(driver.closed.load(Ordering::SeqCst), 0, "channel must still be open");
+    drop(client);
+    tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(driver.closed.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

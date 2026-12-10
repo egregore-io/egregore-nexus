@@ -392,7 +392,17 @@ where
                     let control=message.method()==Some("session/cancel");
                     let prompt=message.method()==Some("session/prompt");
                     let own_prompt=prompt_owner.as_ref().is_some_and(|owner|!owner.finished && owner.original.value()["params"]["sessionId"]==message.value()["params"]["sessionId"]);
-                    if !allowed || (message.method()==Some("session/cancel") && !own_prompt) {
+                    // T-1214: ACP `session/cancel` is a notification. With no live prompt on this channel
+                    // (idle, or the turn already ended: Stop racing the turn end) it is a no-op. It is
+                    // never forwarded (zero native effect), never answered, and the channel stays open.
+                    // Malformed, unpermitted, or wrong-context cancels during a live prompt still
+                    // fail-close below.
+                    let idle=prompt_owner.as_ref().is_none_or(|owner|owner.finished);
+                    if allowed && control && idle && message.kind()==AcpMessageKind::Notification
+                        && message.value()["params"]["sessionId"].as_str().is_some_and(|id|!id.is_empty()) {
+                        continue;
+                    }
+                    if !allowed || (control && !own_prompt) {
                         if message.kind()==AcpMessageKind::Request {enqueue(&egress,&egress_bytes,rejection(&message,-32601)?)?;}
                         else {return Err(invalid());} // Notifications fail-close, never receive replies.
                         continue;
