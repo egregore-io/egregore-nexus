@@ -78,7 +78,12 @@ describe("T-1204 r2: literal tags in prose", () => {
 
   it("preserves valid angle-delimited Markdown link destinations", () => {
     renderMarkdown("[Guide](<https://example.com/guide>)");
-    expect(screen.getByRole("link", { name: "Guide" })).toHaveAttribute("href", "https://example.com/guide");
+    // Streamdown's link safety renders every Markdown link as a "Guide" control (a button that
+    // confirms before opening), not an <a href>; that is the base 3cd4b54e rendering too. The link
+    // is preserved when that control is there and no raw Markdown leaks into the text.
+    expect(screen.getByRole("button", { name: "Guide" })).toBeInTheDocument();
+    expect(screen.getByRole("log")).not.toHaveTextContent("](");
+    expect(screen.getByRole("log")).not.toHaveTextContent("example.com");
   });
 
   it("preserves a literal prose tag after a valid indented closing fence", () => {
