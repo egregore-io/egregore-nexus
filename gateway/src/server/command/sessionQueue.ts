@@ -12,6 +12,7 @@ import {
   type DaemonIpcCaller,
 } from "@server/daemon/ipc";
 import { currentHuman } from "@server/identity/human";
+import { clientKeyLookupForms, clientKeyMatches } from "@server/identity/clientKeyHandle";
 import { principalIdForHumanUserId } from "@server/store/repos/principals";
 import type { DevicePrincipalScope, GatewayCallerIdentity } from "@server/api/http";
 import { parseEntityKind } from "@server/identity/entityKind";
@@ -608,7 +609,10 @@ function correlationOwned(
   }
   if (requester.clientKey)
     return (
-      row.caller_client_key === requester.clientKey &&
+      clientKeyMatches(
+        row.caller_client_key == null ? null : String(row.caller_client_key),
+        requester.clientKey,
+      ) &&
       Boolean(requester.principalId) &&
       row.caller_principal_id === requester.principalId
     );
@@ -629,9 +633,10 @@ async function registeredReadRequester(
 ): Promise<DaemonIpcCaller | undefined> {
   if (!evidence.clientKey) return evidence;
   if (!evidence.principalId || evidence.kind !== "human") return undefined;
+  const [hashedKey, legacyKey] = clientKeyLookupForms(evidence.clientKey);
   const result = await db.execute({
-    sql: "SELECT * FROM sessions WHERE client_key = ?",
-    args: [evidence.clientKey],
+    sql: "SELECT * FROM sessions WHERE client_key = ? OR client_key = ?",
+    args: [hashedKey, legacyKey],
   });
   const row = result.rows[0];
   if (

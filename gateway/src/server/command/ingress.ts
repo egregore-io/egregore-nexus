@@ -4,6 +4,7 @@
 // endpoint. A direct Client can be injected only by focused unit tests exercising
 // the legacy row/receipt algorithms without opening the canonical store.
 import { randomUUID } from "node:crypto";
+import { storedClientKey } from "@server/identity/clientKeyHandle";
 import { isDeepStrictEqual } from "node:util";
 
 import type { Client } from "@libsql/client";
@@ -612,7 +613,7 @@ async function insertCommandIntent(
         insert.commandCaller.sessionId ?? null,
         insert.commandCaller.agentId ?? null,
         insert.commandCaller.runtimeId ?? insert.commandCaller.sessionId ?? null,
-        insert.commandCaller.clientKey ?? null,
+        insert.commandCaller.clientKey ? storedClientKey(insert.commandCaller.clientKey) : null,
         insert.commandCaller.principalId ?? null,
         dottedEntityKind(insert.commandCaller.locality, insert.commandCaller.kind),
         insert.commandCaller.tier,
@@ -658,7 +659,7 @@ async function findIdempotentCommand(
     args: [
       insert.commandCaller.project,
       ...kinds,
-      insert.commandCaller.clientKey ?? null,
+      insert.commandCaller.clientKey ? storedClientKey(insert.commandCaller.clientKey) : null,
       insert.commandCaller.sessionId ?? null,
       insert.commandCaller.name,
       insert.idempotencyKey,
