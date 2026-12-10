@@ -19,6 +19,7 @@ export interface MessagePostTailOptions {
   afterRowid?: number;
   project?: string;
   selfName?: string;
+  selfAgentId?: string;
   limit?: number;
 }
 
@@ -28,6 +29,7 @@ export interface MessagePostCursor {
 }
 
 export type MessagePostMessage = Message & {
+  fromAgentId?: string;
   cursor?: MessagePostCursor;
 };
 
@@ -44,6 +46,7 @@ export interface MessagePostSourceOptions {
   target: SendTarget;
   project?: string;
   selfName?: string;
+  selfAgentId?: string;
   /** Start after this committed-message cursor. Defaults to "now". */
   after?: number;
   afterRowid?: number;
@@ -264,7 +267,7 @@ export async function canonicalMessagesForTargetAfter(
   target: SendTarget,
   opts: MessagePostTailOptions,
 ): Promise<MessagePostMessage[]> {
-  const clause = canonicalSqlTarget(target, opts.selfName);
+  const clause = canonicalSqlTarget(target, opts.selfName, opts.selfAgentId);
   const limit = Math.max(1, Math.min(200, Math.trunc(opts.limit ?? 100)));
   const result = await db.execute({
     sql: `SELECT rowid, * FROM bus_messages
@@ -276,7 +279,11 @@ export async function canonicalMessagesForTargetAfter(
   return result.rows.map(canonicalRowToMessage);
 }
 
-function canonicalSqlTarget(target: SendTarget, selfName?: string): { sql: string; args: string[] } {
+function canonicalSqlTarget(
+  target: SendTarget,
+  selfName?: string,
+  selfAgentId?: string,
+): { sql: string; args: string[] } {
   switch (target.verb) {
     case "post":
       return { sql: "kind = 'thread' AND (thread_id = ? OR to_name = ?)", args: [target.thread, target.thread] };
@@ -286,6 +293,21 @@ function canonicalSqlTarget(target: SendTarget, selfName?: string): { sql: strin
       const participant = target.name;
       const participantId = target.agentId;
       if (participantId) {
+        if (selfAgentId) {
+          return selfName
+            ? {
+                sql: `kind = 'dm' AND (
+                      (to_agent_id = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
+                      OR (from_agent_id = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
+                    )`,
+                args: [participantId, selfAgentId, selfName, participantId, selfAgentId, selfName],
+              }
+            : {
+                sql: `kind = 'dm' AND ((from_agent_id = ? AND to_agent_id = ?)
+                      OR (from_agent_id = ? AND to_agent_id = ?))`,
+                args: [selfAgentId, participantId, participantId, selfAgentId],
+              };
+        }
         return selfName
           ? {
               sql: `kind = 'dm' AND ((from_name = ? AND to_agent_id = ?)
@@ -298,6 +320,21 @@ function canonicalSqlTarget(target: SendTarget, selfName?: string): { sql: strin
             };
       }
       if (!participant) throw new Error("dm target requires name or agentId");
+      if (selfAgentId) {
+        return selfName
+          ? {
+              sql: `kind = 'dm' AND (
+                    (to_name = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
+                    OR (from_name = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
+                  )`,
+              args: [participant, selfAgentId, selfName, participant, selfAgentId, selfName],
+            }
+          : {
+              sql: `kind = 'dm' AND ((from_agent_id = ? AND to_name = ?)
+                    OR (from_name = ? AND to_agent_id = ?))`,
+              args: [selfAgentId, participant, participant, selfAgentId],
+            };
+      }
       return selfName
         ? {
             sql: `kind = 'dm' AND ((from_name = ? AND to_name = ?)
@@ -329,10 +366,15 @@ function canonicalRowToMessage(row: Row): MessagePostMessage {
     locality: entityKind.locality,
     ...(typeof rawProvenance.access === "string" ? { access: rawProvenance.access } : {}),
   };
+  const fromAgentId =
+    row.from_agent_id === null || row.from_agent_id === undefined
+      ? undefined
+      : String(row.from_agent_id);
   return {
     id: String(row.message_id),
     project: typeof rawProvenance.project === "string" ? rawProvenance.project : "",
     from,
+    ...(fromAgentId ? { fromAgentId } : {}),
     scope: scopeFromKind(kind),
     thread: row.thread_id === null ? undefined : String(row.thread_id),
     topic: row.topic === null ? undefined : String(row.topic),
@@ -399,6 +441,14 @@ function canonicalTargetKey(target: SendTarget, selfName?: string): string {
   }
 }
 
+function canonicalPollerKey(target: SendTarget, selfName?: string, selfAgentId?: string): string {
+  const wakeKey = canonicalTargetKey(target, selfName);
+  if (target.verb === "dm" && selfAgentId) {
+    return `${wakeKey}:self:${selfAgentId}`;
+  }
+  return wakeKey;
+}
+
 function cursorBefore(left: MessagePostCursor, right: MessagePostCursor): boolean {
   return left.createdAt < right.createdAt ||
     (left.createdAt === right.createdAt && left.rowid < right.rowid);
@@ -427,9 +477,11 @@ export function createReadViewMessagePostRegistry(
   let subscriberSeq = 0;
 
   function makePoller(
-    key: string,
+    pollerKey: string,
+    wakeKey: string,
     target: SendTarget,
     selfName: string | undefined,
+    selfAgentId: string | undefined,
   ) {
     const subscribers = new Map<number, Subscriber>();
     let heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
@@ -496,6 +548,7 @@ export function createReadViewMessagePostRegistry(
             after: cursor.createdAt,
             afterRowid: cursor.rowid,
             selfName,
+            ...(selfAgentId ? { selfAgentId } : {}),
             project: undefined,
           });
           for (const message of rows) {
@@ -536,7 +589,7 @@ export function createReadViewMessagePostRegistry(
       }
     };
 
-    const unsubscribe = changeBus.subscribe(key, requestTick);
+    const unsubscribe = changeBus.subscribe(wakeKey, requestTick);
 
     return {
       add(opts: MessagePostSourceOptions): MessagePostSource {
@@ -583,7 +636,7 @@ export function createReadViewMessagePostRegistry(
               stopped = true;
               if (heartbeatTimer) clearTimeout(heartbeatTimer);
               unsubscribe();
-              pollers.delete(key);
+              pollers.delete(pollerKey);
             }
           },
         };
@@ -603,11 +656,12 @@ export function createReadViewMessagePostRegistry(
 
   return {
     createSource(opts) {
-      const key = canonicalTargetKey(opts.target, opts.selfName);
-      let poller = pollers.get(key);
+      const wakeKey = canonicalTargetKey(opts.target, opts.selfName);
+      const pollerKey = canonicalPollerKey(opts.target, opts.selfName, opts.selfAgentId);
+      let poller = pollers.get(pollerKey);
       if (!poller) {
-        poller = makePoller(key, opts.target, opts.selfName);
-        pollers.set(key, poller);
+        poller = makePoller(pollerKey, wakeKey, opts.target, opts.selfName, opts.selfAgentId);
+        pollers.set(pollerKey, poller);
       }
       return poller.add(opts);
     },

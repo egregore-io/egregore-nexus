@@ -9,6 +9,8 @@ import type { PaneMessage } from "./types";
 export interface GatewayHistoryRow {
   messageId: string;
   from: string;
+  fromAgentId?: string;
+  fromSelf?: boolean;
   fromKind?: string;
   when?: number;
   body: string;
@@ -65,12 +67,12 @@ export function historyRowsToPaneMessages(
   you?: { who: string; glyph: string },
 ): PaneMessage[] {
   return rows.map((row) => {
-    const isYou = !!you && row.from === you.who;
+    const isYou = row.fromSelf === true || (!!you && row.from === you.who);
     const node = isYou ? undefined : parseQualifiedName(row.from)?.node;
     return {
       id: row.messageId,
-      who: row.from,
-      glyph: isYou ? you.glyph : row.from.charAt(0).toUpperCase() || "?",
+      who: isYou && you ? you.who : row.from,
+      glyph: isYou && you ? you.glyph : row.from.charAt(0).toUpperCase() || "?",
       chip: isYou ? "you" : row.fromKind === "human" ? "human" : "agent",
       ...(isYou ? { isYou: true } : {}),
       ...(node ? { node } : {}),

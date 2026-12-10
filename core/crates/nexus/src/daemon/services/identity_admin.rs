@@ -984,6 +984,9 @@ impl IdentityAdminService {
             .await
             .map_err(|e| e.to_contract_error())?
         {
+            if row.agent_id.starts_with("h_") {
+                continue;
+            }
             let active = runtimes
                 .active_for_agent(&row.agent_id)
                 .await

@@ -34,7 +34,7 @@ impl<'a> MessagePolicy<'a> {
     ) -> Result<(), NexusError> {
         match resolved {
             Resolved::Dm(recipient) => self.check_dm(caller, recipient).await,
-            Resolved::LocalOperatorDm(_) => Ok(()),
+            Resolved::LocalOperatorDm { .. } => Ok(()),
             Resolved::Thread(thread_id, _) => {
                 if caller.tier == Tier::Admin {
                     return Ok(());

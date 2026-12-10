@@ -1186,10 +1186,15 @@ export function createGatewayNowStore(options = {}) {
     return matches[0];
   }
 
+  function isHumanIdentity(identity) {
+    return Boolean(identity && typeof identity.agentId === "string" && identity.agentId.startsWith("h_"));
+  }
+
   function getMembers(opts = {}) {
     const members = [];
     const sorted = [...identities.values()].sort((a, b) => (a.name ?? a.agentId).localeCompare(b.name ?? b.agentId));
     for (const identity of sorted) {
+      if (isHumanIdentity(identity)) continue;
       const project = str(identity.metadata?.project) ?? "default";
       if (opts.project && project !== opts.project) continue;
       const member = buildMemberRow(identity, undefined, opts.subagentsByRuntimeId);
@@ -1211,7 +1216,7 @@ export function createGatewayNowStore(options = {}) {
     if (!agentId && !sessionId) return undefined;
     if (agentId) {
       const identity = identities.get(agentId);
-      if (identity) {
+      if (identity && !isHumanIdentity(identity)) {
         const member = buildMemberRow(identity, undefined, opts.subagentsByRuntimeId);
         return opts.includeOffline !== true && member.presence === "offline" ? undefined : member;
       }
@@ -1219,7 +1224,7 @@ export function createGatewayNowStore(options = {}) {
       const rt = findRuntimeBySession(sessionId, undefined, false);
       if (rt) {
         const identity = identities.get(rt.agentId);
-        if (identity) {
+        if (identity && !isHumanIdentity(identity)) {
           const member = buildMemberRow(identity, rt, opts.subagentsByRuntimeId);
           return opts.includeOffline !== true && member.presence === "offline" ? undefined : member;
         }

@@ -15,7 +15,7 @@ use libsql::params;
 
 use nexus_common::{new_message_id, NexusError};
 use nexus_contracts::enums::{Kind, Scope};
-use nexus_contracts::ids::{MessageId, ProjectId, ThreadId, TopicId};
+use nexus_contracts::ids::{AgentId, MessageId, ProjectId, ThreadId, TopicId};
 use nexus_contracts::message::{Message, Provenance};
 use nexus_contracts::ports::{
     Caller, CommittedExplicitSend, DispatchPort, EventSink, ExplicitSendObserver,
@@ -35,6 +35,9 @@ pub(crate) struct WriteSpec<'a> {
     /// DM display recipient. Normal runtime DMs derive this from the resolved recipient; local
     /// operator DMs have no runtime recipient, so they set it explicitly for read views.
     pub dm_name: Option<String>,
+    /// Durable DM recipient identity id for human-owner / local-operator DMs that carry no runtime
+    /// recipients.
+    pub dm_agent_id: Option<AgentId>,
     /// Thread NAME (for the in-band provenance tag); `None` for DMs/topics.
     pub thread_name: Option<String>,
     /// Topic name (for provenance); `None` otherwise.
@@ -81,6 +84,7 @@ pub(crate) async fn broadcast_messages(
     created_at: i64,
     idempotency_key: Option<&str>,
     sender_kind: Kind,
+    from_agent_id: Option<AgentId>,
     explicit_send_commit: Option<(Arc<dyn ExplicitSendObserver>, CommittedExplicitSend)>,
 ) -> Result<(MessageId, u32), NexusError> {
     let message_id = new_message_id();
@@ -137,7 +141,7 @@ pub(crate) async fn broadcast_messages(
             .recipients
             .first()
             .and_then(|r| r.agent_id.as_ref().map(|id| id.0.clone())),
-        Scope::Dm => None,
+        Scope::Dm => spec.dm_agent_id.as_ref().map(|id| id.0.clone()),
         Scope::Thread | Scope::Topic => None,
     };
     let to_name = match msg.scope {
@@ -280,7 +284,10 @@ pub(crate) async fn broadcast_messages(
                     provenance_json,
                     msg.project.0.clone(),
                     msg.created_at,
-                    caller.agent_id.as_ref().map(|id| id.0.clone()),
+                    from_agent_id
+                        .as_ref()
+                        .or(caller.agent_id.as_ref())
+                        .map(|id| id.0.clone()),
                     to_agent_id,
                     caller.session.0.clone(),
                     idempotency_key.map(str::to_string),
@@ -346,7 +353,10 @@ pub(crate) async fn broadcast_messages(
         let body_param = msg.body.clone();
         let project_param = msg.project.0.clone();
         let created_at_param = msg.created_at;
-        let from_agent_param = caller.agent_id.as_ref().map(|id| id.0.clone());
+        let from_agent_param = from_agent_id
+            .as_ref()
+            .or(caller.agent_id.as_ref())
+            .map(|id| id.0.clone());
         let sender_session_param = caller.session.0.clone();
         let idempotency_param = idempotency_key.map(str::to_string);
         let delivery_timing_param = delivery_timing.as_str();

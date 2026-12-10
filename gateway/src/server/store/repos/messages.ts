@@ -28,8 +28,13 @@ export type CanonicalMessageTarget =
   | { threadId: string }
   | { threadName: string }
   | { toAgentId: string }
-  | { dmAgentId: string; callerName: string }
-  | { dmName: string; callerName: string; operatorFailureTarget?: OperatorFailureTarget }
+  | { dmAgentId: string; callerName: string; callerAgentId?: string }
+  | {
+      dmName: string;
+      callerName: string;
+      callerAgentId?: string;
+      operatorFailureTarget?: OperatorFailureTarget;
+    }
   | { topic: string };
 
 export interface MessagePageOptions {
@@ -96,6 +101,23 @@ function targetClause(target: CanonicalMessageTarget): TargetClause {
     return { sql: "to_agent_id = ?", args: [target.toAgentId], key: `dm:${target.toAgentId}` };
   }
   if ("dmAgentId" in target) {
+    if (target.callerAgentId) {
+      return {
+        sql: `kind = 'dm' AND (
+              (to_agent_id = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
+              OR (from_agent_id = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
+            )`,
+        args: [
+          target.dmAgentId,
+          target.callerAgentId,
+          target.callerName,
+          target.dmAgentId,
+          target.callerAgentId,
+          target.callerName,
+        ],
+        key: `dm:${target.dmAgentId}:with-id:${target.callerAgentId}`,
+      };
+    }
     return {
       sql: `kind = 'dm' AND ((from_name = ? AND to_agent_id = ?)
             OR (from_agent_id = ? AND to_name = ?))`,
@@ -109,20 +131,40 @@ function targetClause(target: CanonicalMessageTarget): TargetClause {
     };
   }
   if ("dmName" in target) {
-    const baseSql = `((from_name = ? AND to_name = ?)
+    const baseSql = target.callerAgentId
+      ? `((to_name = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
+            OR (from_name = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?))))`
+      : `((from_name = ? AND to_name = ?)
             OR (from_name = ? AND to_name = ?))`;
-    const baseArgs = [
-      target.callerName,
-      target.dmName,
-      target.dmName,
-      target.callerName,
-    ];
+    const baseArgs = target.callerAgentId
+      ? [
+          target.dmName,
+          target.callerAgentId,
+          target.callerName,
+          target.dmName,
+          target.callerAgentId,
+          target.callerName,
+        ]
+      : [
+          target.callerName,
+          target.dmName,
+          target.dmName,
+          target.callerName,
+        ];
     const failure = target.operatorFailureTarget;
     if (failure?.agentId || failure?.qualifiedName) {
-      const failurePredicate = `from_name = 'peer.delivery.failure' AND from_agent_id IS NULL
+      const failurePredicate = target.callerAgentId
+        ? `from_name = 'peer.delivery.failure' AND from_agent_id IS NULL
+            AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?))
+            AND json_extract(provenance_json, '$.kind') = 'notification'
+            AND json_extract(provenance_json, '$.locality') = 'trusted'`
+        : `from_name = 'peer.delivery.failure' AND from_agent_id IS NULL
             AND to_name = ? AND to_agent_id IS NULL
             AND json_extract(provenance_json, '$.kind') = 'notification'
             AND json_extract(provenance_json, '$.locality') = 'trusted'`;
+      const failureRecipientArgs = target.callerAgentId
+        ? [target.callerAgentId, target.callerName]
+        : [target.callerName];
       if (failure.agentId && !failure.qualifiedName) {
         return {
           sql: `kind = 'dm' AND (${baseSql}
@@ -131,8 +173,8 @@ function targetClause(target: CanonicalMessageTarget): TargetClause {
                 OR (json_extract(metadata_json, '$.peerDeliveryFailure.failedRecipientAgentId') IS NULL
                   AND json_valid(body)
                   AND json_extract(body, '$.failedRecipientAgentId') = ?))))`,
-          args: [...baseArgs, target.callerName, failure.agentId, failure.agentId],
-          key: `dm-name:${target.dmName}:with:${target.callerName}`,
+          args: [...baseArgs, ...failureRecipientArgs, failure.agentId, failure.agentId],
+          key: `dm-name:${target.dmName}:with:${target.callerAgentId ?? target.callerName}`,
         };
       }
       const matchAgentId = failure.agentId ?? failure.qualifiedName!;
@@ -145,14 +187,14 @@ function targetClause(target: CanonicalMessageTarget): TargetClause {
                 OR (json_extract(metadata_json, '$.peerDeliveryFailure.failedRecipientAgentId') IS NULL
                   AND json_valid(body)
                   AND json_extract(body, '$.failedRecipientAgentId') = ?))))`,
-        args: [...baseArgs, target.callerName, matchAgentId, matchName, matchAgentId],
-        key: `dm-name:${target.dmName}:with:${target.callerName}`,
+        args: [...baseArgs, ...failureRecipientArgs, matchAgentId, matchName, matchAgentId],
+        key: `dm-name:${target.dmName}:with:${target.callerAgentId ?? target.callerName}`,
       };
     }
     return {
       sql: `kind = 'dm' AND ${baseSql}`,
       args: baseArgs,
-      key: `dm-name:${target.dmName}:with:${target.callerName}`,
+      key: `dm-name:${target.dmName}:with:${target.callerAgentId ?? target.callerName}`,
     };
   }
   return { sql: "topic = ?", args: [target.topic], key: `topic:${target.topic}` };
