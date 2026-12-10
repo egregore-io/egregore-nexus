@@ -626,6 +626,7 @@ export class PeerBusBridge {
       && !caller.agentId
       && !caller.devicePrincipal
       && !caller.clientKey;
+    const verifiedOwnerAccess = isOwnerPasskeyCaller(caller) ? "owner" : undefined;
     const effectiveSenderAgentId = caller.agentId
       ?? (isVerifiedHumanOwner ? (await canonicalOwnerIdentity(db))?.agentId : undefined);
     const cleanIdempotencyKey = idempotencyKey?.trim();
@@ -654,6 +655,7 @@ export class PeerBusBridge {
           existingLink,
           caller,
           existing.senderAgentId ?? effectiveSenderAgentId,
+          existing.senderAccess ?? verifiedOwnerAccess,
           effectiveRequest.summary,
           effectiveRequest.body,
           request.autoReply,
@@ -818,6 +820,7 @@ export class PeerBusBridge {
       senderName: caller.name,
       senderKind: caller.kind ?? Kind.Human,
       senderLocality: caller.locality ?? Locality.Local,
+      senderAccess: verifiedOwnerAccess,
       now: createdAt,
     });
     if (
@@ -839,6 +842,7 @@ export class PeerBusBridge {
         peerLink,
         caller,
         bound.senderAgentId ?? effectiveSenderAgentId,
+        bound.senderAccess ?? verifiedOwnerAccess,
         effectiveRequest.summary,
         effectiveRequest.body,
         request.autoReply,
@@ -922,6 +926,7 @@ export class PeerBusBridge {
       targetAgentId: pinnedTargetAgentId,
       caller,
       senderAgentId: effectiveSenderAgentId,
+      senderAccess: verifiedOwnerAccess,
       summary: effectiveRequest.summary,
       body: effectiveRequest.body,
       createdAt,
@@ -1092,6 +1097,7 @@ export class PeerBusBridge {
     targetAgentId?: string;
     caller: GatewayCallerIdentity;
     senderAgentId?: string;
+    senderAccess?: string;
     summary?: string;
     body: string;
     createdAt: number;
@@ -1110,7 +1116,7 @@ export class PeerBusBridge {
         from: input.caller.name,
         kind: input.caller.kind ?? Kind.Human,
         locality: input.caller.locality ?? Locality.Local,
-        ...(isOwnerPasskeyCaller(input.caller) ? { access: "owner" } : {}),
+        ...((input.senderAccess === "owner" || isOwnerPasskeyCaller(input.caller)) ? { access: "owner" } : {}),
         peer: {
           originNode: this.manager.localNodeName,
           via: [this.manager.localNodeName],
@@ -1133,6 +1139,7 @@ export class PeerBusBridge {
     fallbackLink: PeerLinkRow | undefined,
     caller: GatewayCallerIdentity,
     senderAgentId: string | undefined,
+    senderAccess: string | undefined,
     summary: string | undefined,
     body: string,
     autoReply: boolean | undefined,
@@ -1150,6 +1157,7 @@ export class PeerBusBridge {
       targetAgentId: binding.targetAgentId,
       caller,
       senderAgentId,
+      senderAccess,
       summary,
       body,
       createdAt: binding.createdAt,
@@ -1171,6 +1179,7 @@ export class PeerBusBridge {
       targetAgentId?: string;
       caller: GatewayCallerIdentity;
       senderAgentId?: string;
+      senderAccess?: string;
       summary?: string;
       body: string;
       createdAt: number;

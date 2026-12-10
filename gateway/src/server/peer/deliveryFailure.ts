@@ -207,7 +207,7 @@ export class PeerDeliveryFailureReporter {
       sql: `SELECT d.origin_node, d.delivery_id, d.caller_key, d.peer_node, d.target_name, d.target_agent_id,
                    d.remote_message_id, d.local_message_id,
                    d.peer_link_id, d.peer_node_id, d.peer_link_generation,
-                   d.sender_agent_id, d.sender_name, d.sender_kind, d.sender_locality,
+                   d.sender_agent_id, d.sender_name, d.sender_kind, d.sender_locality, d.sender_access,
                    m.message_id AS m_message_id, m.kind AS m_kind, m.to_name AS m_to_name, m.to_agent_id AS m_to_agent_id,
                    m.from_agent_id AS m_from_agent_id, m.from_name AS m_from_name, m.provenance_json AS m_provenance_json
         FROM peer_dm_deliveries d LEFT JOIN bus_messages m ON m.message_id = d.local_message_id
@@ -270,6 +270,8 @@ export class PeerDeliveryFailureReporter {
         : undefined;
     const senderKind = provenance?.kind ?? row.sender_kind;
     const senderLocality = provenance?.locality ?? row.sender_locality;
+    const senderAccess = provenance?.access
+      ?? (typeof row.sender_access === "string" ? row.sender_access : undefined);
     if (agentId && (row.caller_key !== agentId || senderKind !== Kind.Agent || senderLocality !== Locality.Local)) {
       throw new PeerLinkError("forbidden", "original sender is not a local agent", 403);
     }
@@ -277,7 +279,7 @@ export class PeerDeliveryFailureReporter {
       && senderKind === Kind.Human
       && (
         (fromName === this.deps.localOperatorName() && senderLocality === Locality.Local)
-        || (isHumanOwnerSender && (senderLocality === Locality.Local || provenance?.access === "owner"))
+        || (isHumanOwnerSender && (senderLocality === Locality.Local || senderAccess === "owner"))
       );
     if (!agentId && !operator) throw new PeerLinkError("forbidden", "original sender is not a local notification target", 403);
     const id = `peer-delivery:${link.linkId}:${report.reportId}`;

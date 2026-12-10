@@ -137,6 +137,7 @@ const PEER_LINK_SCHEMA: InStatement[] = [
     sender_name TEXT,
     sender_kind TEXT,
     sender_locality TEXT,
+    sender_access TEXT,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (origin_node, delivery_id)
   )`,
@@ -1855,6 +1856,7 @@ async function ensurePeerLinkTables(db: Client): Promise<void> {
     ["peer_dm_deliveries", "sender_name", "TEXT"],
     ["peer_dm_deliveries", "sender_kind", "TEXT"],
     ["peer_dm_deliveries", "sender_locality", "TEXT"],
+    ["peer_dm_deliveries", "sender_access", "TEXT"],
   ];
   for (const [table, column, ddl] of additiveColumns) {
     if (!(await columnExists(db, table, column))) {
@@ -1932,6 +1934,7 @@ async function ensurePeerLinkTables(db: Client): Promise<void> {
         "sender_name",
         "sender_kind",
         "sender_locality",
+        "sender_access",
         "created_at",
       ],
     ],

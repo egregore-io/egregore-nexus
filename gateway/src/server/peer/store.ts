@@ -189,6 +189,7 @@ export interface PeerDmDeliveryRecord {
   senderName?: string;
   senderKind?: string;
   senderLocality?: string;
+  senderAccess?: string;
   createdAt: number;
 }
 
@@ -1954,7 +1955,7 @@ export async function getPeerDmDelivery(
     sql: `SELECT origin_node, delivery_id, caller_key, peer_node, target_name, target_agent_id,
                  remote_message_id, local_message_id, peer_link_id, peer_node_id,
                  peer_link_generation, sender_agent_id, sender_name, sender_kind,
-                 sender_locality, created_at
+                 sender_locality, sender_access, created_at
           FROM peer_dm_deliveries
           WHERE origin_node = ? AND delivery_id = ?
           LIMIT 1`,
@@ -1978,6 +1979,7 @@ export async function getPeerDmDelivery(
     senderName: optionalString(row.sender_name),
     senderKind: optionalString(row.sender_kind),
     senderLocality: optionalString(row.sender_locality),
+    senderAccess: optionalString(row.sender_access),
     createdAt: Number(row.created_at),
   };
 }
@@ -2003,6 +2005,7 @@ export async function bindPeerDmDelivery(
     senderName?: string;
     senderKind?: string;
     senderLocality?: string;
+    senderAccess?: string;
     now?: number;
   },
 ): Promise<PeerDmDeliveryRecord> {
@@ -2012,8 +2015,8 @@ export async function bindPeerDmDelivery(
           (origin_node, delivery_id, caller_key, peer_node, target_name, target_agent_id,
            remote_message_id, local_message_id, peer_link_id, peer_node_id,
            peer_link_generation, sender_agent_id, sender_name, sender_kind,
-           sender_locality, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           sender_locality, sender_access, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     args: [
       input.originNode,
       input.deliveryId,
@@ -2029,6 +2032,7 @@ export async function bindPeerDmDelivery(
       input.senderName ?? null,
       input.senderKind ?? null,
       input.senderLocality ?? null,
+      input.senderAccess ?? null,
       ts,
     ],
   });
