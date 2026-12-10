@@ -2568,11 +2568,16 @@ async fn wrong_direction_requests_are_correlated_without_native_effects() {
 }
 
 #[tokio::test]
-async fn unsupported_and_unowned_cancel_notifications_close_without_answer_or_effect() {
+async fn unsupported_and_malformed_cancel_notifications_close_without_answer_or_effect() {
     use tokio::io::AsyncReadExt;
+    // T-1214: a well-formed unowned `session/cancel` is now a no-op that keeps the channel open
+    // (idle_and_after_turn_cancel_notifications_are_noops_that_keep_the_channel_open). Unsupported
+    // notifications and malformed cancels still fail-close.
     for raw in [
         r#"{"jsonrpc":"2.0","method":"_unsupported_notice"}"#,
-        r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"primary"}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/cancel","params":{}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":""}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":7}}"#,
     ] {
         let (state, driver, _incoming, mut observed) = live().await;
         let (mut client, server) = tokio::io::duplex(1024);
