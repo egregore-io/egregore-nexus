@@ -82,8 +82,9 @@ mod tests {
     fn t627_scope_orders_daemon_stop_before_mux_without_stop_coupling() {
         let bin = PathBuf::from("/private/nexus");
         let spec = PathBuf::from("/private/launch.json");
+        let limits = nexus_common::ScopeMemoryLimits::default();
         let scoped =
-            build_detached_command(&bin, &spec, Some("nexus-mux-fixture.scope"), None, None)
+            build_detached_command(&bin, &spec, Some("nexus-mux-fixture.scope"), &limits)
                 .expect("build scoped mux command");
         let args: Vec<_> = scoped.get_args().map(|arg| arg.to_str().unwrap()).collect();
         let boundary = args.iter().position(|arg| *arg == "--").unwrap();
@@ -91,7 +92,7 @@ mod tests {
             "mux scope can otherwise stop before the daemon freezes recovery state: {args:?}");
         assert!(!args.iter().any(|arg| arg.contains("PartOf=") || arg.contains("Requires=") || arg.contains("BindsTo=")));
         assert_eq!(&args[boundary + 1..], &["/private/nexus", "mux-host", "--spec", "/private/launch.json"]);
-        let direct = build_detached_command(&bin, &spec, None, None, None)
+        let direct = build_detached_command(&bin, &spec, None, &limits)
             .expect("build direct mux command");
         assert_eq!(direct.get_program(), bin.as_os_str());
         assert!(!direct.get_args().any(|arg| arg.to_string_lossy().contains("property=")));
