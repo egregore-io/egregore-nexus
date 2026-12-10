@@ -1488,3 +1488,50 @@ async fn system_identity_may_prompt_and_interrupt_any_agent_without_a_grant() {
             .expect("a system identity observes and controls agents without a grant");
     }
 }
+
+// T-1234: a registered caller's kind and tier come from its registered session, never from what
+// the client asserts. An over-claim gains nothing; an under-claim (an older SDK or CLI that
+// does not know its tier) is not refused.
+
+async fn whoami_as(state: &AppState, caller: DaemonIpcCaller) -> Whoami {
+    let response = call(state, Some(caller), "whoami", Value::Null).await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    serde_json::from_value(response.result.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_registered_callers_kind_and_tier_come_from_its_session() {
+    let state = state().await;
+    let agent = registered_agent_caller(&state).await;
+    let over_claim = DaemonIpcCaller {
+        kind: Kind::Human,
+        tier: Tier::Admin,
+        ..agent.clone()
+    };
+    assert_eq!(whoami_as(&state, over_claim.clone()).await.tier, Tier::Agent);
+    let refused = call(&state, Some(over_claim), "local.system.list", Value::Null).await;
+    assert_eq!(refused.error.expect("still not the operator").code, codes::FORBIDDEN);
+
+    let ensured = ensure(&state, "under-claim", SHA_A).await;
+    let agent_id = ensured["agentId"].as_str().unwrap().to_string();
+    let registered = state
+        .identity
+        .register(app_register("under-claim", &agent_id, credential_of(&ensured)))
+        .await
+        .unwrap();
+    let under_claim = DaemonIpcCaller {
+        name: Some("under-claim".into()),
+        project: "default".into(),
+        session_id: Some(registered.session_id.0.clone()),
+        agent_id: None,
+        runtime_id: Some(registered.session_id.0.clone()),
+        client_key: Some("client-under-claim".into()),
+        kind: Kind::Agent,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+        tier: Tier::Agent,
+        device_authority: None,
+    };
+    assert_eq!(whoami_as(&state, under_claim).await.tier, Tier::System);
+}
