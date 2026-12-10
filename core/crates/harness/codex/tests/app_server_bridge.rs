@@ -2877,6 +2877,17 @@ async fn t997_r1_incomplete_loaded_list_fails_closed_without_persisting_digest()
 #[cfg(unix)]
 #[tokio::test]
 async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_successor_turn() {
+    t1197_deferred_mail_case(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t1197_archive_timeout_must_not_dead_letter_unsubmitted_mail() {
+    t1197_deferred_mail_case(true).await;
+}
+
+#[cfg(unix)]
+async fn t1197_deferred_mail_case(hold_archive_reply: bool) {
     use nexus_contracts::{
         AgentTurnExecutionPort, BatchCounts, DispatchPort, InjectError, Kind, Message, MessageId,
         NexusBatch, ProjectId, Provenance, Scope,
@@ -2905,6 +2916,11 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
     let resume_file = root.join("resume_response.json");
     let complete_file = root.join("complete_active.json");
     let turn_cfg_log = root.join("turn_start_configs.jsonl");
+    let archive_entered = root.join("archive-entered");
+    let archive_release = root.join("archive-release");
+    if !hold_archive_reply {
+        std::fs::write(&archive_release, "").unwrap();
+    }
     let completed = serde_json::json!({
         "method": "turn/completed",
         "params": { "threadId": "THREAD_ID", "turnId": "t1" }
@@ -2973,6 +2989,14 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
                         turn_cfg_log.to_str().unwrap(),
                     ),
                     ("FAKE_CODEX_THREAD_SCRIPTS", &turn_scripts),
+                    (
+                        "FAKE_CODEX_ARCHIVE_ENTERED",
+                        archive_entered.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_ARCHIVE_RELEASE",
+                        archive_release.to_str().unwrap(),
+                    ),
                 ],
                 "anchor",
                 &s_anchor.0,
@@ -3175,7 +3199,9 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
             project: project.into(),
             drain_limit: 50,
             preview_chars: 10_000,
-            completion_timeout: Duration::from_secs(10),
+            // The reconciliation RPC itself waits 30s; do not measure the
+            // dispatcher's unrelated overall timeout in this fault case.
+            completion_timeout: Duration::from_secs(if hold_archive_reply { 50 } else { 10 }),
             provider_limit_default_cooldown: Duration::from_millis(50),
         },
     );
@@ -3243,6 +3269,42 @@ async fn t997_r2_active_turn_deferral_fences_steer_and_reconciles_before_success
             "timed out waiting for live turn completion"
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    if hold_archive_reply {
+        let entered_until = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !archive_entered.exists() {
+            assert!(
+                tokio::time::Instant::now() < entered_until,
+                "fake never reached thread/archive"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The fake has already archived but withholds the response beyond the
+        // real 30s deadline. A late response is not a native input receipt.
+        let after_rpc_deadline = tokio::time::Instant::now() + Duration::from_secs(33);
+        let after_timeout = loop {
+            let row = delivery_row().await;
+            if row.0 == "error" || tokio::time::Instant::now() >= after_rpc_deadline {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        let outbound_input = read_json_lines(&req_log)
+            .iter()
+            .filter(|event| matches!(event["method"].as_str(), Some("turn/start" | "turn/steer")))
+            .count();
+        std::fs::write(&archive_release, "").unwrap();
+        if after_timeout.0 == "error" {
+            dispatch.abort();
+            bridge2.finalize_for_shutdown().await;
+            bridge1.finalize_for_shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        assert!(
+            after_timeout.0 != "error" && outbound_input == 0,
+            "T-1197: archive RPC timeout dead-lettered known-unsent mail: in_flight={after_timeout:?}; native start/steer count={outbound_input}"
+        );
     }
 
     // The existing dispatcher recheck drains the same row at idle, with no new message/bell.
