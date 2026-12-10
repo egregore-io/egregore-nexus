@@ -295,7 +295,11 @@ async fn select_register(
 }
 
 fn require_matching_client_key(row: &SessionRow, req: &RegisterRequest) -> Result<(), NexusError> {
-    if row.client_key.as_deref() == Some(req.client_key.as_str()) {
+    if row
+        .client_key
+        .as_deref()
+        .is_some_and(|stored| nexus_store::client_key::matches(stored, &req.client_key))
+    {
         return Ok(());
     }
     // A system-identity app whose key was cleared by an owner revoke may establish a new binding.

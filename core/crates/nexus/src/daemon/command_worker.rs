@@ -2381,8 +2381,9 @@ async fn resolve_command_caller_with_kind(
         ));
     };
 
+    // The intent carries the stored (hashed) handle, never the presented key.
     let Some(session) = sessions
-        .find_by_client_key_any_project(client_key)
+        .find_by_stored_client_key_any_project(client_key)
         .await
         .map_err(|e| e.to_contract_error())?
     else {

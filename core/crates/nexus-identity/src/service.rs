@@ -555,7 +555,7 @@ impl Identity {
                 libsql::params![
                     row.session_id.0.clone(),
                     req.harness_session_id.clone(),
-                    req.client_key.clone(),
+                    nexus_store::client_key::to_stored(&req.client_key),
                     req.harness.as_str().to_string(),
                     tier_str(req.tier).to_string(),
                     requested_kind,

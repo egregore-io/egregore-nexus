@@ -10,6 +10,7 @@
 //! - [`search_index`] — FTS5 helpers with a caller-supplied `scope_sql` `WHERE` fragment so
 //!   `nexus-search` can inject the per-agent scope. Semantic vectors are plugin-owned.
 
+pub mod client_key;
 pub mod command_kinds;
 pub mod daemon_store;
 mod error;

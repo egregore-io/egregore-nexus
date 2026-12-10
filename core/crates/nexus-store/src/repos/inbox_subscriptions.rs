@@ -92,7 +92,7 @@ impl<'a> InboxSubscriptions<'a> {
                     row.caller_name,
                     row.caller_session_id,
                     row.caller_agent_id,
-                    row.caller_client_key,
+                    row.caller_client_key.as_deref().map(crate::client_key::to_stored),
                     row.timeout_ms,
                     row.max,
                     row.created_at

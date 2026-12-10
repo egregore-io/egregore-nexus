@@ -759,7 +759,10 @@ async fn correlation_owned(
         .as_deref()
         .filter(|key| !key.is_empty())
     {
-        return Ok(caller.caller_client_key.as_deref() == Some(key)
+        return Ok(caller
+            .caller_client_key
+            .as_deref()
+            .is_some_and(|stored| crate::client_key::same_handle(stored, key))
             && requester
                 .principal_id
                 .as_deref()

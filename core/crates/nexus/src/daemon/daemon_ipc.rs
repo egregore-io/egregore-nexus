@@ -772,6 +772,41 @@ pub async fn handle_request_with_provenance(
     handle_request_inner(state, expected_token, request, provenance, probe, None).await
 }
 
+/// A handle minted for a daemon-launched runtime is only usable from that runtime's process tree
+/// (T-1234). The bound root is the pid the launcher recorded in the runtime process ledger.
+/// Callers with no bound root (operator, humans, adopted sessions, a dead root) keep today's
+/// checks, and so does the Gateway, which forwards handles under the IPC token.
+async fn enforce_handle_binding(
+    state: &AppState,
+    key: &str,
+    provenance: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe,
+) -> Result<(), super::handle_binding::HandleBindingDenied> {
+    // Connection kinds without a peer pid source never need the lookup.
+    if !matches!(
+        provenance,
+        PeerProvenance::UnixSocket { .. } | PeerProvenance::Missing
+    ) {
+        return Ok(());
+    }
+    let Ok(Some(session)) = Sessions::new(&state.store)
+        .find_by_client_key_any_project(key)
+        .await
+    else {
+        return Ok(());
+    };
+    let root = nexus_store::repos::AgentRuntimes::new(&state.store)
+        .find_by_runtime_id(&session.session_id.0)
+        .await
+        .ok()
+        .flatten()
+        .filter(|runtime| runtime.active && runtime.stopped_at.is_none())
+        .and_then(|runtime| runtime.runtime_process_ids())
+        .map(|ids| ids.os_pid);
+    let forwarder = super::handle_binding::gateway_pid(&crate::daemon::lifecycle::nexus_home());
+    super::handle_binding::verify_handle_binding(provenance, root, forwarder, probe)
+}
+
 async fn handle_request_inner(
     state: &AppState,
     expected_token: &str,
@@ -805,6 +840,17 @@ async fn handle_request_inner(
     {
         if let Err(denial) = verify_operator_provenance_with_probe(provenance, probe) {
             return failure(request_id, codes::UNAUTHORIZED, denial.message());
+        }
+    } else if let Some(key) = request
+        .caller
+        .as_ref()
+        .and_then(|caller| caller.client_key.as_deref())
+        .filter(|key| !key.is_empty())
+    {
+        if let Err(denied) =
+            Box::pin(enforce_handle_binding(state, key, provenance, probe)).await
+        {
+            return failure(request_id, codes::UNAUTHORIZED, denied.message());
         }
     }
 
@@ -1978,7 +2024,11 @@ async fn resolve_queue_requester(
     let sessions = Sessions::new(&state.store).list_all().await.ok()?;
     if sessions
         .iter()
-        .filter(|row| row.client_key.as_deref() == Some(key))
+        .filter(|row| {
+            row.client_key
+                .as_deref()
+                .is_some_and(|stored| nexus_store::client_key::matches(stored, key))
+        })
         .count()
         != 1
     {
@@ -3466,7 +3516,12 @@ fn command_row(
         .clone()
         .or_else(|| caller.agent_id.clone())
         .or_else(|| caller.session_id.clone())
-        .or_else(|| caller.client_key.clone())
+        .or_else(|| {
+            caller
+                .client_key
+                .as_deref()
+                .map(nexus_store::client_key::to_stored)
+        })
         .unwrap_or_else(|| "anonymous".into());
     NewCommandIntent {
         command_id,

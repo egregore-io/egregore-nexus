@@ -68,7 +68,7 @@ impl<'a> IdentitySessions<'a> {
                     session.backend,
                     session.cwd,
                     session.native_resume_key,
-                    session.client_key,
+                    session.client_key.as_deref().map(crate::client_key::to_stored),
                     now()
                 ],
             )
@@ -175,7 +175,7 @@ impl<'a> IdentitySessions<'a> {
                 "UPDATE identity_sessions
                  SET client_key = ?2, updated_at = ?3
                  WHERE runtime_id = ?1",
-                params![runtime_id, client_key, now()],
+                params![runtime_id, crate::client_key::to_stored(client_key), now()],
             )
             .await
             .map_err(store_err)?;
