@@ -270,7 +270,7 @@ describe("AppShell phone layout", () => {
     stubPhone(true);
     const calls = stubFetch(OWNER_WHOAMI);
     const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
-    const base = fetchMock.getMockImplementation()!;
+    const base = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
     let revoked = false;
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
