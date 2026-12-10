@@ -291,11 +291,13 @@ async fn fingerprint_change_is_recorded_and_never_rekeys() {
 #[tokio::test]
 async fn ensure_can_deliver_a_credential_after_the_first_record_write_failed() {
     let state = state().await;
-    // Fail only the final registry record write, on the fixture's isolated in-memory DB.
+    // Fail finalization only, after the pending marker and corresponding hash are durable.
     state.store.conn.execute_batch(r#"
         CREATE TRIGGER fixture_reject_first_system_record
         BEFORE UPDATE OF metadata_json ON agents
-        WHEN NEW.name = 'record-write-fault' AND json_type(NEW.metadata_json, '$.nexusSystem') = 'object'
+        WHEN NEW.name = 'record-write-fault'
+          AND json_type(OLD.metadata_json, '$.nexusSystem.pendingMint') = 'text'
+          AND json_extract(NEW.metadata_json, '$.nexusSystem.pendingMint') IS NULL
         BEGIN
             SELECT RAISE(ABORT, 'fixture rejected registry record write');
         END;
@@ -305,6 +307,11 @@ async fn ensure_can_deliver_a_credential_after_the_first_record_write_failed() {
     let first = call(&state, Some(operator()), "local.system.ensure", params.clone()).await;
     assert!(first.error.is_some(), "the first ensure must not report success");
     assert!(first.result.is_none(), "a failed call delivered no credential");
+    let row = Agents::new(&state.store).find_all_by_name(name).await.unwrap().remove(0);
+    let credentials = AgentCredentials::new(&state.store);
+    let stranded = credentials.find_active(&row.agent_id).await.unwrap();
+    assert_eq!(stranded.len(), 1, "the injected failure must happen after hash creation");
+    let stranded_id = &stranded[0].credential_id;
     state.store.conn
         .execute_batch("DROP TRIGGER fixture_reject_first_system_record")
         .await.unwrap();
@@ -314,7 +321,10 @@ async fn ensure_can_deliver_a_credential_after_the_first_record_write_failed() {
     let secret = credential_of(&retry).expect("retry must deliver a usable new credential, not merely an id");
     state.identity.register(app_register(name, agent_id, Some(secret)))
         .await.expect("recovered credential is valid for its own identity");
-    assert_eq!(AgentCredentials::new(&state.store).find_active(agent_id).await.unwrap().len(), 1);
+    assert_eq!(agent_id, row.agent_id);
+    let active = credentials.find_active(agent_id).await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert_ne!(active[0].credential_id, *stranded_id, "only the unfinished mint is retired");
 }
 
 #[tokio::test]
@@ -627,6 +637,41 @@ async fn ensure_preserves_an_independently_issued_credential_for_the_same_identi
             .any(|credential| credential.credential_id == admin_issued_id),
         "ensure must not revoke an independently issued credential"
     );
+}
+
+#[tokio::test]
+async fn ensure_can_mint_when_an_independent_credential_cannot_register() {
+    let state = state().await;
+    let name = "independently-scoped-worker";
+    let original = ensure(&state, name, SHA_A).await;
+    let agent_id = original["agentId"].as_str().unwrap();
+    let credentials = AgentCredentials::new(&state.store);
+    let original_active = credentials.find_active(agent_id).await.unwrap();
+    assert_eq!(original_active.len(), 1);
+    credentials.revoke(&original_active[0].credential_id).await.unwrap();
+
+    // This is an ordinary independently issued credential, scoped to a different capability.
+    let independent_id = "cred_independent_read_fixture";
+    credentials.create_hash(NewAgentCredential {
+        credential_id: independent_id.into(),
+        agent_id: agent_id.into(),
+        secret_hash: hash_runtime_credential("in-memory-independent-read-fixture"),
+        purpose: None,
+        label: None,
+        scopes_json: r#"["message:read"]"#.into(),
+        metadata_json: None,
+    }).await.unwrap();
+
+    let retried = ensure(&state, name, SHA_A).await;
+    assert_eq!(retried["agentId"], agent_id);
+    let new_credential = credential_of(&retried)
+        .expect("ensure must deliver a usable runtime credential when no active credential can register");
+    state.identity.register(app_register(name, agent_id, Some(new_credential)))
+        .await.expect("the replacement credential must register its own identity");
+    let active = credentials.find_active(agent_id).await.unwrap();
+    assert_eq!(active.len(), 2);
+    assert!(active.iter().any(|credential| credential.credential_id == independent_id),
+        "the independently scoped credential must not be revoked");
 }
 
 #[tokio::test]
