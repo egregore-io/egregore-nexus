@@ -9,15 +9,12 @@
 import { Kind, Locality, Tier } from "@shared/types";
 import type { GatewayCallerIdentity, PrincipalScope } from "../api/http";
 import {
-  AGENT_ATTACH_SCOPE,
-  AGENT_LAUNCH_SCOPE,
-  AGENT_LIFECYCLE_SCOPE,
-  MCP_PROVIDE_SCOPE,
   principalHasScope,
   principalMeetsTier,
   tierHasUserReach,
 } from "../auth/principal";
 import { isOwnerPasskeyCaller } from "../devices/auth";
+import actionTable from "./actions.json";
 
 export interface ActionRule {
   scope: PrincipalScope;
@@ -30,24 +27,10 @@ export interface ActionRule {
   localLinkAdmin?: boolean;
 }
 
-export const ACTIONS = {
-  "agent.read": { scope: "agent:read", tier: Tier.Agent },
-  "agent.configure": { scope: "agent:configure", tier: Tier.Agent },
-  "agent.attach": { scope: AGENT_ATTACH_SCOPE, tier: Tier.Agent },
-  "agent.admin": { scope: "agent:admin", tier: Tier.Admin },
-  "agent.lifecycle": { scope: AGENT_LIFECYCLE_SCOPE, tier: Tier.Admin },
-  "agent.launch": { scope: AGENT_LAUNCH_SCOPE, tier: Tier.Admin },
-  "runtime.register": { scope: "runtime:register", tier: Tier.Agent },
-  "message.send": { scope: "message:send", tier: Tier.Agent },
-  "message.read": { scope: "message:read", tier: Tier.Agent },
-  "thread.write": { scope: "thread:write", tier: Tier.Admin, userReach: true },
-  "search.read": { scope: "search:read", tier: Tier.Agent },
-  "mcp.provide": { scope: MCP_PROVIDE_SCOPE, tier: Tier.Agent },
-  "mcp.policy": { scope: "admin:*", tier: Tier.Admin, localOnly: true },
-  "peer.link": { scope: "admin:*", tier: Tier.Admin, localLinkAdmin: true },
-  "source.manage": { scope: "source:manage", tier: Tier.Admin },
-  admin: { scope: "admin:*", tier: Tier.Admin },
-} as const satisfies Record<string, ActionRule>;
+const { $comment: _comment, ...actionRules } = actionTable;
+
+/** The one permission table (actions.json, shared with the daemon). */
+export const ACTIONS = actionRules as unknown as { [K in keyof typeof actionRules]: ActionRule };
 
 export type Action = keyof typeof ACTIONS;
 
@@ -60,6 +43,12 @@ export type Decision =
   | { allow: true }
   | { allow: false; status: 403; reason: "tier" | "locality" | "scope" | "link-admin"; message: string };
 
+/** The tier half of a rule; the daemon applies exactly this half (nexus-identity permissions.rs). */
+function passesTier(principal: GatewayCallerIdentity | undefined, rule: ActionRule): boolean {
+  return principalMeetsTier(principal, rule.tier)
+    || (rule.userReach === true && tierHasUserReach(principal?.tier));
+}
+
 export function authorize(
   principal: GatewayCallerIdentity | undefined,
   action: Action,
@@ -68,9 +57,7 @@ export function authorize(
   // An absent principal fails closed the same way routes did before this module: it ranks as
   // agent for tier gates and holds no scope.
   const rule: ActionRule = ACTIONS[action];
-  const tierOk = principalMeetsTier(principal, rule.tier)
-    || (rule.userReach === true && tierHasUserReach(principal?.tier));
-  if (!tierOk) {
+  if (!passesTier(principal, rule)) {
     return { allow: false, status: 403, reason: "tier", message: `requires ${rule.tier} tier` };
   }
   if (
@@ -112,7 +99,7 @@ export function isProtectedAgentTarget(target: AgentTarget): boolean {
 export function hasReachOverAgent(principal: GatewayCallerIdentity | undefined, target: AgentTarget): boolean {
   if (!principal || principal.devicePrincipal) return false;
   if (principal.tier === Tier.Admin && principal.kind === Kind.Human) return true;
-  return tierHasUserReach(principal.tier) && !isProtectedAgentTarget(target);
+  return passesTier(principal, ACTIONS["agent.reach"]) && !isProtectedAgentTarget(target);
 }
 
 /** Operator lifecycle (restart, stop, resume, delete) needs an explicit human admin: never an

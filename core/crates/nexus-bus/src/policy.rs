@@ -36,7 +36,7 @@ impl<'a> MessagePolicy<'a> {
             Resolved::Dm(recipient) => self.check_dm(caller, recipient).await,
             Resolved::LocalOperatorDm { .. } => Ok(()),
             Resolved::Thread(thread_id, _) => {
-                if caller.tier.has_user_reach() {
+                if nexus_identity::permissions::authorize(caller, "message.reach").is_ok() {
                     return Ok(());
                 }
                 if caller.locality == Locality::Trusted
@@ -71,7 +71,7 @@ impl<'a> MessagePolicy<'a> {
     }
 
     async fn check_dm(&self, caller: &Caller, recipient: &Recipient) -> Result<(), NexusError> {
-        if caller.tier.has_user_reach() {
+        if nexus_identity::permissions::authorize(caller, "message.reach").is_ok() {
             return Ok(());
         }
         let Some(from_agent_id) = caller.agent_id.as_ref() else {

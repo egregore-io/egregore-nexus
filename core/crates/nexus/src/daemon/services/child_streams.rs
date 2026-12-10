@@ -43,7 +43,7 @@ async fn authorize(
             code: codes::NOT_FOUND,
             message: format!("child streams: unknown session {}", session.0),
         })?;
-    if &caller.session == session || caller.tier.has_user_reach() {
+    if &caller.session == session || nexus_identity::permissions::authorize(caller, "agent.reach").is_ok() {
         return Ok(());
     }
     let refused = || ContractError {

@@ -77,15 +77,6 @@ impl Tier {
     pub fn from_stored(token: &str) -> Tier {
         Tier::from_token(token).unwrap_or(Tier::Agent)
     }
-
-    /// The user's reach across agents without membership or an access grant: post to any thread,
-    /// DM across policy groups, manage threads, read child streams and observe or control other
-    /// agents' sessions. Admin has it; so does a system identity (Earl 12-10, list A). It is never
-    /// an admin command: `System` still fails every admin gate. The one place this rule lives,
-    /// so T-1234 step 2(b) moves it as a single change.
-    pub const fn has_user_reach(self) -> bool {
-        matches!(self, Tier::Admin | Tier::System)
-    }
 }
 
 /// Agent-session access grant role. `viewer` may observe; `coOwner` may observe and delegate.

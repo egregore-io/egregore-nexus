@@ -3,6 +3,7 @@
   "agent.read": { "scope": "agent:read", "tier": "agent" },
   "agent.configure": { "scope": "agent:configure", "tier": "agent" },
   "agent.attach": { "scope": "agent:attach", "tier": "agent" },
+  "agent.reach": { "scope": "agent:read", "tier": "admin", "userReach": true },
   "agent.admin": { "scope": "agent:admin", "tier": "admin" },
   "agent.lifecycle": { "scope": "agent:lifecycle", "tier": "admin" },
   "agent.launch": { "scope": "agent:launch", "tier": "admin" },

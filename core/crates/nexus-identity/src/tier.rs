@@ -1,6 +1,5 @@
-//! Privilege-tier gating (backend spec §8). The only ordering that matters: `Agent < Admin`.
-//! `System` ranks with `Agent` here: a system identity has no admin commands (Earl 12-10); its
-//! extra message-path reach is decided by the bus message policy, not by this gate.
+//! Privilege-tier gating (backend spec §8), now a thin wrapper over the one permission table
+//! (T-1234, `crate::permissions`). A system identity passes agent-tier gates and never `admin`.
 //! The human user sits *above* both tiers and is not represented here (the daemon authenticates
 //! the human out of band).
 
@@ -8,23 +7,12 @@ use nexus_common::NexusError;
 use nexus_contracts::enums::Tier;
 use nexus_contracts::ports::Caller;
 
-/// Rank a tier for comparison. `Agent = System = 0 < Admin = 1`.
-fn rank(t: Tier) -> u8 {
-    match t {
-        Tier::Agent | Tier::System => 0,
-        Tier::Admin => 1,
-    }
-}
-
-/// Gate a call on the caller's tier. Returns [`NexusError::Unauthorized`] if
-/// `caller.tier < required`; `Ok(())` when the caller meets or exceeds `required`.
-///
-/// This is the single authorization primitive admin commands wrap (backend §8: admin = extra
-/// commands, gated by tier — never insertion into the message path).
+/// Gate a call on the caller's tier, through the one permission table (T-1234): `Admin` is the
+/// `admin` action, `Agent` the agent-tier floor every tier passes. Prefer
+/// [`crate::permissions::authorize`] with a named action at new call sites.
 pub fn tier_guard(caller: &Caller, required: Tier) -> Result<(), NexusError> {
-    if rank(caller.tier) >= rank(required) {
-        Ok(())
-    } else {
-        Err(NexusError::Unauthorized)
+    match required {
+        Tier::Admin => crate::permissions::authorize(caller, "admin"),
+        Tier::Agent | Tier::System => crate::permissions::authorize(caller, "message.send"),
     }
 }

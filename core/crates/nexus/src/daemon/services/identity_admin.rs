@@ -728,7 +728,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: AdminGroupAssignRequest,
     ) -> Result<AdminGroupAssignResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         let group = req.group.trim();
         if group.is_empty() {
             return Err(Self::invalid_agent_params("group name is required (usage: nexus admin group assign <group> <name> — group first)"));
@@ -764,7 +764,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: AssignRoleRequest,
     ) -> Result<AssignRoleResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         let Some(agent_id) = req.agent_id.as_ref() else {
             return self.admin.assign_role(caller, req).await;
         };
@@ -799,7 +799,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: AssignProjectRequest,
     ) -> Result<AssignProjectResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         let Some(agent_id) = req.agent_id.as_ref() else {
             return self.admin.assign_project(caller, req).await;
         };
@@ -881,7 +881,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: GrantTierRequest,
     ) -> Result<GrantTierResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         self.require_human_admin(caller).await?;
         if req.tier == Tier::System {
             return Err(NexusError::Invalid(
@@ -933,7 +933,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: AgentCreateRequest,
     ) -> Result<AgentCreateResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         let name = req.name.trim();
         if name.is_empty() {
             return Err(Self::invalid_agent_params("agent name is required"));
@@ -1238,7 +1238,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: AgentCredentialCreateRequest,
     ) -> Result<AgentCredentialCreateResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         let row = self
             .resolve_agent(req.agent_id.as_ref(), req.name.as_deref())
             .await?;
@@ -1275,7 +1275,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: AgentCredentialRevokeRequest,
     ) -> Result<AgentCredentialRevokeResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         let credentials = AgentCredentials::new(&self.store);
         let credential = credentials
             .find_by_id(&req.credential_id.0)

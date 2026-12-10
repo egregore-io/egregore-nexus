@@ -301,14 +301,13 @@ fn require_admin<'a>(caller: &'a Option<Caller>) -> Result<&'a Caller, RpcError>
     }
 }
 
-/// The user's reach (admin, or a system identity; see [`Tier::has_user_reach`]) without any admin
+/// The user's reach (admin, or a system identity; the `thread.write` action) without any admin
 /// command. Used for user abilities such as thread management.
 fn require_user_reach<'a>(caller: &'a Option<Caller>) -> Result<&'a Caller, RpcError> {
     let c = require(caller)?;
-    if c.tier.has_user_reach() {
-        Ok(c)
-    } else {
-        Err(unauthorized("admin or system tier required"))
+    match nexus_identity::permissions::authorize(c, "thread.write") {
+        Ok(()) => Ok(c),
+        Err(_) => Err(unauthorized("admin or system tier required")),
     }
 }
 

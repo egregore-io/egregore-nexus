@@ -116,7 +116,7 @@ pub(crate) async fn authorized_grant_for_action(
         .map_err(|e| e.to_contract_error())?
         .ok_or_else(|| error(codes::NOT_FOUND, "unknown agent"))?;
     let caller_agent = caller.agent_id.as_ref().map(|id| id.0.as_str());
-    if caller.tier.has_user_reach()
+    if nexus_identity::permissions::authorize(caller, "agent.reach").is_ok()
         || caller.session == *session
         || caller_agent == Some(agent_id)
         || crate::daemon::device_authority::is_verified_owner_peer_caller(caller)
