@@ -89,14 +89,14 @@ describe("system identity routes proxy the daemon unchanged", () => {
     );
     expect(r1.status).toBe(200);
     expect(r1.body).toEqual(revoked);
-    expect(daemonQuery).toHaveBeenLastCalledWith("local.system.revoke", { name: "backup-job" });
+    expect(daemonQuery).toHaveBeenLastCalledWith("local.system.revoke", { name: "backup-job" }, LOCAL_OPERATOR);
     const r2 = await handle(
       req({ method: "POST", path: "/api/v1/system-identities/backup-job/restore" }),
       depsWith(daemonQuery),
     );
     expect(r2.status).toBe(200);
     expect(r2.body).toEqual(restored);
-    expect(daemonQuery).toHaveBeenLastCalledWith("local.system.restore", { name: "backup-job" });
+    expect(daemonQuery).toHaveBeenLastCalledWith("local.system.restore", { name: "backup-job" }, LOCAL_OPERATOR);
   });
 
   it("registers the four routes in the capability projection", () => {
