@@ -44,6 +44,7 @@ import {
 import { DeviceSessionHub } from "./sessionHub";
 import {
   claimDeviceEnrollment,
+  isDeviceSessionStillActive,
   issueDeviceEnrollment,
   listOwnerDevices,
   readRemoteAccessPolicy,
@@ -1981,5 +1982,295 @@ describe("T-1108 Part B Wave 2: fail-closed operator auth, owner passkey & zero 
       sock.connect([{ host: "node.egregorelabs.io", port: 443 }, () => undefined] as unknown as net.SocketConnectOpts);
     }).toThrow(/unexpected outbound net\.connect/);
     expect(outboundCalls).toEqual(["net.connect:node.egregorelabs.io"]);
+  });
+
+  it("T-1229: revoking another device keeps active owner sessions signed in, while revoking self or toggling remote access off/on invalidates them", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nexus-t1229-"));
+    tempDirs.push(dir);
+    const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
+    cleanups.push(() => db.close());
+    await migrateGatewayStore(db);
+    await initSchema(db);
+    const signing = loadOrCreateNodeSigningIdentity(join(dir, "node-identity.json"));
+    const hub = new DeviceSessionHub();
+    let nowMs = 1_750_000_000_000;
+
+    await updateRemoteAccessPolicy(db, {
+      enabled: true,
+      carrierMode: "direct",
+      publicUrl: "https://desk.example.test",
+      actorId: "local-operator",
+      now: nowMs,
+    });
+
+    const opToken = "nx_op_t1229_test";
+    const localDispatch = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => db,
+      authMode: "local-operator",
+      now: () => nowMs,
+      nodeSigningIdentity: () => signing,
+      deviceSessionHub: hub,
+      remoteAddress: "127.0.0.1",
+      requireLocalSocket: true,
+      allowedWebAuthnOrigins: () => ["https://desk.example.test"],
+      verifyLocalOperatorToken: async (tok: string) => tok === opToken,
+    } as Parameters<typeof makeDispatch>[0]);
+    const remoteDispatch = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => db,
+      authMode: "remote-device",
+      now: () => nowMs,
+      nodeSigningIdentity: () => signing,
+      deviceSessionHub: hub,
+      remoteAddress: "203.0.113.42",
+      allowedWebAuthnOrigins: () => ["https://desk.example.test"],
+    });
+
+    // 1. Enroll owner passkey on desktop and sign in remotely as owner.
+    const ownerPasskey = generateEs256Passkey("cred_owner_t1229");
+    const ownerChgRes = await localDispatch(
+      new Request("http://127.0.0.1/api/v1/devices/owner/challenge", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-nexus-operator-token": opToken },
+        body: JSON.stringify({ ownerName: "Earl" }),
+      }),
+    );
+    expect(ownerChgRes.status).toBe(200);
+    const ownerChg = (await ownerChgRes.json()) as { challengeId: string; challengeB64: string };
+    const ownerRegRes = await localDispatch(
+      new Request("http://127.0.0.1/api/v1/devices/owner/register", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": opToken,
+          origin: "https://desk.example.test",
+        },
+        body: JSON.stringify({
+          challengeId: ownerChg.challengeId,
+          ownerName: "Earl",
+          label: "Earl Phone",
+          deviceKind: "browser",
+          authKind: "webauthn_es256",
+          publicKeySpkiB64: ownerPasskey.spkiB64,
+          credentialId: ownerPasskey.credentialId,
+          proofAssertion: ownerPasskey.buildAssertion({
+            challengeB64: ownerChg.challengeB64,
+            origin: "https://desk.example.test",
+            rpId: "desk.example.test",
+            type: "webauthn.create",
+          }),
+        }),
+      }),
+    );
+    expect(ownerRegRes.status).toBe(201);
+    const ownerReg = (await ownerRegRes.json()) as {
+      device: { deviceId: string };
+      sessionId: string;
+      token: string;
+    };
+    const policyBeforeRevoke = (await readRemoteAccessPolicy(db)).policyRevision;
+
+    // 2. Pair and approve a separate scoped device, and obtain its session token.
+    const enrollRes = await remoteDispatch(
+      new Request("https://desk.example.test/api/v1/devices/enrollments", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${ownerReg.token}`,
+        },
+        body: JSON.stringify({}),
+      }),
+    );
+    expect(enrollRes.status).toBe(201);
+    const issued = (await enrollRes.json()) as {
+      enrollmentId: string;
+      pairingCode: string;
+      confirmationCode: string;
+    };
+    const pairedPasskey = generateEs256Passkey("cred_paired_t1229");
+    const proofPayload = canonicalEnrollmentProofPayload({
+      nodeId: signing.nodeId,
+      enrollmentCode: issued.pairingCode,
+      publicKeyFingerprint: pairedPasskey.fingerprint,
+    });
+    const claimRes = await remoteDispatch(
+      new Request("https://desk.example.test/api/v1/device-auth/enroll/claim", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://desk.example.test" },
+        body: JSON.stringify({
+          pairingCode: issued.pairingCode,
+          label: "Old Tablet",
+          deviceKind: "browser",
+          authKind: "webauthn_es256",
+          publicKeySpkiB64: pairedPasskey.spkiB64,
+          credentialId: pairedPasskey.credentialId,
+          proofAssertion: pairedPasskey.buildAssertion({
+            challengeB64: sha256Buffer(proofPayload).toString("base64url"),
+            origin: "https://desk.example.test",
+            rpId: "desk.example.test",
+            type: "webauthn.create",
+          }),
+        }),
+      }),
+    );
+    expect(claimRes.status).toBe(202);
+    const approveRes = await remoteDispatch(
+      new Request(`https://desk.example.test/api/v1/devices/enrollments/${issued.enrollmentId}/approve`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${ownerReg.token}`,
+        },
+        body: JSON.stringify({ confirmationCode: issued.confirmationCode }),
+      }),
+    );
+    expect(approveRes.status).toBe(200);
+    const approved = (await approveRes.json()) as { device?: { deviceId: string }; deviceId?: string };
+    const pairedDeviceId = approved.device?.deviceId ?? approved.deviceId!;
+
+    const devChgRes = await remoteDispatch(
+      new Request("https://desk.example.test/api/v1/device-auth/challenge", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ deviceId: pairedDeviceId }),
+      }),
+    );
+    const devChg = (await devChgRes.json()) as { challengeId: string; challengeB64: string };
+    const devVerifyRes = await remoteDispatch(
+      new Request("https://desk.example.test/api/v1/device-auth/verify", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://desk.example.test" },
+        body: JSON.stringify({
+          challengeId: devChg.challengeId,
+          deviceId: pairedDeviceId,
+          keyEpoch: signing.keyEpoch,
+          assertion: pairedPasskey.buildAssertion({
+            challengeB64: devChg.challengeB64,
+            origin: "https://desk.example.test",
+            rpId: "desk.example.test",
+            type: "webauthn.get",
+          }),
+        }),
+      }),
+    );
+    expect(devVerifyRes.status).toBe(200);
+    const pairedSession = (await devVerifyRes.json()) as { token: string };
+
+    // 3. Owner revokes the paired device from their owner session.
+    nowMs += 1000;
+    const revokeRes = await remoteDispatch(
+      new Request(`https://desk.example.test/api/v1/devices/${pairedDeviceId}/revoke`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${ownerReg.token}`,
+        },
+        body: JSON.stringify({ reason: "no_longer_needed" }),
+      }),
+    );
+    expect(revokeRes.status).toBe(200);
+    const revokeBody = (await revokeRes.json()) as { policyRevision: number };
+    expect(revokeBody.policyRevision).toBeGreaterThan(policyBeforeRevoke);
+
+    // The revoked paired device is immediately cut off (401).
+    const pairedAfter = await remoteDispatch(
+      new Request("https://desk.example.test/api/v1/whoami", {
+        headers: { authorization: `Bearer ${pairedSession.token}` },
+      }),
+    );
+    expect(pairedAfter.status).toBe(401);
+
+    // The owner's existing session MUST remain signed in (HTTP + live WS/SSE check)!
+    const ownerAfterWhoami = await remoteDispatch(
+      new Request("https://desk.example.test/api/v1/whoami", {
+        headers: { authorization: `Bearer ${ownerReg.token}` },
+      }),
+    );
+    expect(ownerAfterWhoami.status).toBe(200);
+    const ownerAfterDevices = await remoteDispatch(
+      new Request("https://desk.example.test/api/v1/devices", {
+        headers: { authorization: `Bearer ${ownerReg.token}` },
+      }),
+    );
+    expect(ownerAfterDevices.status).toBe(200);
+    const stillActive = await isDeviceSessionStillActive(
+      db,
+      ownerReg.sessionId,
+      ownerReg.device.deviceId,
+      policyBeforeRevoke,
+      undefined,
+      { now: nowMs },
+    );
+    expect(stillActive.active).toBe(true);
+
+    // 4. Negative control: toggling remote access OFF then back ON MUST still invalidate older owner sessions.
+    nowMs += 1000;
+    await updateRemoteAccessPolicy(db, {
+      enabled: false,
+      actorId: "local-operator",
+      now: nowMs,
+    });
+    nowMs += 1000;
+    await updateRemoteAccessPolicy(db, {
+      enabled: true,
+      carrierMode: "direct",
+      publicUrl: "https://desk.example.test",
+      actorId: "local-operator",
+      now: nowMs,
+    });
+    const ownerAfterPolicyCutover = await remoteDispatch(
+      new Request("https://desk.example.test/api/v1/whoami", {
+        headers: { authorization: `Bearer ${ownerReg.token}` },
+      }),
+    );
+    expect(ownerAfterPolicyCutover.status).toBe(401);
+
+    // 5. Negative control: signing in fresh as owner and revoking the owner's OWN deviceId MUST sign it out.
+    const freshChgRes = await remoteDispatch(
+      new Request("https://desk.example.test/api/v1/device-auth/challenge", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ role: "owner" }),
+      }),
+    );
+    const freshChg = (await freshChgRes.json()) as { challengeId: string; challengeB64: string };
+    const freshVerifyRes = await remoteDispatch(
+      new Request("https://desk.example.test/api/v1/device-auth/verify", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://desk.example.test" },
+        body: JSON.stringify({
+          challengeId: freshChg.challengeId,
+          credentialId: ownerPasskey.credentialId,
+          keyEpoch: signing.keyEpoch,
+          assertion: ownerPasskey.buildAssertion({
+            challengeB64: freshChg.challengeB64,
+            origin: "https://desk.example.test",
+            rpId: "desk.example.test",
+            type: "webauthn.get",
+            signCount: 2,
+          }),
+        }),
+      }),
+    );
+    expect(freshVerifyRes.status).toBe(200);
+    const freshOwner = (await freshVerifyRes.json()) as { token: string };
+    const selfRevoke = await remoteDispatch(
+      new Request(`https://desk.example.test/api/v1/devices/${ownerReg.device.deviceId}/revoke`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${freshOwner.token}`,
+        },
+        body: JSON.stringify({ reason: "self_revoke" }),
+      }),
+    );
+    expect(selfRevoke.status).toBe(200);
+    const ownerAfterSelfRevoke = await remoteDispatch(
+      new Request("https://desk.example.test/api/v1/whoami", {
+        headers: { authorization: `Bearer ${freshOwner.token}` },
+      }),
+    );
+    expect(ownerAfterSelfRevoke.status).toBe(401);
   });
 });
