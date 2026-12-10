@@ -124,15 +124,6 @@ export function tierHasUserReach(tier: Tier | string | undefined): boolean {
   return tier === Tier.Admin || tier === Tier.System;
 }
 
-/** A route's tier gate; `userReach` routes also admit a system identity (never an admin command). */
-export function principalMeetsRouteTier(
-  principal: GatewayCallerIdentity | undefined,
-  required: Tier,
-  userReach: boolean,
-): boolean {
-  return principalMeetsTier(principal, required) || (userReach && tierHasUserReach(principal?.tier));
-}
-
 export function principalMeetsTier(
   principal: GatewayCallerIdentity | undefined,
   required: Tier = Tier.Agent,

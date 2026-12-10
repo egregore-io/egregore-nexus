@@ -6,7 +6,7 @@
  * Tiers: `admin` passes every tier gate; `system` (an SDK script's own tier) has the user's reach
  * (`userReach` actions, list A) and never an admin action; `agent` passes agent-tier gates only.
  */
-import { Locality, Tier } from "@shared/types";
+import { Kind, Locality, Tier } from "@shared/types";
 import type { GatewayCallerIdentity, PrincipalScope } from "../api/http";
 import {
   AGENT_ATTACH_SCOPE,
@@ -90,4 +90,39 @@ export function authorize(
     };
   }
   return { allow: true };
+}
+
+/** The owner and session facts an agent-targeted decision needs. */
+export interface AgentTarget {
+  tier?: string;
+  sessionKind?: string;
+  sessionTier?: string;
+}
+
+/** Admin-tier agents and human sessions are protected: only a human admin reaches them unasked. */
+export function isProtectedAgentTarget(target: AgentTarget): boolean {
+  return target.tier === Tier.Admin || target.sessionKind === Kind.Human || target.sessionTier === Tier.Admin;
+}
+
+/**
+ * Reach over another agent without ownership or a grant (observe or control). A human admin
+ * reaches every agent; an admin agent or a system identity (the user's reach, list A) reaches
+ * unprotected agents; a device principal never does.
+ */
+export function hasReachOverAgent(principal: GatewayCallerIdentity | undefined, target: AgentTarget): boolean {
+  if (!principal || principal.devicePrincipal) return false;
+  if (principal.tier === Tier.Admin && principal.kind === Kind.Human) return true;
+  return tierHasUserReach(principal.tier) && !isProtectedAgentTarget(target);
+}
+
+/** Operator lifecycle (restart, stop, resume, delete) needs an explicit human admin: never an
+ *  agent, a system identity or a device, and an absent kind is never human authority. */
+export function isHumanOperator(principal: GatewayCallerIdentity | undefined): boolean {
+  return Boolean(
+    principal &&
+      principal.kind === Kind.Human &&
+      principal.tier === Tier.Admin &&
+      principal.agentId === undefined &&
+      !principal.devicePrincipal,
+  );
 }

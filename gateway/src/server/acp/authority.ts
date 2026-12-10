@@ -1,12 +1,13 @@
 import type { Client } from "@libsql/client";
 import type { GatewayCallerIdentity } from "../api/http";
 import { resolveGatewayCaller, type GatewayIdentityDeps } from "../auth/requestIdentity";
-import { principalHasScope, tierHasUserReach } from "../auth/principal";
+import { principalHasScope } from "../auth/principal";
+import { hasReachOverAgent } from "../permissions/authorize";
 import { browserMutationCsrfFailure, bindWebSocketCsrf } from "../auth/browserMutationAuth.mjs";
 import { isLocalOperatorWebAuthMode, webAuthModeFromEnv } from "../auth/webAuthMode";
 import { canonicalAgentAccessGrantsByAgentId, canonicalAgentSessionTarget } from "../read/canonical";
 import type { AgentOwnerRow, AgentAccessGrantRow } from "../read/queries";
-import { Kind, Tier } from "@shared/types";
+import { Tier } from "@shared/types";
 
 export interface AcpChannelBinding { agentId: string; runtimeId: string; sessionId: string }
 export type AcpAuthorityOperation = "connect" | "read" | "prompt" | "configure" | "create" | "respond" | "resources" | "admin" | "bootstrap" | "bootstrap-create";
@@ -103,10 +104,7 @@ export function makeAcpAuthorizer(deps: AcpAuthorityDeps) {
 
 /** Unlike legacy observation, absent ownership never means open ACP control. */
 export function canAccessAcpTarget(owner: AgentOwnerRow, caller: GatewayCallerIdentity, grants: AgentAccessGrantRow[], ownerProject: unknown): boolean {
-  const protectedTarget = owner.tier === Tier.Admin || owner.sessionKind === Kind.Human || owner.sessionTier === Tier.Admin;
-  if (caller.tier === Tier.Admin && caller.kind === Kind.Human) return true;
-  // Admin agents and system identities (Earl 12-10, list A) control unprotected agents.
-  if (tierHasUserReach(caller.tier) && !protectedTarget) return true;
+  if (hasReachOverAgent(caller, owner)) return true;
   if (owner.ownerAgentId ? owner.ownerAgentId === caller.agentId
     : owner.ownerSessionId ? owner.ownerSessionId === caller.sessionId
       : owner.ownerName !== undefined && owner.ownerName === caller.name && ownerProject === caller.project) return true;

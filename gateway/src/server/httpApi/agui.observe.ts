@@ -16,7 +16,7 @@ import type { Client } from "@libsql/client";
 
 import { handleObserve, handleAgentSession } from "@server/agui/http";
 import { getReadDb } from "@drizzle/client";
-import { tierHasUserReach } from "@server/auth/principal";
+import { hasReachOverAgent } from "@server/permissions/authorize";
 import {
   agentAccessGrantsByAgentId,
   agentOwnerByName,
@@ -47,7 +47,7 @@ import { sharedDeviceSessionHub, type DeviceSessionHub } from "@server/devices/s
 import type { GatewayCallerIdentity } from "@server/api/http";
 import { getConversationStore } from "@server/conversation/store";
 import { COMMAND_KINDS, submitCommandIntent } from "@server/command/ingress";
-import { Kind, Locality, Tier } from "@shared/types";
+import { Kind, Locality } from "@shared/types";
 import {
   canonicalAgentAccessGrantsByAgentId,
   canonicalAgentSessionTarget,
@@ -175,22 +175,6 @@ function warmSession(
   ).catch(() => {});
 }
 
-function isProtectedAgentObserveTarget(agent: AgentOwnerRow): boolean {
-  return (
-    agent.tier === Tier.Admin ||
-    agent.sessionKind === Kind.Human ||
-    agent.sessionTier === Tier.Admin
-  );
-}
-
-function hasObserveAdminOverride(
-  agent: AgentOwnerRow,
-  identity: GatewayCallerIdentity,
-): boolean {
-  if (identity.tier === Tier.Admin && identity.kind === Kind.Human) return true;
-  // Admin agents and system identities (Earl 12-10, list A) observe unprotected agents.
-  return tierHasUserReach(identity.tier) && !isProtectedAgentObserveTarget(agent);
-}
 
 /** Managed `/agent` panes allow the owner, explicit delegates, or #48-gated admin override. */
 export function canObserveAgentSession(
@@ -217,7 +201,7 @@ export function canObserveAgentSession(
   } else if (agent.ownerName === identity.name) {
     return true;
   }
-  if (hasObserveAdminOverride(agent, identity)) return true;
+  if (hasReachOverAgent(identity, agent)) return true;
   return grants.some((grant) => {
       const principalMatches = grant.principalAgentId
         ? grant.principalAgentId === identity.agentId

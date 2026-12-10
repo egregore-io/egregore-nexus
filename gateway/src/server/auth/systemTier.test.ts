@@ -8,7 +8,8 @@ import type { GatewayCallerIdentity } from "../api/http";
 import type { AgentOwnerRow } from "../read/queries";
 import { canAccessAcpTarget } from "../acp/authority";
 import { createGatewayNowStore } from "../now/nowStore.mjs";
-import { principalMeetsRouteTier, principalMeetsTier } from "./principal";
+import { principalMeetsTier } from "./principal";
+import { authorize } from "../permissions/authorize";
 
 const system: GatewayCallerIdentity = {
   name: "daily-reminder",
@@ -17,8 +18,10 @@ const system: GatewayCallerIdentity = {
   tier: Tier.System,
   agentId: "a_reminder",
   sessionId: "s_reminder",
+  // What requestIdentity grants a local-IPC system caller.
+  scopes: ["message:send", "message:read", "search:read", "thread:read", "thread:write", "agent:read", "agent:configure"],
 };
-const agent: GatewayCallerIdentity = { ...system, name: "plain", tier: Tier.Agent, kind: Kind.Agent, agentId: "a_plain", sessionId: "s_plain" };
+const agent: GatewayCallerIdentity = { ...system, name: "plain", tier: Tier.Agent, kind: Kind.Agent, agentId: "a_plain", sessionId: "s_plain", scopes: ["message:send", "message:read", "search:read", "thread:read"] };
 const worker: AgentOwnerRow = { agentId: "a_worker", name: "worker", tier: "agent", sessionKind: "agent", sessionTier: "agent" };
 const protectedLead: AgentOwnerRow = { agentId: "a_lead", name: "lead", tier: "admin", sessionKind: "agent", sessionTier: "admin" };
 
@@ -31,9 +34,9 @@ describe("system tier", () => {
 
   it("never passes an admin tier gate, but passes a route open to the user's reach", () => {
     expect(principalMeetsTier(system, Tier.Admin)).toBe(false);
-    expect(principalMeetsRouteTier(system, Tier.Admin, true)).toBe(true);
-    expect(principalMeetsRouteTier(system, Tier.Admin, false)).toBe(false);
-    expect(principalMeetsRouteTier(agent, Tier.Admin, true)).toBe(false);
+    expect(authorize(system, "thread.write").allow).toBe(true);
+    expect(authorize(system, "admin").allow).toBe(false);
+    expect(authorize(agent, "thread.write").allow).toBe(false);
   });
 
   it("observes every thread head but never other agents' DMs", () => {

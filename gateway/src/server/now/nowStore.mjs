@@ -4,6 +4,7 @@
 // plain Node without TypeScript transforms or path aliases.
 
 import { randomUUID } from "node:crypto";
+import { hasReachOverAgent } from "../permissions/authorize";
 
 export const NOW_TOPICS = Object.freeze([
   "now.agent.status",
@@ -132,13 +133,6 @@ function parseGrants(raw, agentId) {
   return grants;
 }
 
-function isProtectedAgentObserveTarget(owner) {
-  return (
-    owner.tier === "admin"
-    || owner.sessionKind === "human"
-    || owner.sessionTier === "admin"
-  );
-}
 
 export function hasDeviceReadScope(dp) {
   if (!dp || !dp.scopes) return false;
@@ -168,14 +162,6 @@ export function isDeviceResourceAllowedSync(dp, kind, id) {
   return false;
 }
 
-function hasObserveAdminOverride(owner, caller) {
-  // Admin, or a system identity (Earl 12-10, list A; same rule as tierHasUserReach in
-  // server/auth/principal.ts).
-  if (caller?.tier !== "admin" && caller?.tier !== "system") return false;
-  if (caller.devicePrincipal) return false;
-  if (caller.tier === "admin" && caller.kind === "human") return true;
-  return !isProtectedAgentObserveTarget(owner);
-}
 
 export function canObserveOwnerSync(owner, caller, permittedGrants = []) {
   if (!caller) return false;
@@ -188,7 +174,7 @@ export function canObserveOwnerSync(owner, caller, permittedGrants = []) {
   } else if (owner.ownerName === caller.name) {
     return true;
   }
-  if (hasObserveAdminOverride(owner, caller)) return true;
+  if (hasReachOverAgent(caller, owner)) return true;
   return permittedGrants.some((grant) => {
     const principalMatches = grant.principalAgentId
       ? grant.principalAgentId === caller.agentId
