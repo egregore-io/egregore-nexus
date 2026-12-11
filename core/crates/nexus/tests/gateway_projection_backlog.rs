@@ -357,6 +357,38 @@ fn new_backlog_represents_a_restart_with_a_new_empty_epoch_and_no_persistence() 
     }
 }
 
+#[test]
+fn undersized_cap_does_not_strand_small_resync_rows() {
+    let backlog = GatewayProjectionBacklog::with_epoch(
+        GatewayProjectionBacklogConfig {
+            delivery_mode: GatewayProjectionDeliveryMode::Buffered,
+            max_events: 4,
+            max_bytes: 512,
+            batch_events: 1,
+        },
+        "boot-test",
+    );
+    assert!(matches!(
+        backlog.append(
+            "resync:oversized",
+            GatewayProjectionKind::IdentityUpserted,
+            1,
+            serde_json::json!({"agentId": "a_large", "blob": "x".repeat(1024)}),
+        ),
+        AppendProjection::Deferred
+    ));
+    assert_eq!(backlog.stats().events, 0);
+    assert!(matches!(
+        backlog.append(
+            "resync:small",
+            GatewayProjectionKind::IdentityUpserted,
+            1,
+            serde_json::json!({"agentId": "a_small"}),
+        ),
+        AppendProjection::Buffered(_)
+    ));
+}
+
 // T-1004: events evicted behind an overflow gap (for example identity.upserted and thread.declared
 // while the Gateway was down) are never replayed. Once the Gateway ACKs past that loss boundary,
 // the daemon must republish current state, so the backlog requests a resync exactly then.
