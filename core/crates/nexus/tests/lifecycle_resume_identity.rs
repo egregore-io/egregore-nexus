@@ -268,3 +268,37 @@ async fn durable_revive_command_reaches_exact_resume_registry_without_launch() {
     );
     assert_eq!(executor.0.load(Ordering::SeqCst), 0);
 }
+
+
+// T-636 RED: dynamic requests compile against the preceding public API. Missing routes fail at
+// the response boundary, rather than through references to not-yet-published Rust types.
+#[tokio::test]
+async fn recovery_controls_authorize_before_payload_or_target_lookup() {
+    let (state, executor) = fixture().await;
+    for method in ["recoverySnapshot", "recover"] {
+        for params in [Value::Null, json!({"sessionId":"missing","expectedRevision":1})] {
+            let response = route_request(&state, None,
+                serde_json::from_value(json!({"jsonrpc":"2.0","id":1,
+                    "method":method,"params":params})).unwrap()).await;
+            assert_eq!(response.error.unwrap().code, codes::UNAUTHORIZED,
+                "{method} must authorize before parsing or looking up its target");
+        }
+    }
+    assert_eq!(executor.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn recovery_snapshot_reads_exact_unmanaged_owner_without_launching() {
+    let (state, executor) = fixture().await;
+    let entry = registered(&state, Kind::Agent).await;
+    let response = route_request(&state, Some(operator()),
+        serde_json::from_value(json!({"jsonrpc":"2.0","id":1,
+            "method":"recoverySnapshot","params":{"sessionId":entry.session_id}})).unwrap()).await;
+    assert!(response.error.is_none(), "snapshot must exist: {:?}", response.error);
+    let snapshot = response.result.unwrap();
+    assert_eq!(snapshot["sessionId"], json!(entry.session_id));
+    assert_eq!(snapshot["agentId"], json!(entry.agent_id));
+    assert_eq!(snapshot["desired"], "unmanaged");
+    assert_eq!(snapshot["resumable"], false);
+    assert_eq!(executor.0.load(Ordering::SeqCst), 0);
+}
