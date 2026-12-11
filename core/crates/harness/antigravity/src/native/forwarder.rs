@@ -277,40 +277,54 @@ pub async fn forward_once_with_observations_in_brain_root(
                         })
                 });
                 let old_transcript_records = if let Some(tpath_blocking) = old_tpath {
-                    let old_cursor = state_ref.map_or(0, |s| s.transcript_cursor.max(0));
-                    let old_fid = state_ref.and_then(|s| s.transcript_file_id.clone());
-                    let read_res = tokio::task::spawn_blocking(move || {
-                        read_transcript_records_bounded(
-                            &tpath_blocking,
-                            old_cursor,
-                            old_fid.as_deref(),
-                            None,
-                            false,
-                            MAX_FORWARDER_PASS_BYTES,
-                            MAX_FORWARDER_PASS_RECORDS,
-                        )
+                    let mut old_cursor = state_ref.map_or(0, |s| s.transcript_cursor.max(0));
+                    let mut old_fid = state_ref.and_then(|s| s.transcript_file_id.clone());
+                    let (records, err) = tokio::task::spawn_blocking(move || {
+                        let mut records = Vec::new();
+                        loop {
+                            match read_transcript_records_bounded(
+                                &tpath_blocking,
+                                old_cursor,
+                                old_fid.as_deref(),
+                                None,
+                                false,
+                                MAX_FORWARDER_PASS_BYTES,
+                                MAX_FORWARDER_PASS_RECORDS,
+                            ) {
+                                Ok(read) => {
+                                    let had_values = !read.values.is_empty();
+                                    records.extend(
+                                        read.values
+                                            .iter()
+                                            .filter_map(|(value, _)| parse_transcript_value(value)),
+                                    );
+                                    let next_cursor = read.cursor;
+                                    let made_progress = next_cursor > old_cursor
+                                        || (read.reset && (next_cursor > 0 || had_values));
+                                    old_cursor = next_cursor;
+                                    old_fid = read.file_id;
+                                    if read.complete || !made_progress {
+                                        return (records, None);
+                                    }
+                                }
+                                Err(error) => return (records, Some(error)),
+                            }
+                        }
                     })
                     .await
                     .map_err(|error| {
                         NexusError::Internal(format!("drain old transcript task failed: {error}"))
                     })?;
-                    match read_res {
-                        Ok(read) => read
-                            .values
-                            .iter()
-                            .filter_map(|(value, _)| parse_transcript_value(value))
-                            .collect(),
-                        Err(error) => {
-                            tracing::debug!(
-                                target: "nexus::antigravity_native_forwarder",
-                                session = %session,
-                                old_conversation_id = old_conv,
-                                error = %error,
-                                "failed to drain previous root transcript tail before rotation"
-                            );
-                            Vec::new()
-                        }
+                    if let Some(error) = err {
+                        tracing::debug!(
+                            target: "nexus::antigravity_native_forwarder",
+                            session = %session,
+                            old_conversation_id = old_conv,
+                            error = %error,
+                            "failed to drain previous root transcript tail before rotation"
+                        );
                     }
+                    records
                 } else {
                     Vec::new()
                 };
