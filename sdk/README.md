@@ -36,7 +36,7 @@ Gateway tests do not require Python.
 There is no TypeScript client or native recording worker in this package. Child
 lanes, history APIs and recorder integration are not supported by this reader.
 No SDK publication or all-platform headed-session qualification is implied.
-# Conditional process recovery
+## Conditional process recovery
 
 Operator clients can read `agents.recovery_snapshot(agent_id, session_id)` (JavaScript:
 `recoverySnapshot`) and submit `agents.recover(..., expected_revision=revision,

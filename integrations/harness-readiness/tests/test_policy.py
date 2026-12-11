@@ -106,6 +106,9 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.api.calls), 2)
         self.now += 61
         await self.controller().once()
+        # Reconcile the failed accepted command, then read a fresh snapshot before retrying.
+        self.now += 1
+        await self.controller().once()
         self.assertEqual(len(self.api.calls), 3)
 
     async def test_backoff_and_pending_command_survive_reboot(self):
@@ -178,7 +181,18 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
         await self.controller(Config.parse({'agents': []})).once()
         self.now += 20
         await self.controller(config(attempt_cap=1)).once()
+        self.assertEqual(len({call[3] for call in self.api.calls}), 1, 'replay keeps the one budgeted command')
+
+    async def test_opt_out_and_notify_suspend_uncertain_key_then_reuse_it(self):
+        self.api.result = TransportError('uncertain')
+        await self.controller().once()
+        self.now += 20
+        await self.controller(Config.parse({'agents': []})).once()
+        await self.controller(config(action='notify')).once()
         self.assertEqual(len(self.api.calls), 1)
+        self.api.result = None
+        await self.controller().once()
+        self.assertEqual(self.api.calls[0], self.api.calls[1])
 
     async def test_run_stops_without_an_extra_poll(self):
         import asyncio
@@ -186,6 +200,25 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
         stop.set()
         await self.controller().run(stop)
         self.assertEqual(self.api.calls, [])
+
+    async def test_stop_during_ambiguous_http_preserves_claim_and_releases_lock(self):
+        import asyncio
+        started = asyncio.Event()
+        stop = asyncio.Event()
+
+        async def blocked(*args, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        self.api.recover = blocked
+        ctl = self.controller()
+        task = asyncio.create_task(ctl.run(stop))
+        await asyncio.wait_for(started.wait(), 1)
+        stop.set()
+        await asyncio.wait_for(task, 1)
+        self.assertIsNotNone(ctl.ledger.pending('a_worker'))
+        with ctl.ledger.exclusive():
+            pass
 
     async def test_notify_and_opt_out_never_recover(self):
         await self.controller(config(action='notify')).once()

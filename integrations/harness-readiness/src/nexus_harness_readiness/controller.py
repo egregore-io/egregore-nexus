@@ -17,7 +17,6 @@ class Controller:
     async def once(self):
         with self.ledger.exclusive():
             now = self.ledger.now(self.clock())
-            self.ledger.invalidate_absent({p.agent_id for p in self.config.agents if p.action == 'recover'})
             for policy in self.config.agents:
                 try:
                     await self._agent(policy, now)
@@ -27,7 +26,19 @@ class Controller:
 
     async def run(self, stop: asyncio.Event):
         while not stop.is_set():
-            await self.once()
+            work = asyncio.create_task(self.once())
+            stopped = asyncio.create_task(stop.wait())
+            try:
+                await asyncio.wait((work, stopped), return_when=asyncio.FIRST_COMPLETED)
+                if stop.is_set():
+                    work.cancel()
+                    await asyncio.gather(work, return_exceptions=True)
+                    return
+                await work
+            finally:
+                work.cancel()
+                stopped.cancel()
+                await asyncio.gather(work, stopped, return_exceptions=True)
             try:
                 await asyncio.wait_for(stop.wait(), self.config.poll_seconds)
             except TimeoutError:
@@ -54,6 +65,10 @@ class Controller:
             pending = None
         if snapshot['desired'] != 'running':
             return
+        if policy.action == 'notify':
+            if snapshot['status'] == 'exited' and snapshot['resumable']:
+                self.event('recovery_needed', agent_id, sessionId=session)
+            return
         if pending:
             if pending['command']:
                 status = await self.agents.lifecycle_status(agent_id, pending['command'], pending['session'])
@@ -75,9 +90,6 @@ class Controller:
             if now - pending['last_sent'] < policy.backoff_seconds:
                 return
         if snapshot['status'] != 'exited' or not snapshot['resumable'] or snapshot['revision'] <= 0:
-            return
-        if policy.action == 'notify':
-            self.event('recovery_needed', agent_id, sessionId=session)
             return
         if policy.memory_max_mib is not None:
             current = await self.agents.memory_settings(agent_id)

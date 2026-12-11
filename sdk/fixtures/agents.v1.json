@@ -133,7 +133,10 @@
     {"name": "T636 invalid recovery snapshot {'desired': 'restart'}", "call": "recovery_snapshot", "args": ["a_ben", "s_ben"], "kwargs": {}, "response": {"status": 200, "body": {"agentId": "a_ben", "sessionId": "s_ben", "revision": 3, "desired": "restart", "status": "exited", "resumable": true}}, "error": "ProtocolError"},
     {"name": "T636 invalid recovery snapshot {'agentId': 'a_other'}", "call": "recovery_snapshot", "args": ["a_ben", "s_ben"], "kwargs": {}, "response": {"status": 200, "body": {"agentId": "a_other", "sessionId": "s_ben", "revision": 3, "desired": "running", "status": "exited", "resumable": true}}, "error": "ProtocolError"},
     {"name": "T636 invalid recovery snapshot {'sessionId': 's_other'}", "call": "recovery_snapshot", "args": ["a_ben", "s_ben"], "kwargs": {}, "response": {"status": 200, "body": {"agentId": "a_ben", "sessionId": "s_other", "revision": 3, "desired": "running", "status": "exited", "resumable": true}}, "error": "ProtocolError"},
-    {"name": "T636 stale recovery is never retried", "call": "recover", "args": ["a_ben", "s_ben"], "kwargs": {"expected_revision": 3}, "response": {"status": 409, "body": {"error": "stale revision"}}, "error": "GatewayError", "status": 409}
+    {"name": "T636 stale recovery is never retried", "call": "recover", "args": ["a_ben", "s_ben"], "kwargs": {"expected_revision": 3}, "response": {"status": 409, "body": {"error": "stale revision"}}, "error": "GatewayError", "status": 409},
+    {"name": "T636 recover preserves operator/admin refusal", "call": "recover", "args": ["a_ben", "s_ben"], "kwargs": {"expected_revision": 3}, "response": {"status": 403, "body": {"error": "forbidden"}}, "error": "GatewayError", "status": 403},
+    {"name": "T636 recovery_snapshot preserves operator/admin refusal", "call": "recovery_snapshot", "args": ["a_ben", "s_ben"], "kwargs": {}, "response": {"status": 403, "body": {"error": "forbidden"}}, "error": "GatewayError", "status": 403},
+    {"name": "T636 memory_settings preserves operator/admin refusal", "call": "memory_settings", "args": ["a_ben"], "kwargs": {}, "response": {"status": 403, "body": {"error": "forbidden"}}, "error": "GatewayError", "status": 403}
   ],
   "invalid": [
     {"name": "empty agent id", "call": "get", "args": [""], "kwargs": {}},
@@ -162,6 +165,8 @@
     {"name": "T636 recover invalid revision 0", "call": "recover", "args": ["a_ben", "s_ben"], "kwargs": {"expected_revision": 0}},
     {"name": "T636 recover invalid revision -1", "call": "recover", "args": ["a_ben", "s_ben"], "kwargs": {"expected_revision": -1}},
     {"name": "T636 recover invalid revision True", "call": "recover", "args": ["a_ben", "s_ben"], "kwargs": {"expected_revision": true}},
-    {"name": "T636 recover invalid revision 9007199254740992", "call": "recover", "args": ["a_ben", "s_ben"], "kwargs": {"expected_revision": 9007199254740992}}
+    {"name": "T636 recover invalid revision 9007199254740992", "call": "recover", "args": ["a_ben", "s_ben"], "kwargs": {"expected_revision": 9007199254740992}},
+    {"name": "T636 memory settings requires canonical agent id", "call": "memory_settings", "args": ["worker/name"], "kwargs": {}},
+    {"name": "T636 memory replacement refuses null", "call": "set_memory_settings", "args": ["a_ben", null], "kwargs": {}}
   ]
 }

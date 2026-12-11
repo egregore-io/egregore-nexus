@@ -6,6 +6,8 @@ from pathlib import Path
 import signal
 import sys
 
+from egregore.nexus import NexusError
+
 from .config import Config
 
 
@@ -59,7 +61,7 @@ def main(argv=None):
             raise ValueError('configuration exceeds 256 KiB')
         config = Config.parse(json.loads(data, object_pairs_hook=_unique_object))
         asyncio.run(_execute(args, config))
-    except (ValueError, OSError, RuntimeError) as error:
+    except (ValueError, OSError, RuntimeError, NexusError) as error:
         # Do not echo paths, raw configuration, bearer values or Gateway/provider error bodies.
         print(json.dumps({'event': 'controller_error', 'kind': type(error).__name__}), file=sys.stderr)
         return 1

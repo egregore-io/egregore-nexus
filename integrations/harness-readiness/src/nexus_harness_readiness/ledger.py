@@ -52,13 +52,6 @@ class Ledger:
     def pending(self, agent):
         return self.db.execute("SELECT * FROM attempts WHERE agent=? AND state='pending' ORDER BY created LIMIT 1", (agent,)).fetchone()
 
-    def invalidate_absent(self, ids):
-        with self.db:
-            rows = self.db.execute("SELECT key, agent FROM attempts WHERE state='pending'").fetchall()
-            for row in rows:
-                if row['agent'] not in ids:
-                    self.db.execute("UPDATE attempts SET state='invalidated' WHERE key=?", (row['key'],))
-
     def finish(self, key, state):
         with self.db:
             self.db.execute('UPDATE attempts SET state=? WHERE key=?', (state, key))
