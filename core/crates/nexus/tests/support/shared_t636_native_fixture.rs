@@ -508,6 +508,7 @@ if [ "$1" = "app-server" ]; then
   export FAKE_CODEX_SCRIPT='{script}'
   export FAKE_CODEX_NATIVE_CONTROL_DIR='{control_dir}'
   export FAKE_CODEX_NATIVE_JOURNAL='{journal}'
+  export FAKE_CODEX_NATIVE_INPUT_RECEIPT=1
   exec '{fake_bin}' "$@"
 fi
 echo "$$" >> '{pid_log}'

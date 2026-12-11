@@ -726,6 +726,30 @@ where
                         );
                     }
 
+                    // Opt-in native acceptance receipt for an ACTUAL turn/start request. Opening,
+                    // resuming or probing this fixture never emits a user item or writes a rollout.
+                    // Existing scripts retain their exact behavior unless explicitly enabled.
+                    if std::env::var("FAKE_CODEX_NATIVE_INPUT_RECEIPT").as_deref() == Ok("1") {
+                        let input = req["params"]["input"].clone();
+                        append_rollout_user_message(&thread_id, &input_parts_text(Some(&input)));
+                        let started = notification_frame(
+                            "turn/started",
+                            &json!({
+                                "threadId":thread_id, "turn":{"id":turn_id}
+                            }),
+                        );
+                        let receipt = notification_frame(
+                            "item/completed",
+                            &json!({
+                                "threadId":thread_id, "turnId":turn_id,
+                                "item":{"id":"t636-native-user", "type":"userMessage", "content":input}
+                            }),
+                        );
+                        for sub in &subs {
+                            let _ = sub.tx.send(started.clone());
+                            let _ = sub.tx.send(receipt.clone());
+                        }
+                    }
                     let script = thread_script_for(&thread_id).unwrap_or_else(|| (*script).clone());
                     for entry in script.iter() {
                         let m = entry
