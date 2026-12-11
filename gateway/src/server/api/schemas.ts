@@ -15,6 +15,8 @@ import {
   Kind,
   AgentAccessRole,
   AutoReplyMode,
+  RecoveryDesired,
+  RecoveryStatus,
 } from "@shared/types";
 import { EMPTY_MESSAGE_BODY, hasMessageBody } from "@server/messagePost/validate";
 
@@ -220,10 +222,27 @@ export const lifecycleExactIdSchema = z.string().min(1).max(256)
   .refine((value) => value !== "." && value !== ".." && value.trim() === value
     && !/[\s/\\\u0000-\u001f\u007f-\u009f]/.test(value), "invalid exact lifecycle identifier");
 
-/** POST /agents/:id/lifecycle → harness.stop | harness.restart | harness.revive. */
-export const agentLifecycleSchema = z.object({
+/** Explicit operator actions and a separately fenced, single-attempt recovery. */
+export const agentLifecycleSchema = z.discriminatedUnion("action", [
+  z.object({
+    sessionId: lifecycleExactIdSchema,
+    action: z.enum(["restart", "stop", "resume"]),
+  }).strict(),
+  z.object({
+    sessionId: lifecycleExactIdSchema,
+    action: z.literal("recover"),
+    expectedRevision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER - 1),
+  }).strict(),
+]);
+
+/** Closed daemon evidence; private counters, ownership tokens and diagnostics stay private. */
+export const recoverySnapshotSchema = z.object({
+  agentId: lifecycleExactIdSchema,
   sessionId: lifecycleExactIdSchema,
-  action: z.enum(["restart", "stop", "resume"]),
+  revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER - 1),
+  desired: z.nativeEnum(RecoveryDesired),
+  status: z.nativeEnum(RecoveryStatus),
+  resumable: z.boolean(),
 }).strict();
 
 /** GET /agents/:id/lifecycle/:commandId?sessionId= */

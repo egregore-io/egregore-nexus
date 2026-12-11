@@ -202,7 +202,7 @@ const ALLOWED_ELICITATION_ACTIONS = new Set(["accept", "decline", "cancel"]);
 
 /** Operator lifecycle submit/status; identity is checked before the body or target is read. */
 function isAgentLifecyclePath(path: string): boolean {
-  return /^\/api\/v1\/agents\/[^/]+\/lifecycle(?:\/[^/]+)?$/.test(path.replace(/\/+$/, ""));
+  return /^\/api\/v1\/agents\/[^/]+\/(?:lifecycle(?:\/[^/]+)?|recovery)$/.test(path.replace(/\/+$/, ""));
 }
 
 function isAcpRequestRespondPath(path: string, method: string): boolean {
