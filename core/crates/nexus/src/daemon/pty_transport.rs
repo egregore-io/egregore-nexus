@@ -157,6 +157,14 @@ impl super::headed_acp::HeadedTurnPort for CapturedHeadedTurns {
         self.binding.live.lock().unwrap().current
     }
 
+    fn uses_native_result(&self) -> bool {
+        self.binding.input.headed_acp_uses_native_result()
+    }
+
+    fn supports_prompt_controls(&self) -> bool {
+        self.binding.input.headed_acp_supports_prompt_controls()
+    }
+
     async fn admit_prompt(
         &self,
         text: &str,

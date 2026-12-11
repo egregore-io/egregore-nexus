@@ -23,6 +23,7 @@ use tokio::sync::{broadcast, Notify};
 #[derive(Default)]
 struct Fake {
     stale: AtomicBool,
+    uses_native_result: AtomicBool,
     prompts: Mutex<Vec<String>>,
     observers: Mutex<Vec<Arc<dyn TurnAcceptanceObserver>>>,
     admit: Mutex<VecDeque<Result<OperatorPromptAdmission, String>>>,
@@ -36,6 +37,9 @@ struct Fake {
 impl HeadedTurnPort for Fake {
     fn is_current(&self) -> bool {
         !self.stale.load(Ordering::SeqCst)
+    }
+    fn uses_native_result(&self) -> bool {
+        self.uses_native_result.load(Ordering::SeqCst)
     }
     async fn admit_prompt(
         &self,
@@ -1625,6 +1629,44 @@ impl HeadedUpdateFeed for GatedUpdateFeed {
         }
         Ok(frame)
     }
+}
+
+#[tokio::test]
+async fn t1212_correlated_terminal_follows_already_published_text() {
+    let fake = Arc::new(Fake::default());
+    fake.uses_native_result.store(true, Ordering::SeqCst);
+    let publisher = GatewayStreamPublisher::new(16);
+    let tgt = target(None);
+    let gate = Arc::new(AtomicBool::new(true));
+    let parked = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let feed = Box::new(GatedUpdateFeed {
+        rx: publisher.subscribe(),
+        gate_before_recv: gate.clone(),
+        gate_after_recv: Arc::new(AtomicBool::new(false)),
+        parked: parked.clone(),
+        release: release.clone(),
+    });
+    let attachment = headed_acp::attach(
+        fake.clone(),
+        &tgt,
+        HeadedUpdateSource::from_publisher_with_feed(&publisher, &tgt.session_id.0, feed),
+    )
+    .unwrap();
+    let mut rig = Rig { fake, tx: publisher, attachment };
+    tokio::time::timeout(Duration::from_secs(2), parked.notified()).await.unwrap();
+    rig.send(PROMPT).await;
+    assert_eq!(rig.next().await.value()["params"]["stage"], "terminal_received");
+    let observer = rig.observer().await;
+    observer.accepted().await;
+    assert_eq!(rig.next().await.value()["params"]["stage"], "api_accepted");
+
+    update(&rig.tx, "s_headed", AgentUpdateKind::Text, json!({"text":"final text"}));
+    observer.native_result(nexus_pty::NativeTurnResult::Completed).await;
+    gate.store(false, Ordering::SeqCst);
+    release.notify_one();
+    assert_eq!(rig.next().await.value()["params"]["update"]["content"]["text"], "final text");
+    assert_eq!(rig.next().await.value()["result"]["stopReason"], "end_turn");
 }
 
 #[tokio::test]

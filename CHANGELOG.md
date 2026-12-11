@@ -4,6 +4,10 @@
 
 ### Added
 
+- Expose a trusted opt-in ACP channel on an already running headed Hermes
+  session. A prompt settles from its own native Hermes result after its
+  published text, not from an unrelated display update (T-1212).
+
 - Add an opt-in shared Chrome DevTools MCP provider with caller-owned pages,
   generation-fenced cleanup and Nexus MCP grant checks. Keep native versions and
   real-browser qualification separate from synthetic provider tests.

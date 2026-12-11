@@ -6540,6 +6540,18 @@ struct HermesMuxHarness {
 
 #[async_trait]
 impl HarnessInput for HermesMuxHarness {
+    fn headed_acp_turns(&self) -> bool {
+        true
+    }
+
+    fn headed_acp_uses_native_result(&self) -> bool {
+        true
+    }
+
+    fn headed_acp_supports_prompt_controls(&self) -> bool {
+        false
+    }
+
     fn acp_config_methods(&self) -> std::collections::BTreeSet<&'static str> {
         self.bridge.model_methods()
     }
@@ -6577,6 +6589,14 @@ impl HarnessInput for HermesMuxHarness {
 
     async fn send_turn(&self, text: &str) -> Result<(), String> {
         self.bridge.send_rendered_turn(text).await
+    }
+
+    async fn send_turn_observed(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+    ) -> Result<(), String> {
+        self.bridge.send_rendered_turn_observed(text, observer).await
     }
 
     /// A turn Hermes admitted is still running. Hermes has no native queue, so dispatch waits

@@ -343,6 +343,10 @@ impl HumanInputTracker {
 pub trait TurnAcceptanceObserver: Send + Sync {
     async fn accepted(&self);
 
+    /// The harness definitively settled this exact native input. A text
+    /// projection or an input receipt alone must never call this method.
+    async fn native_result(&self, _result: NativeTurnResult) {}
+
     /// Record a missing receipt without emitting an acceptance event.
     async fn delivery_unknown(&self, _reason: &str) {}
 
@@ -359,6 +363,15 @@ pub trait TurnAcceptanceObserver: Send + Sync {
     async fn accepted_text_only(&self) {
         self.accepted().await
     }
+}
+
+/// Terminal evidence reported by a harness for the same input as the receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeTurnResult {
+    Completed,
+    Cancelled,
+    Failed,
+    Unknown,
 }
 
 /// Interactive TUI harnesses can commit a bracketed paste asynchronously. Submitting in the same
@@ -547,6 +560,18 @@ pub trait HarnessInput: Send + Sync {
     /// are projected as `agent.update` including a native turn end, may return true.
     fn headed_acp_turns(&self) -> bool {
         false
+    }
+
+    /// A per-input terminal receipt, rather than the session's display stream,
+    /// owns ACP prompt settlement for this backend.
+    fn headed_acp_uses_native_result(&self) -> bool {
+        false
+    }
+
+    /// The existing native interrupt and send-queued-now ports are meaningful
+    /// for this headed ACP backend.
+    fn headed_acp_supports_prompt_controls(&self) -> bool {
+        true
     }
 
     /// Deliver `text` as ONE submitted turn to the harness. The implementation owns the submit

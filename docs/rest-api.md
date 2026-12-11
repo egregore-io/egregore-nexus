@@ -667,8 +667,12 @@ from `sendMethods` and `initialize._meta.nexus.extensions` and refuse calls with
 strictly from the harness's own native submit record (`_nexus/session/reception`
 with `stage: "terminal_received"` / `"api_accepted"`), and `session/prompt`
 resolves with `stopReason: "end_turn"` or `"cancelled"` only on the first
-post-receipt native `turn_end` projection record. Delivery failures or unknown
-receipts return JSON-RPC error `-32000`, never fabricated success or retries.
+post-receipt native `turn_end` projection record for projection-based bindings.
+Headed Hermes instead uses the matching processing-start and processing-complete
+callbacks on its existing gateway connection. Display and transcript events do
+not settle its ACP prompt, and Hermes does not advertise `session/cancel` or
+`send_queued_now`. Delivery failures or unknown receipts return JSON-RPC error
+`-32000`, never fabricated success or retries.
 Live `session/update` frames project the daemon's existing `agent.update`
 stream; a lagged or closed subscription fails the attachment with `StreamGap`.
 
