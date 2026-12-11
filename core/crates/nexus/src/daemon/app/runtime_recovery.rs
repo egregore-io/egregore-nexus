@@ -71,6 +71,8 @@ impl AppState {
                 .is_some_and(|i| i.desired == HarnessDesiredState::OperatorStopped)
         {
             RecoveryDesired::OperatorStopped
+        } else if intent.as_ref().is_some_and(|i| i.superseded_by.is_some()) {
+            RecoveryDesired::Unmanaged
         } else if intent.is_some() {
             RecoveryDesired::Running
         } else {
@@ -137,6 +139,7 @@ impl AppState {
             .ok()?;
         (row.agent_id.as_deref() == Some(intent.agent_id.as_str())
             && intent.desired == HarnessDesiredState::Running
+            && intent.superseded_by.is_none()
             && intent.native_absence.as_ref().is_some_and(|proof| {
                 proof.intent_revision == intent.revision && proof.binding_epoch == epoch
             }))
@@ -213,7 +216,10 @@ impl AppState {
             .await
             .map_err(|error| error.to_contract_error())?;
         if intent.is_none_or(|i| {
-            i.agent_id != aid || i.revision != revision || i.desired != HarnessDesiredState::Running
+            i.agent_id != aid
+                || i.revision != revision
+                || i.desired != HarnessDesiredState::Running
+                || i.superseded_by.is_some()
         }) || self
             .is_stopped_checked(&row.session_id.0, aid)
             .await

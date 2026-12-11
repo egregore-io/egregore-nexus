@@ -627,7 +627,10 @@ impl AppState {
             })
             .await?;
         for candidate in &frozen.candidates {
-            if candidate.reason_code.as_deref() != Some("operator_stopped") {
+            if !matches!(
+                candidate.reason_code.as_deref(),
+                Some("operator_stopped" | "replaced")
+            ) {
                 // Optional neutral metadata never gates boot recovery or resets its budget.
                 let _ = self
                     .ds()
