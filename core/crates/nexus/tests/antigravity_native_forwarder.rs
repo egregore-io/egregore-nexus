@@ -2700,7 +2700,7 @@ async fn t1269_root_session_start_rotates_conversation_transcript_and_completion
     std::fs::create_dir_all(tpath1.parent().unwrap()).unwrap();
     std::fs::create_dir_all(tpath2.parent().unwrap()).unwrap();
 
-    // Conversation 1 hits quota (429) with only a USER_INPUT and zero assistant replies.
+    // Conversation 1 initially has only USER_INPUT; the reply lands before the next poll.
     std::fs::write(
         &tpath1,
         format!(
@@ -2749,7 +2749,7 @@ async fn t1269_root_session_start_rotates_conversation_transcript_and_completion
         writeln!(f, "{value}").unwrap();
     };
 
-    // Pass 1: conv1 starts, hits 429, and stops.
+    // Pass 1: conv1 starts and receives input.
     append(
         &paths.hook_log_path,
         json!({
@@ -2779,21 +2779,6 @@ async fn t1269_root_session_start_rotates_conversation_transcript_and_completion
             }
         }),
     );
-    append(
-        &paths.hook_log_path,
-        json!({
-            "event": "Stop",
-            "at": 1796964999388_u64,
-            "payload": {
-                "hookEventName": "Stop",
-                "conversationId": conv1,
-                "rootConversationId": conv1,
-                "fullyIdle": true,
-                "error": "HTTP 429: Individual quota reached",
-                "transcriptPath": tpath1
-            }
-        }),
-    );
     forward_once_with_observations_in_brain_root(
         store.clone(),
         session.clone(),
@@ -2812,6 +2797,34 @@ async fn t1269_root_session_start_rotates_conversation_transcript_and_completion
         .unwrap();
     assert_eq!(stored1.antigravity_session_id.as_deref(), Some(conv1));
 
+    // The old conversation finishes, and the new root starts, between two polls.
+    // The old reply is already durable and must not disappear from the forwarder.
+    let old_tail = "final reply from the previous root";
+    append(
+        &tpath1,
+        json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-4-neon-medium",
+            "content": old_tail
+        }),
+    );
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "Stop",
+            "at": 1796964999388_u64,
+            "payload": {
+                "hookEventName": "Stop",
+                "conversationId": conv1,
+                "rootConversationId": conv1,
+                "fullyIdle": true,
+                "transcriptPath": tpath1
+            }
+        }),
+    );
     // Pass 2: account switch / new root conversation conv2 starts and produces a real reply.
     std::fs::write(
         &tpath2,
@@ -2912,6 +2925,12 @@ async fn t1269_root_session_start_rotates_conversation_transcript_and_completion
         stats.text_events > 0,
         "T-1269: assistant text from rotated root conversation's transcript must be forwarded"
     );
+    let events = sink.0.lock().unwrap();
+    let saw_text = |text| events.iter().any(|event| {
+        matches!(event, WsEvent::AgentUpdate { data, .. } if data["text"].as_str() == Some(text))
+    });
+    assert!(saw_text("Hello from Kalman's new account"), "new root text must be emitted");
+    assert!(saw_text(old_tail), "rotation dropped already-written text from the previous root");
     let captured =
         capture_response_source_in_brain_root(&paths.hook_log_path, 0, None, None, Some(&brain_root))
             .unwrap()
