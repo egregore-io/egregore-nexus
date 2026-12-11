@@ -113,6 +113,22 @@ impl<'a> Controller<'a> {
         });
     }
 
+    fn deliveries(&self) -> Vec<Value> {
+        let response = self.ipc(DaemonIpcCall::Query {
+            method: "local.store.export".into(),
+            params: json!({"kind":"delivery_outcomes","limit":100}),
+        });
+        assert!(
+            response.error.is_none(),
+            "transport delivery projection: {:?}",
+            response.error
+        );
+        response.result.unwrap()["rows"]
+            .as_array()
+            .expect("delivery rows")
+            .clone()
+    }
+
     fn silent(&self) {
         let journal = records(&self.env.nexus_home.join("native-inputs.jsonl"));
         assert!(
@@ -132,13 +148,16 @@ impl<'a> Controller<'a> {
             records(&self.env.root.path().join("acp-prompts.jsonl")).is_empty(),
             "readiness must not issue an ACP model prompt"
         );
+        assert!(
+            self.deliveries().is_empty(),
+            "recovery manufactured volatile delivery rows"
+        );
         // Read-only test assertions on scratch durable artifacts; the daemon remains the writer.
         self.rt.block_on(async {
             let db = libsql::Builder::new_local(self.env.nexus_home.join("nexus.db")).build().await.unwrap();
             let conn = db.connect().unwrap();
             for sql in [
                 "SELECT COUNT(*) FROM command_intents WHERE kind IN ('harness.prompt','harness.steer')",
-                "SELECT COUNT(*) FROM in_flight",
                 "SELECT COUNT(*) FROM delivery_obligations",
             ] {
                 let mut rows = conn.query(sql, ()).await.unwrap();
@@ -362,6 +381,16 @@ fn qualify(harness: &str) {
         journal.iter().filter(|r| r["phase"] == "input").count() == 1
             && journal.iter().filter(|r| r["phase"] == "completed").count() == 1
     });
+    wait_for(
+        "daemon settles the actual native receipt as delivered",
+        || {
+            let rows = controller.deliveries();
+            rows.iter().any(|row| {
+                row["recipient_session"] == controller.sid
+                    && matches!(row["state"].as_str(), Some("delivered" | "acked"))
+            })
+        },
+    );
     std::thread::sleep(Duration::from_millis(500));
     let journal = records(&env.nexus_home.join("native-inputs.jsonl"));
     assert_eq!(
