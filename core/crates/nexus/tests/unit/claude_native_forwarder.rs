@@ -799,6 +799,67 @@ impl nexus_pty::TurnAcceptanceObserver for T1255NoopObserver {
 }
 
 #[tokio::test]
+async fn t1255_manual_hook_for_other_instructions_cannot_credit_queued_compact() {
+    let owner = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let queued = owner.register_accepted_input(
+        "/compact keep the build output", Arc::new(T1255NoopObserver),
+    );
+    let hook = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "PreCompact", "at": 5_000,
+            "payload": {
+                "session_id": "native", "trigger": "manual",
+                "custom_instructions": "keep the device enrollment notes"
+            }
+        }),
+        200,
+    );
+    owner.observe_hooks(&[hook], Some(200), true);
+    assert!(
+        !queued.has_bound_receipt() && !queued.was_accepted(),
+        "a manual compaction with different custom instructions is not this queued /compact"
+    );
+}
+
+#[test]
+fn t1255_delayed_manual_compact_completion_cannot_clear_newer_native_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = t937_owner(&path);
+    let pre = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({"event":"PreCompact", "at":1796265011000_u64,
+               "payload":{"session_id":"native","trigger":"manual"}}),
+        200,
+    );
+    owner.observe_hooks(&[pre], Some(200), true);
+
+    // The transcript reader observes the successor first, before its submit hook.
+    t937_write_rows(&path, &[
+        t937_native_rows()[0].clone(),
+        json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"root-user-new",
+            "parentUuid":"root-user-old","promptId":"prompt-new","timestamp":"2026-12-03T02:30:12.813Z",
+            "message":{"role":"user","content":"new native prompt"}}),
+    ]);
+    t937_poll(&owner, &path);
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+
+    // The compact completion was written earlier than the successor input, but
+    // reaches the turn tracker later because hooks and transcript have separate readers.
+    let completed = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({"event":"SessionStart", "at":1796265012000_u64,
+               "payload":{"session_id":"native","source":"compact"}}),
+        300,
+    );
+    owner.observe_hooks(&[completed], Some(300), true);
+    assert_ne!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle,
+        "a manual compact completion cannot promote the lane to idle across newer native input"
+    );
+}
+
+#[tokio::test]
 async fn t1255_auto_compaction_does_not_credit_pending_manual_compact() {
     let owner = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
     let reg = owner.register_accepted_input("/compact", Arc::new(T1255NoopObserver));
