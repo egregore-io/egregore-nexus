@@ -837,8 +837,15 @@ impl LoopWiring {
                     // T-1147: a live but unresponsive native owner is report-only. Keep its
                     // exact backend, forwarders and in-flight outcome; a detector cannot kill or
                     // silently replace a process merely because an input-health probe stalled.
-                    if matches!(turn_exec.check_harness_input_health(s), Some(InputHealth::Unresponsive(_))) {
-                        let _ = presence.materialize_not_responding(s).await;
+                    if matches!(
+                        turn_exec.check_harness_input_health(s),
+                        Some(InputHealth::Unresponsive(_))
+                    ) {
+                        if let Some(report) = recovery.as_ref() {
+                            report(s.clone()).await;
+                        } else {
+                            let _ = presence.materialize_not_responding(s).await;
+                        }
                         continue;
                     }
 

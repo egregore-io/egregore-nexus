@@ -388,3 +388,108 @@ async fn recovery_rejects_invalid_revisions_and_extra_input_fields() {
     }
     assert_eq!(executor.0.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn durable_recovery_command_rejects_stale_stop_without_reset_or_launch() {
+    use nexus_store::repos::{CommandIntents, DaemonState, NewCommandIntent};
+    let (state, executor) = fixture().await;
+    let entry = registered(&state, Kind::Agent).await;
+    let aid = entry.agent_id.as_ref().unwrap();
+    let ds = DaemonState::new(&state.store);
+    ds.enroll_runtime_recovery_intent(&entry.session_id.0, &aid.0, 1)
+        .await
+        .unwrap();
+    let revision = ds
+        .runtime_recovery_intent(&entry.session_id.0)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    ds.record_startup_revive_operator_stop(&entry.session_id.0, Some(&aid.0), 2)
+        .await
+        .unwrap();
+    CommandIntents::new(&state.store)
+        .insert_pending(NewCommandIntent {
+            command_id: "cmd_conditional_recover".into(),
+            kind: "harness.recover".into(),
+            project: "default".into(),
+            caller_name: "operator".into(),
+            caller_session_id: Some("local-operator".into()),
+            caller_agent_id: None,
+            caller_runtime_id: Some("local-operator".into()),
+            caller_client_key: None,
+            caller_principal_id: None,
+            caller_kind: Some("human".into()),
+            caller_tier: Some("admin".into()),
+            idempotency_key: None,
+            request_json: json!({"sessionId":entry.session_id,"expectedRevision":revision})
+                .to_string(),
+            created_at: nexus_common::now(),
+        })
+        .await
+        .unwrap();
+    assert!(nexus::daemon::command_worker::process_next(&state)
+        .await
+        .unwrap());
+    let done = CommandIntents::new(&state.store)
+        .get("cmd_conditional_recover")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, "error");
+    let error: Value = serde_json::from_str(done.error_json.as_deref().unwrap()).unwrap();
+    assert_eq!(error["code"], codes::CONFLICT);
+    assert!(ds
+        .startup_revive_operator_stopped()
+        .await
+        .unwrap()
+        .contains(&entry.session_id.0, &aid.0));
+    assert_eq!(executor.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn recovery_empty_acp_registry_never_proves_retained_native_owner_exited() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let config = nexus_common::Config {
+        revive_on_startup: false,
+        ..Default::default()
+    };
+    let state = AppState::wire_with_registry(store, &config, nexus_agent::AdapterRegistry::new());
+    state.wait_for_runtime_identity_ready().await.unwrap();
+    let entry = registered(&state, Kind::Agent).await;
+    Sessions::new(&state.store)
+        .set_transport(&entry.session_id, "acp")
+        .await
+        .unwrap();
+    nexus_store::repos::DaemonState::new(&state.store)
+        .enroll_runtime_recovery_intent(&entry.session_id.0, &entry.agent_id.as_ref().unwrap().0, 1)
+        .await
+        .unwrap();
+    let response = route_request(
+        &state,
+        Some(operator()),
+        serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"method":"recoverySnapshot",
+            "params":{"sessionId":entry.session_id}}))
+        .unwrap(),
+    )
+    .await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let snapshot = response.result.unwrap();
+    assert_eq!(snapshot["desired"], "running");
+    assert_eq!(
+        snapshot["status"], "unverified",
+        "absence of a local binding is not a native exit fact"
+    );
+    assert_eq!(snapshot["resumable"], false);
+    let denied = route_request(
+        &state,
+        Some(operator()),
+        serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"method":"recover",
+            "params":{"sessionId":entry.session_id,"expectedRevision":snapshot["revision"]}}))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(denied.error.unwrap().code, codes::CONFLICT);
+    state.shutdown_startup_revive_coordinator().await;
+}

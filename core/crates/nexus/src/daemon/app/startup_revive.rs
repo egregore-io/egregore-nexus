@@ -727,14 +727,21 @@ impl AppState {
             let mut due_other = Vec::new();
             let mut due_app_server = Vec::new();
             for c in plan.candidates.into_iter().filter(|c| {
-                matches!(c.state, CState::Pending | CState::InProgress)
-                    || (c.state == CState::Failed
-                        && c.attempts < self.startup_revive.max_attempts
+                matches!(
+                    c.state,
+                    CState::Pending | CState::InProgress | CState::Failed
+                )
+            }) {
+                // Capped/permanently failed rows get an adoption-only boot probe, bypassing
+                // shared-server preparation that could create a new process outside their cap.
+                let cold_allowed = c.state != CState::Failed
+                    || (c.attempts < self.startup_revive.max_attempts
                         && c.supervision
                             .as_ref()
-                            .is_some_and(|s| s.report.state == Health::Backoff))
-            }) {
-                if revive_route(Some(c.transport.as_str())) == ReviveRoute::CodexAppServer {
+                            .is_some_and(|s| s.report.state == Health::Backoff));
+                if revive_route(Some(c.transport.as_str())) == ReviveRoute::CodexAppServer
+                    && cold_allowed
+                {
                     due_app_server.push(c);
                 } else {
                     due_other.push(c);
@@ -954,6 +961,39 @@ impl AppState {
         let sd = self.startup_revive.shutdown.clone();
         let mut last_hold_reason: Option<&'static str> = None;
         while !sd.is_cancelled() {
+            // A capped row may already have an exact live binding (e.g. adoption racing boot
+            // capture). Observe it under the existing lease without charging or resetting a cap.
+            if let Some(lease) = self.lock_cand(&aid, &rid).await {
+                if let Some(c) = self
+                    .load_cand(&epoch, &rid)
+                    .await
+                    .filter(|c| c.agent_id == aid && c.state == CState::Failed)
+                {
+                    if let Ok(Some(row)) = Sessions::new(&self.store)
+                        .find_by_session_id(&SessionId(rid.clone()))
+                        .await
+                    {
+                        if row.agent_id.as_deref() == Some(aid.as_str())
+                            && self.is_agent_revive_eligible(&aid).await.unwrap_or(false)
+                            && !self.is_stopped_checked(&rid, &aid).await.unwrap_or(true)
+                            && !self.is_runtime_replaced(&aid, &rid).await.unwrap_or(true)
+                            && self.is_runtime_alive_for_revive(&row)
+                        {
+                            self.mark_surviving_adopted_locked(
+                                &lease,
+                                &epoch,
+                                &rid,
+                                &aid,
+                                c.state,
+                                c.attempts,
+                                c.supervision.as_ref().map(|s| s.generation),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+            }
             // A surviving exact host needs an attachment, not another launch attempt. Probe it
             // before a persisted cooldown/cap can strand it after graceful runtime-row retirement.
             self.adopt_surviving_host_before_retry(&epoch, &rid, &aid)
@@ -1375,6 +1415,24 @@ impl AppState {
                 },
             )
             .await;
+        // Consume any prior cleanup witness before a new boot native-open attempt. This
+        // optional evidence must never gate boot; only conditional recovery requires it.
+        let absence_admission = if matches!(&claim, Ok(Some(_))) {
+            if let (Ok(Some(intent)), Ok(binding_epoch)) = (
+                self.ds().runtime_recovery_intent(rid).await,
+                self.ds().runtime_binding_epoch(rid).await,
+            ) {
+                self.ds()
+                    .claim_runtime_recovery(rid, aid, intent.revision, now())
+                    .await
+                    .ok()
+                    .map(|revision| (revision, binding_epoch, lease.revocation_epoch()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         drop(lease);
         let (attempts, report) = match claim {
             Ok(Some(claim)) => claim,
@@ -1454,6 +1512,21 @@ impl AppState {
                         &cancel,
                     )
                     .await;
+            }
+            Ok(Err(super::revive_headed::SpawnRuntimeError::NativeAbsent(err))) => {
+                self.startup_revive.mark_failed(rid, attempt_id);
+                if let Some((revision, binding_epoch, revocation_epoch)) = absence_admission {
+                    self.attest_native_absence_after_cleanup(
+                        &row,
+                        revision,
+                        &binding_epoch,
+                        revocation_epoch,
+                    )
+                    .await;
+                }
+                tracing::warn!(target: "nexus::revive", runtime_id=rid, %err,
+                    "boot native open failed after confirmed cleanup");
+                return AttemptStep::Retry(attempts, "spawn_failed", cancel);
             }
             Ok(Err(super::revive_headed::SpawnRuntimeError::Other(err))) => {
                 self.startup_revive.mark_failed(rid, attempt_id);
@@ -1995,6 +2068,7 @@ impl AppState {
         {
             return;
         }
+        let absence = self.confirmed_native_absence_revision(&row).await;
         if let Err(error) = self.presence.mark_transport_offline(&sid).await {
             tracing::warn!(
                 target: "nexus::revive",
@@ -2013,6 +2087,10 @@ impl AppState {
                 error = %error,
                 "failed to materialize not_responding presence for terminal failed revive candidate"
             );
+        }
+        if let Some(revision) = absence {
+            self.carry_native_absence_after_retirement(&row, revision)
+                .await;
         }
     }
 
@@ -4930,6 +5008,60 @@ mod t1096_tests {
             "adoption must not spawn any additional process"
         );
 
+        wait_for(Duration::from_secs(2), || async {
+            !state
+                .startup_revive
+                .inner
+                .lock()
+                .unwrap()
+                .workers
+                .contains(sid)
+        })
+        .await;
+        DaemonState::new(&store)
+            .mutate_startup_revive_checked_tx("capped_live_adoption", now(), |plan, _| {
+                let c = plan
+                    .as_mut()
+                    .unwrap()
+                    .candidates
+                    .iter_mut()
+                    .find(|c| c.runtime_id == sid)
+                    .unwrap();
+                c.state = CState::Failed;
+                c.supervision_transition(
+                    Health::Backoff,
+                    Some(nexus_contracts::RuntimeSupervisionReason::RetryLimit),
+                    3,
+                    now(),
+                    Some(now() + 60_000),
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        state
+            .startup_revive
+            .supervision_started
+            .store(false, Ordering::SeqCst);
+        state.start_startup_revive_coordinator().await;
+        wait_for(Duration::from_secs(2), || async {
+            state
+                .load_cand("boot_t1096_live", sid)
+                .await
+                .is_some_and(|c| c.state == CState::Adopted)
+        })
+        .await;
+        let adopted = state.load_cand("boot_t1096_live", sid).await.unwrap();
+        assert_eq!(
+            adopted.attempts, 4,
+            "a capped live-owner adoption cannot refill the budget"
+        );
+        assert_eq!(
+            probe.spawns.load(Ordering::SeqCst),
+            1,
+            "adoption-only boot must not spawn a process"
+        );
+
         state.shutdown_startup_revive_coordinator().await;
         drop(state);
         drop(store);
@@ -5148,13 +5280,10 @@ mod t1096_tests {
         cleanup_db(&path);
     }
 
-    /// R1 positive control:
-    /// When an already-live runtime carrying stale `attempts = 4` is adopted (`AlreadyLive`,
-    /// zero new spawns) AND this daemon actively observes it stay continuously alive across the
-    /// monotonic `crash_loop_window_ms`, `certify_adopted_stability` resets `attempts = 0` so a
-    /// subsequent reboot respawns immediately with zero backoff.
+    /// T-636 verdict: observed adoption is native liveness, never authority to refill an
+    /// optional policy budget. Prior real failures remain charged across a later reboot.
     #[tokio::test]
-    async fn t1096_observed_stable_adoption_certifies_zero_and_respawns_immediately_on_reboot() {
+    async fn t1096_observed_stable_adoption_preserves_budget_and_reboot_cap() {
         let path = unique_split_path("observed-stable-adopt-reboot");
         let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
         let store = Arc::new(daemon.compatibility_store());
@@ -5228,33 +5357,37 @@ mod t1096_tests {
             .store(false, Ordering::SeqCst);
         state1.start_startup_revive_coordinator().await;
 
-        // Wait for active monotonic observation to certify stability (`attempts: 4 -> 0`).
-        wait_for(Duration::from_secs(4), || async {
-            DaemonState::new(&store)
-                .startup_revive_state()
-                .await
-                .ok()
-                .flatten()
-                .and_then(|p| p.candidates.into_iter().find(|c| c.runtime_id == sid))
-                .is_some_and(|c| {
-                    c.state == CState::Adopted
-                        && c.attempts == 0
-                        && c.supervision
-                            .as_ref()
-                            .is_some_and(|s| s.report.restart_attempts == 0)
-                })
-        })
-        .await;
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        let retained = DaemonState::new(&store)
+            .startup_revive_state()
+            .await
+            .unwrap()
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|c| c.runtime_id == sid)
+            .unwrap();
+        assert_eq!(retained.state, CState::Adopted);
+        assert_eq!(retained.attempts, 4);
+        assert_eq!(
+            retained
+                .supervision
+                .as_ref()
+                .unwrap()
+                .report
+                .restart_attempts,
+            4
+        );
         assert_eq!(
             probe1.spawns.load(Ordering::SeqCst),
             1,
-            "observed adoption stability certification must not spawn any process"
+            "observed adoption must not spawn any process or refill a budget"
         );
 
         state1.shutdown_startup_revive_coordinator().await;
         drop(state1);
 
-        // Simulate full machine reboot (new boot epoch, no live process): must respawn immediately!
+        // A new boot has no live process; the retained four failures still exceed its cap.
         DaemonState::new(&store)
             .set_boot_epoch("boot_t1096_obs_2", now())
             .await
@@ -5270,7 +5403,7 @@ mod t1096_tests {
                 .ok()
                 .flatten()
                 .and_then(|p| p.candidates.into_iter().find(|c| c.runtime_id == sid))
-                .is_some_and(|c| c.state == CState::Respawned)
+                .is_some_and(|c| c.state == CState::Failed)
         })
         .await;
 
@@ -5283,9 +5416,9 @@ mod t1096_tests {
             .into_iter()
             .find(|c| c.runtime_id == sid)
             .unwrap();
-        assert_eq!(after_reboot.state, CState::Respawned);
-        assert_eq!(after_reboot.attempts, 1);
-        assert_eq!(probe2.spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(after_reboot.state, CState::Failed);
+        assert_eq!(after_reboot.attempts, 4);
+        assert_eq!(probe2.spawns.load(Ordering::SeqCst), 0);
 
         state2.shutdown_startup_revive_coordinator().await;
         drop(state2);
