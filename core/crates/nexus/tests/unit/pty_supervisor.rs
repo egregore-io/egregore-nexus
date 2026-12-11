@@ -39,6 +39,9 @@ mod native_model_choice_tests;
 
 #[path = "terminal_socket_pre_enter.rs"]
 mod terminal_socket;
+#[cfg(unix)]
+#[path = "t1212_headed_hermes_acp.rs"]
+mod t1212_headed_hermes_acp;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nexus_harness_core::native_executable::resolve_opencode_executable;
