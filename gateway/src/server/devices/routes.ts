@@ -1,4 +1,6 @@
+import { lstatSync, readFileSync } from "node:fs";
 import { isIP } from "node:net";
+import { join } from "node:path";
 import type { Client } from "@libsql/client";
 import { z } from "zod";
 
@@ -10,7 +12,11 @@ import {
 } from "../auth/requestIdentity";
 import { isLocalOperatorCaller } from "../auth/webAuthMode";
 import { parseCookies } from "../http/cookies";
-import { loadOrCreateNodeSigningIdentity, type NodeSigningIdentity } from "../peer/nodeIdentity";
+import {
+  loadOrCreateNodeSigningIdentity,
+  resolveNexusHome,
+  type NodeSigningIdentity,
+} from "../peer/nodeIdentity";
 import type { PeerLinkManager } from "../peer/manager";
 import { gatewayPeerLinkManager } from "../peer/registry";
 import { broadcastOwnerCredentialsToOwnerPeers } from "../peer/sessionProxy";
@@ -205,6 +211,8 @@ export interface DeviceRoutesDeps {
     request: Request,
     policy: RemoteAccessPolicyState,
   ) => readonly string[];
+  nexusHome?: string;
+  isProcessAlive?: (pid: number) => boolean;
   deviceSessionHub?: DeviceSessionHub;
   syncDeviceAuthority?: DeviceAuthoritySync;
   tunnelClient?: () => TunnelClient | undefined;
@@ -458,6 +466,7 @@ async function dispatchLocalDeviceAdmin(
       now,
     });
     const rpId =
+      resolveLocalWebConsoleRequestRpId(request, policy, deps, defaultRelayUrl) ??
       resolveEffectiveWebAuthnRpId(policy, effectivePublicUrl) ??
       resolveWebAuthnRpId(request.url, policy, defaultRelayUrl);
     return json({ ...chg, rpId }, 200);
@@ -728,7 +737,10 @@ async function dispatchRemoteDeviceAuth(
   const tunnelClient = (deps.tunnelClient ?? gatewayTunnelClient)();
   const tunnelStatus = resolveTunnelStatusSnapshot(policy, tunnelClient);
   const effectivePublicUrl = resolveEffectivePublicUrl(policy, tunnelStatus, signing.nodeId);
-  const webAuthnRpId = enabled ? resolveEffectiveWebAuthnRpId(policy, effectivePublicUrl) : null;
+  const localConsoleRpId = resolveLocalWebConsoleRequestRpId(request, policy, deps);
+  const webAuthnRpId =
+    localConsoleRpId ??
+    (enabled ? resolveEffectiveWebAuthnRpId(policy, effectivePublicUrl) : null);
 
   if (path === "/api/v1/device-auth/info" && method === "GET") {
     const ownerSummary = await getOwnerEnrollmentSummary(db);
@@ -933,10 +945,184 @@ export function resolveEffectivePublicUrl(
   return null;
 }
 
+const WEBCONSOLE_DISCOVERY_MAX_BYTES = 16_384;
+
+function isLoopbackHost(hostname: string): boolean {
+  const unbracketed =
+    hostname.startsWith("[") && hostname.endsWith("]")
+      ? hostname.slice(1, -1)
+      : hostname;
+  const normalized = unbracketed.replace(/\.+$/, "").toLowerCase();
+  return (
+    normalized === "localhost" ||
+    normalized === "::1" ||
+    (isIP(normalized) === 4 && normalized.startsWith("127."))
+  );
+}
+
+function effectiveUrlPort(url: URL): number | null {
+  if (url.port) {
+    const parsed = Number(url.port);
+    return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? parsed : null;
+  }
+  if (url.protocol === "http:") return 80;
+  if (url.protocol === "https:") return 443;
+  return null;
+}
+
+function isOwnProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Fail-closed discovery of the local standalone `nexus-webui` console origins from
+ * `<NEXUS_HOME>/webconsole.json`. Only used for direct loopback requests (never proxied/forwarded)
+ * when the discovery file is a regular, same-user, non-group/world-writable file whose live PID
+ * and loopback `gatewayUrl` match this Gateway's protocol and port.
+ */
+function readVerifiedLocalWebConsoleOrigins(
+  reqUrl: URL,
+  deps: Pick<DeviceRoutesDeps, "nexusHome" | "isProcessAlive">,
+): string[] {
+  const reqPort = effectiveUrlPort(reqUrl);
+  if (reqPort === null) return [];
+  const nexusHome = deps.nexusHome ?? resolveNexusHome();
+  const discoveryPath = join(nexusHome, "webconsole.json");
+  let rawText: string;
+  try {
+    const st = lstatSync(discoveryPath);
+    if (!st.isFile() || st.isSymbolicLink() || st.size <= 0 || st.size > WEBCONSOLE_DISCOVERY_MAX_BYTES) {
+      return [];
+    }
+    if (typeof process.getuid === "function") {
+      if (st.uid !== process.getuid() || (st.mode & 0o022) !== 0) {
+        return [];
+      }
+    }
+    rawText = readFileSync(discoveryPath, "utf8");
+  } catch {
+    return [];
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return [];
+  }
+  const record = parsed as Record<string, unknown>;
+  const pid = record.pid;
+  const port = record.port;
+  const urlRaw = record.url;
+  const gatewayUrlRaw = record.gatewayUrl;
+  if (
+    typeof pid !== "number" ||
+    !Number.isSafeInteger(pid) ||
+    pid <= 0 ||
+    typeof port !== "number" ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535 ||
+    typeof urlRaw !== "string" ||
+    typeof gatewayUrlRaw !== "string"
+  ) {
+    return [];
+  }
+  const checkAlive = deps.isProcessAlive ?? isOwnProcessAlive;
+  if (!checkAlive(pid)) {
+    return [];
+  }
+
+  let consoleUrl: URL;
+  let gatewayUrl: URL;
+  try {
+    consoleUrl = new URL(urlRaw.trim());
+    gatewayUrl = new URL(gatewayUrlRaw.trim());
+  } catch {
+    return [];
+  }
+  if (
+    (consoleUrl.protocol !== "http:" && consoleUrl.protocol !== "https:") ||
+    consoleUrl.username ||
+    consoleUrl.password ||
+    !isLoopbackHost(consoleUrl.hostname) ||
+    effectiveUrlPort(consoleUrl) !== port
+  ) {
+    return [];
+  }
+  if (
+    gatewayUrl.protocol !== reqUrl.protocol ||
+    !isLoopbackHost(gatewayUrl.hostname) ||
+    effectiveUrlPort(gatewayUrl) !== reqPort
+  ) {
+    return [];
+  }
+
+  const out = new Set<string>();
+  out.add(`http://${consoleUrl.host}`);
+  out.add(`https://${consoleUrl.host}`);
+  out.add(`http://localhost:${port}`);
+  out.add(`https://localhost:${port}`);
+  if (consoleUrl.hostname.replace(/\.+$/, "").toLowerCase() === "localhost") {
+    out.add(`http://127.0.0.1:${port}`);
+    out.add(`https://127.0.0.1:${port}`);
+  }
+  return [...out];
+}
+
+function resolveCallerOriginFromHeaders(headers: Headers): string | null {
+  const originHeader = headers.get("origin")?.trim();
+  if (originHeader && originHeader !== "null") {
+    try {
+      return new URL(originHeader).origin;
+    } catch {
+      return null;
+    }
+  }
+  const refererHeader = headers.get("referer")?.trim();
+  if (refererHeader) {
+    try {
+      return new URL(refererHeader).origin;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function resolveLocalWebConsoleRequestRpId(
+  request: Request,
+  policy: Pick<RemoteAccessPolicyState, "carrierMode" | "relayUrl">,
+  deps: Pick<DeviceRoutesDeps, "nexusHome" | "isProcessAlive">,
+  defaultRelayUrl: string | null = resolveDefaultRemoteRelayUrl(),
+): string | null {
+  if (hasForwardedProxyHeaders(request.headers)) return null;
+  let reqUrl: URL;
+  try {
+    reqUrl = new URL(request.url);
+  } catch {
+    return null;
+  }
+  if (!isLoopbackHost(reqUrl.hostname)) return null;
+  const callerOrigin = resolveCallerOriginFromHeaders(request.headers);
+  if (!callerOrigin) return null;
+  const localOrigins = readVerifiedLocalWebConsoleOrigins(reqUrl, deps);
+  if (!localOrigins.includes(callerOrigin)) return null;
+  return resolveWebAuthnRpId(callerOrigin, policy, defaultRelayUrl);
+}
+
 export function resolveAllowedWebAuthnOrigins(
   request: Request,
   policy: RemoteAccessPolicyState,
-  deps: Pick<DeviceRoutesDeps, "allowedWebAuthnOrigins">,
+  deps: Pick<DeviceRoutesDeps, "allowedWebAuthnOrigins" | "nexusHome" | "isProcessAlive">,
   effectivePublicUrl?: string | null,
   nodeId?: string,
 ): readonly string[] {
@@ -981,12 +1167,12 @@ export function resolveAllowedWebAuthnOrigins(
     try {
       const reqUrl = new URL(request.url);
       origins.add(reqUrl.origin);
-      const unbracketed = reqUrl.hostname.startsWith("[") && reqUrl.hostname.endsWith("]")
-        ? reqUrl.hostname.slice(1, -1)
-        : reqUrl.hostname;
-      if (isIP(unbracketed) === 4 && unbracketed.startsWith("127.") || unbracketed === "::1" || unbracketed === "localhost") {
+      if (isLoopbackHost(reqUrl.hostname)) {
         origins.add(`https://${reqUrl.host}`);
         origins.add(`http://${reqUrl.host}`);
+        for (const consoleOrigin of readVerifiedLocalWebConsoleOrigins(reqUrl, deps)) {
+          origins.add(consoleOrigin);
+        }
       }
     } catch {
       // Ignore invalid request URL.

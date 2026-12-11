@@ -687,6 +687,7 @@ export function makeDispatch(deps: DispatchDeps) {
         nodeSigningIdentity: deps.nodeSigningIdentity,
         remoteAccessEnabled: deps.remoteAccessEnabled,
         allowedWebAuthnOrigins: deps.allowedWebAuthnOrigins,
+        nexusHome: deps.commandIngress?.nexusHome,
         deviceSessionHub: deps.deviceSessionHub,
         syncDeviceAuthority: deps.syncDeviceAuthority,
         tunnelClient: deps.tunnelClient,
