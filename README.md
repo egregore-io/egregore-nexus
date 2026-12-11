@@ -249,7 +249,9 @@ default; caller-fenced Chrome DevTools is opt-in with `nexus mcp-hub run
 --chrome-devtools`. Native processes retain their launch configuration until a
 controlled cutover. See [shared browser MCPs](docs/shared-browser-mcp.md).
 
-**Why not A2A or ACP?** Nexus uses ACP for supported headless harness adapters and exposes MCP for agent tools. It routes messages between agents rather than replacing their harness protocols.
+**Why not A2A or ACP?** Nexus uses ACP for supported headless harness adapters and can expose
+[opt-in ACP channels for supported headed sessions](docs/rest-api.md#headed-terminal-structured-bridge-source-only-text--broker-approval-profile).
+It exposes MCP for agent tools and routes messages between agents rather than replacing their harness protocols.
 
 **Why a Rust daemon plus a TypeScript Gateway?** The daemon is the lightweight transport authority on your machine. The Gateway owns durable history, search, and network APIs, including the browser-facing API. The CLI and daemon can run without it. See [Architecture](docs/architecture.md).
 
