@@ -1,11 +1,16 @@
 # Nexus SDK
 
-The Python package currently provides read-only observation of an exact existing
-agent session through the Gateway's canonical retained SSE endpoint. It does not
-start services, wake agents, send input, or manage recordings.
+The [Python](python/README.md) and [JavaScript](javascript/README.md) SDKs expose existing
+Gateway APIs using the caller's bearer token. Their surfaces include agent/runtime reads,
+launch and lifecycle controls, messaging, and exact-session ACP configuration and duplex
+access. The JavaScript package includes TypeScript declarations. The SDKs do not install
+or start Nexus services, bootstrap credentials, or choose an agent's restart policy.
 
-See [the Python reader](python/README.md) for the API, local package installation,
-bounded replay, confirmation, gaps and cleanup. The [shared fixture](fixtures/session-events.v1.json)
+The Python retained-event reader is specifically read-only: it observes an exact existing
+agent session through the Gateway's canonical retained SSE endpoint without waking agents,
+sending input, or managing recordings. See [its package documentation](python/README.md)
+for installation, bounded replay, confirmation, gaps and cleanup.
+The [shared fixture](fixtures/session-events.v1.json)
 contains synthetic examples of every current parent update kind. Canonical agent
 updates are source facts, distinct from AG-UI presentation and terminal bytes.
 
@@ -16,7 +21,7 @@ its request, binding headers, source descriptor and frames under
 when opening each connection, including reconnects. This is not a promise of
 immediate credential revocation for an already open connection.
 
-## Cross-runtime verification
+## Retained-reader cross-runtime verification
 
 After installing the local Python wheel in a disposable Python 3.11+ environment
 and installing Gateway development dependencies:
@@ -33,9 +38,11 @@ submission, and source closure. It uses no host daemon, provider or recording.
 Without `SDK_TEST_PYTHON`, the cross-runtime test is explicitly skipped; ordinary
 Gateway tests do not require Python.
 
-There is no TypeScript client or native recording worker in this package. Child
-lanes, history APIs and recorder integration are not supported by this reader.
+The retained reader does not provide child lanes, history queries or a native recording
+worker. Other SDK APIs are documented in the package READMEs; native recording belongs to
+the separate [PACT recorder integration](../integrations/pact-recorder/README.md).
 No SDK publication or all-platform headed-session qualification is implied.
+
 ## Conditional process recovery
 
 Operator clients can read `agents.recovery_snapshot(agent_id, session_id)` (JavaScript:
