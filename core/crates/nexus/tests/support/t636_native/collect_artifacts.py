@@ -4,6 +4,7 @@ The artifact receipt records exact source/binary hashes and embedded build paths
 Mount the extracted target directory at receipt.targetDir in the disposable runtime
 container so Cargo's CARGO_BIN_EXE paths resolve without touching operator paths.
 """
+import argparse
 import hashlib
 import json
 import os
@@ -13,12 +14,19 @@ import subprocess
 import sys
 import tarfile
 
-root = pathlib.Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip())
+parser = argparse.ArgumentParser()
+parser.add_argument("--source-sha", required=True)
+parser.add_argument("--source-tree", required=True)
+args = parser.parse_args()
+for value in [args.source_sha, args.source_tree]:
+    if len(value) != 40 or any(c not in "0123456789abcdef" for c in value):
+        parser.error("source SHA/tree must be exact 40-character hashes from the bq source receipt")
+root = pathlib.Path(__file__).resolve().parents[6]
 target = pathlib.Path(os.environ["CARGO_TARGET_DIR"]).resolve()
 output = root / "t636-native-artifacts"
 output.mkdir()
-source = {key: subprocess.check_output(["git", "rev-parse", ref], text=True).strip()
-          for key, ref in [("commit", "HEAD"), ("tree", "HEAD^{tree}")]}
+source = {"commit": args.source_sha, "tree": args.source_tree,
+          "authority": "external exact bq/buildbox archive receipt; archive has no Git metadata"}
 command = ["cargo", "test", "--manifest-path", str(root / "core/Cargo.toml"),
            "-p", "egregore-nexus", "--test", "t636_native_recovery",
            "--test", "startup_revive_reboot_e2e", "--no-run", "--message-format=json"]
