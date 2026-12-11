@@ -115,6 +115,12 @@ pub(crate) async fn authorized_grant_for_action(
         .await
         .map_err(|e| e.to_contract_error())?
         .ok_or_else(|| error(codes::NOT_FOUND, "unknown agent"))?;
+    // Self is the shared rule's first step and needs no further facts: decide it before any other
+    // store read. A channel re-check runs while lifecycle boundaries hold the store, and the
+    // target's own session must not wait behind them.
+    if caller.session == *session || caller.agent_id.as_ref().is_some_and(|id| id.0 == agent_id) {
+        return Ok(None);
+    }
     // Authentication evidence the daemon verifies itself: the owner's own peer, then a device
     // (re-checked against its live grant). A device never has reach.
     if crate::daemon::device_authority::is_verified_owner_peer_caller(caller) {

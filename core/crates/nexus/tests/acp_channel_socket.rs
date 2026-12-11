@@ -2656,11 +2656,23 @@ async fn idle_and_after_turn_cancel_notifications_are_noops_that_keep_the_channe
         let result = tokio::time::timeout(std::time::Duration::from_secs(2), read_raw(&mut client))
             .await
             .expect("prompt result, never a reply to the cancel notification");
-        assert_eq!(result.id(), Some(&json!(format!("p{round}"))), "{}", result.raw_json());
+        assert_eq!(
+            result.id(),
+            Some(&json!(format!("p{round}"))),
+            "{}",
+            result.raw_json()
+        );
         assert_eq!(result.value()["result"]["stopReason"], "end_turn");
     }
-    assert!(observed.try_recv().is_err(), "no native effect from either cancel");
-    assert_eq!(driver.closed.load(Ordering::SeqCst), 0, "channel must still be open");
+    assert!(
+        observed.try_recv().is_err(),
+        "no native effect from either cancel"
+    );
+    assert_eq!(
+        driver.closed.load(Ordering::SeqCst),
+        0,
+        "channel must still be open"
+    );
     drop(client);
     tokio::time::timeout(std::time::Duration::from_secs(2), task)
         .await
@@ -2965,9 +2977,11 @@ async fn hold_lifecycle_boundary(
     let task = tokio::spawn(async move {
         state
             .acp_session_state(
+                // The local operator (a human admin): since T-1234 2(b) a non-human admin's reach
+                // stops at protected agents, and this fixture's runtime is admin-tier.
                 &Caller {
                     agent_id: None,
-                    session: SessionId("operator".into()),
+                    session: SessionId("local-operator".into()),
                     name: "operator".into(),
                     project: "demo".into(),
                     tier: Tier::Admin,
