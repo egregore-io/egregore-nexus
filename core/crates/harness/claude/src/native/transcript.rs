@@ -32,6 +32,8 @@ pub struct ClaudeHookRecord {
     pub source: Option<String>,
     /// `PreCompact` trigger (`manual` or `auto`), when present.
     pub trigger: Option<String>,
+    /// `PreCompact` custom instructions (the arguments of `/compact <instructions>`), when present.
+    pub custom_instructions: Option<String>,
     pub valid: bool,
     pub prompt: Option<String>,
     pub agent_id: Option<String>,
@@ -89,6 +91,7 @@ pub fn parse_hook_record(value: &Value, end_offset: u64) -> ClaudeHookRecord {
         .or_else(|| payload.pointer("/message/model").and_then(string_value));
     let source = string_field(payload, &["source"]);
     let trigger = string_field(payload, &["trigger"]);
+    let custom_instructions = string_field(payload, &["custom_instructions"]);
     let task = (kind.as_deref() == Some("SubagentStart"))
         .then(|| {
             string_field(
@@ -177,6 +180,7 @@ pub fn parse_hook_record(value: &Value, end_offset: u64) -> ClaudeHookRecord {
         kind,
         source,
         trigger,
+        custom_instructions,
         valid,
         prompt,
         agent_id,

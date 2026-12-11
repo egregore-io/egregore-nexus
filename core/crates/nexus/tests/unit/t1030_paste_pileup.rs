@@ -202,6 +202,7 @@ impl TerminalWriter for T1030FakeClaude {
                             kind: Some("UserPromptSubmit".into()),
                             source: None,
                             trigger: None,
+                            custom_instructions: None,
                             valid: true,
                             prompt: Some(submitted_entry.clone()),
                             agent_id: None,

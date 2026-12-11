@@ -213,6 +213,19 @@ fn is_verbatim_slash_compact(text: &str) -> bool {
     text.trim().split_whitespace().next() == Some("/compact")
 }
 
+/// A manual `PreCompact` is a receipt only for the `/compact` it describes: its
+/// `custom_instructions` must equal that command's arguments exactly, ignoring only surrounding
+/// whitespace (both empty for a bare `/compact`).
+fn slash_compact_matches_instructions(text: &str, custom_instructions: Option<&str>) -> bool {
+    let Some(args) = text.trim().strip_prefix("/compact") else {
+        return false;
+    };
+    if !(args.is_empty() || args.starts_with(char::is_whitespace)) {
+        return false;
+    }
+    args.trim() == custom_instructions.unwrap_or("").trim()
+}
+
 pub(super) struct ClaudeActivity {
     model_switch: SwitchControl,
     model_switch_worker: bool,
@@ -236,9 +249,11 @@ pub(super) struct ClaudeActivity {
     closed_prompt_ids: VecDeque<String>,
     open_reused_closed_prompt_id: bool,
     /// Set by a manual `PreCompact` (an operator `/compact`, which Claude only runs between
-    /// turns) and consumed by its `SessionStart(source=compact)`. An automatic compaction runs
-    /// inside a foreground turn and never ends it.
-    manual_compact_pending: bool,
+    /// turns) and consumed by its `SessionStart(source=compact)`. Holds the newest native root
+    /// input time seen at `PreCompact`: if newer native input arrives before the completion, the
+    /// completion no longer proves the open turn is stale. An automatic compaction runs inside a
+    /// foreground turn and never ends it.
+    manual_compact_pending: Option<Option<u64>>,
     transcript_turn: ClaudeTurnAncestry,
     /// Root native input time never moves backward within the captured source lifetime. This
     /// survives per-prompt ancestry resets so an old copied root cannot reanchor a newer input.
@@ -630,7 +645,7 @@ impl ClaudeTurnCompletion {
                 open: None,
                 closed_prompt_ids: VecDeque::new(),
                 open_reused_closed_prompt_id: false,
-                manual_compact_pending: false,
+                manual_compact_pending: None,
                 transcript_turn: ClaudeTurnAncestry::default(),
                 transcript_input_at_ms: None,
                 fast_observation_until: None,
@@ -2670,7 +2685,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     state.open = None;
                     state.closed_prompt_ids.clear();
                     state.open_reused_closed_prompt_id = false;
-                    state.manual_compact_pending = false;
+                    state.manual_compact_pending = None;
                     state.ambiguous = false;
                     let dropped_links = state
                         .interrupted
@@ -2910,11 +2925,13 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     }
                 }
                 Some("SessionStart") if record.source.as_deref() == Some("compact") => {
-                    let manual = std::mem::take(&mut state.manual_compact_pending);
+                    let manual = state.manual_compact_pending.take();
                     // Only an operator `/compact` (manual trigger) proves Claude was between
                     // turns, so any still-open turn is stale. An automatic compaction replaces
                     // context inside the foreground turn, which stays owned until its own Stop.
-                    if manual {
+                    // Newer native input since that PreCompact belongs to a later prompt: the
+                    // completion must not erase it.
+                    if manual.is_some_and(|at| at == state.transcript_input_at_ms) {
                         if let Some(open) = state.open.take() {
                             record_closed_prompt_id(
                                 &mut state.closed_prompt_ids,
@@ -2951,7 +2968,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                 }
                 Some("PreCompact") => {
                     let manual = record.trigger.as_deref() == Some("manual");
-                    state.manual_compact_pending = manual;
+                    state.manual_compact_pending = manual.then_some(state.transcript_input_at_ms);
                     for pending in inputs.iter_mut().filter(|pending| {
                         manual
                             && pending.owner == self.owner
@@ -2963,6 +2980,10 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                             && !pending.awaits_our_enter()
                             && matches!(pending.receipt_kind, InputReceiptKind::ExactPrompt)
                             && is_verbatim_slash_compact(&pending.text)
+                            && slash_compact_matches_instructions(
+                                &pending.text,
+                                record.custom_instructions.as_deref(),
+                            )
                     }) {
                         pending.receipt = Some(record.clone());
                         pending.receipt_bound.store(true, Ordering::SeqCst);
