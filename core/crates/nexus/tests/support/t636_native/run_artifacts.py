@@ -67,6 +67,8 @@ if diagnostic:
 else:
     # Final qualification always retains the exact reaper probe and original owned-root smoke.
     commands = [
+        [str(target / artifacts['acp_engine']['path']), '--exact',
+         't636_generic_acp_owner_liveness_tracks_live_exit_and_failed_open_cleanup', '--test-threads=1', '--nocapture'],
         [str(target / artifacts['app_server_supervisor']['path']), '--exact',
          't636_owned_child_reaping_preserves_live_owner_and_reaps_exact_exit', '--test-threads=1', '--nocapture'],
         [str(target / artifacts['startup_revive_reboot_e2e']['path']), '--exact',
@@ -84,8 +86,8 @@ for index, command in enumerate(commands):
         sys.exit(124)
     print('T636_RUNTIME_TEST_EXIT ' + json.dumps({'command': command, 'exit': result.returncode}), flush=True)
     if result.returncode and not code: code = result.returncode
-    if not diagnostic and index in (0, 1) and result.returncode:
-        reason = 'native-reaping-probe-failed' if index == 0 else 'owned-root-smoke-failed'
+    if not diagnostic and index in (0, 1, 2) and result.returncode:
+        reason = ['native-acp-owner-probe-failed', 'native-reaping-probe-failed', 'owned-root-smoke-failed'][index]
         print('T636_RUNTIME_SKIPPED reason=' + reason + ' remaining=' + str(len(commands) - index - 1), flush=True)
         break
 sys.exit(code)

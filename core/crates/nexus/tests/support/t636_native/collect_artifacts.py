@@ -41,6 +41,9 @@ commands = [
     ["cargo", "test", "--manifest-path", str(root / "core/Cargo.toml"),
      "-p", "nexus-harness-codex", "--test", "app_server_supervisor",
      "--no-run", "--message-format=json"],
+    ["cargo", "test", "--manifest-path", str(root / "core/Cargo.toml"),
+     "-p", "nexus-agent", "--test", "acp_engine",
+     "--no-run", "--message-format=json"],
 ]
 artifacts = {}
 for command in commands:
@@ -69,7 +72,8 @@ for command in commands:
         print("T636_ARTIFACT_BUILD_FAILED exit=" + str(code), flush=True)
         sys.exit(code)
 expected = {"nexus", "nexus_fake_codex_app_server", "t636_native_recovery",
-            "startup_revive_reboot_e2e", "app_server_supervisor", "fake_codex_app_server"}
+            "startup_revive_reboot_e2e", "app_server_supervisor", "fake_codex_app_server",
+            "acp_engine", "fake_acp_agent", "nexus_model_fixture_acp"}
 if expected - artifacts.keys():
     raise RuntimeError("missing required binaries: " + str(expected - artifacts.keys()))
 receipt = {"source": source, "targetDir": str(target), "command": commands[0], "additionalCommands": commands[1:], "artifacts": artifacts,
