@@ -695,6 +695,11 @@ fn t1255_reused_prompt_id_on_queued_submit_closes_on_fresh_stop_and_rejects_stal
     // then finishes with Stop carrying a fresh prompt_id `a17fa1b1`.
     owner.observe_hooks(&[submit("13d6773d", 300, 2_014)], Some(300), true);
     assert!(owner.has_open_turn());
+    owner.observe_hooks(&[stop("13d6773d", 350, 2_000)], Some(350), true);
+    assert!(
+        owner.has_open_turn(),
+        "the previous turn's delayed Stop is not proof that its reused-ID successor ended"
+    );
     owner.observe_hooks(&[stop("a17fa1b1", 400, 10_000)], Some(400), true);
     assert!(
         !owner.has_open_turn(),
@@ -780,6 +785,49 @@ struct T1255NoopObserver;
 #[async_trait::async_trait]
 impl nexus_pty::TurnAcceptanceObserver for T1255NoopObserver {
     async fn accepted(&self) {}
+}
+
+#[tokio::test]
+async fn t1255_auto_compaction_does_not_credit_pending_manual_compact() {
+    let owner = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let reg = owner.register_accepted_input("/compact", Arc::new(T1255NoopObserver));
+    let auto = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "PreCompact",
+            "at": 5_000,
+            "payload": {"session_id": "native", "prompt_id": "other-turn", "trigger": "auto"}
+        }),
+        200,
+    );
+    owner.observe_hooks(&[auto], Some(200), true);
+    assert!(
+        !reg.has_bound_receipt() && !reg.was_accepted(),
+        "automatic compaction is not a receipt for a pending user /compact"
+    );
+}
+
+#[test]
+fn t1255_in_turn_auto_compaction_does_not_end_the_foreground_prompt() {
+    let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+    let records = [
+        json!({"event": "UserPromptSubmit", "at": 1_000,
+               "payload": {"session_id": "native", "prompt_id": "p1", "prompt": "hello"}}),
+        json!({"event": "PreCompact", "at": 2_000,
+               "payload": {"session_id": "native", "prompt_id": "p1", "trigger": "auto"}}),
+        json!({"event": "SessionStart", "at": 3_000,
+               "payload": {"session_id": "native", "source": "compact"}}),
+        json!({"event": "Stop", "at": 4_000,
+               "payload": {"session_id": "native", "prompt_id": "p1", "stop_hook_active": false}}),
+    ];
+    for (i, payload) in records.iter().enumerate() {
+        let offset = (i as u64 + 1) * 100;
+        let hook = nexus_harness_claude::native::transcript::parse_hook_record(payload, offset);
+        owner.observe_hooks(&[hook], Some(offset), true);
+        assert_eq!(
+            owner.has_open_turn(), i < 3,
+            "automatic compaction's context replacement is not the foreground Stop (step {})", i
+        );
+    }
 }
 
 #[tokio::test]
