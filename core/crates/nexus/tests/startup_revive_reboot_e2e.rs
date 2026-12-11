@@ -195,7 +195,20 @@ fn scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stoppe
     );
 
     // Intentionally stop the 4th agent on daemon #1.
+    let stopped_manifest = nexus_mux::read_manifest(&env.nexus_home, &stopped_sid)
+        .unwrap()
+        .expect("stopped fixture must initially own its mux host");
     env.cli_ok(&["admin", "remove", "stopped-e2e", "--kill"]);
+    wait_until(
+        Duration::from_secs(3),
+        "operator Stop releases exact native owners",
+        || {
+            !ScratchEnv::pid_is_alive(stopped_manifest.pid as libc::pid_t)
+                && stopped_manifest
+                    .child_pid
+                    .is_none_or(|pid| !ScratchEnv::pid_is_alive(pid as libc::pid_t))
+        },
+    );
 
     // --- Kill Scratch Daemon #1 ---
     let daemon1_codex_pids = ScratchEnv::recorded_pids(&env.codex_pid_log);
@@ -322,15 +335,27 @@ fn scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stoppe
     let cands = sr["candidates"].as_array().unwrap();
     assert_eq!(
         cands.len(),
-        3,
-        "expected exactly 3 surviving candidates: {sr}"
+        4,
+        "expected 3 surviving candidates plus the retained operator-stop fence: {sr}"
     );
-    assert!(
-        cands
-            .iter()
-            .all(|c| c["runtime_id"].as_str() != Some(stopped_sid.as_str())),
-        "intentionally stopped agent must NOT be revived: {sr}"
-    );
+    // Canonical merge_candidates retains the stopped candidate as a durable negative fact;
+    // its presence must never be confused with a revived owner or a charged launch attempt.
+    let stopped_cand = cands
+        .iter()
+        .find(|c| c["runtime_id"].as_str() == Some(stopped_sid.as_str()))
+        .unwrap_or_else(|| panic!("missing retained operator-stop fence: {sr}"));
+    assert_eq!(stopped_cand["state"], "skipped");
+    assert_eq!(stopped_cand["reason_code"], "operator_stopped");
+    assert_eq!(stopped_cand["attempts"], 0);
+    assert_eq!(stopped_cand["notice_status"], "none");
+    assert_eq!(stopped_cand["supervision"]["desired"], "operator_stopped");
+    assert_eq!(stopped_cand["supervision"]["report"]["state"], "disabled");
+    assert!(!ScratchEnv::pid_is_alive(
+        stopped_manifest.pid as libc::pid_t
+    ));
+    assert!(stopped_manifest
+        .child_pid
+        .is_none_or(|pid| !ScratchEnv::pid_is_alive(pid as libc::pid_t)));
     for adopted_sid in [&agy_sid, &claude_sid] {
         let c = cands
             .iter()
