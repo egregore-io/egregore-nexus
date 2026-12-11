@@ -85,10 +85,10 @@ while True:
             if in_paste:
                 buf += ch
             elif ch == "\r":
-                submitted = buf.strip()
+                submitted = buf
                 buf = ""
                 draw("")
-                if submitted:
+                if submitted.strip():
                     fixture.input(submitted)
                     # Hooks alone cannot acknowledge current Claude delivery. Preserve the exact
                     # submitted text in a native transcript user row before reporting completion.

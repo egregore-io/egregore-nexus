@@ -51,9 +51,9 @@ print("T636_LOCAL_RUNTIME_RECEIPT " + json.dumps({"source": receipt["source"],
     "network": "none", "privatePid": True, "memory": "8g", "cpus": 6,
     "mounts": [str(args.source.resolve()), str((args.artifacts / "target").resolve())]}), flush=True)
 program = r'''
-import json, pathlib, subprocess, sys
+import json, os, pathlib, subprocess, sys
 from gi.repository import Gio, GLib
-receipt = json.loads(sys.argv[1])
+receipt = json.loads(os.environ.pop('T636_ARTIFACT_RECEIPT'))
 target = pathlib.Path(receipt['targetDir'])
 artifacts = receipt['artifacts']
 commands = [
@@ -70,7 +70,7 @@ for command in commands:
     if result.returncode and not code: code = result.returncode
 sys.exit(code)
 '''
-command = ["docker", "run", "--rm", "--network", "none", "--ipc", "private",
+command = ["docker", "run", "--rm", "--interactive", "--network", "none", "--ipc", "private",
     "--memory", "8g", "--cpus", "6", "--cpu-shares", "128", "--blkio-weight", "100",
     "--pids-limit", "1024", "--read-only", "--tmpfs", "/tmp:rw,exec,size=1g",
     "--mount", "type=bind,source=" + str(args.source.resolve()) + ",target=/work/source,readonly",
@@ -79,7 +79,8 @@ command = ["docker", "run", "--rm", "--network", "none", "--ipc", "private",
     "--env", "CODEX_HOME=/tmp/t636-home/.codex", "--env", "NEXUS_NO_SYSTEMD_SCOPE=1",
     "--env", "NEXUS_NO_AUTOSTART=1", "--env", "NEXUS_NO_SETUP=1",
     "--env", "NEXUS_EDGE_BIND=127.0.0.1:44163", "--env", "NEXUS_GATEWAY_PORT=44164",
-    "--workdir", "/work/source", args.image, "/usr/bin/python3", "-c", program, json.dumps(receipt)]
+    "--env", "T636_ARTIFACT_RECEIPT=" + json.dumps(receipt),
+    "--workdir", "/work/source", args.image, "/usr/bin/python3", "-"]
 with args.lock.open("a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
-    sys.exit(subprocess.run(command).returncode)
+    sys.exit(subprocess.run(command, input=program, text=True).returncode)

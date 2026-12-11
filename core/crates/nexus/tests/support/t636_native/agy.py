@@ -81,10 +81,10 @@ while True:
             if in_paste:
                 buf += ch
             elif ch == "\r":
-                submitted = buf.strip()
+                submitted = buf
                 buf = ""
                 draw("")
-                if submitted:
+                if submitted.strip():
                     fixture.input(submitted)
                     emit("PreInvocation", {"hookEventName": "PreInvocation", "conversationId": conv_id, "invocationNum": 0, "cwd": cwd, "lastUserInput": submitted, "modelName": "fake-agy"})
                     emit("Stop", {"hookEventName": "Stop", "conversationId": conv_id, "cwd": cwd, "fullyIdle": True, "lastUserInput": submitted, "modelName": "fake-agy"})

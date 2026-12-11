@@ -104,6 +104,31 @@ impl<'a> Controller<'a> {
             .collect()
     }
 
+    fn native_identity_ready(&self) {
+        wait_for("native root persisted before the deliberate crash", || {
+            self.rt.block_on(async {
+                let db = libsql::Builder::new_local(self.env.nexus_home.join("nexus.db"))
+                    .build()
+                    .await
+                    .unwrap();
+                let mut rows = db
+                    .connect()
+                    .unwrap()
+                    .query(
+                        "SELECT native_resume_key FROM identity_sessions WHERE runtime_id=?1",
+                        libsql::params![self.sid.as_str()],
+                    )
+                    .await
+                    .unwrap();
+                rows.next()
+                    .await
+                    .unwrap()
+                    .and_then(|row| row.get::<String>(0).ok())
+                    .is_some_and(|key| !key.is_empty())
+            })
+        });
+    }
+
     fn running(&self) {
         wait_for("same session has one running native owner", || {
             let snapshot = self.snapshot();
@@ -292,7 +317,7 @@ fn qualify(harness: &str) {
     let mut env = ScratchEnv::new();
     fs::write(
         env.nexus_home.join("nexus.toml"),
-        "revive_on_startup = false\nheartbeat_ttl_ms = 2000\n",
+        "revive_on_startup = true\nheartbeat_ttl_ms = 2000\nrevive_crash_loop_window_ms = 1000\nrevive_base_backoff_ms = 200\nrevive_max_backoff_ms = 500\n",
     )
     .unwrap();
     env.start_daemon("t636-native.log");
@@ -323,6 +348,7 @@ fn qualify(harness: &str) {
     };
     controller.aid = controller.snapshot()["agentId"].as_str().unwrap().into();
     controller.running();
+    controller.native_identity_ready();
     controller.silent();
 
     for mode in ["crash", "ordinary", "simulated-quota"] {
@@ -333,8 +359,9 @@ fn qualify(harness: &str) {
             );
         }
         controller.exit(mode);
+        // Outwait both the old readiness sampler and one heartbeat TTL.
         // No daemon built-in continuous controller may silently replace the owner.
-        std::thread::sleep(Duration::from_millis(350));
+        std::thread::sleep(Duration::from_millis(2200));
         assert!(controller.alive().is_empty());
         controller.silent();
         if mode == "simulated-quota" {
