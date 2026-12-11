@@ -375,31 +375,24 @@ fn scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stoppe
     let operator_after: serde_json::Value =
         serde_json::from_str(&env.cli_ok(&["whoami", "--json"])).unwrap();
     assert_eq!(operator_after["sessionId"], operator["sessionId"]);
-    for (target, body) in [
-        ("agy-e2e", "PING_AGY"),
-        ("claude-e2e", "PING_CLAUDE"),
-        ("codex-e2e", "PING_CODEX"),
+    assert_eq!(operator_after["name"], "operator");
+    let mut probes = Vec::new();
+    for (target, sid, body) in [
+        ("agy-e2e", agy_sid.as_str(), "PING_AGY"),
+        ("claude-e2e", claude_sid.as_str(), "PING_CLAUDE"),
+        ("codex-e2e", codex_sid.as_str(), "PING_CODEX"),
     ] {
-        let out = env.cli_as_operator(&["dm", target, "-m", body]);
+        let out = env.cli_as_operator(&["dm", target, "-m", body, "--json"]);
         assert!(
             out.status.success(),
             "dm {target} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        let ack: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let message_id = ack["messageId"].as_str().unwrap().to_owned();
+        assert!(message_id.starts_with("m_"));
+        probes.push((message_id, target, sid, body));
     }
-
-    // The first operator send lazily provisions its durable human identity and binds the
-    // local-operator session (Identity::ensure_owner_identity). Resolve it after those sends.
-    let operator_recipient: serde_json::Value =
-        serde_json::from_str(&env.cli_ok(&["whoami", "--json"])).unwrap();
-    assert_eq!(operator_recipient["sessionId"], "local-operator");
-    assert_eq!(operator_recipient["name"], "operator");
-    assert_eq!(operator_recipient["role"], "owner");
-    let operator_agent_id = operator_recipient["agentId"].as_str().unwrap();
-    assert!(
-        operator_agent_id.starts_with("h_"),
-        "expected durable human operator ID: {operator_recipient}"
-    );
 
     // Local-operator DMs are committed read-view rows, deliberately without an in_flight
     // runtime inbox (see command_intents_message_post's local-operator DM control). Preserve
@@ -430,6 +423,31 @@ fn scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stoppe
         );
         result["rows"].as_array().unwrap().clone()
     };
+    // IPC whoami intentionally leaves local-operator.agentId null. Resolve the durable
+    // human sender from these exact committed CLI message IDs, never from an arbitrary reply.
+    let ingress = export("messages");
+    let mut operator_ids = Vec::new();
+    for (message_id, target, sid, body) in &probes {
+        let rows: Vec<_> = ingress
+            .iter()
+            .filter(|m| m["message_id"] == message_id.as_str())
+            .collect();
+        assert_eq!(rows.len(), 1, "exact committed operator probe {message_id}");
+        let message = rows[0];
+        let candidate = cands.iter().find(|c| c["runtime_id"] == *sid).unwrap();
+        assert_eq!(message["from_name"], "operator");
+        assert_eq!(message["sender_session_id"], "local-operator");
+        assert_eq!(message["to_name"], *target);
+        assert_eq!(message["to_agent_id"], candidate["agent_id"]);
+        assert_eq!(message["kind"], "dm");
+        assert_eq!(message["body"], *body);
+        let human_id = message["from_agent_id"].as_str().unwrap();
+        assert!(human_id.starts_with("h_"));
+        operator_ids.push(human_id.to_owned());
+    }
+    assert_eq!(operator_ids.len(), 3);
+    assert!(operator_ids.iter().all(|id| id == &operator_ids[0]));
+    let operator_agent_id = operator_ids[0].as_str();
     let mut committed_counts = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
