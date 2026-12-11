@@ -86,4 +86,8 @@ finally:
 
 `Controller.run(asyncio.Event())` accepts an explicit stop event. Structured notifications contain
 agent/session IDs and bounded categories only, never log contents, provider responses or tokens.
-All tests use fake clocks/transports and temporary ledgers; no operator Nexus home is accessed.
+Unit tests use fake clocks/transports and temporary ledgers. The separately invoked
+`tests/e2e_gateway.py` connects this controller and the SDK to a disposable real Gateway and daemon,
+with a native protocol fixture and fresh test-only operator credentials. Native harness qualification
+uses remote-built binaries in a private runtime container. These checks use no operator Nexus home,
+provider account or model API; simulated availability recovery does not prove real quota renewal.
