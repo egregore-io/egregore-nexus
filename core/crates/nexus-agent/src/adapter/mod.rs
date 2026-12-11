@@ -726,6 +726,12 @@ pub trait Adapter: Send + Sync {
         true
     }
 
+    /// Native owner observation independent of adapter readiness. Unknown physical ownership
+    /// must remain unknown to conditional recovery; legacy adapters retain their explicit bool.
+    fn native_owner_alive(&self) -> Option<bool> {
+        Some(self.is_alive())
+    }
+
     /// Install the REALTIME relay channel for the turn about to be injected: each renderable
     /// `session/update` is forwarded as it arrives, so the caller emits bounded `agent.update`
     /// deltas (true streaming). An oversized provider text update may normalize into multiple

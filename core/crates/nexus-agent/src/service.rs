@@ -1203,7 +1203,7 @@ impl Agent {
             .lock()
             .unwrap()
             .get(session)
-            .map(|entry| entry.adapter.is_alive())
+            .and_then(|entry| entry.adapter.native_owner_alive())
     }
 
     /// True only if the session has a USABLE (non-errored) adapter — i.e. a turn can actually be

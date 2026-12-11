@@ -537,7 +537,12 @@ impl AppState {
                 {
                     Some(Some(true)) => nexus_contracts::RecoveryStatus::Running,
                     Some(Some(false)) => nexus_contracts::RecoveryStatus::Exited,
-                    Some(None) if confirmed_absent => nexus_contracts::RecoveryStatus::Exited,
+                    Some(None)
+                        if confirmed_absent
+                            && self.agent_concrete.as_ref().is_some_and(|agent| !agent.has_session(sid)) =>
+                    {
+                        nexus_contracts::RecoveryStatus::Exited
+                    }
                     _ => nexus_contracts::RecoveryStatus::Unverified,
                 },
             );

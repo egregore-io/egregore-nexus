@@ -61,7 +61,9 @@ use tokio::process::Command;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use tracing::{debug, info, warn};
 
-use nexus_common::process_ids::runtime_process_ids_for_pid;
+use nexus_common::process_ids::{
+    probe_process_identity, runtime_process_ids_for_pid, ProcessIdentity, ProcessIdentityProbe,
+};
 use nexus_common::{NexusError, RuntimeProcessIds};
 use nexus_contracts::{HarnessId, TurnObservation, TurnObservationStamp, TurnState};
 
@@ -436,6 +438,24 @@ async fn terminate_child_process_tree(
 
     let _ = child.start_kill();
     let _ = child.wait().await;
+}
+
+/// This is a retained Child-handle fact, not a PID-only inference. Keep uncertainty when wait or
+/// bounded descendant cleanup failed. On non-Unix platforms the owned Child handle is the tree
+/// authority used by the existing termination path; no Linux process probe is substituted.
+fn owned_child_cleanup_confirmed(child: &mut tokio::process::Child, pgid: Option<u32>) -> bool {
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        pgid.is_some_and(|pgid| !process_group_exists(pgid))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+        true
+    }
 }
 
 #[cfg(unix)]
@@ -1820,6 +1840,10 @@ pub struct AcpEngine {
     child_pid: std::sync::atomic::AtomicU32,
     /// Child process group captured from `/proc/<pid>/stat` at spawn time.
     child_pgid: std::sync::atomic::AtomicU32,
+    /// Generation captured from the owned Child, never inferred from a later PID occupant.
+    child_identity: Mutex<Option<ProcessIdentity>>,
+    /// Set only after the owned Child has been reaped and its process group cleanup completed.
+    child_exit_confirmed: Mutex<Arc<std::sync::atomic::AtomicBool>>,
     /// Optional harness identity used only to classify structured ACP prompt failures before they
     /// flatten into `session/prompt failed: ...` strings. Engines without a harness keep legacy
     /// generic error behavior.
@@ -2128,6 +2152,8 @@ impl AcpEngine {
             kill_tx: Mutex::new(None),
             child_pid: std::sync::atomic::AtomicU32::new(0),
             child_pgid: std::sync::atomic::AtomicU32::new(0),
+            child_identity: Mutex::new(None),
+            child_exit_confirmed: Mutex::new(Arc::new(std::sync::atomic::AtomicBool::new(false))),
             harness: None,
             init_timeout: INIT_TIMEOUT,
             session_open_timeout: SESSION_OPEN_TIMEOUT,
@@ -2926,6 +2952,31 @@ impl AcpEngine {
         Some(RuntimeProcessIds { os_pid, os_pgid })
     }
 
+    /// Physical ownership of this engine's exact spawned child. Connection/readiness caches are
+    /// not exit evidence. Unreadable identities and another PID generation remain unknown until
+    /// the task owning the Child positively reaps it and completes process-group cleanup.
+    pub fn native_owner_alive(&self) -> Option<bool> {
+        if self.spawned_pid().is_none()
+            || self.child_exit_confirmed.lock().unwrap().load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Some(false);
+        }
+        let expected = (*self.child_identity.lock().unwrap())?;
+        match probe_process_identity(expected.ids.os_pid) {
+            ProcessIdentityProbe::Found(current)
+                if current.ids == expected.ids
+                    && current.start_time_ticks.is_some()
+                    && current.start_time_ticks == expected.start_time_ticks
+                    && current.is_live =>
+            {
+                Some(true)
+            }
+            // Even a missing root may still have owned descendants; only completed cleanup
+            // publishes false. The existing connection task already waits/reaps that exact Child.
+            _ => None,
+        }
+    }
+
     /// True once a live connection has been established.
     pub async fn is_connected(&self) -> bool {
         self.conn.lock().await.is_some()
@@ -2963,7 +3014,11 @@ impl AcpEngine {
             guard.take()
         };
         let killed_early = if let Some(mut child) = early_child {
+            let pgid = child.id();
             terminate_child_process_tree(&mut child, PROCESS_TREE_TERM_GRACE, "early kill").await;
+            if owned_child_cleanup_confirmed(&mut child, pgid) {
+                self.child_exit_confirmed.lock().unwrap().store(true, std::sync::atomic::Ordering::Release);
+            }
             info!(target: "nexus_agent::acp", "kill: terminated process group via Arc (early-kill path, before run_connection took ownership)");
             true
         } else {
@@ -3070,6 +3125,11 @@ impl AcpEngine {
 
         // Record the PID immediately so kill() diagnostics and tests can verify process liveness.
         if let Some(pid) = child.id() {
+            *self.child_exit_confirmed.lock().unwrap() = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            *self.child_identity.lock().unwrap() = match probe_process_identity(pid) {
+                ProcessIdentityProbe::Found(identity) => Some(identity),
+                _ => None,
+            };
             self.child_pid
                 .store(pid, std::sync::atomic::Ordering::Release);
             if let Some(entry) = runtime_process_ids_for_pid(pid) {
@@ -3174,6 +3234,7 @@ impl AcpEngine {
             stdin,
             stdout,
             child_arc,
+            Arc::clone(&self.child_exit_confirmed.lock().unwrap()),
             Arc::clone(&self.updates),
             Arc::clone(&self.evidence),
             connection_owner.clone(),
@@ -5435,6 +5496,7 @@ async fn run_connection(
     stdin: tokio::process::ChildStdin,
     stdout: tokio::process::ChildStdout,
     child_arc: Arc<Mutex<Option<tokio::process::Child>>>,
+    child_exit_confirmed: Arc<std::sync::atomic::AtomicBool>,
     updates: Arc<TurnActivity>,
     evidence: Arc<Mutex<PromptEvidence>>,
     connection_owner: String,
@@ -6044,7 +6106,6 @@ async fn run_connection(
     // terminate the owned child's process group. The Arc backstop in kill() covers the narrow
     // window before this take() runs (init handshake phase).
     let mut child = child_arc.lock().unwrap().take();
-    #[cfg(unix)]
     let child_pgid = child.as_ref().and_then(|c| c.id());
 
     // Race four outcomes:
@@ -6104,6 +6165,10 @@ async fn run_connection(
                 debug!("ACP connection closed with error (no child)");
             }
         }
+    }
+
+    if child.as_mut().is_some_and(|child| owned_child_cleanup_confirmed(child, child_pgid)) {
+        child_exit_confirmed.store(true, std::sync::atomic::Ordering::Release);
     }
 
     // Signal that the connection has ended, cancel all supervised permission tasks, and join them

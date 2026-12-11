@@ -2785,6 +2785,48 @@ async fn adapter_is_object_safe_and_shareable() {
     );
 }
 
+/// T-636: physical liveness follows the exact owned child, including external exit and
+/// confirmed failed-open cleanup. A live generic adapter must never inherit the trait's default.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t636_generic_acp_owner_liveness_tracks_live_exit_and_failed_open_cleanup() {
+    use nexus_agent::adapter::SpawnSpecAdapter;
+    use std::time::Duration;
+    let adapter = SpawnSpecAdapter::new(
+        HarnessId::new("other").unwrap(), fake_command(), LaunchCtx::default(),
+    );
+    assert_eq!(adapter.native_owner_alive(), Some(false));
+    adapter.open_session().await.unwrap();
+    assert_eq!(adapter.native_owner_alive(), Some(true));
+    assert!(adapter.is_alive());
+    let pid = adapter.runtime_process_ids().unwrap().os_pid;
+    // SAFETY: this PID belongs to the child just spawned by this private test adapter.
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while adapter.native_owner_alive() != Some(false) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("owned child exit and group cleanup must be retained");
+    assert!(!adapter.is_alive());
+    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+
+    let engine = AcpEngine::new().with_session_open_timeout(Duration::from_millis(100));
+    let mut command = fake_command();
+    command.env.push(("FAKE_ACP_FAIL_SESSION_NEW".into(), "1".into()));
+    engine.spawn_and_initialize(&command).await.unwrap();
+    assert_eq!(engine.native_owner_alive(), Some(true));
+    assert!(engine.new_session(None, &LaunchCtx::default()).await.is_err());
+    assert_eq!(engine.native_owner_alive(), Some(false), "completed failed-open cleanup is affirmative absence");
+
+    let never_spawned = SpawnSpecAdapter::new(
+        HarnessId::new("other").unwrap(),
+        HarnessCommand { program: "/t636-missing-private-fixture".into(), ..Default::default() },
+        LaunchCtx::default(),
+    );
+    assert!(never_spawned.open_session().await.is_err());
+    assert_eq!(never_spawned.native_owner_alive(), Some(false), "failed OS spawn created no owner");
+}
+
 /// `AcpEngine::kill()` terminates a real spawned child process group.
 ///
 /// This test exercises the FULL kill path including the race that was the original bug:
