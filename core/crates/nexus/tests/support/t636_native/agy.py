@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json, os, select, subprocess, sys, termios, tty, uuid, time
+from datetime import datetime, timezone
 from controls import NativeFixture
 with open(os.environ["NEXUS_NATIVE_PID_LOG"], "a", encoding="utf-8") as _pf:
     _pf.write(f"{os.getpid()}\n")
@@ -22,9 +23,17 @@ fixture = NativeFixture("agy", conv_id)
 
 hook_path = os.path.join(nhome, "antigravity-sessions", sid, "bridge", "hooks.jsonl")
 os.makedirs(os.path.dirname(hook_path), exist_ok=True)
+transcript_path = os.path.join(os.environ["HOME"], ".gemini", "antigravity-cli", "brain", conv_id,
+                               ".system_generated", "logs", "transcript_full.jsonl")
+os.makedirs(os.path.dirname(transcript_path), exist_ok=True)
+with open(transcript_path, "a+", encoding="utf-8") as transcript:
+    transcript.seek(0)
+    step_index = sum(1 for line in transcript if line.strip())
+
 def emit(ev, payload):
     with open(hook_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps({"event": ev, "at": int(time.time() * 1000), "payload": payload}) + "\n")
+        f.write(json.dumps({"event": ev, "at": int(time.time() * 1000),
+                            "payload": {**payload, "transcriptPath": transcript_path}}) + "\n")
         f.flush()
 
 emit("SessionStart", {"hookEventName": "SessionStart", "conversationId": conv_id, "cwd": cwd, "modelName": "fake-agy"})
@@ -86,6 +95,15 @@ while True:
                 draw("")
                 if submitted.strip():
                     fixture.input(submitted)
+                    # Hooks describe lifecycle; only agy's native USER_INPUT transcript row
+                    # confirms ingestion. Emit it only after this actual PTY Enter was consumed.
+                    with open(transcript_path, "a", encoding="utf-8") as transcript:
+                        transcript.write(json.dumps({"step_index": step_index, "source": "USER_EXPLICIT",
+                            "type": "USER_INPUT", "status": "DONE",
+                            "created_at": datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z"),
+                            "content": "<USER_REQUEST>\n" + submitted + "\n</USER_REQUEST>"}) + "\n")
+                        transcript.flush()
+                    step_index += 1
                     emit("PreInvocation", {"hookEventName": "PreInvocation", "conversationId": conv_id, "invocationNum": 0, "cwd": cwd, "lastUserInput": submitted, "modelName": "fake-agy"})
                     emit("Stop", {"hookEventName": "Stop", "conversationId": conv_id, "cwd": cwd, "fullyIdle": True, "lastUserInput": submitted, "modelName": "fake-agy"})
                     fixture.completed()
