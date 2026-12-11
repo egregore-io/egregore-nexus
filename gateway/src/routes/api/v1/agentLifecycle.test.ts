@@ -264,7 +264,11 @@ describe("T-636 neutral recovery", () => {
     const res = await f.dispatch(recovery());
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual(recoverySnapshot);
-    expect(f.daemonQuery).toHaveBeenCalledWith("recoverySnapshot", { sessionId: "s_ben_old" });
+    expect(f.daemonQuery).toHaveBeenCalledWith(
+      "recoverySnapshot",
+      { sessionId: "s_ben_old" },
+      expect.objectContaining({ kind: "human", name: "operator", tier: "admin" }),
+    );
     expect(f.enqueue).not.toHaveBeenCalled();
     expect(f.submit).not.toHaveBeenCalled();
   });
