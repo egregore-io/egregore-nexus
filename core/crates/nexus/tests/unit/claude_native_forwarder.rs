@@ -307,6 +307,58 @@ fn t1254_stop_snapshot_cannot_settle_after_new_native_input_before_its_hook() {
 }
 
 #[test]
+fn t1254_stop_snapshot_cannot_settle_after_distinct_input_in_the_same_millisecond() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = t937_owner(&path);
+    let old = t937_native_rows()[0].clone();
+    t937_write_rows(&path, std::slice::from_ref(&old));
+    t937_poll(&owner, &path);
+    let stop = owner.open_turn_snapshot_for_stop().unwrap();
+
+    t937_write_rows(&path, &[json!({
+        "type":"user", "isSidechain":false, "sessionId":"native", "uuid":"root-user-new",
+        "parentUuid":"root-user-old", "promptId":"prompt-new", "timestamp":old["timestamp"],
+        "message":{"role":"user", "content":"a distinct queued prompt"}
+    })]);
+    t937_poll(&owner, &path);
+    assert!(owner.has_open_turn(), "the new submit hook has not arrived yet");
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+
+    assert!(
+        !owner.close_interrupted_open_turn_returned_to_composer(&stop),
+        "a distinct native input invalidates the prior Stop even at the same timestamp"
+    );
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+}
+
+#[test]
+fn t1254_stop_cannot_settle_hook_when_native_input_was_already_ahead_at_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = t937_owner(&path);
+    t937_write_rows(&path, &[
+        t937_native_rows()[0].clone(),
+        json!({"type":"user", "isSidechain":false, "sessionId":"native", "uuid":"root-user-new",
+            "parentUuid":"root-user-old", "promptId":"prompt-new", "timestamp":"2026-12-03T02:30:12.813Z",
+            "message":{"role":"user", "content":"a distinct queued prompt"}}),
+    ]);
+    t937_poll(&owner, &path);
+    assert!(owner.has_open_turn(), "the new submit hook has not arrived yet");
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+
+    if let Some(stop) = owner.open_turn_snapshot_for_stop() {
+        assert!(
+            !owner.close_interrupted_open_turn_returned_to_composer(&stop),
+            "a new Stop snapshot cannot prove idle for a stale hook when native input is ahead"
+        );
+    }
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+}
+
+#[test]
 fn t937_native_interruption_respects_eof_history_and_exact_source_continuity() {
     for case in [
         "historical",
