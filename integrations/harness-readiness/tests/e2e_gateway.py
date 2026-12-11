@@ -326,6 +326,16 @@ async def qualify(args):
             await asyncio.sleep(1.1)  # Explicit configured backoff, not a readiness/model probe.
             await Controller(race, config, ledger, notify=events.append).once()
             assert race.did_stop
+            raced = ledger.pending(agent)
+            assert raced and raced['command'], 'Stop race did not reach real conditional recovery ingress'
+
+            async def race_rejected():
+                status = await client.agents.lifecycle_status(agent, raced['command'], session)
+                assert status['action'] == 'recover' and status['phase'] != 'resumed', \
+                    'conditional recovery overrode operator Stop'
+                return status if status['phase'] in ('failed', 'cancelled') else None
+
+            rejected = await wait_until('raced recovery terminal rejection', race_rejected)
             await asyncio.sleep(1.1)
             await controller.once()
             stopped = await client.agents.recovery_snapshot(agent, session)
@@ -335,6 +345,7 @@ async def qualify(args):
             print('T636_POLICY_E2E_RECEIPT ' + json.dumps({'result': 'passed', 'agentId': agent,
                   'sessionId': session, 'nativeIdentityPreserved': True, 'nativeLaunches': 2,
                   'recoverLifecyclePhase': 'resumed', 'stopAfterSnapshot': 'stays_down',
+                  'racedRecoveryPhase': rejected['phase'],
                   'syntheticInputs': 0, 'modelTurns': 0, 'bearer': 'canonical_private_operator',
                   'nexusSha256': digest(args.nexus_bin), 'nodeSha256': digest(args.node_bin),
                   'gatewaySha256': digest(args.gateway_root / 'dist-gateway/headless.mjs')}), flush=True)
