@@ -56,8 +56,8 @@ agents).
   `MemoryMax` enforces the aggregate cgroup hard cap without setting `memory.oom.group=1` (kernel
   cgroup v2 default is `0`). Reaching `MemoryMax` may therefore trigger a kernel OOM kill of an
   individual descendant process while leaving the scope root alive, rather than stopping the entire
-  scope. Existing bounded supervision and same-conversation recovery only run if the managed owner
-  process actually exits or becomes unhealthy.
+  scope. Conditional same-conversation recovery requires the managed owner to have exited;
+  an unhealthy or unresponsive owner that is still alive does not authorize recovery.
 - **Honest fallback & adoption boundary:** existing adopted mux hosts and adopted `codex app-server`
   sockets keep their original cgroup limits until their next natural restart. On non-Linux hosts,
   environments where the user systemd manager is unavailable or stalls past the bounded probe

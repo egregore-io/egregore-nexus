@@ -113,4 +113,3 @@ class Controller:
                 self.ledger.finish(pending['key'], 'rejected')
             raise
         self.ledger.sent(pending['key'], now, receipt['commandId'])
-
