@@ -1751,9 +1751,6 @@ async fn handle_local_session_queue_read(
     let is_device_caller = caller
         .as_ref()
         .is_some_and(|c| c.device_authority.is_some());
-    let is_owner_peer_caller = caller
-        .as_ref()
-        .is_some_and(super::device_authority::is_verified_owner_peer_ipc_caller);
     if let Some(evidence) = caller.as_ref().filter(|_| is_device_caller) {
         if let Err(error) = super::device_authority::verify_remote_device_authority(
             &state.store,
@@ -1766,10 +1763,9 @@ async fn handle_local_session_queue_read(
         {
             return store_failure(request_id, error);
         }
-    } else if !is_owner_peer_caller
-        && !caller
-            .as_ref()
-            .is_some_and(is_local_operator_or_gateway_owner)
+    } else if !caller
+        .as_ref()
+        .is_some_and(is_local_operator_or_gateway_owner)
     {
         return failure(
             request_id,
@@ -1809,8 +1805,6 @@ async fn handle_local_session_queue_read(
     }
     let requester = if is_device_caller {
         caller.clone()
-    } else if is_owner_peer_caller {
-        resolve_queue_requester(state, request.project.as_deref(), caller.as_ref()).await
     } else if request.requester.is_some() {
         resolve_queue_requester(
             state,
