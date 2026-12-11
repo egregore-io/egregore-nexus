@@ -18,6 +18,11 @@ An authenticated human admin/operator can read `GET /api/v1/agents/:agentId/reco
 
 The optional tool submits the existing lifecycle endpoint with `{ sessionId, action: "recover", expectedRevision }` and a durable idempotency key. Gateway enqueues `harness.recover`; daemon `recover` accepts exactly `{ sessionId, expectedRevision }`. Under the existing lifecycle/spawn fences it rechecks the exact agent/runtime, desired running intent, revision, replacement and native absence. A claim advances the revision, and a newer Stop or replacement defeats native publication. It returns the same canonical session ID, never a fresh conversation.
 
+A successor retains ownership after it exits: an older superseded session does not become eligible
+again merely because no runtime is active or boot revival is disabled. Deliberate operator Resume
+can select an exact historical session through its existing validation. Reaping a kernel-confirmed
+owned child releases process resources without opening a replacement or changing recovery policy.
+
 Conditional recovery does not clear Stop, reset a retry budget, choose a schedule, inject an initial/wake message or probe a model. The command journal and optional tool reconcile uncertain acceptance by replaying the original key/body, even if the claim itself already advanced intent. An unknown response is not proof of non-delivery. Current peer lifecycle forwarding is unchanged; the readiness tool targets the owning node's Gateway directly.
 
 ## Optional operator policy
