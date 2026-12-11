@@ -16,7 +16,8 @@ use super::jsonrpc::{CodexRpcError, JsonRpc, Notification, REQUEST_TIMEOUT};
 use super::policy::CodexPolicy;
 use super::protocol::{
     initialize_params, method, thread_archive_params, thread_compact_params,
-    thread_loaded_list_params, thread_read_saved_params, thread_resume_params_with_config,
+    thread_loaded_list_params, thread_read_metadata_params, thread_read_saved_params,
+    thread_resume_params_with_config,
     thread_start_params_with_config, thread_unarchive_params, turn_interrupt_params,
     turn_start_params, turn_steer_params, ThreadLaunchConfig,
 };
@@ -419,6 +420,13 @@ impl CodexAppServerClient {
     pub async fn thread_read_saved(&self, thread_id: &str) -> Result<Value, CodexRpcError> {
         self.rpc
             .request(method::THREAD_READ, thread_read_saved_params(thread_id))
+            .await
+    }
+
+    /// Read lightweight thread metadata (`thread.id`, `thread.status`) without hydrating turns.
+    pub async fn thread_read_metadata(&self, thread_id: &str) -> Result<Value, CodexRpcError> {
+        self.rpc
+            .request(method::THREAD_READ, thread_read_metadata_params(thread_id))
             .await
     }
 

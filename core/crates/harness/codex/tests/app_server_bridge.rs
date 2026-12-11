@@ -3242,8 +3242,8 @@ async fn t1197_deferred_mail_case(hold_archive_reply: bool) {
         assert!(tokio::time::Instant::now() < held_until + Duration::from_secs(5));
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    // The dispatcher preserves claim attempts for audit; they are not native sends.
-    if held.0 != "notified" || held.1 == 0 || held.2.is_some() || held.3.is_some() {
+    // Deferred pre-entry retries undo the claim increment so attempt_count stays 0 while held.
+    if held.0 != "notified" || held.1 != 0 || held.2.is_some() || held.3.is_some() {
         dispatch.abort();
         bridge2.finalize_for_shutdown().await;
         bridge1.finalize_for_shutdown().await;
@@ -3318,6 +3318,10 @@ async fn t1197_deferred_mail_case(hold_archive_reply: bool) {
 
         // A definite unarchive refusal still leaves the exact-thread archive
         // obligation unresolved. It must hold the same delivery a second time.
+        let unarchive_before = read_json_lines(&req_log)
+            .iter()
+            .filter(|event| event["method"].as_str() == Some("thread/unarchive"))
+            .count();
         let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let row = delivery_row().await;
@@ -3328,7 +3332,12 @@ async fn t1197_deferred_mail_case(hold_archive_reply: bool) {
                     && tokio::time::Instant::now() < retry_deadline,
                 "T-1197: a failed unarchive must leave mail retryable: {row:?}"
             );
-            if row.0 == "notified" && row.1 > after_timeout.1 {
+            let unarchive_now = read_json_lines(&req_log)
+                .iter()
+                .filter(|event| event["method"].as_str() == Some("thread/unarchive"))
+                .count();
+            if row.0 == "notified" && unarchive_now > unarchive_before {
+                assert_eq!(row.1, 0, "T-1249: deferred archive retry must not inflate attempt_count");
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -5445,5 +5454,565 @@ async fn t997_r2_dropped_existing_handle_reconcile_revokes_prior_live_binding() 
     bridge2.finalize_for_shutdown().await;
     bridge1.finalize_for_shutdown().await;
     assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t1249_system_error_after_cyber_policy_turn_reconciles_and_delivers_after_upgrade() {
+    use nexus_contracts::{
+        DispatchPort, Kind, Message, MessageId, ProjectId, Provenance, Scope,
+    };
+    use nexus_dispatch::{AgentRegistry, Bell, DispatchService, EventLoop, LoopDeps, ServiceDeps};
+    use std::time::Duration;
+
+    let root = tempdir("c1");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("w");
+    for d in [&shared_dir, &codex_home, &cwd] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let tid = "019f575c-t1249-cyber";
+    write_rollout(&root, tid);
+    std::fs::rename(
+        codex_home.join("sessions/2026/06/rollout-test.jsonl"),
+        codex_home.join(format!("sessions/rollout-{tid}.jsonl")),
+    )
+    .unwrap();
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let resume_file = root.join("resume_response.json");
+    let complete_file = root.join("complete_active.json");
+    let turn_cfg_log = root.join("turn_start_configs.jsonl");
+    let completed = serde_json::json!({
+        "method": "turn/completed",
+        "params": { "threadId": "THREAD_ID", "turnId": "t-after-cyber" }
+    });
+    let turn_scripts = serde_json::json!({
+        (tid): [[{
+            "method": "item/completed",
+            "params": {
+                "threadId": "THREAD_ID", "turnId": "t-after-cyber",
+                "item": {
+                    "type": "userMessage", "id": "native-t1249-cyber",
+                    "content": [{
+                        "type": "text",
+                        "text": "<nexus id=\"m_t1249_cyber\">deliver after cyber_policy systemError</nexus>"
+                    }]
+                }
+            }
+        }, completed]]
+    })
+    .to_string();
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    // Active turn at upgrade time (plus a historical unclosed turn in rollout history).
+    let active_resume = serde_json::json!({
+        "thread": {
+            "id": tid,
+            "status": { "type": "active" },
+            "turns": [
+                { "id": "turn-historic-crash", "status": "inProgress", "items": [] },
+                { "id": "turn-cyber-live", "status": "inProgress", "items": [] }
+            ]
+        }
+    });
+    // After cyber_policy error turn ends, Codex reports thread.status.type = "systemError"
+    // while retaining historical crashed turns in rollout history.
+    let system_error_resume = serde_json::json!({
+        "thread": {
+            "id": tid,
+            "status": { "type": "systemError" },
+            "turns": [
+                { "id": "turn-historic-crash", "status": "inProgress", "items": [] },
+                { "id": "turn-cyber-live", "status": "failed", "items": [] }
+            ]
+        }
+    });
+    std::fs::write(&resume_file, active_resume.to_string()).unwrap();
+
+    let bridge1 = CodexBridge::new();
+    let s_anchor = SessionId("s_t1249_cyber_anchor".into());
+    bridge1
+        .launch_with_options(
+            s_anchor.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[
+                    ("FAKE_CODEX_RESUME_RESPONSE_FILE", resume_file.to_str().unwrap()),
+                    ("FAKE_CODEX_COMPLETE_ACTIVE_FILE", complete_file.to_str().unwrap()),
+                    ("FAKE_CODEX_TURN_START_CONFIG_LOG", turn_cfg_log.to_str().unwrap()),
+                    ("FAKE_CODEX_THREAD_SCRIPTS", &turn_scripts),
+                ],
+                "anchor",
+                &s_anchor.0,
+                "key-anchor",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch anchor");
+    let server_pid = bridge1.process_ledger(&s_anchor).expect("pid").os_pid;
+
+    // Pre-load `tid` with stale config (`key-old`) under daemon N.
+    let stale_client = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "stale-t1249")
+        .await
+        .unwrap();
+    let stale_cfg = nexus_harness_codex::app_server::thread_launch_config_from_opts(
+        &t997_agent_opts(
+            &shared_dir,
+            &codex_home,
+            &cwd,
+            &req_log,
+            &effective_probe,
+            &[],
+            "bob",
+            "s_t1249_cyber_bob",
+            "key-old",
+        ),
+    );
+    stale_client
+        .thread_resume_with_config_timeout(
+            tid,
+            Some(cwd.to_str().unwrap()),
+            nexus_harness_codex::CodexPolicy::Autonomous,
+            &stale_cfg,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    drop(stale_client);
+
+    // Daemon N+1 revives `tid` with NEW config (`key-new`) while `turn-cyber-live` is running.
+    let bridge2 = CodexBridge::new();
+    let s_bob = SessionId("s_t1249_cyber_bob".into());
+    let rec = Arc::new(RecSink::default());
+    let unpublished = bridge2
+        .adopt_unpublished_revive_with_timeout_base(
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-new",
+            ),
+            rec.clone(),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("adopt active thread")
+        .expect("shared server adopted");
+    bridge2
+        .publish_revive(s_bob.clone(), unpublished)
+        .await
+        .expect("publish active thread");
+
+    let message = MessageId("m_t1249_cyber".into());
+    nexus_store::repos::Messages::new(&store)
+        .insert(&Message {
+            id: message.clone(),
+            project: ProjectId("default".into()),
+            from: "trisha".into(),
+            scope: Scope::Dm,
+            thread: None,
+            topic: None,
+            body: "deliver after cyber_policy systemError".into(),
+            summary: None,
+            provenance: Provenance {
+                from: "trisha".into(),
+                kind: Kind::Agent,
+                locality: Default::default(),
+                access: None,
+                thread: None,
+                topic: None,
+                stamp: None,
+            },
+            created_at: 0,
+            auto_reply: false,
+        })
+        .await
+        .unwrap();
+    let bell = Bell::new();
+    let registry = AgentRegistry::new();
+    let service = DispatchService::new(ServiceDeps {
+        store: store.clone(),
+        bell: bell.clone(),
+        registry: registry.clone(),
+        project: "default".into(),
+        drain_limit: 50,
+        preview_chars: 10_000,
+    });
+    let dispatch = EventLoop::spawn(
+        s_bob.clone(),
+        LoopDeps {
+            store: store.clone(),
+            bell,
+            registry,
+            turn_exec: Arc::new(bridge2.transport()),
+            events: rec.clone(),
+            project: "default".into(),
+            drain_limit: 50,
+            preview_chars: 10_000,
+            completion_timeout: Duration::from_secs(10),
+            provider_limit_default_cooldown: Duration::from_millis(50),
+        },
+    );
+    service.enqueue(&s_bob, &message).await.unwrap();
+
+    // End the active turn in systemError (Bob's cyber_policy case).
+    std::fs::write(&resume_file, system_error_resume.to_string()).unwrap();
+    std::fs::write(
+        &complete_file,
+        serde_json::json!({ "threadId": tid, "turnId": "turn-cyber-live" }).to_string(),
+    )
+    .unwrap();
+
+    let delivered_until = tokio::time::Instant::now() + Duration::from_secs(6);
+    let final_row = loop {
+        let mut rows = store
+            .conn
+            .query(
+                "SELECT state, attempt_count, error_code FROM in_flight WHERE message_id = ?1",
+                [message.0.as_str()],
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        let state = row.get::<String>(0).unwrap();
+        let attempts = row.get::<i64>(1).unwrap();
+        let err = row.get::<Option<String>>(2).unwrap();
+        if state == "delivered" || state == "error" || tokio::time::Instant::now() >= delivered_until {
+            break (state, attempts, err);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    dispatch.abort();
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
+
+    assert_eq!(
+        final_row,
+        ("delivered".to_string(), 1, None),
+        "T-1249: thread ending in systemError after cyber_policy must cold-reload and deliver with attempt_count=1"
+    );
+    let turn_cfgs = read_json_lines(&turn_cfg_log);
+    assert_eq!(turn_cfgs.len(), 1);
+    assert_eq!(
+        turn_cfgs[0]["config"]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
+        "key-new"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t1249_stale_active_turn_recovers_via_thread_read_and_cold_reload_clears_active_turn() {
+    use nexus_contracts::{
+        DispatchPort, Kind, Message, MessageId, ProjectId, Provenance, Scope,
+    };
+    use nexus_dispatch::{AgentRegistry, Bell, DispatchService, EventLoop, LoopDeps, ServiceDeps};
+    use std::time::Duration;
+
+    let root = tempdir("c2");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("w");
+    for d in [&shared_dir, &codex_home, &cwd] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let tid = "019f4d4b-t1249-stale";
+    write_rollout(&root, tid);
+    std::fs::rename(
+        codex_home.join("sessions/2026/06/rollout-test.jsonl"),
+        codex_home.join(format!("sessions/rollout-{tid}.jsonl")),
+    )
+    .unwrap();
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let resume_file = root.join("resume_response.json");
+    let saved_read_file = root.join("saved_read.json");
+    let turn_cfg_log = root.join("turn_start_configs.jsonl");
+    let completed = serde_json::json!({
+        "method": "turn/completed",
+        "params": { "threadId": "THREAD_ID", "turnId": "t-after-stale" }
+    });
+    let turn_scripts = serde_json::json!({
+        (tid): [[{
+            "method": "item/completed",
+            "params": {
+                "threadId": "THREAD_ID", "turnId": "t-after-stale",
+                "item": {
+                    "type": "userMessage", "id": "native-t1249-stale",
+                    "content": [{
+                        "type": "text",
+                        "text": "<nexus id=\"m_t1249_stale\">deliver after missed terminal</nexus>"
+                    }]
+                }
+            }
+        }, completed]]
+    })
+    .to_string();
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let active_resume = serde_json::json!({
+        "thread": {
+            "id": tid,
+            "status": { "type": "active" },
+            "turns": [
+                { "id": "turn-missed-terminal", "status": "inProgress", "items": [] }
+            ]
+        }
+    });
+    let idle_resume = serde_json::json!({
+        "thread": {
+            "id": tid,
+            "status": { "type": "idle" },
+            "turns": [
+                { "id": "turn-missed-terminal", "status": "completed", "items": [] }
+            ]
+        }
+    });
+    std::fs::write(&resume_file, active_resume.to_string()).unwrap();
+    std::fs::write(
+        &saved_read_file,
+        serde_json::json!({
+            "thread": { "id": tid, "status": { "type": "active" }, "turns": [] }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let bridge1 = CodexBridge::new();
+    let s_anchor = SessionId("s_t1249_stale_anchor".into());
+    bridge1
+        .launch_with_options(
+            s_anchor.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[
+                    ("FAKE_CODEX_RESUME_RESPONSE_FILE", resume_file.to_str().unwrap()),
+                    ("FAKE_CODEX_SAVED_READ", saved_read_file.to_str().unwrap()),
+                    ("FAKE_CODEX_TURN_START_CONFIG_LOG", turn_cfg_log.to_str().unwrap()),
+                    ("FAKE_CODEX_THREAD_SCRIPTS", &turn_scripts),
+                ],
+                "anchor",
+                &s_anchor.0,
+                "key-anchor",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch anchor");
+    let server_pid = bridge1.process_ledger(&s_anchor).expect("pid").os_pid;
+
+    let stale_client = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "stale-t1249b")
+        .await
+        .unwrap();
+    let stale_cfg = nexus_harness_codex::app_server::thread_launch_config_from_opts(
+        &t997_agent_opts(
+            &shared_dir,
+            &codex_home,
+            &cwd,
+            &req_log,
+            &effective_probe,
+            &[],
+            "paul",
+            "s_t1249_stale_paul",
+            "key-old",
+        ),
+    );
+    stale_client
+        .thread_resume_with_config_timeout(
+            tid,
+            Some(cwd.to_str().unwrap()),
+            nexus_harness_codex::CodexPolicy::Autonomous,
+            &stale_cfg,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    drop(stale_client);
+
+    let bridge2 = CodexBridge::new();
+    let s_paul = SessionId("s_t1249_stale_paul".into());
+    let rec = Arc::new(RecSink::default());
+    let unpublished = bridge2
+        .adopt_unpublished_revive_with_timeout_base(
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "paul",
+                &s_paul.0,
+                "key-new",
+            ),
+            rec.clone(),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("adopt active thread")
+        .expect("shared server adopted");
+    bridge2
+        .publish_revive(s_paul.clone(), unpublished)
+        .await
+        .expect("publish active thread");
+
+    let message = MessageId("m_t1249_stale".into());
+    nexus_store::repos::Messages::new(&store)
+        .insert(&Message {
+            id: message.clone(),
+            project: ProjectId("default".into()),
+            from: "trisha".into(),
+            scope: Scope::Dm,
+            thread: None,
+            topic: None,
+            body: "deliver after missed terminal".into(),
+            summary: None,
+            provenance: Provenance {
+                from: "trisha".into(),
+                kind: Kind::Agent,
+                locality: Default::default(),
+                access: None,
+                thread: None,
+                topic: None,
+                stamp: None,
+            },
+            created_at: 0,
+            auto_reply: false,
+        })
+        .await
+        .unwrap();
+    let bell = Bell::new();
+    let registry = AgentRegistry::new();
+    let service = DispatchService::new(ServiceDeps {
+        store: store.clone(),
+        bell: bell.clone(),
+        registry: registry.clone(),
+        project: "default".into(),
+        drain_limit: 50,
+        preview_chars: 10_000,
+    });
+    let dispatch = EventLoop::spawn(
+        s_paul.clone(),
+        LoopDeps {
+            store: store.clone(),
+            bell,
+            registry,
+            turn_exec: Arc::new(bridge2.transport()),
+            events: rec.clone(),
+            project: "default".into(),
+            drain_limit: 50,
+            preview_chars: 10_000,
+            completion_timeout: Duration::from_secs(10),
+            provider_limit_default_cooldown: Duration::from_millis(50),
+        },
+    );
+    service.enqueue(&s_paul, &message).await.unwrap();
+
+    // Hold active across one 1s recheck to confirm attempt_count is NOT inflated while deferred.
+    tokio::time::sleep(Duration::from_millis(1250)).await;
+    {
+        let mut rows = store
+            .conn
+            .query(
+                "SELECT state, attempt_count FROM in_flight WHERE message_id = ?1",
+                [message.0.as_str()],
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), "notified");
+        assert_eq!(
+            row.get::<i64>(1).unwrap(),
+            0,
+            "T-1249: deferred pre-entry retries must not inflate attempt_count"
+        );
+    }
+
+    // Turn finishes on app-server WITHOUT delivering turn/completed on our socket.
+    std::fs::write(&resume_file, idle_resume.to_string()).unwrap();
+    std::fs::write(
+        &saved_read_file,
+        serde_json::json!({
+            "thread": { "id": tid, "status": { "type": "idle" }, "turns": [] }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let delivered_until = tokio::time::Instant::now() + Duration::from_secs(6);
+    let final_row = loop {
+        let mut rows = store
+            .conn
+            .query(
+                "SELECT state, attempt_count, error_code FROM in_flight WHERE message_id = ?1",
+                [message.0.as_str()],
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        let state = row.get::<String>(0).unwrap();
+        let attempts = row.get::<i64>(1).unwrap();
+        let err = row.get::<Option<String>>(2).unwrap();
+        if state == "delivered" || state == "error" || tokio::time::Instant::now() >= delivered_until {
+            break (state, attempts, err);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    dispatch.abort();
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    assert!(nexus_common::process_ids::runtime_process_ids_for_pid(server_pid).is_none());
+
+    assert_eq!(
+        final_row,
+        ("delivered".to_string(), 1, None),
+        "T-1249: stale active_turn_id must recover via thread/read + cold reload without sticking"
+    );
+    let turn_cfgs = read_json_lines(&turn_cfg_log);
+    assert_eq!(turn_cfgs.len(), 1);
+    assert_eq!(
+        turn_cfgs[0]["config"]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
+        "key-new"
+    );
     let _ = std::fs::remove_dir_all(root);
 }

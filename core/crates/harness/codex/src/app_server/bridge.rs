@@ -1404,7 +1404,6 @@ impl CodexBridge {
                 CodexAppServerClient::connect_with_tracker(&socket, "nexus-bridge", owner.clone())
                     .await?,
             );
-            let before = owner.native_revision();
             let outcome = resume_with_config_reconciliation(
                 &transport_for_gate,
                 &c,
@@ -1422,33 +1421,38 @@ impl CodexBridge {
                 server_pid,
             )
             .await?;
-            let (resume, verified_digest, pending_reconcile, _thread_guard) = match outcome {
-                ReconcileOutcome::Ready {
-                    resume,
-                    verified_digest,
-                    thread_guard,
-                } => (resume, verified_digest, None, Some(thread_guard)),
-                ReconcileOutcome::ArchiveRestorationPending(error) => return Err(error),
-                ReconcileOutcome::DeferredActiveTurn { resume } => {
-                    let gate = Arc::new(DeferredConfigReconcile::new(
-                        None,
-                        transport_for_gate.clone(),
-                        c.clone(),
-                        socket.clone(),
-                        tid.clone(),
-                        resume_cwd.clone(),
-                        policy,
-                        thread_config.clone(),
-                        resume_timeout,
-                        server_pid,
-                        loaded_config_digests.clone(),
-                        runtime_store_for_gate.clone(),
-                        restorations.clone(),
-                    ));
-                    (resume, None, Some(gate), None)
-                }
-            };
-            seed_resumed_owner(&owner, &tid, &resume, before)?;
+            let (resume, before_resume, verified_digest, pending_reconcile, _thread_guard) =
+                match outcome {
+                    ReconcileOutcome::Ready {
+                        resume,
+                        before_resume,
+                        verified_digest,
+                        thread_guard,
+                    } => (resume, before_resume, verified_digest, None, Some(thread_guard)),
+                    ReconcileOutcome::ArchiveRestorationPending(error) => return Err(error),
+                    ReconcileOutcome::DeferredActiveTurn {
+                        resume,
+                        before_resume,
+                    } => {
+                        let gate = Arc::new(DeferredConfigReconcile::new(
+                            None,
+                            transport_for_gate.clone(),
+                            c.clone(),
+                            socket.clone(),
+                            tid.clone(),
+                            resume_cwd.clone(),
+                            policy,
+                            thread_config.clone(),
+                            resume_timeout,
+                            server_pid,
+                            loaded_config_digests.clone(),
+                            runtime_store_for_gate.clone(),
+                            restorations.clone(),
+                        ));
+                        (resume, before_resume, None, Some(gate), None)
+                    }
+                };
+            seed_resumed_owner(&owner, &tid, &resume, before_resume)?;
             record_in_memory_digest(
                 &loaded_config_digests,
                 server_pid,
@@ -2582,14 +2586,20 @@ impl ArchiveRestorationRegistry {
     }
 }
 
+fn thread_status_is_non_active(status: Option<&str>) -> bool {
+    matches!(status, Some("idle" | "systemError" | "notLoaded"))
+}
+
 enum ReconcileOutcome {
     Ready {
         resume: Value,
+        before_resume: u64,
         verified_digest: Option<String>,
         thread_guard: OwnedMutexGuard<()>,
     },
     DeferredActiveTurn {
         resume: Value,
+        before_resume: u64,
     },
     /// This exact server/thread still has a retained restoration obligation.
     /// A retry may complete it, but must not archive again or submit user input.
@@ -2710,10 +2720,59 @@ impl ConfigReconcileGate for DeferredConfigReconcile {
             }
             .into());
         }
-        if tracker.active_turn_id(&self.thread_id).is_some() {
-            return Err(PreStartError::active_config_reconcile());
+        if let Some(active_turn) = tracker.active_turn_id(&self.thread_id) {
+            // Self-heal stale active_turn_id (e.g. missed terminal across upgrade or error turn)
+            // using a lightweight metadata-only thread/read before refusing dispatch.
+            let probe_before = tracker.native_revision();
+            let probe_fut = tokio::time::timeout(
+                Duration::from_secs(2),
+                self.client.thread_read_metadata(&self.thread_id),
+            );
+            let probe_result = tokio::select! {
+                biased;
+                _ = tracker.revoked() => {
+                    return Err(ContractError {
+                        code: -32004,
+                        message: "codex session binding was revoked during deferred config reconciliation"
+                            .into(),
+                    }.into());
+                }
+                _ = wait_until_superseded(&self.transport, session.as_ref(), tracker) => {
+                    return Err(ContractError {
+                        code: -32004,
+                        message: "codex session binding was superseded by a replacement binding during deferred config reconciliation"
+                            .into(),
+                    }.into());
+                }
+                res = probe_fut => res,
+            };
+            if let Ok(Ok(read)) = probe_result {
+                let matching_thread = read
+                    .pointer("/thread/id")
+                    .and_then(Value::as_str)
+                    == Some(self.thread_id.as_str());
+                let status = read.pointer("/thread/status/type").and_then(Value::as_str);
+                if matching_thread
+                    && thread_status_is_non_active(status)
+                    && tracker.clear_stale_active_turn_if_unchanged(
+                        &self.thread_id,
+                        &active_turn,
+                        probe_before,
+                    )
+                {
+                    tracing::warn!(
+                        target: "nexus::codex_bridge",
+                        thread_id = %self.thread_id,
+                        stale_turn = %active_turn,
+                        thread_status = status.unwrap_or(""),
+                        "codex bridge: cleared stale active_turn_id after thread/read reported non-active status"
+                    );
+                }
+            }
+            if tracker.active_turn_id(&self.thread_id).is_some() {
+                return Err(PreStartError::active_config_reconcile());
+            }
         }
-        let before = tracker.native_revision();
         let reconcile_fut = resume_with_config_reconciliation(
             &self.transport,
             &self.client,
@@ -2751,6 +2810,7 @@ impl ConfigReconcileGate for DeferredConfigReconcile {
         match outcome {
             ReconcileOutcome::Ready {
                 resume,
+                before_resume,
                 verified_digest,
                 thread_guard,
             } => {
@@ -2773,7 +2833,7 @@ impl ConfigReconcileGate for DeferredConfigReconcile {
                     }
                     .into());
                 }
-                seed_resumed_owner(tracker, &self.thread_id, &resume, before).map_err(|err| {
+                seed_resumed_owner(tracker, &self.thread_id, &resume, before_resume).map_err(|err| {
                     ContractError {
                         code: -32004,
                         message: format!(
@@ -2790,8 +2850,11 @@ impl ConfigReconcileGate for DeferredConfigReconcile {
                 drop(thread_guard);
                 Ok(())
             }
-            ReconcileOutcome::DeferredActiveTurn { resume } => {
-                let _ = seed_resumed_owner(tracker, &self.thread_id, &resume, before);
+            ReconcileOutcome::DeferredActiveTurn {
+                resume,
+                before_resume,
+            } => {
+                let _ = seed_resumed_owner(tracker, &self.thread_id, &resume, before_resume);
                 Err(PreStartError::active_config_reconcile())
             }
             ReconcileOutcome::ArchiveRestorationPending(error) => {
@@ -2858,6 +2921,8 @@ async fn resume_with_config_reconciliation(
                     thread_id,
                 )
                 .await?;
+                owner.clear_active_turn(thread_id);
+                let before_resume = owner.native_revision();
                 let fresh_resume = client
                     .thread_resume_with_config_timeout(
                         thread_id,
@@ -2869,6 +2934,7 @@ async fn resume_with_config_reconciliation(
                     .await?;
                 return Ok(ReconcileOutcome::Ready {
                     resume: fresh_resume,
+                    before_resume,
                     verified_digest: if has_thread_config {
                         expected_digest
                     } else {
@@ -2905,6 +2971,7 @@ async fn resume_with_config_reconciliation(
             thread_id,
         )
         .await?;
+        let before_resume = owner.native_revision();
         let resume = client
             .thread_resume_with_config_timeout(
                 thread_id,
@@ -2916,6 +2983,7 @@ async fn resume_with_config_reconciliation(
             .await?;
         return Ok(ReconcileOutcome::Ready {
             resume,
+            before_resume,
             verified_digest: None,
             thread_guard,
         });
@@ -2965,6 +3033,10 @@ async fn resume_with_config_reconciliation(
             )
             .await?;
         }
+        if !already_loaded {
+            owner.clear_active_turn(thread_id);
+        }
+        let before_resume = owner.native_revision();
         let resume = client
             .thread_resume_with_config_timeout(
                 thread_id,
@@ -2976,11 +3048,13 @@ async fn resume_with_config_reconciliation(
             .await?;
         return Ok(ReconcileOutcome::Ready {
             resume,
+            before_resume,
             verified_digest: expected_digest,
             thread_guard,
         });
     }
 
+    let before_resume = owner.native_revision();
     let resume = client
         .thread_resume_with_config_timeout(
             thread_id,
@@ -2996,7 +3070,7 @@ async fn resume_with_config_reconciliation(
         .and_then(Value::as_str);
     if active.is_some()
         || owner.active_turn_id(thread_id).is_some()
-        || thread_status.is_some_and(|status| status != "idle")
+        || thread_status.is_some_and(|status| !thread_status_is_non_active(Some(status)))
     {
         tracing::warn!(
             target: "nexus::codex_bridge",
@@ -3005,7 +3079,10 @@ async fn resume_with_config_reconciliation(
             thread_status = thread_status.unwrap_or(""),
             "codex bridge: deferring launch-config reload because thread is not idle"
         );
-        return Ok(ReconcileOutcome::DeferredActiveTurn { resume });
+        return Ok(ReconcileOutcome::DeferredActiveTurn {
+            resume,
+            before_resume,
+        });
     }
 
     tracing::info!(
@@ -3029,6 +3106,8 @@ async fn resume_with_config_reconciliation(
         .await?
     {
         RestorationResult::RestoredCold => {
+            owner.clear_active_turn(thread_id);
+            let before_fresh = owner.native_revision();
             let fresh_resume = client
                 .thread_resume_with_config_timeout(
                     thread_id,
@@ -3040,6 +3119,7 @@ async fn resume_with_config_reconciliation(
                 .await?;
             Ok(ReconcileOutcome::Ready {
                 resume: fresh_resume,
+                before_resume: before_fresh,
                 verified_digest: expected_digest,
                 thread_guard,
             })
@@ -3048,6 +3128,7 @@ async fn resume_with_config_reconciliation(
             // Idle-to-archive boundary race: a native turn may have started after our idle
             // snapshot and caused the server to refuse `thread/archive`. Re-check state; if
             // active, defer with a fenced gate rather than failing or persisting a false digest.
+            let before_recheck = owner.native_revision();
             let recheck = client
                 .thread_resume_with_config_timeout(
                     thread_id,
@@ -3063,7 +3144,7 @@ async fn resume_with_config_reconciliation(
                 .and_then(Value::as_str);
             if recheck_active.is_some()
                 || owner.active_turn_id(thread_id).is_some()
-                || recheck_status.is_some_and(|status| status != "idle")
+                || recheck_status.is_some_and(|status| !thread_status_is_non_active(Some(status)))
             {
                 tracing::warn!(
                     target: "nexus::codex_bridge",
@@ -3072,7 +3153,10 @@ async fn resume_with_config_reconciliation(
                     message = %message,
                     "codex bridge: thread/archive refused at idle-to-archive boundary because turn became active; deferring with fenced gate"
                 );
-                return Ok(ReconcileOutcome::DeferredActiveTurn { resume: recheck });
+                return Ok(ReconcileOutcome::DeferredActiveTurn {
+                    resume: recheck,
+                    before_resume: before_recheck,
+                });
             }
             Err(CodexRpcError::Rpc {
                 code,
@@ -3334,7 +3418,6 @@ async fn bind_thread(
     );
     let resume_timeout =
         adaptive_resume_timeout_for_rollout(ADAPTIVE_RESUME_BASE_TIMEOUT, rollout_path.as_deref());
-    let before_resume = attempt.0.owner.native_revision();
     let outcome = attempt
         .setup(resume_with_config_reconciliation(
             &transport,
@@ -3353,19 +3436,24 @@ async fn bind_thread(
             app_server_pid,
         ))
         .await?;
-    let (resume, verified_digest, reconcile_gate, _thread_guard): (
+    let (resume, before_resume, verified_digest, reconcile_gate, _thread_guard): (
         Value,
+        u64,
         Option<String>,
         Option<Arc<dyn ConfigReconcileGate>>,
         Option<OwnedMutexGuard<()>>,
     ) = match outcome {
         ReconcileOutcome::Ready {
             resume,
+            before_resume,
             verified_digest,
             thread_guard,
-        } => (resume, verified_digest, None, Some(thread_guard)),
+        } => (resume, before_resume, verified_digest, None, Some(thread_guard)),
         ReconcileOutcome::ArchiveRestorationPending(error) => return Err(error),
-        ReconcileOutcome::DeferredActiveTurn { resume } => {
+        ReconcileOutcome::DeferredActiveTurn {
+            resume,
+            before_resume,
+        } => {
             let gate = Arc::new(DeferredConfigReconcile::new(
                 Some(discovery_session.clone()),
                 transport.clone(),
@@ -3381,7 +3469,7 @@ async fn bind_thread(
                 runtime_store.clone(),
                 restorations.clone(),
             ));
-            (resume, None, Some(gate), None)
+            (resume, before_resume, None, Some(gate), None)
         }
     };
     // Record the effective digest actually loaded in the app-server while still holding
@@ -3561,7 +3649,7 @@ fn resumed_active_turn_id(
     // Use that native witness; never interrupt a turn, edit the rollout, or fabricate idle
     // merely because a historical turn lacks its terminal record.
     match thread.pointer("/status/type").and_then(Value::as_str) {
-        Some("idle") => return Ok(None),
+        Some("idle" | "systemError" | "notLoaded") => return Ok(None),
         Some("active") if !active.is_empty() => {
             let tail = turns.last().expect("active turn came from this array");
             if tail.get("status").and_then(Value::as_str) == Some("inProgress") {

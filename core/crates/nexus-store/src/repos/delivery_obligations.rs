@@ -146,6 +146,27 @@ impl<'a> DeliveryObligations<'a> {
         Ok(())
     }
 
+    /// Undo a pre-entry claim that never crossed the harness boundary (so deferred retries
+    /// do not inflate `attempt`).
+    pub(crate) async fn restore_deferred_pre_entry(
+        &self,
+        message: &str,
+        runtime: &str,
+    ) -> Result<(), NexusError> {
+        self.store
+            .execute_identity_parameterized_write(
+                "delivery_obligation_deferred_pre_entry",
+                "UPDATE delivery_obligations
+             SET state = 'pending',
+                 attempt = CASE WHEN attempt > 0 THEN attempt - 1 ELSE 0 END,
+                 updated_at = ?3
+             WHERE message_id = ?1 AND recipient_runtime_id = ?2 AND state = 'injecting'",
+                params![message, runtime, nexus_common::now()],
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn pending(&self) -> Result<Vec<DeliveryObligationRow>, NexusError> {
         let mut rows = self
             .store

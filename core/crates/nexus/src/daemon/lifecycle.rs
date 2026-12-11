@@ -2621,7 +2621,7 @@ fn systemd_unit_with_path(binary: &Path, paths: &DaemonPaths, service_path: &str
     // checked shutdown budget (30s command drain + 2s revive coordinator + 5s model reporting +
     // transport teardown / WAL checkpoint headroom = 60s).
     format!(
-        "[Unit]\nDescription=Nexus daemon\n\n[Service]\nType=simple\nExecStart={} daemon run\nRestart=on-failure\nKillMode=mixed\nTimeoutStopSec={}s\nEnvironment=NEXUS_HOME={}\nEnvironment=\"PATH={}\"\nWorkingDirectory={}\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Nexus daemon\n\n[Service]\nType=simple\nExecStart={} daemon run\nRestart=on-failure\nKillMode=mixed\nTimeoutStopSec={}s\nEnvironment=NEXUS_HOME={}\nEnvironment=\"RUST_LOG=error,nexus_dispatch::loop=warn,nexus::codex_bridge=warn\"\nEnvironment=\"PATH={}\"\nWorkingDirectory={}\n\n[Install]\nWantedBy=default.target\n",
         binary.display(),
         SYSTEMD_TIMEOUT_STOP_SECS,
         paths.home.display(),

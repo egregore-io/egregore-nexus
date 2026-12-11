@@ -1212,3 +1212,160 @@ async fn pre_response_explicit_turn_rollout_reconciles_before_crediting_or_emitt
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn t1249_error_turn_status_change_and_cold_reload_notifications_clear_active_turn_id() {
+    use nexus_contracts::TurnState;
+
+    // 1. thread/status/changed -> systemError (e.g. Bob's cyber_policy turn) clears active_turn_id
+    //    and prevents a late turn/start acceptance from resurrecting the dead turn.
+    let owner = CodexTurnTracker::default().new_owner(Some("thread".into()));
+    assert!(owner.publish_owner("thread"));
+    owner.ingest_native(&note("thread", "turn-cyber", "turn/started"));
+    assert_eq!(owner.active_turn_id("thread").as_deref(), Some("turn-cyber"));
+    owner.ingest_native(&Notification {
+        id: None,
+        method: "thread/status/changed".into(),
+        params: serde_json::json!({
+            "threadId": "thread",
+            "status": { "type": "systemError" }
+        }),
+    });
+    assert_eq!(
+        owner.active_turn_id("thread"),
+        None,
+        "thread/status/changed(systemError) must clear active_turn_id"
+    );
+    owner.record_turn_start_acceptance("thread", "turn-cyber");
+    assert_eq!(
+        owner.active_turn_id("thread"),
+        None,
+        "late turn/start acceptance must not revive a turn ended by systemError"
+    );
+
+    // 2. thread/status/changed -> idle clears active_turn_id and proves VerifiedIdle.
+    owner.ingest_native(&note("thread", "turn-idle", "turn/started"));
+    owner.ingest_native(&Notification {
+        id: None,
+        method: "thread/status/changed".into(),
+        params: serde_json::json!({
+            "threadId": "thread",
+            "status": { "type": "idle" }
+        }),
+    });
+    assert_eq!(owner.active_turn_id("thread"), None);
+    assert_eq!(owner.observe_turn("thread").state, TurnState::VerifiedIdle);
+
+    // 3. thread/archived, thread/closed, and thread/status/changed(notLoaded) (cold reload)
+    //    must each clear active_turn_id.
+    for (idx, notif) in [
+        Notification {
+            id: None,
+            method: "thread/archived".into(),
+            params: serde_json::json!({ "threadId": "thread" }),
+        },
+        Notification {
+            id: None,
+            method: "thread/closed".into(),
+            params: serde_json::json!({ "threadId": "thread" }),
+        },
+        Notification {
+            id: None,
+            method: "thread/status/changed".into(),
+            params: serde_json::json!({
+                "threadId": "thread",
+                "status": { "type": "notLoaded" }
+            }),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let turn_id = format!("turn-reload-{idx}");
+        owner.ingest_native(&note("thread", &turn_id, "turn/started"));
+        assert_eq!(owner.active_turn_id("thread").as_deref(), Some(turn_id.as_str()));
+        owner.ingest_native(&notif);
+        assert_eq!(
+            owner.active_turn_id("thread"),
+            None,
+            "{} must clear active_turn_id on cold reload",
+            notif.method
+        );
+        owner.record_turn_start_acceptance("thread", &turn_id);
+        assert_eq!(owner.active_turn_id("thread"), None);
+    }
+
+    // 4. Terminal error (willRetry=false) with missing/empty turnId clears active_turn_id,
+    //    while retrying error (willRetry=true) keeps it active.
+    owner.ingest_native(&note("thread", "turn-err-empty", "turn/started"));
+    owner.ingest_native(&Notification {
+        id: None,
+        method: "error".into(),
+        params: serde_json::json!({
+            "threadId": "thread",
+            "turnId": "",
+            "willRetry": true,
+            "error": { "message": "transient retry" }
+        }),
+    });
+    assert_eq!(
+        owner.active_turn_id("thread").as_deref(),
+        Some("turn-err-empty"),
+        "willRetry=true error must keep active_turn_id"
+    );
+    owner.ingest_native(&Notification {
+        id: None,
+        method: "error".into(),
+        params: serde_json::json!({
+            "threadId": "thread",
+            "turnId": "",
+            "willRetry": false,
+            "error": { "message": "cyber_policy" }
+        }),
+    });
+    assert_eq!(
+        owner.active_turn_id("thread"),
+        None,
+        "terminal error without turnId must clear active_turn_id"
+    );
+
+    // 5. Legacy codex/event/task_complete (including error turns) and codex/event/turn_aborted
+    //    must clear active_turn_id.
+    owner.ingest_native(&note("thread", "turn-legacy-err", "turn/started"));
+    owner.ingest_native(&Notification {
+        id: None,
+        method: "codex/event/task_complete".into(),
+        params: serde_json::json!({
+            "threadId": "thread",
+            "turn_id": "turn-legacy-err",
+            "error": { "message": "cyber_policy" }
+        }),
+    });
+    assert_eq!(
+        owner.active_turn_id("thread"),
+        None,
+        "codex/event/task_complete with error must clear active_turn_id"
+    );
+
+    owner.ingest_native(&note("thread", "turn-aborted-1", "turn/started"));
+    owner.ingest_native(&Notification {
+        id: None,
+        method: "codex/event/turn_aborted".into(),
+        params: serde_json::json!({
+            "threadId": "thread",
+            "turn_id": "turn-aborted-1",
+            "reason": "interrupted"
+        }),
+    });
+    assert_eq!(owner.active_turn_id("thread"), None);
+
+    // 6. Positive control: a late turn/completed for an OLD explicit turnId must NOT clear a
+    //    newer active turn.
+    owner.ingest_native(&note("thread", "turn-newer", "turn/started"));
+    owner.ingest_native(&note("thread", "turn-older", "turn/completed"));
+    assert_eq!(
+        owner.active_turn_id("thread").as_deref(),
+        Some("turn-newer"),
+        "late terminal for an older turnId must not clear a newer active turn"
+    );
+}
