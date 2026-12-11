@@ -1,50 +1,34 @@
-# Silent harness supervision
+# Silent native lifecycle and optional harness readiness
 
-The daemon extends its startup-revive coordinator into the lifetime owner of each concrete managed runtime. A retained candidate describes desired running intent independently of the runtime presence/active projection. External pull clients without a concrete daemon transport are not enrolled.
+Nexus owns transport identity, lifecycle admission and native process restoration. The optional [harness-readiness operator tool](../integrations/harness-readiness/README.md) owns steady-state restart schedules, per-agent opt-in, retry windows and notification. Published Nexus does not run a continuous post-ready restart policy.
 
-## Authority and compatibility
+## Boot recovery and operator intent
 
-The persistent identity `daemon_state` startup-revive plan and operator-stop tombstones are updated together in a checked transaction. Optional supervision metadata reads legacy candidates without a SQL migration. `desired` is `running` or `operator_stopped`; the enum leaves a future lazy-wake policy explicit. A private generation fences recovery episodes independently from process binding epochs. Candidate attempts remain the attempt authority.
+T-880 boot recovery remains daemon-owned: restore or adopt exact recorded native conversations with bounded concurrency and persisted boot-attempt state. `revive_on_startup` controls this boot behavior. Successful native stability finishes that boot worker; an empty inbox, later exit or liveness poll does not enroll another continuous restart loop. Existing accepted-message transport opening remains a separate routing mechanism.
 
-Existing `revive_on_startup=false` is an explicit opt-out of the built-in automatic supervisor; operator launches/resumes remain available. A disabled configuration must not discard a capped episode or reset it when re-enabled. A narrow degraded boot never manufactures supervision from uncertain store state.
+Desired running intent is independent of active/presence projections. Native readiness enrolls neutral intent even when boot revive is disabled. Operator Stop persists its tombstone and intent change in the checked identity transaction; a later observation or conditional recovery cannot clear it. Explicit operator Resume keeps its deliberate stop-clear behavior and native-plan validation. Corrupt or exhausted optional intent metadata refuses conditional recovery without preventing boot or operator Stop.
 
-Only concrete, bound native readiness enrolls newly discovered runtimes. Initial ACP registration may precede readiness and is insufficient. Fresh-launch and deferred-Ready tails enroll under the lifecycle lease; a fallback inventory sweep discovers already live bindings. Healthy completion keeps a watcher even with an empty inbox and without any delivery loop or Lens window. On the first upgraded boot, an otherwise eligible previously-offline concrete runtime with no retained supervision is selected through the existing exact agent-id revive selector; an operator stop still excludes it. Existing desired ownership and caps beat inactive historical fallback selection.
+## Neutral recovery evidence and admission
 
-## Recovery
+An authenticated human admin/operator can read `GET /api/v1/agents/:agentId/recovery?sessionId=:sessionId`. It returns exact `{ agentId, sessionId, revision, desired, status, resumable }` from the daemon's `recoverySnapshot` method:
 
-Exit and debounced input-health detectors feed the same coordinator. They do not have an independent RAM restart budget. Pending-mail recovery also delegates supervised transports instead of running its old separate budget or permanently marking them lifecycle-dead after transient failure. Admission rechecks exact runtime/agent identity, replacement, operator stop and current native liveness under the lifecycle lease; a stale observation cannot kill a newly resumed process. Setup/approval waits retain their existing exemptions.
+- `desired`: `running`, `operator_stopped` or `unmanaged`; revision zero is reserved for unmanaged intent, while usable managed revisions are positive JavaScript-safe counters below exhaustion.
+- `status`: `running`, `exited` or `unverified`. Native ownership and exact transport facts determine this, not terminal prose or a model turn. A retained errored adapter may still own a live process. Uncertain/missing ownership is unverified unless the lifecycle mechanism has a matching attested cleanup/absence fact.
+- `resumable`: a same-conversation conditional recovery is currently possible. It does not authorize a future action or assert that provider allowance has reset.
 
-Before spawning, a due claim atomically checks the boot/episode, candidate state, retry deadline, stop tombstones and attempt limit. The existing unpublished native-open and fenced-publication pipeline owns recovery for every registered transport. Sleeping retries wait on internal committed-report notifications with a one-minute wall-clock reconciliation ceiling, rather than polling SQLite every 100 milliseconds. A late operator stop/reset wakes the sleeper after its durable mutation. The configured semaphore bounds native launch/readiness; publication releases it before the idle stability window. Same-agent serialization remains held during that window.
+The optional tool submits the existing lifecycle endpoint with `{ sessionId, action: "recover", expectedRevision }` and a durable idempotency key. Gateway enqueues `harness.recover`; daemon `recover` accepts exactly `{ sessionId, expectedRevision }`. Under the existing lifecycle/spawn fences it rechecks the exact agent/runtime, desired running intent, revision, replacement and native absence. A claim advances the revision, and a newer Stop or replacement defeats native publication. It returns the same canonical session ID, never a fresh conversation.
 
-A failed automatic attempt persists its next retry deadline before waiting. If a checkpoint write fails, the retained `InProgress` claim stays reconcilable: native liveness and the same generation/attempt are rechecked under the lifecycle lease, then committed as healthy, backoff or capped without charging a new claim. Storage uncertainty never licenses a second launch. Exhaustion retains the failed record and cumulative attempt count across reboot, configuration toggles and messages. Transient native-open/readiness failures then enter paced process-only retry: 5, 10, 20, 40, then at most one attempt per 60 minutes. Its durable Backoff deadline is the authority; a reboot or message cannot start a fresh burst. Permanent resume/setup/identity rejections stay capped until corrected. Successful native stability closes an episode; a later unexpected exit can begin a fresh budget. Adoption must survive the same interval before it resets a later failure budget. Boot capture only renews a certified Respawned budget; an Adopted record by itself preserves prior attempts through reboot and configuration changes. Planner rejections fail closed with bounded public diagnostics, never subprocess error text.
+Conditional recovery does not clear Stop, reset a retry budget, choose a schedule, inject an initial/wake message or probe a model. The command journal and optional tool reconcile uncertain acceptance by replaying the original key/body, even if the claim itself already advanced intent. An unknown response is not proof of non-delivery. Current peer lifecycle forwarding is unchanged; the readiness tool targets the owning node's Gateway directly.
 
-An explicit operator resume validates its native plan before one deliberate budget reset. Its own revocation epoch is refreshed after clearing the stop; a newer stop still defeats publication. Failed native open can then be retried by the same supervisor. Successful tails update readiness without resetting the budget again. Ordinary messages, polls and reconnects cannot reset a budget or advance a paced deadline.
+## Optional operator policy
 
-Ordinary ACP ensure handles cancellation inside the service that still owns the exact opening adapter. It cancels resume/open/native-id acquisition, revokes observation, and awaits that adapter's cleanup outside the lifecycle lease before returning. Publication remains fenced and a same-runtime successor is never looked up or killed. Cleanup has a five-second bound; an unconfirmed cleanup returns an explicit error and never a publishable receipt. Other existing callers retain their prior open semantics.
+The separate integration requires an explicit configuration and dedicated durable policy ledger. An agent is opted in only by its stable agent ID. It provides bounded restart windows, attempt caps, backoff, a next-restart memory cap through existing settings, and either conditional recovery or structured operator notification. Ledger reservations commit before HTTP, serialize one controller per ledger, survive process cancellation and retain ambiguous command keys through configuration changes. It uses the existing authenticated SDK; ordinary agent/system-agent credentials do not gain lifecycle authority.
 
-Shutdown fences detectors/claims synchronously before teardown. Only this coordinator's exact charged reservation (boot epoch, agent/runtime, generation and attempt) may be refunded once; retained claims from earlier controllers remain charged. The ownership stamp is allocated before the checked claim commits and retained across interrupted drains. Known native failures are marked nonrefundable before checkpoint waits, including when persistence fails; shutdown cannot turn those failures into free retries. An unfinished paced claim returns to a persisted paced deadline, preventing repeated graceful restarts from creating launch bursts. Refund persistence is best-effort within a bounded 500ms window after worker drainage. A contended or unavailable writer leaves the durable unfinished claim unchanged for later reconciliation; no detached refund runs after shutdown returns. Independent mux and PTY scopes declare `Before=nexus-daemon.service`, which reverses system shutdown order without `PartOf`, `BindsTo` or `Requires` stop coupling. Scope survival on an ordinary daemon restart remains intact.
-
-## No recovery input
-
-Supervision only restores native transports, observers and delivery machinery. A quota-related self-exit uses the same paced recovery without parsing terminal prose. Native process readiness does not assert that provider allowance has reset. Already-terminal provider-limited deliveries remain terminal; no model request is sent to test quota. It sends no wake/restart notice, synthetic system/user prompt, initial prompt or probe turn. Previously uncertain injection remains an unknown outcome and is not replayed. Only real accepted messages may subsequently drain through their existing delivery path. Readiness and stability never require a model response.
-
-## Health projection
-
-`AgentRuntimeSummary.supervisionReport` is optional and independent of presence, current work and native model evidence. The report contains:
-
-- Positive JavaScript-safe durable `revision`.
-- `state`: `watching`, `restarting`, `backoff`, `capped` or `disabled`.
-- Cumulative `restartAttempts`, positive immediate burst `attemptLimit`, and JavaScript-safe `updatedAtMs`. Paced attempts can exceed the burst limit without refilling it.
-- Optional `nextRetryAtMs`, permitted only in `backoff`; actual scheduled retries always supply it.
-- Optional closed reason enum; no arbitrary exception, prompt, credential, private generation or ownership token.
-
-Committed report changes emit `runtime.supervision.changed` with exact `agentId`/`runtimeId`. Gateway v12 stores an independent report/revision and applies report-only changes without asserting liveness or replacing model evidence. Runtime descriptors and snapshots hydrate the report; older revisions and foreign owners cannot overwrite the exact target. Current supervised stopped/capped rows are readable with `includeStopped=true`; history is evidence, not a new execution authority.
-
-Lens preserves this typed field through its portable SDK, bridge and snapshot reducer with a separate supervision high-water mark. A stale model report cannot erase newer supervision or change retained presence/model evidence. The daemon is the sole recovery owner; Lens agent health presents its report and never starts its own restart loop. Absence of a report does not mean healthy. A replaced historical runtime must not supply another runtime's health.
+Alive but unresponsive owners are observed/reported, not killed by a restart policy. An unavailable or uncertain owner remains held. A quota-related self-exit may be retried when native launch conditions permit; neither a quota reset timestamp nor native process readiness proves renewed provider allowance. No paid/model request is sent to test quota.
 
 ## Per-agent memory limits
 
-Daemon-managed launches, resumes, and supervised restarts resolve effective per-agent memory/task
+Daemon-managed launches, resumes, and conditional recoveries resolve effective per-agent memory/task
 limits and launch env (`global < harnesses.<harness> < agents.<agentId>`) from `nexus.toml`
 overlaid by `$NEXUS_HOME/agent-memory.json` (updated live via
 `GET/PUT /api/v1/admin/settings/agent-memory` and per-agent
@@ -80,6 +64,9 @@ agents).
   budget, or when `NEXUS_NO_SYSTEMD_SCOPE=1`, launches fall back to direct spawn while still
   applying configured launch env.
 
+
 ## Qualification boundary
 
-Source regression controls cover empty-inbox exits, transient retries, stop during backoff, durable caps and config toggles, replacement across boots, permit release, report ownership/revisions and parser independence. Passing those controls does not alone prove native harness JSON silence. Release qualification must separately inspect the managed harness record: recovery adds zero user/system input records and zero turns, then one real accepted message produces exactly that message once. No live-operator harness is used by these source tests.
+Focused source controls cover exact Stop/replacement/revision admission, persisted budgets, ambiguous command reconciliation, resource-setting reuse and native ownership. Native qualification separately uses isolated fake Claude, Antigravity, Codex and OpenCode protocols: crash/self-exit/blocked-native-open recovery, operator Stop negatives, retained conversation identity and zero synthetic native input/turns. Only an actual later fixture message may add one real input/completion. Provider quota is simulated as a native launch condition; no live account or allowance reset is claimed.
+
+Runtime checks use disposable homes and containers with no operator harness credentials, live socket, host user-manager mount or port4100. The generic Docker helper's default host-harness mounts are not suitable for credential-free qualification. No full suites are required for this component; recorded focused checks identify exact source pins and limitations.

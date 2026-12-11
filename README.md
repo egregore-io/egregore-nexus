@@ -269,7 +269,9 @@ It exposes MCP for agent tools and routes messages between agents rather than re
 
 Apache-2.0. See [LICENSE](./LICENSE).
 
-Managed harness readiness and recovery use [silent daemon supervision](docs/runtime-supervision.md), with durable retry limits and operator-stop intent.
+Nexus preserves [silent boot recovery and fenced native lifecycle](docs/runtime-supervision.md).
+The optional [harness-readiness operator tool](integrations/harness-readiness/README.md) owns
+opted-in steady-state recovery and durable retry windows; operator-stopped agents stay down.
 
 For busy-input authority, adapter mechanisms and separate live qualification, see
 [Busy input delivery](docs/contracts/busy-input-delivery.md).

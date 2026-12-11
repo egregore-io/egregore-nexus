@@ -4,6 +4,11 @@
 
 ### Added
 
+- Add an optional operator harness-readiness integration with per-agent retry windows,
+  persistent uncertain-command keys and existing memory settings. Expose neutral exact-runtime
+  intent snapshots and conditional recovery that respects newer Stop/replacement intent.
+  Keep silent boot recovery in Nexus and move steady-state restart policy outside it (T-636).
+
 - Expose a trusted opt-in ACP channel on an already running headed Hermes
   session. A prompt settles from its own native Hermes result after its
   published text, not from an unrelated display update (T-1212).
