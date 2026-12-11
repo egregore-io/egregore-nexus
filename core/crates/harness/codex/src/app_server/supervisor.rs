@@ -2142,6 +2142,17 @@ impl CodexAppServer {
         self.adopted_witness.and_then(adopted_witness_is_live)
     }
 
+    /// Reap this exact owned child only after a kernel-confirmed exit. A running child,
+    /// adopted process, or uncertain probe is left untouched. Its waitable PID pins the
+    /// process-group identity until the existing zero-grace cleanup and try_wait complete.
+    pub fn reap_exited_owned_child(&mut self) -> bool {
+        if self.child.as_ref().and_then(Child::id).is_none()
+            || self.owned_child_alive() != Some(false) { return false; }
+        let child = self.child.as_mut().expect("owned waitable child checked above");
+        terminate_child_process_group_sync(child, Duration::ZERO, "exited-owned-child");
+        child.id().is_none()
+    }
+
     /// Explicitly terminate the sole-owner app-server, whether spawned or adopted, stop any
     /// kernel-attested transient systemd scope unit, and remove only still-owned files.
     pub async fn terminate_owner(&mut self) {

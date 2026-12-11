@@ -623,10 +623,19 @@ impl AppState {
                 _ = shutdown.cancelled() => return,
                 _ = tick.tick() => {}
             }
+            // Child reaping is physical ownership, not restart policy. Keep this kernel-only
+            // pass independent of the slower durable presence/mail cadence.
+            let mut reap_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            reap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => break,
+                    _ = reap_tick.tick() => {
+                        if st.presence.is_background_offline_fenced() { break; }
+                        if let Some(supervisor) = &st.pty { supervisor.reap_exited_owned_children(); }
+                        continue;
+                    }
                     _ = tick.tick() => {}
                 }
                 if shutdown.is_cancelled() || st.presence.is_background_offline_fenced() {
