@@ -144,6 +144,10 @@ pub trait AntigravityHookObservationSink: Send + Sync {
         self.observe_transcript_user_input_rows_with_offsets(&legacy);
     }
 
+    /// Seed already-retired root conversation IDs loaded from persisted state so late hooks from
+    /// retired roots never rotate the runtime back after a daemon restart.
+    fn seed_retired_roots(&self, _retired_roots: &[String]) {}
+
     /// Resolve any deferred/pending model-reporting source asynchronously off any activity mutex
     /// before the forwarder queries `model_byte_floor` and reads `transcript_full.jsonl`.
     async fn resolve_pending_model_source(&self, _brain_root: Option<&Path>) {}
@@ -235,22 +239,28 @@ pub async fn forward_once_with_observations_in_brain_root(
     // If more than one bounded page remains on the old root, checkpoint the old transcript cursor
     // and the hook cursor right before the rotation boundary and return early so subsequent polls
     // finish draining before binding the new root.
+    let stored_retired: &[String] = state_ref
+        .map(|s| s.retired_roots.as_slice())
+        .unwrap_or(&[]);
     let mut final_old_drain: Option<(&str, Vec<&AntigravityHookRecord>, Vec<AntigravityTranscriptRecord>)> =
         None;
     if let Some(old_conv) = state_ref
         .and_then(|s| s.antigravity_session_id.as_deref())
         .filter(|id| crate::native::bridge::validate_conversation_id(id))
     {
-        if let Some((rotate_idx, _new_conv)) = hook_records
+        if let Some((_rotate_idx, _new_conv)) = hook_records
             .iter()
             .enumerate()
             .find_map(|(idx, r)| {
-                verified_root_session_start_id(r)
-                    .filter(|cid| *cid != old_conv)
+                verified_root_conversation_id(r)
+                    .filter(|cid| *cid != old_conv && !stored_retired.iter().any(|retired| retired == cid))
                     .map(|cid| (idx, cid))
             })
         {
-            let old_root_hooks: Vec<&AntigravityHookRecord> = hook_records[..rotate_idx]
+            // Collect all valid hooks for the outgoing root in this batch (including any late
+            // Stop arriving after the new root's first hook) so its final drain settles turn-end
+            // and receipts cleanly before we switch to the new root.
+            let old_root_hooks: Vec<&AntigravityHookRecord> = hook_records
                 .iter()
                 .filter(|r| r.valid && r.conversation_id.as_deref() == Some(old_conv))
                 .collect();
@@ -377,6 +387,7 @@ pub async fn forward_once_with_observations_in_brain_root(
     }
 
     if let Some(hooks) = &hooks {
+        hooks.seed_retired_roots(stored_retired);
         hooks.observe_hooks(&hook_records, hook_read.file_len, hook_read.complete);
         hooks.resolve_pending_model_source(brain_root).await;
     }
@@ -1321,8 +1332,8 @@ struct ResolvedTail {
     rotated: bool,
 }
 
-fn verified_root_session_start_id(record: &AntigravityHookRecord) -> Option<&str> {
-    if !record.valid || record.event.as_deref() != Some("SessionStart") {
+fn verified_root_conversation_id(record: &AntigravityHookRecord) -> Option<&str> {
+    if !record.valid {
         return None;
     }
     let conv_id = record.conversation_id.as_deref()?;
@@ -1350,23 +1361,32 @@ async fn resolve_transcript_tail(
 
     // Once a root conversation is bound (explicit `--conversation` or first valid root hook),
     // keep it pinned so subagents firing hooks with foreign conversationIds cannot hijack it.
-    // A verified root `SessionStart` (`rootConversationId == conversationId`) rotates the active
-    // root conversation (e.g. account switch, `/new`, or fresh conversation after a 429).
-    let rotated_root_session = hook_records
-        .iter()
-        .rev()
-        .find_map(verified_root_session_start_id)
-        .map(str::to_owned);
+    // Any verified root hook (`rootConversationId == conversationId`) rotates the active root
+    // conversation forward (e.g. account switch, `/new`, fresh conversation after a 429, or
+    // recovering after a daemon upgrade where `hook_cursor` was already past the new root's
+    // `SessionStart`). Once rotated away from, a root is added to `retired_roots` and can never
+    // become current again, so a late Stop from an old root in the same batch or a later poll
+    // never rotates the new root back.
+    let mut current_root = stored_session.clone();
+    let mut retired_roots = state.map(|s| s.retired_roots.clone()).unwrap_or_default();
+    let mut rotated = false;
+    for record in hook_records {
+        if let Some(cid) = verified_root_conversation_id(record) {
+            if current_root.as_deref() != Some(cid)
+                && !retired_roots.iter().any(|retired| retired == cid)
+            {
+                if let Some(prev) = current_root.replace(cid.to_owned()) {
+                    crate::storage::record_retired_root(&mut retired_roots, &prev);
+                    rotated = true;
+                }
+            }
+        }
+    }
     let first_hook_session = hook_records
         .iter()
         .find(|r| r.valid)
         .and_then(|r| r.conversation_id.clone());
-    let rotated = rotated_root_session
-        .as_deref()
-        .is_some_and(|new_id| stored_session.as_deref() != Some(new_id));
-    let current_session = rotated_root_session
-        .or_else(|| stored_session.clone())
-        .or(first_hook_session);
+    let current_session = current_root.or(first_hook_session);
 
     let Some(conv_id) = current_session.as_deref() else {
         return Ok(ResolvedTail {
@@ -1408,8 +1428,14 @@ async fn resolve_transcript_tail(
     let Some(discovered_path) = discovered_path else {
         if stored_session.as_deref() != Some(conv_id) {
             if rotated {
-                repo.rotate_session_transcript_and_cursor(session, conv_id, None, 0)
-                    .await?;
+                repo.rotate_session_transcript_and_cursor_with_retired(
+                    session,
+                    conv_id,
+                    None,
+                    0,
+                    &retired_roots,
+                )
+                .await?;
             } else {
                 repo.bind_session_transcript_and_cursor(session, conv_id, None, 0)
                     .await?;
@@ -1464,11 +1490,12 @@ async fn resolve_transcript_tail(
     };
     let start_cursor = if seed_eof { end_offset } else { 0 };
     if rotated {
-        repo.rotate_session_transcript_and_cursor(
+        repo.rotate_session_transcript_and_cursor_with_retired(
             session,
             conv_id,
             Some(discovered_path.clone()),
             start_cursor,
+            &retired_roots,
         )
         .await?;
     } else {
