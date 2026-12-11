@@ -2800,10 +2800,24 @@ async fn t1269_root_session_start_rotates_conversation_transcript_and_completion
     // The old conversation finishes, and the new root starts, between two polls.
     // The old reply is already durable and must not disappear from the forwarder.
     let old_tail = "final reply from the previous root";
+    let limit = nexus_harness_antigravity::native::forwarder::MAX_FORWARDER_PASS_RECORDS;
+    for i in 1..=limit {
+        append(
+            &tpath1,
+            json!({
+                "step_index": i,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "model": "gemini-4-neon-medium",
+                "content": format!("previous-root chunk {i}")
+            }),
+        );
+    }
     append(
         &tpath1,
         json!({
-            "step_index": 1,
+            "step_index": limit + 1,
             "source": "MODEL",
             "type": "PLANNER_RESPONSE",
             "status": "DONE",
@@ -2906,6 +2920,21 @@ async fn t1269_root_session_start_rotates_conversation_transcript_and_completion
     .await
     .unwrap();
 
+    // A bounded drain may defer rotation. Give subsequent polls a chance to
+    // recover the final record before testing that it was permanently skipped.
+    for _ in 0..3 {
+        forward_once_with_observations_in_brain_root(
+            store.clone(),
+            session.clone(),
+            paths.clone(),
+            sink.clone(),
+            None,
+            Some(completion.clone()),
+            Some(&brain_root),
+        )
+        .await
+        .unwrap();
+    }
     assert_eq!(
         completion.observe_turn().state,
         TurnState::VerifiedIdle,
@@ -2930,7 +2959,8 @@ async fn t1269_root_session_start_rotates_conversation_transcript_and_completion
         matches!(event, WsEvent::AgentUpdate { data, .. } if data["text"].as_str() == Some(text))
     });
     assert!(saw_text("Hello from Kalman's new account"), "new root text must be emitted");
-    assert!(saw_text(old_tail), "rotation dropped already-written text from the previous root");
+    assert!(saw_text("previous-root chunk 1"), "the bounded drain forwarded its first page");
+    assert!(saw_text(old_tail), "rotation dropped the old tail after one bounded page");
     let captured =
         capture_response_source_in_brain_root(&paths.hook_log_path, 0, None, None, Some(&brain_root))
             .unwrap()
