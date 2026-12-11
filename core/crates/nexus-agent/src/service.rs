@@ -152,6 +152,14 @@ pub enum AcpResumeFallback {
     RefuseFreshSession,
 }
 
+/// Native-open failure evidence from the exact unpublished adapter owned by this service.
+/// Absence is certified only after cleanup completed and that adapter reports no living owner.
+#[derive(Debug)]
+pub struct AcpOpenFailure {
+    pub error: ContractError,
+    pub native_owner_absent: bool,
+}
+
 /// Owned ACP adapter opened outside the lifecycle gate and not yet published in `Agent::sessions`.
 pub struct UnpublishedAcpSession {
     session: SessionId,
@@ -661,7 +669,7 @@ impl Agent {
             None,
         )
         .await
-        .map_err(|(_, e)| e)
+        .map_err(|(_, e, _)| e)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -698,7 +706,7 @@ impl Agent {
             initial_session_mode,
         )
         .await
-        .map_err(|(_, e)| e)
+        .map_err(|(_, e, _)| e)
     }
 
     /// Cancellation-aware Phase 2 open. The exact instantiated adapter remains owned while
@@ -775,7 +783,7 @@ impl Agent {
             None,
         )
         .await
-        .map_err(|(_, e)| e)
+        .map_err(|(_, e, _)| e)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -814,7 +822,50 @@ impl Agent {
             initial_session_mode,
         )
         .await
-        .map_err(|(_, e)| e)
+        .map_err(|(_, e, _)| e)
+    }
+
+    /// Recovery composition entry point returning typed cleanup evidence, without publishing a
+    /// binding or changing the ordinary explicit-resume failure contract.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_unpublished_session_with_cleanup_evidence(
+        &self,
+        session: SessionId,
+        name: &str,
+        project: &str,
+        prepared: PreparedAdapterFactory,
+        cwd: Option<String>,
+        env: Vec<(String, String)>,
+        resume_key: Option<&str>,
+        sink: Option<Arc<dyn ModelObservationSink>>,
+        resume_model: Option<crate::adapter::ResumeConfiguredModel>,
+        fallback: AcpResumeFallback,
+        cancellation: Option<(CancellationToken, CancellationToken)>,
+        mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
+        extra_workspace_dirs: Vec<String>,
+        initial_session_mode: Option<String>,
+    ) -> Result<UnpublishedAcpSession, AcpOpenFailure> {
+        self.open_unpublished_raw(
+            session,
+            name,
+            project,
+            prepared,
+            cwd,
+            env,
+            resume_key,
+            PendingObservation(sink),
+            resume_model,
+            fallback,
+            cancellation,
+            mcp_hub,
+            extra_workspace_dirs,
+            initial_session_mode,
+        )
+        .await
+        .map_err(|(_, error, native_owner_absent)| AcpOpenFailure {
+            error,
+            native_owner_absent,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -834,12 +885,12 @@ impl Agent {
         mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
         extra_workspace_dirs: Vec<String>,
         initial_session_mode: Option<String>,
-    ) -> Result<UnpublishedAcpSession, (Option<Arc<dyn Adapter>>, ContractError)> {
+    ) -> Result<UnpublishedAcpSession, (Option<Arc<dyn Adapter>>, ContractError, bool)> {
         let restoring_model = resume_model.is_some();
         let host = self
             .capture_acp_host(&session)
             .await
-            .map_err(|e| (None, e))?;
+            .map_err(|e| (None, e, false))?;
         let resolved_memory = self.resolve_agent_memory(&env, None);
         let mut env = Self::merge_resolved_memory_env(&resolved_memory, env);
         ensure_session_id_env(&mut env, &session);
@@ -855,6 +906,7 @@ impl Agent {
                         code: nexus_contracts::codes::INVALID_PARAMS,
                         message: format!("load launch config snapshot for {session}: {e}"),
                     },
+                    false,
                 )
             })?;
             if let Some(cfg) = loaded.as_ref() {
@@ -869,6 +921,7 @@ impl Agent {
                             code: nexus_contracts::codes::INVALID_PARAMS,
                             message: msg,
                         },
+                        false,
                     )
                 })?;
             }
@@ -897,7 +950,7 @@ impl Agent {
         let adapter = match &pending.0 {
             Some(sink) => prepared
                 .instantiate_observed(ctx, sink.clone())
-                .map_err(|e| (None, to_contract(e)))?,
+                .map_err(|e| (None, to_contract(e), false))?,
             None => prepared.instantiate(ctx),
         };
         // The open future's scope ends before cleanup starts. Retain the exact adapter here:
@@ -972,12 +1025,14 @@ impl Agent {
                                 code: nexus_contracts::codes::INTERNAL_ERROR,
                                 message: "unpublished ACP cancellation cleanup timed out".into(),
                             },
+                            false,
                         ));
                     }
                 } else {
                     adapter.kill().await;
                 }
-                return Err((Some(adapter), error));
+                let native_owner_absent = !adapter.is_alive();
+                return Err((Some(adapter), error, native_owner_absent));
             }
         };
         let process_ids = adapter.runtime_process_ids();
@@ -1110,7 +1165,7 @@ impl Agent {
             .await
         {
             Ok(u) => Ok(self.publish_session(u).await),
-            Err((Some(adapter), err)) => {
+            Err((Some(adapter), err, _)) => {
                 self.bind_session(session.clone(), name, project, adapter, true);
                 self.events
                     .emit(WsEvent::AgentStatus {
@@ -1121,7 +1176,7 @@ impl Agent {
                     .await;
                 Err(err)
             }
-            Err((None, err)) => Err(err),
+            Err((None, err, _)) => Err(err),
         }
     }
 
@@ -1144,7 +1199,11 @@ impl Agent {
     /// An errored or awaiting-setup session can still own a living process; lifecycle recovery
     /// must not mistake that projection state for permission to replace the native owner.
     pub fn native_owner_alive(&self, session: &SessionId) -> Option<bool> {
-        self.sessions.lock().unwrap().get(session).map(|entry| entry.adapter.is_alive())
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(session)
+            .map(|entry| entry.adapter.is_alive())
     }
 
     /// True only if the session has a USABLE (non-errored) adapter — i.e. a turn can actually be
@@ -1208,7 +1267,9 @@ impl Agent {
         {
             let sessions = self.sessions.lock().unwrap();
             let Some(entry) = sessions.get(session) else {
-                return Err("live ACP session binding disappeared before teardown admission".into());
+                return Err(
+                    "live ACP session binding disappeared before teardown admission".into(),
+                );
             };
             if !Arc::ptr_eq(&entry.binding, &captured_binding) || !entry.ready() {
                 return Err("live ACP session binding changed before teardown admission".into());
@@ -1238,9 +1299,7 @@ impl Agent {
                 );
             }
             nexus_contracts::TurnState::Unavailable => {
-                return Err(
-                    "ACP turn state is unavailable; refusing mode switch".into(),
-                );
+                return Err("ACP turn state is unavailable; refusing mode switch".into());
             }
         }
         Ok(AcpIdleTeardownGuard {
@@ -2303,7 +2362,8 @@ impl AgentTurnExecutionPort for Agent {
 
                             fn extract_coalesceable_delta(
                                 ev: &StreamEvent,
-                            ) -> Option<(AgentUpdateKind, Option<String>, Option<String>, &str)> {
+                            ) -> Option<(AgentUpdateKind, Option<String>, Option<String>, &str)>
+                            {
                                 if !matches!(
                                     ev.kind,
                                     AgentUpdateKind::Text | AgentUpdateKind::Thinking
@@ -2356,10 +2416,7 @@ impl AgentTurnExecutionPort for Agent {
                                         obj.insert("itemId".into(), serde_json::Value::String(id));
                                     }
                                     if let Some(id) = block_id {
-                                        obj.insert(
-                                            "blockId".into(),
-                                            serde_json::Value::String(id),
-                                        );
+                                        obj.insert("blockId".into(), serde_json::Value::String(id));
                                     }
                                     service_events
                                         .emit(WsEvent::AgentUpdate {
@@ -2421,9 +2478,8 @@ impl AgentTurnExecutionPort for Agent {
                                             );
                                             if can_merge {
                                                 let should_flush = {
-                                                    let (_, _, _, p_text) = pending
-                                                        .as_mut()
-                                                        .expect("pending checked");
+                                                    let (_, _, _, p_text) =
+                                                        pending.as_mut().expect("pending checked");
                                                     p_text.push_str(text);
                                                     p_text.len() >= STREAM_DELTA_COALESCE_MAX_BYTES
                                                         || flush_deadline.is_some_and(|d| {

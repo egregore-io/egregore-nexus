@@ -271,6 +271,8 @@ fn format_unverified_mux_owner(
 
 #[derive(Debug)]
 pub(super) enum SpawnRuntimeError {
+    /// Exact unpublished ACP owner was cleaned up and confirmed absent.
+    NativeAbsent(ContractError),
     HostConflict(ContractError),
     Other(ContractError),
 }
@@ -278,7 +280,7 @@ pub(super) enum SpawnRuntimeError {
 impl SpawnRuntimeError {
     pub(super) fn into_contract_error(self) -> ContractError {
         match self {
-            Self::HostConflict(err) | Self::Other(err) => err,
+            Self::NativeAbsent(err) | Self::HostConflict(err) | Self::Other(err) => err,
         }
     }
 }
@@ -712,19 +714,29 @@ impl AppState {
             }
             lease = self.acquire_revive_gate(&row).await;
         };
+        let absence_binding_epoch = if matches!(authority, EnsureAuthority::ConditionalRecovery(_))
+        {
+            Some(
+                self.ds()
+                    .runtime_binding_epoch(&sid.0)
+                    .await
+                    .map_err(|e| e.to_contract_error())?,
+            )
+        } else {
+            None
+        };
         let cancel = lease.arm_attempt_cancel();
         drop(lease);
         let pre_issued_token = self.prepare_revive_mcp_hub(&mut plan).await?;
         // ACP cancellation is handled inside Agent, where the exact opening
         // adapter is still owned and can be disposed before this ensure returns.
         // An outer select here would drop that cleanup along with the open future.
-        let opened = if matches!(&plan, RevivePlan::Acp(..)) {
+        let opened_result = if matches!(&plan, RevivePlan::Acp(..)) {
             self.spawn_unpublished_runtime_with_cancellation(
                 plan,
                 Some((self.startup_revive.shutdown.clone(), cancel.clone())),
             )
             .await
-            .map_err(SpawnRuntimeError::into_contract_error)?
         } else {
             tokio::select! { biased;
                 _ = self.startup_revive.shutdown.cancelled() => {
@@ -736,9 +748,27 @@ impl AppState {
                     return Err(pty_err(OPERATOR_STOPPED_REVIVE_MESSAGE));
                 }
                 result = Box::pin(self.spawn_unpublished_runtime(plan)) => {
-                    result.map_err(SpawnRuntimeError::into_contract_error)?
+                    result
                 }
             }
+        };
+        let opened = match opened_result {
+            Ok(opened) => opened,
+            Err(SpawnRuntimeError::NativeAbsent(error)) => {
+                if let (EnsureAuthority::ConditionalRecovery(revision), Some(binding_epoch)) =
+                    (authority, absence_binding_epoch.as_deref())
+                {
+                    self.attest_native_absence_after_cleanup(
+                        &row,
+                        revision,
+                        binding_epoch,
+                        revocation_epoch,
+                    )
+                    .await;
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error.into_contract_error()),
         };
         let Some(u) = opened else {
             let lease = self.acquire_revive_gate(&row).await;
@@ -1773,50 +1803,33 @@ impl AppState {
                     .as_ref()
                     .ok_or_else(|| SpawnRuntimeError::Other(pty_err("missing concrete agent")))?;
                 let mcp_hub = m.mcp_hub.clone();
-                let res = if let Some((shutdown, attempt)) = cancellation {
-                    agent
-                        .spawn_unpublished_session_with_resume_policy_cancellable_and_workspace_dirs(
-                            m.row.session_id.clone(),
-                            m.name(),
-                            &m.row.project,
-                            prep,
-                            cwd,
-                            env,
-                            m.row.harness_session_id.as_deref(),
-                            obs.as_ref().map(|o| o.sink()),
-                            resume_model,
-                            fallback,
-                            shutdown,
-                            attempt,
-                            mcp_hub,
-                            extra_workspace_dirs,
-                            initial_session_mode,
-                        )
-                        .await
-                } else {
-                    agent
-                        .spawn_unpublished_session_with_resume_policy_and_workspace_dirs(
-                            m.row.session_id.clone(),
-                            m.name(),
-                            &m.row.project,
-                            prep,
-                            cwd,
-                            env,
-                            m.row.harness_session_id.as_deref(),
-                            obs.as_ref().map(|o| o.sink()),
-                            resume_model,
-                            fallback,
-                            mcp_hub,
-                            extra_workspace_dirs,
-                            initial_session_mode,
-                        )
-                        .await
-                };
+                let res = agent
+                    .spawn_unpublished_session_with_cleanup_evidence(
+                        m.row.session_id.clone(),
+                        m.name(),
+                        &m.row.project,
+                        prep,
+                        cwd,
+                        env,
+                        m.row.harness_session_id.as_deref(),
+                        obs.as_ref().map(|o| o.sink()),
+                        resume_model,
+                        fallback,
+                        cancellation,
+                        mcp_hub,
+                        extra_workspace_dirs,
+                        initial_session_mode,
+                    )
+                    .await;
                 match res {
                     Ok(u) => Ok(Some(UnpublishedRuntime::Acp(m, u, obs))),
-                    Err(err) => {
+                    Err(failure) => {
                         m.revoke_mcp_hub_now().await;
-                        Err(SpawnRuntimeError::Other(err))
+                        if failure.native_owner_absent {
+                            Err(SpawnRuntimeError::NativeAbsent(failure.error))
+                        } else {
+                            Err(SpawnRuntimeError::Other(failure.error))
+                        }
                     }
                 }
             }

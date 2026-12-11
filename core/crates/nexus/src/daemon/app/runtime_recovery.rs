@@ -76,7 +76,19 @@ impl AppState {
         } else {
             RecoveryDesired::Unmanaged
         };
-        let status = self.recovery_native_status(&current).await?;
+        let binding_epoch = self
+            .ds()
+            .runtime_binding_epoch(&row.session_id.0)
+            .await
+            .map_err(|e| e.to_contract_error())?;
+        let confirmed_absent = intent.as_ref().is_some_and(|i| {
+            i.native_absence.as_ref().is_some_and(|proof| {
+                proof.intent_revision == i.revision && proof.binding_epoch == binding_epoch
+            })
+        });
+        let status = self
+            .recovery_native_status(&current, confirmed_absent)
+            .await?;
         let eligible = self
             .is_agent_revive_eligible(aid)
             .await
@@ -114,14 +126,22 @@ impl AppState {
     pub(super) async fn recovery_native_status(
         &self,
         row: &SessionRow,
+        confirmed_absent: bool,
     ) -> Result<RecoveryStatus, ContractError> {
         let sid = &row.session_id;
         if row.transport.as_deref() == Some("acp") {
-            return Ok(match self.agent_concrete.as_ref() {
-                Some(agent) if agent.native_owner_alive(sid) == Some(true) => RecoveryStatus::Running,
-                Some(_) => RecoveryStatus::Exited,
-                None => RecoveryStatus::Unverified,
-            });
+            return Ok(
+                match self
+                    .agent_concrete
+                    .as_ref()
+                    .map(|agent| agent.native_owner_alive(sid))
+                {
+                    Some(Some(true)) => RecoveryStatus::Running,
+                    Some(Some(false)) => RecoveryStatus::Exited,
+                    Some(None) if confirmed_absent => RecoveryStatus::Exited,
+                    _ => RecoveryStatus::Unverified,
+                },
+            );
         }
         if !matches!(
             row.transport.as_deref(),
@@ -156,6 +176,41 @@ impl AppState {
             }
         }
         Ok(RecoveryStatus::Exited)
+    }
+
+    /// Exact failed native-open cleanup, observed outside the lease, may establish durable
+    /// absence only after all existing intent, Stop, replacement and binding fences still match.
+    pub(super) async fn attest_native_absence_after_cleanup(
+        &self,
+        row: &SessionRow,
+        revision: u64,
+        binding_epoch: &str,
+        revocation_epoch: u64,
+    ) {
+        let lease = self.acquire_revive_gate(row).await;
+        let aid = row.agent_id.as_deref().unwrap_or_default();
+        if self.startup_revive.shutdown.is_cancelled()
+            || lease.revocation_epoch() != revocation_epoch
+            || self
+                .is_runtime_replaced(aid, &row.session_id.0)
+                .await
+                .unwrap_or(true)
+        {
+            return;
+        }
+        let current = self.recovery_row(&row.session_id).await;
+        if !current.is_ok_and(|current| {
+            current.agent_id == row.agent_id && current.transport == row.transport
+        }) {
+            return;
+        }
+        if let Err(error) = self
+            .ds()
+            .attest_runtime_native_absence(&row.session_id.0, aid, revision, binding_epoch, now())
+            .await
+        {
+            tracing::warn!(target: "nexus::revive", session=%row.session_id, %error, "could not retain confirmed native cleanup evidence");
+        }
     }
 
     pub(super) async fn check_conditional_recovery_intent(

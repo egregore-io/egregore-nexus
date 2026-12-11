@@ -957,3 +957,73 @@ async fn recovery_corrupt_or_exhausted_counter_never_vetoes_stop_resume_or_boot(
         );
     }
 }
+
+#[tokio::test]
+async fn recovery_confirmed_absence_is_fenced_consumed_and_never_crosses_stop() {
+    let store = migrated().await;
+    let repo = DaemonState::new(&store);
+    repo.enroll_runtime_recovery_intent("s", "a", 1)
+        .await
+        .unwrap();
+    let revision = repo
+        .runtime_recovery_intent("s")
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    assert!(!repo
+        .attest_runtime_native_absence("s", "a", revision, "foreign", 2)
+        .await
+        .unwrap());
+    assert!(repo
+        .attest_runtime_native_absence("s", "a", revision, "0", 2)
+        .await
+        .unwrap());
+    let confirmed = repo.runtime_recovery_intent("s").await.unwrap().unwrap();
+    assert_eq!(
+        confirmed.native_absence.as_ref().unwrap().intent_revision,
+        revision
+    );
+    assert_eq!(
+        confirmed.native_absence.as_ref().unwrap().binding_epoch,
+        "0"
+    );
+    let claimed = repo
+        .claim_runtime_recovery("s", "a", revision, 3)
+        .await
+        .unwrap();
+    assert!(repo
+        .runtime_recovery_intent("s")
+        .await
+        .unwrap()
+        .unwrap()
+        .native_absence
+        .is_none());
+    assert!(!repo
+        .attest_runtime_native_absence("s", "a", revision, "0", 4)
+        .await
+        .unwrap());
+    assert!(repo
+        .attest_runtime_native_absence("s", "a", claimed, "0", 4)
+        .await
+        .unwrap());
+    repo.record_startup_revive_operator_stop("s", Some("a"), 5)
+        .await
+        .unwrap();
+    assert!(repo
+        .runtime_recovery_intent("s")
+        .await
+        .unwrap()
+        .unwrap()
+        .native_absence
+        .is_none());
+    assert!(!repo
+        .attest_runtime_native_absence("s", "a", claimed, "0", 6)
+        .await
+        .unwrap());
+    assert!(repo
+        .startup_revive_operator_stopped()
+        .await
+        .unwrap()
+        .contains("s", "a"));
+}

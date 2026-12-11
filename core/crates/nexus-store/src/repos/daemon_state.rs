@@ -33,6 +33,16 @@ pub struct RuntimeRecoveryIntent {
     pub agent_id: String,
     pub revision: u64,
     pub desired: HarnessDesiredState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_absence: Option<RuntimeNativeAbsence>,
+}
+
+/// Positive cleanup evidence, never an inference from a missing process cache or an exit timer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeNativeAbsence {
+    pub intent_revision: u64,
+    pub binding_epoch: String,
 }
 
 impl RuntimeRecoveryIntent {
@@ -481,12 +491,14 @@ impl<'a> DaemonState<'a> {
                         agent_id: aid.into(),
                         revision: 1,
                         desired,
+                        native_absence: None,
                     }),
                     Some(Ok(old)) if old.validate().is_ok() && old.agent_id == aid => {
                         if renew || old.desired != desired {
                             Some(RuntimeRecoveryIntent {
                                 revision: old.revision + 1,
                                 desired,
+                                native_absence: None,
                                 ..old
                             })
                         } else {
@@ -590,6 +602,7 @@ impl<'a> DaemonState<'a> {
                 ));
             }
             intent.revision += 1;
+            intent.native_absence = None;
             write_json_in_txn(&txn, &key, &intent, now_ms).await?;
             Ok(intent.revision)
         }
@@ -598,6 +611,65 @@ impl<'a> DaemonState<'a> {
             Ok(revision) => {
                 txn.commit().await?;
                 Ok(revision)
+            }
+            Err(error) => {
+                let _ = txn.rollback(&error).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Attest cleanup of this exact unpublished native owner. Admission/publication still use
+    /// the existing lifecycle lease; this transaction independently fences Stop, intent and
+    /// process-binding epochs. An uncertain or stale cleanup never becomes absence evidence.
+    pub async fn attest_runtime_native_absence(
+        &self,
+        runtime_id: &str,
+        agent_id: &str,
+        expected_revision: u64,
+        expected_binding_epoch: &str,
+        now_ms: i64,
+    ) -> Result<bool, NexusError> {
+        let txn = self
+            .store
+            .begin_identity_write_txn("runtime_native_absence")
+            .await?;
+        let result: Result<bool, NexusError> = async {
+            let stopped: StartupReviveOperatorStopped =
+                get_raw_in_txn(&txn, STARTUP_REVIVE_OPERATOR_STOPPED_KEY)
+                    .await?
+                    .map(|raw| decode_json(STARTUP_REVIVE_OPERATOR_STOPPED_KEY, &raw))
+                    .transpose()?
+                    .unwrap_or_default();
+            let key = runtime_recovery_intent_key(runtime_id);
+            let Some(raw) = get_raw_in_txn(&txn, &key).await? else {
+                return Ok(false);
+            };
+            let mut intent: RuntimeRecoveryIntent = decode_json("runtime recovery intent", &raw)?;
+            intent.validate()?;
+            let binding_epoch = get_raw_in_txn(&txn, &runtime_binding_epoch_key(runtime_id))
+                .await?
+                .unwrap_or_else(|| "0".into());
+            if stopped.contains(runtime_id, agent_id)
+                || intent.agent_id != agent_id
+                || intent.desired != HarnessDesiredState::Running
+                || intent.revision != expected_revision
+                || binding_epoch != expected_binding_epoch
+            {
+                return Ok(false);
+            }
+            intent.native_absence = Some(RuntimeNativeAbsence {
+                intent_revision: expected_revision,
+                binding_epoch,
+            });
+            write_json_in_txn(&txn, &key, &intent, now_ms).await?;
+            Ok(true)
+        }
+        .await;
+        match result {
+            Ok(changed) => {
+                txn.commit().await?;
+                Ok(changed)
             }
             Err(error) => {
                 let _ = txn.rollback(&error).await;

@@ -1375,6 +1375,24 @@ impl AppState {
                 },
             )
             .await;
+        // Consume any prior cleanup witness before a new boot native-open attempt. This
+        // optional evidence must never gate boot; only conditional recovery requires it.
+        let absence_admission = if matches!(&claim, Ok(Some(_))) {
+            if let (Ok(Some(intent)), Ok(binding_epoch)) = (
+                self.ds().runtime_recovery_intent(rid).await,
+                self.ds().runtime_binding_epoch(rid).await,
+            ) {
+                self.ds()
+                    .claim_runtime_recovery(rid, aid, intent.revision, now())
+                    .await
+                    .ok()
+                    .map(|revision| (revision, binding_epoch, lease.revocation_epoch()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         drop(lease);
         let (attempts, report) = match claim {
             Ok(Some(claim)) => claim,
@@ -1454,6 +1472,21 @@ impl AppState {
                         &cancel,
                     )
                     .await;
+            }
+            Ok(Err(super::revive_headed::SpawnRuntimeError::NativeAbsent(err))) => {
+                self.startup_revive.mark_failed(rid, attempt_id);
+                if let Some((revision, binding_epoch, revocation_epoch)) = absence_admission {
+                    self.attest_native_absence_after_cleanup(
+                        &row,
+                        revision,
+                        &binding_epoch,
+                        revocation_epoch,
+                    )
+                    .await;
+                }
+                tracing::warn!(target: "nexus::revive", runtime_id=rid, %err,
+                    "boot native open failed after confirmed cleanup");
+                return AttemptStep::Retry(attempts, "spawn_failed", cancel);
             }
             Ok(Err(super::revive_headed::SpawnRuntimeError::Other(err))) => {
                 self.startup_revive.mark_failed(rid, attempt_id);
@@ -1995,6 +2028,20 @@ impl AppState {
         {
             return;
         }
+        let before_epoch = self.ds().runtime_binding_epoch(rid).await.ok();
+        let absence = self
+            .ds()
+            .runtime_recovery_intent(rid)
+            .await
+            .ok()
+            .flatten()
+            .filter(|i| {
+                i.agent_id == aid
+                    && i.native_absence.as_ref().is_some_and(|proof| {
+                        proof.intent_revision == i.revision
+                            && Some(&proof.binding_epoch) == before_epoch.as_ref()
+                    })
+            });
         if let Err(error) = self.presence.mark_transport_offline(&sid).await {
             tracing::warn!(
                 target: "nexus::revive",
@@ -2013,6 +2060,14 @@ impl AppState {
                 error = %error,
                 "failed to materialize not_responding presence for terminal failed revive candidate"
             );
+        }
+        if let (Some(intent), Ok(binding_epoch)) =
+            (absence, self.ds().runtime_binding_epoch(rid).await)
+        {
+            let _ = self
+                .ds()
+                .attest_runtime_native_absence(rid, aid, intent.revision, &binding_epoch, now())
+                .await;
         }
     }
 
