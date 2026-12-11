@@ -26,6 +26,8 @@ parser.add_argument("--source", type=pathlib.Path, required=True)
 parser.add_argument("--image", required=True, help="resolved sha256 Docker image ID")
 parser.add_argument("--source-sha", required=True)
 parser.add_argument("--source-tree", required=True)
+parser.add_argument("--diagnostic-native-only", action="store_true",
+    help="explicit component diagnostic only; final smoke gates remain mandatory by default")
 parser.add_argument("--lock", type=pathlib.Path, default=pathlib.Path("/home/earldennison/Builds/.local-build.lock"))
 args = parser.parse_args()
 receipt = json.loads((args.artifacts / "receipt.json").read_text())
@@ -47,6 +49,7 @@ image = json.loads(subprocess.check_output(["docker", "image", "inspect", args.i
 print("T636_LOCAL_RUNTIME_RECEIPT " + json.dumps({"source": receipt["source"],
     "imageId": image["Id"], "imageRepoDigests": image["RepoDigests"],
     "binaryHashes": {k: v["sha256"] for k, v in receipt["artifacts"].items()},
+    "diagnosticComponentOnly": args.diagnostic_native_only,
     "fallback": "bq cloud Docker unavailable exit70; tests previously UNRUN",
     "network": "none", "privatePid": True, "memory": "8g", "cpus": 6,
     "mounts": [str(args.source.resolve()), str((args.artifacts / "target").resolve())]}), flush=True)
@@ -57,23 +60,31 @@ assert pathlib.Path('/usr/bin/busctl').is_file(), 'production AGY readiness prer
 receipt = json.loads(os.environ.pop('T636_ARTIFACT_RECEIPT'))
 target = pathlib.Path(receipt['targetDir'])
 artifacts = receipt['artifacts']
-# Run only the exact real-process reaper probe; never the whole harness suite.
-# Then prove fresh Codex launch/default-worker-stack + owned reap/recover before the matrix.
-commands = [
-    [str(target / artifacts['app_server_supervisor']['path']), '--exact',
-     't636_owned_child_reaping_preserves_live_owner_and_reaps_exact_exit', '--test-threads=1', '--nocapture'],
-    [str(target / artifacts['startup_revive_reboot_e2e']['path']), '--exact',
-     'owned_root_exit_is_reaped_and_conditionally_recovered', '--test-threads=1', '--nocapture'],
-    [str(target / artifacts['startup_revive_reboot_e2e']['path']), '--exact',
-     'scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stopped', '--test-threads=1', '--nocapture'],
-    [str(target / artifacts['t636_native_recovery']['path']), '--test-threads=1', '--nocapture'],
-]
+diagnostic = os.environ.pop('T636_DIAGNOSTIC_NATIVE_ONLY') == '1'
+if diagnostic:
+    print('T636_DIAGNOSTIC_COMPONENT native-test-binary-only; not final assembled-pin qualification', flush=True)
+    commands = [[str(target / artifacts['t636_native_recovery']['path']), '--test-threads=1', '--nocapture']]
+else:
+    # Final qualification always retains the exact reaper probe and original owned-root smoke.
+    commands = [
+        [str(target / artifacts['app_server_supervisor']['path']), '--exact',
+         't636_owned_child_reaping_preserves_live_owner_and_reaps_exact_exit', '--test-threads=1', '--nocapture'],
+        [str(target / artifacts['startup_revive_reboot_e2e']['path']), '--exact',
+         'owned_root_exit_is_reaped_and_conditionally_recovered', '--test-threads=1', '--nocapture'],
+        [str(target / artifacts['startup_revive_reboot_e2e']['path']), '--exact',
+         'scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stopped', '--test-threads=1', '--nocapture'],
+        [str(target / artifacts['t636_native_recovery']['path']), '--test-threads=1', '--nocapture'],
+    ]
 code = 0
 for index, command in enumerate(commands):
-    result = subprocess.run(command)
+    try:
+        result = subprocess.run(command, timeout=180 if diagnostic else None)
+    except subprocess.TimeoutExpired:
+        print('T636_RUNTIME_TEST_TIMEOUT bounded-diagnostic=180s', flush=True)
+        sys.exit(124)
     print('T636_RUNTIME_TEST_EXIT ' + json.dumps({'command': command, 'exit': result.returncode}), flush=True)
     if result.returncode and not code: code = result.returncode
-    if index in (0, 1) and result.returncode:
+    if not diagnostic and index in (0, 1) and result.returncode:
         reason = 'native-reaping-probe-failed' if index == 0 else 'owned-root-smoke-failed'
         print('T636_RUNTIME_SKIPPED reason=' + reason + ' remaining=' + str(len(commands) - index - 1), flush=True)
         break
@@ -89,6 +100,7 @@ command = ["docker", "run", "--rm", "--init", "--interactive", "--network", "non
     "--env", "NEXUS_NO_AUTOSTART=1", "--env", "NEXUS_NO_SETUP=1",
     "--env", "NEXUS_EDGE_BIND=127.0.0.1:44163", "--env", "NEXUS_GATEWAY_PORT=44164",
     "--env", "T636_ARTIFACT_RECEIPT=" + json.dumps(receipt),
+    "--env", "T636_DIAGNOSTIC_NATIVE_ONLY=" + ("1" if args.diagnostic_native_only else "0"),
     "--workdir", "/work/source", args.image, "/usr/bin/python3", "-"]
 with args.lock.open("a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
