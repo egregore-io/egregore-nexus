@@ -16,7 +16,7 @@ import {
   AgentAccessRole,
   AutoReplyMode,
 } from "@shared/types";
-import { EMPTY_MESSAGE_BODY, hasMessageBody } from "@server/messagePost/validate";
+import { EMPTY_MESSAGE_BODY, hasMessageBody, isClientMessageId } from "@server/messagePost/validate";
 
 // ── enums (mirror the contract string enums) ──────────────────────────────────
 const harnessSchema = z
@@ -82,6 +82,7 @@ export const sendSchema = z.object({
   body: z.string().refine(hasMessageBody, EMPTY_MESSAGE_BODY),
   mention: z.array(z.string()).optional(),
   idempotencyKey: z.string().min(1).optional(),
+  clientMessageId: z.string().refine(isClientMessageId, "invalid clientMessageId").optional(),
   autoReply: z.boolean().optional(),
   expectedThreadId: z.string().min(1).optional(),
 });
