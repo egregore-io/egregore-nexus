@@ -35,6 +35,9 @@ pub struct RuntimeRecoveryIntent {
     pub desired: HarnessDesiredState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_absence: Option<RuntimeNativeAbsence>,
+    /// Durable replacement fence; inactive successors do not restore historical ownership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
 }
 
 /// Positive cleanup evidence, never an inference from a missing process cache or an exit timer.
@@ -485,6 +488,18 @@ impl<'a> DaemonState<'a> {
                 let before = raw
                     .as_deref()
                     .map(serde_json::from_str::<RuntimeRecoveryIntent>);
+                // Native readiness of the canonical active owner, or a deliberate explicit
+                // resume, chooses this session durably even when boot revival is disabled.
+                let chooses_owner = if desired == HarnessDesiredState::Running {
+                    if renew { true } else {
+                        let mut rows = txn.query(
+                            "SELECT runtime_id FROM agent_runtimes WHERE agent_id=?1 AND active=1 AND stopped_at IS NULL ORDER BY started_at DESC LIMIT 1",
+                            params![aid],
+                        ).await?;
+                        rows.next().await.map_err(store_err)?.is_some_and(|row|
+                            get_text(&row, 0).is_ok_and(|owner| owner == rid))
+                    }
+                } else { false };
                 // A bad counter is not a veto on an explicit lifecycle action.
                 let next = match before {
                     None => Some(RuntimeRecoveryIntent {
@@ -492,13 +507,15 @@ impl<'a> DaemonState<'a> {
                         revision: 1,
                         desired,
                         native_absence: None,
+                        superseded_by: None,
                     }),
                     Some(Ok(old)) if old.validate().is_ok() && old.agent_id == aid => {
-                        if renew || old.desired != desired {
+                        if renew || old.desired != desired || (chooses_owner && old.superseded_by.is_some()) {
                             Some(RuntimeRecoveryIntent {
                                 revision: old.revision + 1,
                                 desired,
                                 native_absence: None,
+                                superseded_by: if chooses_owner { None } else { old.superseded_by.clone() },
                                 ..old
                             })
                         } else {
@@ -509,6 +526,27 @@ impl<'a> DaemonState<'a> {
                 };
                 if let Some(next) = next {
                     write_json_in_txn(&txn, &key, &next, now_ms).await?;
+                }
+                if chooses_owner {
+                    let mut rows = txn.query(
+                        "SELECT d.key,d.value FROM daemon_state d JOIN agent_runtimes r ON d.key=?1||r.runtime_id WHERE r.agent_id=?2 AND r.runtime_id<>?3",
+                        params![RUNTIME_RECOVERY_INTENT_PREFIX, aid, rid],
+                    ).await?;
+                    let mut replaced = Vec::new();
+                    while let Some(row) = rows.next().await.map_err(store_err)? {
+                        let (Ok(old_key), Ok(old_raw)) = (get_text(&row, 0), get_text(&row, 1)) else { continue };
+                        let Ok(mut old) = serde_json::from_str::<RuntimeRecoveryIntent>(&old_raw) else { continue };
+                        // Optional malformed/exhausted metadata cannot veto an explicit action.
+                        if old.validate().is_err() || old.agent_id != aid || old.superseded_by.as_deref() == Some(rid) { continue; }
+                        old.revision += 1;
+                        old.native_absence = None;
+                        old.superseded_by = Some(rid.to_string());
+                        replaced.push((old_key, old));
+                    }
+                    drop(rows);
+                    for (old_key, old) in replaced {
+                        write_json_in_txn(&txn, &old_key, &old, now_ms).await?;
+                    }
                 }
             }
             Ok(output)
@@ -595,6 +633,7 @@ impl<'a> DaemonState<'a> {
             if stopped.contains(runtime_id, agent_id)
                 || intent.agent_id != agent_id
                 || intent.desired != HarnessDesiredState::Running
+                || intent.superseded_by.is_some()
                 || intent.revision != expected_revision
             {
                 return Err(NexusError::Invalid(
@@ -653,6 +692,7 @@ impl<'a> DaemonState<'a> {
             if stopped.contains(runtime_id, agent_id)
                 || intent.agent_id != agent_id
                 || intent.desired != HarnessDesiredState::Running
+                || intent.superseded_by.is_some()
                 || intent.revision != expected_revision
                 || binding_epoch != expected_binding_epoch
             {
