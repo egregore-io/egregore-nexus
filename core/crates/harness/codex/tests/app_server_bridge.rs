@@ -6016,3 +6016,173 @@ async fn t1249_stale_active_turn_recovers_via_thread_read_and_cold_reload_clears
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t1273_active_writer_on_unarchive_settles_restoration_obligation_and_delivers() {
+    let root = tempdir("t1273-active-writer");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("cwd");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let tid = "019f575c-t1273-aw";
+    write_rollout(&root, tid);
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let unarchive_fail = root.join("unarchive-fail");
+    let active_writer_file = root.join("unarchive-active-writer");
+    std::fs::write(&unarchive_fail, b"fail").unwrap();
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let bridge1 = CodexBridge::new();
+    let s_anchor = SessionId("s_t1273_anchor".into());
+    bridge1
+        .launch_with_options(
+            s_anchor.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[
+                    (
+                        "FAKE_CODEX_UNARCHIVE_FAIL_FILE",
+                        unarchive_fail.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_UNARCHIVE_ACTIVE_WRITER_FILE",
+                        active_writer_file.to_str().unwrap(),
+                    ),
+                ],
+                "anchor",
+                &s_anchor.0,
+                "key-anchor",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch anchor");
+    let server_pid = bridge1
+        .process_ledger(&s_anchor)
+        .expect("shared server pid")
+        .os_pid;
+
+    let bare = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "bare-t1273")
+        .await
+        .unwrap();
+    bare.thread_resume(tid).await.unwrap();
+    drop(bare);
+
+    // Step 1: trigger an unresolved archive restoration obligation (archive succeeds, unarchive fails).
+    std::fs::write(&req_log, "").unwrap();
+    let bridge2 = CodexBridge::new();
+    let s_bob = SessionId("s_t1273_bob".into());
+    let err = bridge2
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-bob-t1273",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("transient unarchive failure must still retain unresolved obligation");
+    assert!(err.to_string().contains("unresolved"));
+    assert!(bridge2.has_pending_archive_restoration(
+        Some(server_pid),
+        &shared_dir.join("codex.sock"),
+        tid
+    ));
+
+    // Step 2: thread is now demonstrably live with an active writer (-32600 on thread/unarchive).
+    // Retry must settle the restoration obligation, bind cleanly, and deliver a user turn.
+    std::fs::remove_file(&unarchive_fail).unwrap();
+    std::fs::write(&active_writer_file, b"active").unwrap();
+    std::fs::write(&req_log, "").unwrap();
+    bridge2
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-bob-t1273",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("T-1273: active writer on thread/unarchive must settle restoration obligation");
+    assert!(
+        !bridge2.has_pending_archive_restoration(
+            Some(server_pid),
+            &shared_dir.join("codex.sock"),
+            tid
+        ),
+        "T-1273: restoration obligation must be cleared once thread is proven active"
+    );
+    assert!(bridge2.transport().is_bound(&s_bob));
+
+    let prompt_event = WsEvent::AgentUpdate {
+        session_id: s_bob.clone(),
+        kind: AgentUpdateKind::UserInput,
+        data: serde_json::json!({ "text": "hello after active-writer settlement" }),
+    };
+    bridge2
+        .transport()
+        .admit_operator_prompt(
+            &s_bob,
+            "hello after active-writer settlement".into(),
+            Arc::new(RecSink::default()),
+            prompt_event,
+        )
+        .await
+        .expect("T-1273: delivery must succeed after settling active-writer obligation");
+    let methods: Vec<String> = read_json_lines(&req_log)
+        .into_iter()
+        .filter_map(|v| v["method"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        methods.iter().any(|m| m == "turn/start"),
+        "expected turn/start after settlement, got {methods:?}"
+    );
+    assert!(
+        !methods.iter().any(|m| m == "thread/archive"),
+        "settlement must not issue a second thread/archive, got {methods:?}"
+    );
+
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}

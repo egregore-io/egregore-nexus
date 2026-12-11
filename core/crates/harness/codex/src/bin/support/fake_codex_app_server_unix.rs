@@ -524,11 +524,21 @@ where
                 let fail = std::env::var("FAKE_CODEX_UNARCHIVE_FAIL_FILE")
                     .ok()
                     .is_some_and(|p| std::path::Path::new(&p).exists());
+                let active_writer = std::env::var("FAKE_CODEX_UNARCHIVE_ACTIVE_WRITER_FILE")
+                    .ok()
+                    .is_some_and(|p| std::path::Path::new(&p).exists());
                 if fail {
                     let _ = out_tx.send(error_frame_with_code(
                         &id,
                         -32001,
                         "transient unarchive failure",
+                        None,
+                    ));
+                } else if active_writer {
+                    let _ = out_tx.send(error_frame_with_code(
+                        &id,
+                        -32600,
+                        &format!("thread {thread_id} already has an active writer"),
                         None,
                     ));
                 } else {
