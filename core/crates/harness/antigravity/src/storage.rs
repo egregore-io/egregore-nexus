@@ -308,6 +308,45 @@ impl<'a> AntigravityRuntimeStateRepo<'a> {
         transcript_path: Option<PathBuf>,
         transcript_cursor: i64,
     ) -> Result<(), NexusError> {
+        self.write_session_transcript_and_cursor(
+            runtime_id,
+            antigravity_session_id,
+            transcript_path,
+            transcript_cursor,
+            false,
+        )
+        .await
+    }
+
+    /// Explicitly rotate a pinned Antigravity runtime to a new verified root `conversationId`
+    /// (emitted by a root `SessionStart` where `rootConversationId == conversationId`), updating
+    /// the stored resume key, resetting `transcript_file_id` and active-turn columns, and keeping
+    /// `bind_session_transcript_and_cursor` strictly single-bind for non-rotating paths.
+    pub async fn rotate_session_transcript_and_cursor(
+        &self,
+        runtime_id: &SessionId,
+        antigravity_session_id: &str,
+        transcript_path: Option<PathBuf>,
+        transcript_cursor: i64,
+    ) -> Result<(), NexusError> {
+        self.write_session_transcript_and_cursor(
+            runtime_id,
+            antigravity_session_id,
+            transcript_path,
+            transcript_cursor,
+            true,
+        )
+        .await
+    }
+
+    async fn write_session_transcript_and_cursor(
+        &self,
+        runtime_id: &SessionId,
+        antigravity_session_id: &str,
+        transcript_path: Option<PathBuf>,
+        transcript_cursor: i64,
+        allow_rotate: bool,
+    ) -> Result<(), NexusError> {
         if !crate::native::bridge::validate_conversation_id(antigravity_session_id) {
             return Err(NexusError::Invalid(format!(
                 "invalid Antigravity conversationId: {antigravity_session_id:?}"
@@ -320,12 +359,14 @@ impl<'a> AntigravityRuntimeStateRepo<'a> {
                 runtime_id.0
             )));
         };
-        if let Some(bound) = existing.antigravity_session_id.as_deref() {
-            if bound != antigravity_session_id {
-                return Err(NexusError::Invalid(format!(
-                    "refusing to overwrite pinned Antigravity conversationId {bound:?} with {antigravity_session_id:?} for runtime {}",
-                    runtime_id.0
-                )));
+        if !allow_rotate {
+            if let Some(bound) = existing.antigravity_session_id.as_deref() {
+                if bound != antigravity_session_id {
+                    return Err(NexusError::Invalid(format!(
+                        "refusing to overwrite pinned Antigravity conversationId {bound:?} with {antigravity_session_id:?} for runtime {}",
+                        runtime_id.0
+                    )));
+                }
             }
         }
         if self.store.has_split_authority() {
@@ -339,17 +380,32 @@ impl<'a> AntigravityRuntimeStateRepo<'a> {
                 )));
             }
         }
+        let sql = if allow_rotate {
+            "UPDATE antigravity_runtime_state
+             SET antigravity_session_id = ?2,
+                 transcript_path = ?3,
+                 transcript_cursor = ?4,
+                 transcript_file_id = NULL,
+                 active_turn_id = NULL,
+                 active_turn_prompt = NULL,
+                 active_turn_prompt_sha256 = NULL,
+                 resumed_origin = 0,
+                 updated_at = ?5
+             WHERE runtime_id = ?1"
+        } else {
+            "UPDATE antigravity_runtime_state
+             SET antigravity_session_id = ?2,
+                 transcript_path = ?3,
+                 transcript_cursor = ?4,
+                 updated_at = ?5
+             WHERE runtime_id = ?1
+               AND (antigravity_session_id IS NULL OR antigravity_session_id = ?2)"
+        };
         let rows = self
             .store
             .conn
             .execute(
-                "UPDATE antigravity_runtime_state
-                 SET antigravity_session_id = ?2,
-                     transcript_path = ?3,
-                     transcript_cursor = ?4,
-                     updated_at = ?5
-                 WHERE runtime_id = ?1
-                   AND (antigravity_session_id IS NULL OR antigravity_session_id = ?2)",
+                sql,
                 params![
                     runtime_id.0.clone(),
                     antigravity_session_id,

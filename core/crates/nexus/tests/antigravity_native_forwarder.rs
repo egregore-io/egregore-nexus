@@ -2826,10 +2826,13 @@ async fn t1269_root_session_start_rotates_conversation_transcript_and_completion
             }),
             json!({
                 "step_index": 1,
+                "source": "MODEL",
                 "type": "PLANNER_RESPONSE",
                 "status": "DONE",
                 "model": "gemini-4-neon-medium",
-                "response": "Hello from Kalman's new account"
+                "input_tokens": 500,
+                "output_tokens": 40,
+                "content": "Hello from Kalman's new account"
             })
         ),
     )

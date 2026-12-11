@@ -19,6 +19,9 @@ impl ModelObservationSink for GatewayRowObserver {
     fn bind_native_root(&self, root: &str) -> bool {
         self.handle.bind_native_root(root)
     }
+    fn rotate_native_root(&self, root: &str) -> bool {
+        self.handle.rotate_native_root(root)
+    }
     fn observe(&self, update: nexus_contracts::model_report::NativeModelUpdate) -> bool {
         use nexus_contracts::model_report::{ModelEvidenceField, ModelEvidenceValue};
         let activates = update.field == ModelEvidenceField::Configured
@@ -64,6 +67,9 @@ impl ModelObservationSink for ClaudeResponseObserver {
     fn bind_native_root(&self, root: &str) -> bool {
         self.handle.bind_native_root(root)
     }
+    fn rotate_native_root(&self, root: &str) -> bool {
+        self.handle.rotate_native_root(root)
+    }
     fn observe(&self, update: nexus_contracts::model_report::NativeModelUpdate) -> bool {
         use nexus_contracts::model_report::{ModelEvidenceField, ModelEvidenceValue};
         let activates = update.field == ModelEvidenceField::ResponseReported
@@ -101,6 +107,9 @@ impl ModelObservationSink for AntigravityResponseObserver {
     }
     fn bind_native_root(&self, root: &str) -> bool {
         self.handle.bind_native_root(root)
+    }
+    fn rotate_native_root(&self, root: &str) -> bool {
+        self.handle.rotate_native_root(root)
     }
     fn observe(&self, update: nexus_contracts::model_report::NativeModelUpdate) -> bool {
         use nexus_contracts::model_report::{ModelEvidenceField, ModelEvidenceValue};
