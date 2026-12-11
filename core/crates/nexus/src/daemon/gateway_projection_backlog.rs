@@ -94,6 +94,9 @@ pub struct GatewayProjectionBacklog {
 struct PendingGap {
     gap: GatewayProjectionGap,
     sent: bool,
+    /// The boundary the Gateway was last told about. Events up to it are lost to the Gateway even
+    /// if overflow later extends the gap, so an ACK reaching it always requests a resync.
+    advertised_through: Option<i64>,
 }
 
 struct State {
@@ -112,6 +115,12 @@ struct State {
     coalesced: u64,
     deferred: u64,
     resync_required: bool,
+    /// Republished rows (kind + payload digest) already sequenced in the current resync
+    /// generation; a later pass skips them so a partially deferred resync makes progress.
+    resync_landed: HashSet<String>,
+    /// A republished row was deferred; no further one lands until the next ACK, so the rows that
+    /// land in a generation are always a prefix of the republish order.
+    resync_blocked: bool,
 }
 
 impl GatewayProjectionBacklog {
@@ -142,6 +151,8 @@ impl GatewayProjectionBacklog {
                 coalesced: 0,
                 deferred: 0,
                 resync_required: false,
+                resync_landed: HashSet::new(),
+                resync_blocked: false,
             })),
         }
     }
@@ -162,7 +173,12 @@ impl GatewayProjectionBacklog {
             return AppendProjection::Duplicate;
         }
         let regenerable = event_id.starts_with(RESYNC_EVENT_PREFIX);
+        let mut landed_key = None;
         if regenerable && state.config.delivery_mode == GatewayProjectionDeliveryMode::Buffered {
+            let key = resync_row_key(kind, &payload);
+            if state.resync_landed.contains(&key) {
+                return AppendProjection::Duplicate;
+            }
             let size = event_size(&GatewayProjectionEvent {
                 event_id: event_id.clone(),
                 daemon_epoch: state.daemon_epoch.clone(),
@@ -172,13 +188,19 @@ impl GatewayProjectionBacklog {
                 version: GATEWAY_PROJECTION_VERSION,
                 payload: payload.clone(),
             });
-            if state.events.len() >= state.config.max_events
+            if state.resync_blocked
+                || state.events.len() >= state.config.max_events
                 || state.bytes + size > state.config.max_bytes
             {
                 state.resync_required = true;
+                state.resync_blocked = true;
                 state.deferred += 1;
                 return AppendProjection::Deferred;
             }
+            landed_key = Some(key);
+        }
+        if let Some(key) = landed_key {
+            state.resync_landed.insert(key);
         }
         state.next_seq += 1;
         let event = GatewayProjectionEvent {
@@ -224,6 +246,7 @@ impl GatewayProjectionBacklog {
         }
         let gap = state.pending_gap.as_mut().map(|pending| {
             pending.sent = true;
+            pending.advertised_through = Some(pending.gap.through_seq);
             pending.gap.clone()
         });
         let events = state
@@ -290,15 +313,26 @@ impl GatewayProjectionBacklog {
                 trimmed += 1;
             }
         }
+        state.resync_blocked = false;
+        if state.pending_gap.as_ref().is_some_and(|pending| {
+            pending
+                .advertised_through
+                .is_some_and(|through| through <= ack.through_seq)
+        }) {
+            // The Gateway accepted an advertised loss boundary, even if overflow has since
+            // extended it. Evicted events are never replayed, so the state they carried
+            // (identities, runtimes, threads, memberships) must be republished (T-1004).
+            start_resync_generation(&mut state);
+            if let Some(pending) = state.pending_gap.as_mut() {
+                pending.advertised_through = None;
+            }
+        }
         if state
             .pending_gap
             .as_ref()
             .is_some_and(|pending| pending.sent && pending.gap.through_seq <= ack.through_seq)
         {
-            // The Gateway accepted the loss boundary. Evicted events are never replayed, so the
-            // state they carried (identities, threads, memberships) must be republished (T-1004).
             state.pending_gap = None;
-            state.resync_required = true;
         } else if let Some(pending) = state
             .pending_gap
             .as_mut()
@@ -352,6 +386,8 @@ impl GatewayProjectionBacklog {
         state.next_seq = 0;
         state.acked_through = 0;
         state.sent_through = 0;
+        state.resync_landed.clear();
+        state.resync_blocked = false;
         state.resync_required = delivery_mode == GatewayProjectionDeliveryMode::Buffered;
         GatewayProjectionModeTransition {
             previous_mode,
@@ -447,9 +483,24 @@ fn record_gap(state: &mut State, through_seq: i64, reason: &str) {
                     reason: reason.to_string(),
                 },
                 sent: false,
+                advertised_through: None,
             });
         }
     }
+}
+
+/// A newly accepted loss: republish everything again, from the start of the order.
+fn start_resync_generation(state: &mut State) {
+    state.resync_required = true;
+    state.resync_landed.clear();
+    state.resync_blocked = false;
+}
+
+fn resync_row_key(kind: GatewayProjectionKind, payload: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let kind = serde_json::to_string(&kind).unwrap_or_default();
+    let payload = serde_json::to_vec(payload).unwrap_or_default();
+    format!("{kind}:{:x}", Sha256::digest(payload))
 }
 
 fn event_size(event: &GatewayProjectionEvent) -> usize {
