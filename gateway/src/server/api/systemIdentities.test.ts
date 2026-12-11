@@ -347,6 +347,27 @@ describe("POST /system-identities/:name/ensure issues the Gateway script credent
     }
   });
 
+  it("after revoke and restore, re-registers the identity's existing daemon session, not a second one", async () => {
+    // Found on the real binary: a fresh client key collides with the still-registered session
+    // ("name already bound"). Registration is idempotent on the client key, so reuse it.
+    const daemonQuery = vi.fn(async (method: string) =>
+      method === "local.system.ensure"
+        ? { agentId: "a_1", name: "backup-job", credential: DAEMON_SECRET }
+        : { agentId: "a_1", name: "backup-job", state: "revoked", revokedCredentials: 1 });
+    const { deps, submit } = ensureDeps(daemonQuery);
+    const first = (await handle(ensureReq(), deps)).body as { token: string };
+    await handle(req({ method: "POST", path: "/api/v1/system-identities/backup-job/revoke" }), deps);
+    const res = await handle(ensureReq(), deps);
+    expect(res.status).toBe(201);
+    expect(submit).toHaveBeenCalledTimes(2);
+    const keys = submit.mock.calls.map((call) => (call as unknown as [string, { clientKey: string }])[1].clientKey);
+    expect(keys[1]).toBe(keys[0]);
+    const token = (res.body as { token: string }).token;
+    expect(token).not.toBe(first.token);
+    expect(await currentScript(first.token, { db: credentialDb, now: Date.now })).toBeNull();
+    expect(await currentScript(token, { db: credentialDb, now: Date.now })).not.toBeNull();
+  });
+
   it("revoke also revokes the identity's script credentials", async () => {
     const daemonQuery = vi.fn(async (method: string) =>
       method === "local.system.ensure"
