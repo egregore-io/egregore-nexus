@@ -2429,4 +2429,66 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     expect(replayRes.body).toEqual(retryRes.body);
     expect(box2.receivedDms).toHaveLength(1);
   });
+
+  it("T-1260: shareThread falls back to daemon lookup when gateway.db threads projection misses, and accepts thread_id", async () => {
+    const desk = await createBusNode("desk", "earl");
+    const box2 = await createBusNode("box2", "milan");
+    await connectPair(desk, box2, "owner");
+
+    // Thread exists in the daemon store (e.g. created while Gateway was down, then daemon
+    // restarted cleanly without a declared overflow gap) but is absent from desk's gateway.db.
+    const daemonThreads = [
+      { threadId: "t_348b6b18000040008000000000000001", name: "bea-milan", createdAt: 1_700_000_000_000 },
+      { threadId: "t_348b6b18000040008000000000000002", name: "by-id-only", createdAt: 1_700_000_000_001 },
+    ];
+    const lookupDaemonThread = vi.fn(async (nameOrId: string) =>
+      daemonThreads.find((t) => t.name === nameOrId || t.threadId === nameOrId),
+    );
+    const bridge = new PeerBusBridge({
+      manager: desk.manager,
+      db: () => desk.db,
+      commands: desk.commands,
+      changeBus: desk.bus,
+      localOperatorName: () => desk.operatorName,
+      lookupDaemonThread,
+    } as unknown as ConstructorParameters<typeof PeerBusBridge>[0]);
+    bridge.register();
+
+    // 1. Share by name when gateway.db has no row: resolves via daemon, backfills gateway.db, succeeds.
+    const byName = await bridge.shareThread("box2", "bea-milan", "earl");
+    expect(byName).toMatchObject({
+      ok: true,
+      node: "box2",
+      thread: "bea-milan",
+      threadId: "t_348b6b18000040008000000000000001",
+      shared: true,
+    });
+    expect(lookupDaemonThread).toHaveBeenCalledWith("bea-milan");
+    const backfilled = await desk.db.execute({
+      sql: "SELECT thread_id, name, archived_at FROM threads WHERE thread_id = ?",
+      args: ["t_348b6b18000040008000000000000001"],
+    });
+    expect(backfilled.rows).toHaveLength(1);
+    expect(backfilled.rows[0]).toMatchObject({
+      thread_id: "t_348b6b18000040008000000000000001",
+      name: "bea-milan",
+      archived_at: null,
+    });
+
+    // 2. Share by t_... thread_id: resolves canonical name and immutable threadId, succeeds.
+    const byId = await bridge.shareThread("box2", "t_348b6b18000040008000000000000002", "earl");
+    expect(byId).toMatchObject({
+      ok: true,
+      node: "box2",
+      thread: "by-id-only",
+      threadId: "t_348b6b18000040008000000000000002",
+      shared: true,
+    });
+
+    // 3. Control: genuinely missing thread still returns 404 local thread not found.
+    await expect(bridge.shareThread("box2", "does-not-exist", "earl")).rejects.toMatchObject({
+      code: "not_found",
+      status: 404,
+    });
+  });
 });

@@ -84,7 +84,7 @@ import {
 } from "../transport/host";
 import { publishGatewayTransportHost } from "../transport/registry";
 import { createCommandIngressSubmitter } from "../command/ingress";
-import { PeerBusBridge } from "../peer/busBridge";
+import { fetchDaemonActiveThread, PeerBusBridge } from "../peer/busBridge";
 import { PeerLinkManager } from "../peer/manager";
 import { loadOrCreateNodeSigningIdentity, resolveNexusHome } from "../peer/nodeIdentity";
 import { PeerRelay } from "../peer/relay";
@@ -303,6 +303,7 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
       manager,
       db: getGatewayStore,
       commands: createCommandIngressSubmitter(),
+      lookupDaemonThread: fetchDaemonActiveThread,
     });
     bridge.register();
     return bridge;
