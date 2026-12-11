@@ -3326,6 +3326,14 @@ const STOP_QUEUE_CONTINUATION_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_QUEUE_CONTINUATION_POLL: Duration = Duration::from_millis(25);
 const PRE_ASSISTANT_STOP_RECONCILE_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn claude_composer_matches_open_prompt(prompt: Option<&str>, draft: &str) -> bool {
+    prompt.is_some_and(|prompt| {
+        nexus_harness_claude::native::input_recovery::matches_interrupted_composer_text(
+            prompt, draft,
+        )
+    })
+}
+
 async fn reconcile_claude_pre_assistant_stop(
     input: Arc<dyn HarnessInput>,
     completion: Arc<ClaudeTurnCompletion>,
@@ -3363,11 +3371,7 @@ async fn reconcile_claude_pre_assistant_stop(
                     .inspect_composer_draft(&full_screen, &non_dim)
                 {
                     nexus_pty::ComposerDraftState::Readable(draft) => {
-                        open.prompt.as_deref().is_some_and(|prompt| {
-                            nexus_harness_claude::native::input_recovery::matches_interrupted_composer_text(
-                                prompt, &draft,
-                            )
-                        })
+                        claude_composer_matches_open_prompt(open.prompt.as_deref(), &draft)
                     }
                     _ => false,
                 };
@@ -4513,11 +4517,7 @@ impl ClaudeNativeHarness {
                     {
                         nexus_pty::ComposerDraftState::Empty => false,
                         nexus_pty::ComposerDraftState::Readable(draft) => {
-                            open.prompt.as_deref().is_some_and(|prompt| {
-                                nexus_harness_claude::native::receipt::matches_submitted_prompt(
-                                    prompt, &draft,
-                                )
-                            })
+                            claude_composer_matches_open_prompt(open.prompt.as_deref(), &draft)
                         }
                         nexus_pty::ComposerDraftState::Uncertain(_) => true,
                     };

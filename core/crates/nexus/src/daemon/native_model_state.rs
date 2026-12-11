@@ -106,6 +106,7 @@ pub(super) struct TurnAncestryView<'a> {
     pub(super) revision: &'a mut u64,
     pub(super) transcript_turn: &'a mut ClaudeTurnAncestry,
     pub(super) transcript_input_at_ms: &'a mut Option<u64>,
+    pub(super) transcript_input_seq: &'a mut u64,
 }
 
 /// Called only after exact-source continuity has been checked. Native text never creates a
@@ -132,6 +133,7 @@ pub(super) fn observe_native_turn_records(
                 continue;
             }
             *view.transcript_input_at_ms = Some(record.at_ms);
+            *view.transcript_input_seq = view.transcript_input_seq.saturating_add(1);
         }
         let Some(open) = view.open.as_ref() else {
             if matches!(record.kind, ClaudeNativeTurnRecordKind::Input { .. }) {
