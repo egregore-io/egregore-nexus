@@ -2265,6 +2265,21 @@ struct ArchiveRestorationRegistry {
     thread_locks: Arc<Mutex<HashMap<RestorationKey, Arc<AsyncMutex<()>>>>>,
 }
 
+/// Codex app-server returns JSON-RPC `-32600` (`"thread <id> already has an active writer"`)
+/// on `thread/unarchive` when the thread is already live and held by an active writer (such as
+/// the running session itself). That proves the thread is not stranded in archive, so the
+/// restoration obligation is settled.
+fn unarchive_error_proves_thread_already_active(err: &CodexRpcError) -> bool {
+    matches!(
+        err,
+        CodexRpcError::Rpc {
+            code: -32600,
+            message,
+            ..
+        } if message.to_ascii_lowercase().contains("already has an active writer")
+    )
+}
+
 async fn restore_archived_thread_via_verified_reconnect(
     key: &RestorationKey,
     captured_process: Option<&CapturedProcessIncarnation>,
@@ -2280,8 +2295,19 @@ async fn restore_archived_thread_via_verified_reconnect(
         let fresh =
             CodexAppServerClient::connect_verified_unix_peer(&key.socket, "nexus-restore", expected)
                 .await?;
-        fresh.thread_unarchive(&key.thread_id).await?;
-        Ok(())
+        match fresh.thread_unarchive(&key.thread_id).await {
+            Ok(_) => Ok(()),
+            Err(err) if unarchive_error_proves_thread_already_active(&err) => {
+                tracing::warn!(
+                    target: "nexus::codex_bridge",
+                    thread_id = %key.thread_id,
+                    error = %err,
+                    "codex bridge: thread/unarchive reported active writer on verified reconnect; settling archive restoration obligation"
+                );
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
     #[cfg(not(unix))]
     {
@@ -2358,6 +2384,15 @@ async fn restore_archived_thread(
     verify_client_peer_matches_captured(client, expected, &key.thread_id)?;
     match client.thread_unarchive_restoration(&key.thread_id).await {
         Ok(_) => Ok(()),
+        Err(err) if unarchive_error_proves_thread_already_active(&err) => {
+            tracing::warn!(
+                target: "nexus::codex_bridge",
+                thread_id = %key.thread_id,
+                error = %err,
+                "codex bridge: thread/unarchive reported active writer; settling archive restoration obligation"
+            );
+            Ok(())
+        }
         Err(CodexRpcError::Closed) => {
             restore_archived_thread_via_verified_reconnect(key, Some(expected)).await
         }
