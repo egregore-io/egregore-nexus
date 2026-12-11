@@ -388,6 +388,19 @@ fn scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stoppe
         );
     }
 
+    // The first operator send lazily provisions its durable human identity and binds the
+    // local-operator session (Identity::ensure_owner_identity). Resolve it after those sends.
+    let operator_recipient: serde_json::Value =
+        serde_json::from_str(&env.cli_ok(&["whoami", "--json"])).unwrap();
+    assert_eq!(operator_recipient["sessionId"], "local-operator");
+    assert_eq!(operator_recipient["name"], "operator");
+    assert_eq!(operator_recipient["role"], "owner");
+    let operator_agent_id = operator_recipient["agentId"].as_str().unwrap();
+    assert!(
+        operator_agent_id.starts_with("h_"),
+        "expected durable human operator ID: {operator_recipient}"
+    );
+
     // Local-operator DMs are committed read-view rows, deliberately without an in_flight
     // runtime inbox (see command_intents_message_post's local-operator DM control). Preserve
     // all three RECEIVE+SEND assertions against that authoritative representation.
@@ -433,7 +446,7 @@ fn scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stoppe
                         m["from_name"] == *sender
                             && &m["from_agent_id"] == aid
                             && m["to_name"] == "operator"
-                            && m["to_agent_id"].is_null()
+                            && m["to_agent_id"] == operator_agent_id
                             && m["kind"] == "dm"
                             && m["body"] == *body
                             && !deliveries
