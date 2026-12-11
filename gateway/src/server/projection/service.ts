@@ -65,7 +65,10 @@ const PROJECTION_HOTCACHE_LANE = "projection";
 
 const DEFAULT_RETRY_INITIAL_DELAY_MS = 250;
 const DEFAULT_RETRY_MAX_DELAY_MS = 15_000;
-const DEFAULT_MAX_PENDING_FRAMES = 256;
+// Match daemonPushRelay's MAX_HELD_PROJECTION_FRAMES (1024) so a full default daemon
+// replay window (batch_events = 1_000 + optional gap frame) never overflows pendingFrames
+// and triggers a resync teardown loop (T-1265).
+const DEFAULT_MAX_PENDING_FRAMES = 1024;
 const DEFAULT_RECONCILE_INTERVAL_MS = 60_000;
 const DAEMON_ENDPOINT_RETRY_MS = 250;
 const DEFAULT_STARTUP_PRUNE_DELAY_MS = 5_000;
