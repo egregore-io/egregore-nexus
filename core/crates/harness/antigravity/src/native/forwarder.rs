@@ -234,6 +234,106 @@ pub async fn forward_once_with_observations_in_brain_root(
         hooks.resolve_pending_model_source(brain_root).await;
     }
 
+    // If this poll rotates from a previously bound root conversation to a new verified root
+    // `SessionStart`, drain any unread hooks and transcript tail from the previous root BEFORE
+    // binding the new root so its final reply / Stop is never lost between polls.
+    if let Some(old_conv) = state_ref
+        .and_then(|s| s.antigravity_session_id.as_deref())
+        .filter(|id| crate::native::bridge::validate_conversation_id(id))
+    {
+        if let Some((rotate_idx, new_conv)) = hook_records
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, r)| verified_root_session_start_id(r).map(|cid| (idx, cid)))
+        {
+            if new_conv != old_conv {
+                let old_root_hooks: Vec<&AntigravityHookRecord> = hook_records[..rotate_idx]
+                    .iter()
+                    .filter(|r| r.valid && r.conversation_id.as_deref() == Some(old_conv))
+                    .collect();
+                let placeholder_path = paths.bridge_dir.join("transcript.jsonl");
+                let old_tpath = brain_root.and_then(|root| {
+                    old_root_hooks
+                        .iter()
+                        .rev()
+                        .find_map(|r| {
+                            let raw = r.transcript_path.as_deref()?;
+                            crate::native::bridge::validate_transcript_path_under_brain_root(
+                                root,
+                                old_conv,
+                                Path::new(raw),
+                            )
+                        })
+                        .or_else(|| {
+                            state_ref
+                                .and_then(|s| s.transcript_path.as_deref())
+                                .filter(|p| *p != placeholder_path.as_path())
+                                .and_then(|p| {
+                                    crate::native::bridge::validate_transcript_path_under_brain_root(
+                                        root, old_conv, p,
+                                    )
+                                })
+                        })
+                });
+                let old_transcript_records = if let Some(tpath_blocking) = old_tpath {
+                    let old_cursor = state_ref.map_or(0, |s| s.transcript_cursor.max(0));
+                    let old_fid = state_ref.and_then(|s| s.transcript_file_id.clone());
+                    let read_res = tokio::task::spawn_blocking(move || {
+                        read_transcript_records_bounded(
+                            &tpath_blocking,
+                            old_cursor,
+                            old_fid.as_deref(),
+                            None,
+                            false,
+                            MAX_FORWARDER_PASS_BYTES,
+                            MAX_FORWARDER_PASS_RECORDS,
+                        )
+                    })
+                    .await
+                    .map_err(|error| {
+                        NexusError::Internal(format!("drain old transcript task failed: {error}"))
+                    })?;
+                    match read_res {
+                        Ok(read) => read
+                            .values
+                            .iter()
+                            .filter_map(|(value, _)| parse_transcript_value(value))
+                            .collect(),
+                        Err(error) => {
+                            tracing::debug!(
+                                target: "nexus::antigravity_native_forwarder",
+                                session = %session,
+                                old_conversation_id = old_conv,
+                                error = %error,
+                                "failed to drain previous root transcript tail before rotation"
+                            );
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+                if !old_root_hooks.is_empty() || !old_transcript_records.is_empty() {
+                    let _ = emit_correlated_pass(
+                        &session,
+                        Some(old_conv),
+                        state_ref.and_then(|s| s.active_turn_id.clone()),
+                        state_ref.and_then(|s| s.active_turn_prompt.clone()),
+                        state_ref.and_then(|s| s.active_turn_prompt_sha256.clone()),
+                        &old_root_hooks,
+                        &old_transcript_records,
+                        events.as_ref(),
+                        tool_observations.as_deref(),
+                        hooks.as_deref(),
+                        &mut stats,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
     let ResolvedTail {
         conversation_id,
         transcript_path,
