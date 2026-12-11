@@ -87,7 +87,7 @@ path = "../../crates/harness/codex/src/bin/fake_codex_app_server.rs"
 test-support = ["nexus-harness-codex/test-support"]
 
 [dev-dependencies]
-egregore-nexus = { version = "=0.2.5", path = ".", features = ["test-support"] }
+egregore-nexus = { version = "=0.2.6", path = ".", features = ["test-support"] }
 nexus-harness-codex = { workspace = true, features = ["test-stream"] }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"

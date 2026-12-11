@@ -32,6 +32,6 @@ uuid = { workspace = true }
 test-support = []
 
 [dev-dependencies]
-nexus-mcp-hub = { version = "=0.2.5", path = ".", features = ["test-support"] }
+nexus-mcp-hub = { version = "=0.2.6", path = ".", features = ["test-support"] }
 tempfile = "3"
 tower = { workspace = true, features = ["util"] }

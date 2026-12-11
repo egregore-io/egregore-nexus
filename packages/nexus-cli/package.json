@@ -1,6 +1,6 @@
 {
   "name": "@egregore/nexus-cli",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "private": false,
   "os": [
     "linux",
@@ -44,10 +44,10 @@
     "url": "https://github.com/egregore-io/egregore-nexus/issues"
   },
   "optionalDependencies": {
-    "@egregore/nexus-cli-linux-x64-gnu": "0.2.5",
-    "@egregore/nexus-cli-linux-arm64-gnu": "0.2.5",
-    "@egregore/nexus-cli-darwin-x64": "0.2.5",
-    "@egregore/nexus-cli-darwin-arm64": "0.2.5",
-    "@egregore/nexus-cli-win32-x64-msvc": "0.2.5"
+    "@egregore/nexus-cli-linux-x64-gnu": "0.2.6",
+    "@egregore/nexus-cli-linux-arm64-gnu": "0.2.6",
+    "@egregore/nexus-cli-darwin-x64": "0.2.6",
+    "@egregore/nexus-cli-darwin-arm64": "0.2.6",
+    "@egregore/nexus-cli-win32-x64-msvc": "0.2.6"
   }
 }
