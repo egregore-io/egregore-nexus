@@ -58,6 +58,20 @@ async function fixture(options: { publicOrigin?: string } = {}) {
 }
 
 describe("real-socket ACP current authority", () => {
+  it("T-1234: never forwards send_queued_now from an owning agent; a human operator may press it", async () => {
+    const sendNow = '{"jsonrpc":"2.0","id":"now","method":"_nexus/session/send_queued_now","params":{"sessionId":"primary"}}';
+    const f = await fixture();
+    try {
+      const { ws } = await f.connect({ authorization: `Bearer ${await f.bearer()}` });
+      ws.send(prompt); await vi.waitFor(() => expect(f.sent).toEqual([prompt]));
+      ws.send(sendNow);
+      await vi.waitFor(() => expect(f.sent.length > 1 || ws.readyState === WebSocket.CLOSED).toBe(true));
+      expect(f.sent).toEqual([prompt]);
+      const human = await f.human();
+      const operator = await f.connect(human, ["nexus-acp-v1", "nexus-csrf.proof"]);
+      operator.ws.send(sendNow); await vi.waitFor(() => expect(f.sent).toContain(sendNow));
+    } finally { await f.close(); }
+  });
   it("rechecks bootstrap admin before output and creation attach before helper forwarding", async () => {
     for (const missing of ['agent:admin','agent:attach']) {
       const f=await fixture();

@@ -165,3 +165,14 @@ it("legacy name ownership requires its projected project and never overrides a d
   await f.db.execute(`UPDATE identities SET metadata_json='{"ownerAgentId":"a_durable","ownerProject":"default"}'`);
   await expect(f.authorize(request, selector, "connect")).rejects.toMatchObject({ status: 403 });
 });
+
+it("T-1234: send-now (operator-control) admits only a human operator, never an owning agent", async () => {
+  const f = await fixture();
+  const owner = await f.request("a_owner", ["agent:read", "message:send"]);
+  // The owning agent may prompt, but may not press the harness send-now key.
+  await f.authorize(owner, selector, "prompt");
+  await expect(f.authorize(await f.request("a_owner", ["agent:read", "message:send"]), selector, "operator-control")).rejects.toMatchObject({ status: 403 });
+  const humanToken = (await issueBearerToken({ actor: { name: "operator", project: "default", kind: Kind.Human, tier: Tier.Admin, scopes, credentialFacet: "machine" }, scopes }, { db: f.db, now: f.deps.now })).accessToken;
+  const human = new Request("http://localhost/api/v1/agents/a_target/acp", { headers: { authorization: `Bearer ${humanToken}` } });
+  expect((await f.authorize(human, selector, "operator-control")).caller.kind).toBe(Kind.Human);
+});

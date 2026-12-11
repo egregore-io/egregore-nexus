@@ -561,3 +561,19 @@ describe("createAguiAcpLaneBridge", () => {
     expect(JSON.parse(sent[0]!).method).toBe(ACP_SEND_QUEUED_NOW_METHOD);
   });
 });
+
+describe("T-1234: AG-UI send_now over the ACP lane bridge", () => {
+  it("asks for operator-control authority, never prompt authority", async () => {
+    const operations: AcpAuthorityOperation[] = [];
+    const fake = makeFakeChannel({
+      replies: [JSON.stringify({ jsonrpc: "2.0", id: "agui-sendnow-1", result: { outcome: "sent" } })],
+    });
+    const bridge = createAguiAcpLaneBridge({
+      authorize: async (_request, _selector, operation) => { operations.push(operation); return makeAuthority(); },
+      open: async () => fake.channel,
+    });
+    expect((await bridge.sendQueuedNow(makeRequest(), { agentId: "ag_1", expectedSessionId: "s_1" })).status).toBe(200);
+    expect(operations).toContain("operator-control");
+    expect(operations).not.toContain("prompt");
+  });
+});

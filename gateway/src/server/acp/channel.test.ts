@@ -83,14 +83,15 @@ describe("custom public ACP WebSocket transport", () => {
       expect(fx.operations).toEqual(["connect", "connect", "prompt", "read"]);
     } finally { await fx.close(); }
   });
-  it("requires prompt authority for _nexus/session/send_queued_now and _nexus/session/background_task", async () => {
+  it("requires operator-control authority for _nexus/session/send_queued_now and prompt authority for _nexus/session/background_task", async () => {
     const fx = await fixture();
     try {
       const sendNow = '{"jsonrpc":"2.0","id":"now","method":"_nexus/session/send_queued_now","params":{"sessionId":"primary"}}';
       const backgroundTask = '{"jsonrpc":"2.0","id":"bg","method":"_nexus/session/background_task","params":{"sessionId":"primary"}}';
       const { ws } = await fx.client(); ws.send(sendNow); ws.send(backgroundTask);
       await vi.waitFor(() => expect(fx.sent).toEqual([sendNow, backgroundTask]));
-      expect(fx.operations).toEqual(["connect", "connect", "prompt", "prompt"]);
+      // T-1234: send-now is an operator control, never ordinary prompt authority.
+      expect(fx.operations).toEqual(["connect", "connect", "operator-control", "prompt"]);
     } finally { await fx.close(); }
   });
   it("requires read authority for _nexus/session/queue/snapshot and prompt authority for _nexus/session/queue/mutate", async () => {

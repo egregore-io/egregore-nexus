@@ -4089,3 +4089,42 @@ async fn channel_open_accepts_a_bound_handle_from_inside_the_launched_tree() {
     let _ = exchange_from(state, request(), 4050).await;
     assert_eq!(native.attaches.load(Ordering::SeqCst), 1);
 }
+
+/// T-1234 security hold: send-now presses a harness key in the agent's terminal, an operator
+/// control like the `send_now` RPC. Over the daemon ACP channel it is refused from anyone but the
+/// verified local operator, even a controller with full channel access whose profile offers it.
+#[tokio::test]
+async fn t1234_send_queued_now_over_the_daemon_channel_is_operator_only() {
+    let (state, _driver, _incoming, mut observed, _accepts) =
+        offered(&["initialize", "_nexus/session/send_queued_now"], None).await;
+    let (mut client, server) = tokio::io::duplex(1024);
+    let task = tokio::spawn(serve_connection(server, state, "boot".into()));
+    // The default request is the target agent itself, with control access.
+    daemon_ipc::write_request_frame(&mut client, &request())
+        .await
+        .unwrap();
+    assert!(daemon_ipc::read_response_frame(&mut client)
+        .await
+        .unwrap()
+        .error
+        .is_none());
+    write_raw(
+        &mut client,
+        r#"{"jsonrpc":"2.0","id":"now","method":"_nexus/session/send_queued_now","params":{"sessionId":"primary"}}"#,
+    )
+    .await;
+    // Bounded: without the guard the frame reaches the harness, which never answers here.
+    let rejected = tokio::time::timeout(std::time::Duration::from_secs(2), read_raw(&mut client))
+        .await
+        .unwrap_or_else(|_| {
+            panic!("send-now from a non-operator was not refused (it was forwarded to the harness)")
+        });
+    assert_eq!(rejected.id(), Some(&json!("now")));
+    assert_eq!(rejected.value()["error"]["code"], -32601);
+    assert!(
+        observed.try_recv().is_err(),
+        "send-now must never reach the harness for a non-operator"
+    );
+    drop(client);
+    task.await.unwrap().unwrap();
+}
