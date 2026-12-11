@@ -835,6 +835,24 @@ export async function signInRegisteredDevice(
   return verified;
 }
 
+function resolveBrowserRpId(
+  preferredRpId: string | null | undefined,
+  fallbackRpId?: string | null,
+): string {
+  const host =
+    typeof window !== "undefined"
+      ? window.location.hostname.replace(/\.+$/, "").toLowerCase()
+      : "";
+  for (const raw of [preferredRpId, fallbackRpId]) {
+    const candidate = raw?.trim().replace(/\.+$/, "").toLowerCase();
+    if (!candidate) continue;
+    if (!host || host === candidate || host.endsWith(`.${candidate}`)) {
+      return candidate;
+    }
+  }
+  return host || "localhost";
+}
+
 export async function signUpOwnerPasskey(params: {
   ownerName: string;
   label?: string;
@@ -865,10 +883,7 @@ export async function signUpOwnerPasskey(params: {
     rpId?: string | null;
   }>(chRes, "owner registration challenge");
 
-  const rpId =
-    params.rpId?.trim() ||
-    chg.rpId?.trim() ||
-    (typeof window !== "undefined" ? window.location.hostname : "localhost");
+  const rpId = resolveBrowserRpId(params.rpId, chg.rpId);
   const challengeBytes = fromBase64Url(chg.challengeB64);
   const userId = crypto.getRandomValues(new Uint8Array(16));
   let created: PublicKeyCredential | null;
@@ -932,10 +947,7 @@ export async function signUpOwnerPasskey(params: {
       authKind: "webauthn_es256",
       publicKeySpkiB64,
       credentialId,
-      proofAssertion: {
-        ...assertionPayload,
-        type: "webauthn.create",
-      },
+      proofAssertion: assertionPayload,
     }),
   });
   if (!res.ok) {
