@@ -3526,3 +3526,67 @@ async fn t636_bad_optional_counter_never_prevents_boot_or_operator_stop() {
         if let Err(panic) = result { std::panic::resume_unwind(panic); }
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn t636_confirmed_failed_open_cleanup_survives_reboot_without_automatic_boot_revival() {
+    let path = unique_split_path("t636-cleanup-proof-reboot");
+    let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
+    let store = Arc::new(daemon.compatibility_store());
+    let (aid, sid) = ("a_t636_cleanup", "s_t636_cleanup");
+    seed_live_acp(&store, aid, "t636-cleanup", sid).await;
+    DaemonState::new(&store).set_boot_epoch("boot_cleanup_1", now()).await.unwrap();
+    let probe = ProbeState::default();
+    let first = AppState::wire_with_registry(store.clone(), &t636_config(), registry_with_probe(probe.clone()));
+    first.set_revive_readiness_timing_for_test(25);
+    let mut rebooted: Option<AppState> = None;
+    let mut first_stopped = false;
+    let checks = async {
+        first.wait_for_runtime_identity_ready().await.unwrap();
+        first.start_startup_revive_coordinator().await;
+        t636_wait_ready(&first, &probe, sid, 1).await;
+        probe.exit_native_processes();
+        probe.fail_open_numbers.lock().unwrap().push(2);
+        assert!(t636_recover_once(&first, sid).await.error.is_some());
+        assert_eq!(probe.spawns.load(Ordering::SeqCst), 2);
+        let charged = t636_capped_candidate(&store, sid).await.attempts;
+        t636_assert_no_recovery_input(&store, &first, &probe, sid).await;
+        first.shutdown_startup_revive_coordinator().await;
+        first.teardown_owned_transports_for_shutdown().await;
+        first_stopped = true;
+
+        // No bound adapter survives this AppState. Only the confirmed owned cleanup receipt
+        // permits recovery; a generic empty registry is covered by the opposite IPC control.
+        DaemonState::new(&store).set_boot_epoch("boot_cleanup_2", now()).await.unwrap();
+        let mut config = t636_config();
+        config.revive_on_startup = false;
+        let next = AppState::wire_with_registry(store.clone(), &config, registry_with_probe(probe.clone()));
+        next.hold_automatic_supervision_for_test().await.unwrap();
+        rebooted = Some(next);
+        let next = rebooted.as_ref().unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(probe.spawns.load(Ordering::SeqCst), 2, "boot-disabled core must not run optional policy");
+        let snapshot = t636_snapshot(next, sid).await;
+        assert_eq!(snapshot["status"], "exited");
+        assert_eq!(snapshot["resumable"], true);
+        assert!(t636_recover_once(next, sid).await.error.is_none());
+        assert_eq!(probe.spawns.load(Ordering::SeqCst), 3);
+        assert_eq!(next.agent.is_harness_alive(&SessionId(sid.into())), Some(true));
+        assert_eq!(t636_capped_candidate(&store, sid).await.attempts, charged,
+            "conditional recovery cannot refill the retained boot budget");
+        t636_assert_no_recovery_input(&store, next, &probe, sid).await;
+        next.agent.prompt(&SessionId(sid.into()), "the actual message after cleanup".into()).await.unwrap();
+        wait_for(Duration::from_secs(2), || async { probe.injected.lock().unwrap().len() == 1 }).await;
+        assert_eq!(*probe.injected.lock().unwrap(), vec!["the actual message after cleanup".to_string()]);
+    };
+    let result = std::panic::AssertUnwindSafe(checks).catch_unwind().await;
+    if let Some(next) = &rebooted {
+        next.shutdown_startup_revive_coordinator().await;
+        next.teardown_owned_transports_for_shutdown().await;
+    }
+    if !first_stopped {
+        first.shutdown_startup_revive_coordinator().await;
+        first.teardown_owned_transports_for_shutdown().await;
+    }
+    drop(rebooted); drop(first); drop(store); drop(daemon); cleanup_db(&path);
+    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+}
