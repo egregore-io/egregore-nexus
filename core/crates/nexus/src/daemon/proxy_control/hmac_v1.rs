@@ -1157,16 +1157,35 @@ pub fn parse_refusal_code(value: &Value) -> Result<ProxyControlRefusalCode, Prox
 }
 
 fn validate_request_payload(
-    _op: ProxyControlOperation,
+    op: ProxyControlOperation,
     value: &Value,
 ) -> Result<(), ProxyControlError> {
-    require_object_exact_keys(value, &[], "request.health")?;
+    match op {
+        ProxyControlOperation::Health => {
+            require_object_exact_keys(value, &[], "request.health")?;
+        }
+        _ => {
+            if !value.is_object() {
+                return Err(ProxyControlError::protocol_invalid(
+                    "control request payload must be a JSON object",
+                ));
+            }
+        }
+    }
     Ok(())
 }
 fn validate_response_success_payload(
-    _op: ProxyControlOperation,
+    op: ProxyControlOperation,
     value: &Value,
 ) -> Result<(), ProxyControlError> {
+    if op != ProxyControlOperation::Health {
+        if !value.is_object() {
+            return Err(ProxyControlError::protocol_invalid(
+                "control response payload must be a JSON object",
+            ));
+        }
+        return Ok(());
+    }
     let obj = require_object_exact_keys(
         value,
         &["pluginInterface", "instanceId", "protocols"],

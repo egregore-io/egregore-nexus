@@ -177,6 +177,97 @@ async fn inspect_inner(state: &AppState) -> ProxyPluginStatus {
     }
 }
 
+/// Verified active proxy control client + model listener metadata for live route admission.
+pub struct ReadyProxyControl {
+    pub client: ControlClient,
+    pub instance_id: String,
+    pub model_port: u16,
+    pub protocols: Vec<nexus_contracts::ProxyProtocol>,
+}
+
+/// Verify installation, key, epoch, and authenticated health; returns exact `proxy_not_installed`
+/// or `proxy_unavailable` refusal errors without starting any process or falling back direct.
+pub async fn resolve_ready_control(
+    state: &AppState,
+) -> Result<ReadyProxyControl, ProxyDiscoveryError> {
+    let err_unavailable = |msg: &'static str| ProxyDiscoveryError {
+        code: ProxyErrorCode::ProxyUnavailable,
+        message: msg.into(),
+    };
+    let grants = ProxyState::new(&state.store)
+        .list_grants()
+        .await
+        .map_err(|_| err_unavailable("The Nexus Proxy registration could not be verified."))?;
+    let grant = match select_active_grant(grants) {
+        Ok(Some(grant)) => grant,
+        Ok(None) => {
+            return Err(ProxyDiscoveryError {
+                code: ProxyErrorCode::ProxyNotInstalled,
+                message: "No Nexus Proxy registration is available.".into(),
+            })
+        }
+        Err(reason) => return Err(err_unavailable(reason)),
+    };
+    if grant.installation.is_none() {
+        return Err(err_unavailable(
+            "The Nexus Proxy grant has no verified installation identity.",
+        ));
+    }
+    let epoch = DaemonState::new(&state.store)
+        .current_core_epoch()
+        .await
+        .map_err(|_| err_unavailable("The Nexus Proxy daemon epoch could not be verified."))?;
+    if epoch == 0 {
+        return Err(err_unavailable(
+            "The Nexus Proxy daemon epoch is not initialized.",
+        ));
+    }
+    let verified = match verify_files(grant.clone()).await {
+        Ok(value) => value,
+        Err(error) => {
+            return match installation_refusal(error) {
+                ProxyPluginStatus::Absent { error, .. }
+                | ProxyPluginStatus::Unavailable { error, .. } => Err(error),
+                ProxyPluginStatus::Ready { .. } => {
+                    Err(err_unavailable("Nexus Proxy verification failed."))
+                }
+            }
+        }
+    };
+    let config = ControlClientConfig {
+        grant_id: grant.grant_id.clone(),
+        manifest_digest: grant.manifest_digest.clone(),
+        endpoint: verified.manifest.control_endpoint.clone(),
+        core_epoch: epoch,
+        control_key: verified.key.clone(),
+        envelope_ttl_ms: 15_000,
+        request_timeout_ms: 3_000,
+        replay_fence_capacity: 256,
+        clock: None,
+    };
+    let client = ControlClient::new(config).map_err(|_| {
+        err_unavailable("The registered Nexus Proxy control interface is incompatible.")
+    })?;
+    let health = client.health_discover().await.map_err(|_| {
+        err_unavailable(
+            "Nexus Proxy is installed but authenticated health is unavailable; start the separately installed plugin.",
+        )
+    })?;
+    let expected: BTreeSet<_> = grant.protocols.iter().copied().collect();
+    let observed: BTreeSet<_> = health.protocols.iter().copied().collect();
+    if health.protocols.len() != observed.len() || expected != observed {
+        return Err(err_unavailable(
+            "Nexus Proxy advertised protocols do not match the operator grant.",
+        ));
+    }
+    Ok(ReadyProxyControl {
+        client,
+        instance_id: health.instance_id,
+        model_port: verified.manifest.model_listener.port,
+        protocols: health.protocols,
+    })
+}
+
 fn select_active_grant(
     grants: Vec<ProxyGrantRecord>,
 ) -> Result<Option<ProxyGrantRecord>, &'static str> {

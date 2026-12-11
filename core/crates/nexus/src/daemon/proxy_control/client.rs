@@ -195,11 +195,16 @@ impl ControlClient {
         })
     }
 
-    /// Authenticated health discovery. No prior instance pin or plugin-side request verifier
-    /// is exposed by this reader; the reply's signed instance must match its health body.
+    /// Authenticated health discovery. The reply's signed instance must match its health body.
     pub async fn health_discover(&self) -> Result<HealthResponse, ControlClientError> {
         let (proof, payload) = self
-            .execute_raw(&new_proxy_opaque_id(), b"{}", self.request_timeout_ms)
+            .execute_op(
+                ProxyControlOperation::Health,
+                None,
+                &new_proxy_opaque_id(),
+                b"{}",
+                self.request_timeout_ms,
+            )
             .await?;
         let response: HealthResponse = serde_json::from_value(payload).map_err(|err| {
             ControlClientError::new(
@@ -218,13 +223,116 @@ impl ControlClient {
         Ok(response)
     }
 
-    async fn execute_raw(
+    pub async fn launch(
         &self,
+        instance_id: &str,
+        payload: &Value,
+    ) -> Result<Value, ControlClientError> {
+        self.execute_json_op(
+            ProxyControlOperation::Launch,
+            instance_id,
+            payload,
+            self.request_timeout_ms,
+        )
+        .await
+    }
+
+    pub async fn renew(
+        &self,
+        instance_id: &str,
+        payload: &Value,
+    ) -> Result<Value, ControlClientError> {
+        self.execute_json_op(
+            ProxyControlOperation::Renew,
+            instance_id,
+            payload,
+            self.request_timeout_ms,
+        )
+        .await
+    }
+
+    pub async fn witness_next(
+        &self,
+        instance_id: &str,
+        payload: &Value,
+        timeout_ms: u64,
+    ) -> Result<Value, ControlClientError> {
+        self.execute_json_op(
+            ProxyControlOperation::WitnessNext,
+            instance_id,
+            payload,
+            timeout_ms,
+        )
+        .await
+    }
+
+    pub async fn witness_ack(
+        &self,
+        instance_id: &str,
+        payload: &Value,
+    ) -> Result<Value, ControlClientError> {
+        self.execute_json_op(
+            ProxyControlOperation::WitnessAck,
+            instance_id,
+            payload,
+            self.request_timeout_ms,
+        )
+        .await
+    }
+
+    pub async fn retire(
+        &self,
+        instance_id: &str,
+        payload: &Value,
+    ) -> Result<Value, ControlClientError> {
+        self.execute_json_op(
+            ProxyControlOperation::Retire,
+            instance_id,
+            payload,
+            self.request_timeout_ms,
+        )
+        .await
+    }
+
+    async fn execute_json_op(
+        &self,
+        operation: ProxyControlOperation,
+        instance_id: &str,
+        payload: &Value,
+        timeout_ms: u64,
+    ) -> Result<Value, ControlClientError> {
+        let body = serde_json::to_vec(payload).map_err(|err| {
+            ControlClientError::new(
+                ControlClientErrorKind::Codec(ProxyControlRefusalCode::ProxyProtocolInvalid),
+                format!("encode {operation} payload: {err}"),
+            )
+        })?;
+        let (proof, out) = self
+            .execute_op(
+                operation,
+                Some(instance_id),
+                &new_proxy_opaque_id(),
+                &body,
+                timeout_ms,
+            )
+            .await?;
+        if proof.operation != operation || proof.instance_id.as_deref() != Some(instance_id) {
+            return Err(ControlClientError::new(
+                ControlClientErrorKind::Codec(ProxyControlRefusalCode::ProxyAuthFailed),
+                format!("control {operation} reply proof did not match pinned instance/operation"),
+            ));
+        }
+        Ok(out)
+    }
+
+    async fn execute_op(
+        &self,
+        operation: ProxyControlOperation,
+        instance_id: Option<&str>,
         request_id: &str,
         body: &[u8],
         timeout_ms: u64,
     ) -> Result<(super::hmac_v1::ControlProof, Value), ControlClientError> {
-        let operation = ProxyControlOperation::Health;
         let issued_at_ms = (self.clock)();
         let expires_at_ms = issued_at_ms.saturating_add(self.envelope_ttl_ms);
         let nonce = new_proxy_opaque_id();
@@ -240,7 +348,7 @@ impl ControlClient {
                 issued_at_ms,
                 expires_at_ms,
                 nonce,
-                instance_id: None,
+                instance_id: instance_id.map(str::to_string),
                 core_epoch: self.core_epoch,
                 operation,
                 status: None,

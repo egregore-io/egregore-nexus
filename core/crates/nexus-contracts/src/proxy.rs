@@ -88,18 +88,46 @@ impl FromStr for ProxyProtocol {
     }
 }
 
-/// The only Control v1 operation admitted by this reader slice.
+/// Closed Control v1 operations supported by Core and `@egregore/nexus-proxy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ProxyControlOperation {
     #[serde(rename = "health")]
     Health,
+    #[serde(rename = "launch")]
+    Launch,
+    #[serde(rename = "renew")]
+    Renew,
+    #[serde(rename = "rebind")]
+    Rebind,
+    #[serde(rename = "retire")]
+    Retire,
+    #[serde(rename = "witness.next")]
+    WitnessNext,
+    #[serde(rename = "witness.ack")]
+    WitnessAck,
 }
 impl ProxyControlOperation {
     pub const fn as_str(self) -> &'static str {
-        "health"
+        match self {
+            Self::Health => "health",
+            Self::Launch => "launch",
+            Self::Renew => "renew",
+            Self::Rebind => "rebind",
+            Self::Retire => "retire",
+            Self::WitnessNext => "witness.next",
+            Self::WitnessAck => "witness.ack",
+        }
     }
     pub const fn http_path(self) -> &'static str {
-        "/nexus/v1/health"
+        match self {
+            Self::Health => "/nexus/v1/health",
+            Self::Launch => "/nexus/v1/launch",
+            Self::Renew => "/nexus/v1/renew",
+            Self::Rebind => "/nexus/v1/rebind",
+            Self::Retire => "/nexus/v1/retire",
+            Self::WitnessNext => "/nexus/v1/witness.next",
+            Self::WitnessAck => "/nexus/v1/witness.ack",
+        }
     }
 }
 impl fmt::Display for ProxyControlOperation {
@@ -112,7 +140,13 @@ impl FromStr for ProxyControlOperation {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "health" => Ok(Self::Health),
-            _ => Err("unsupported reader control operation".into()),
+            "launch" => Ok(Self::Launch),
+            "renew" => Ok(Self::Renew),
+            "rebind" => Ok(Self::Rebind),
+            "retire" => Ok(Self::Retire),
+            "witness.next" => Ok(Self::WitnessNext),
+            "witness.ack" => Ok(Self::WitnessAck),
+            _ => Err("unsupported control operation".into()),
         }
     }
 }

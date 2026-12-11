@@ -343,6 +343,9 @@ pub struct PtySupervisor {
     terminal_screens: Arc<Mutex<HashMap<SessionId, Arc<ScreenModelBackend>>>>,
     setup_screen_kinds: Arc<Mutex<HashMap<SessionId, SetupScreenKind>>>,
     claude_completions: Arc<Mutex<HashMap<SessionId, Arc<ClaudeTurnCompletion>>>>,
+    claude_proxy_routes: Arc<
+        Mutex<HashMap<SessionId, crate::daemon::proxy_control::claude_route::ClaudeProxyRoute>>,
+    >,
     antigravity_completions: Arc<Mutex<HashMap<SessionId, Arc<AntigravityTurnCompletion>>>>,
     terminal: TerminalSocketRegistry,
     ctrl_c_guard: Arc<PtySupervisorCtrlCGuard>,
@@ -6691,6 +6694,7 @@ impl Default for PtySupervisor {
             terminal_screens: Arc::new(Mutex::new(HashMap::new())),
             setup_screen_kinds: Arc::new(Mutex::new(HashMap::new())),
             claude_completions: Arc::new(Mutex::new(HashMap::new())),
+            claude_proxy_routes: Arc::new(Mutex::new(HashMap::new())),
             antigravity_completions: Arc::new(Mutex::new(HashMap::new())),
             terminal: TerminalSocketRegistry::default(),
             ctrl_c_guard,
@@ -7000,6 +7004,32 @@ impl PtySupervisor {
         gateways
             .get(session)?
             .with_current_model_binding(reporting, callback)
+    }
+
+    pub(crate) fn attach_claude_proxy_route(
+        &self,
+        session: SessionId,
+        route: crate::daemon::proxy_control::claude_route::ClaudeProxyRoute,
+    ) {
+        self.claude_proxy_routes
+            .lock()
+            .unwrap()
+            .insert(session, route);
+    }
+
+    pub(crate) fn claude_proxy_base_url(&self, session: &SessionId) -> Option<String> {
+        self.claude_proxy_routes
+            .lock()
+            .unwrap()
+            .get(session)
+            .map(|r| r.base_url.clone())
+    }
+
+    pub(crate) fn detach_claude_proxy_route(
+        &self,
+        session: &SessionId,
+    ) -> Option<crate::daemon::proxy_control::claude_route::ClaudeProxyRoute> {
+        self.claude_proxy_routes.lock().unwrap().remove(session)
     }
 
     pub fn new() -> Self {
@@ -7460,6 +7490,11 @@ impl PtySupervisor {
             if let Some(hub) = &mcp_hub {
                 env.push((NEXUS_MCP_URL_ENV.into(), hub.hub_url.clone()));
                 env.push((NEXUS_MCP_TOKEN_ENV.into(), hub.token.clone()));
+            }
+        }
+        if agent == "claude" {
+            if let Some(base_url) = self.claude_proxy_base_url(t.session) {
+                env.push(("ANTHROPIC_BASE_URL".into(), base_url));
             }
         }
         if agent == "codex" {

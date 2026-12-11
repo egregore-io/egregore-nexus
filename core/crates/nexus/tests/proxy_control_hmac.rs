@@ -146,15 +146,7 @@ fn health_codec_is_closed_and_rejects_duplicate_json_and_nonhealth_operations() 
     let mut p = fixture()["vectors"]["request"]["proof"].clone();
     p["extra"] = true.into();
     assert!(ControlProof::from_json_value(&p).is_err());
-    for op in [
-        "launch",
-        "renew",
-        "rebind",
-        "retire",
-        "witness.next",
-        "witness.ack",
-        "turn.boundary",
-    ] {
+    for op in ["turn.boundary", "bogus.op", ""] {
         let mut p = fixture()["vectors"]["request"]["proof"].clone();
         p["operation"] = op.into();
         assert!(ControlProof::from_json_value(&p).is_err());
