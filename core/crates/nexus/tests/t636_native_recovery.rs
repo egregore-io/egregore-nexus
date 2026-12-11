@@ -169,6 +169,82 @@ impl<'a> Controller<'a> {
             .clone()
     }
 
+    fn assert_committed_delivery(&self, message_id: &str) {
+        use nexus::daemon::gateway_stream_socket::{
+            write_gateway_client_frame, GatewayStreamClientFrame, GatewayStreamEndpoint,
+            GatewayStreamFrame,
+        };
+        use nexus_contracts::GatewayProjectionKind;
+        use tokio::io::AsyncReadExt;
+        // The queue's in_flight row is intentionally retired immediately after this committed
+        // projection fact (event_loop::project_delivery_settlement). Observe the existing stream;
+        // never turn retention of that boot-scoped row into a delivery contract or invent an ACK.
+        let endpoint: GatewayStreamEndpoint = serde_json::from_str(
+            &fs::read_to_string(self.env.nexus_home.join("gateway-stream-endpoint.json")).unwrap(),
+        )
+        .unwrap();
+        let payload = self
+            .rt
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    let mut stream = tokio::net::UnixStream::connect(&endpoint.path)
+                        .await
+                        .unwrap();
+                    write_gateway_client_frame(
+                        &mut stream,
+                        &GatewayStreamClientFrame::Hello {
+                            version: endpoint.version,
+                            token: endpoint.token,
+                            subscriptions: vec![],
+                            hooks: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    // Reuse the production framing/schema, as in tests/gateway_stream_socket.rs.
+                    // This fixture generates fewer than one 1,000-event replay batch; no persistence ACK
+                    // is fabricated by this observation-only consumer.
+                    for _ in 0..1024 {
+                        let len = stream.read_u32().await.unwrap() as usize;
+                        assert!(
+                            (1..=16 * 1024 * 1024).contains(&len),
+                            "bounded projection frame"
+                        );
+                        let mut raw = vec![0_u8; len];
+                        stream.read_exact(&mut raw).await.unwrap();
+                        let frame: GatewayStreamFrame = serde_json::from_slice(&raw).unwrap();
+                        match frame {
+                            GatewayStreamFrame::Projection { event }
+                                if event.kind == GatewayProjectionKind::DeliverySettled
+                                    && event.payload["messageId"] == message_id
+                                    && event.payload["recipientSessionId"] == self.sid =>
+                            {
+                                return event.payload;
+                            }
+                            GatewayStreamFrame::ProjectionGap { .. } => {
+                                panic!("canonical fixture delivery fact was lost")
+                            }
+                            GatewayStreamFrame::Error { code, message } => {
+                                panic!("projection observation {code}: {message}")
+                            }
+                            _ => {}
+                        }
+                    }
+                    panic!("native fixture exceeded bounded projection replay");
+                })
+                .await
+            })
+            .expect("exact message must emit a committed delivery.settled projection");
+        assert!(
+            matches!(payload["state"].as_str(), Some("delivered" | "acked")),
+            "native receipt must settle honestly for exact SID/message: {payload}"
+        );
+        eprintln!(
+            "T636_NATIVE_DELIVERY harness={} message={message_id} state={}",
+            self.harness, payload["state"]
+        );
+    }
+
     fn silent(&self) {
         let journal = records(&self.env.nexus_home.join("native-inputs.jsonl"));
         assert!(
@@ -331,10 +407,15 @@ impl<'a> Controller<'a> {
             if matches!(self.harness, "claude" | "agy") {
                 for resumed in ours.iter().skip(1) {
                     let args = resumed["argv"].as_array().unwrap();
+                    let flag = if self.harness == "agy" {
+                        "--conversation"
+                    } else {
+                        "--resume"
+                    };
                     let exact_resume = args.iter().enumerate().any(|(i, arg)| {
-                        arg == "--resume" && args.get(i + 1) == Some(&first["nativeId"])
+                        arg == flag && args.get(i + 1) == Some(&first["nativeId"])
                             || arg.as_str().is_some_and(|arg| {
-                                arg == format!("--resume={}", first["nativeId"].as_str().unwrap())
+                                arg == format!("{flag}={}", first["nativeId"].as_str().unwrap())
                             })
                     });
                     assert!(
@@ -454,24 +535,12 @@ fn qualify(harness: &str) {
         journal.iter().filter(|r| r["phase"] == "input").count() == 1
             && journal.iter().filter(|r| r["phase"] == "completed").count() == 1
     });
-    let mut last_delivery_facts = String::new();
-    wait_for(
-        "daemon settles the actual native receipt as delivered",
-        || {
-            let rows = controller.deliveries();
-            let facts = serde_json::to_string(&rows.iter().map(|row| json!({
-                "recipient":row["recipient_session"],"state":row["state"],"errorCode":row["error_code"]
-            })).collect::<Vec<_>>()).unwrap();
-            if facts != last_delivery_facts {
-                eprintln!("T636_NATIVE_DELIVERY harness={harness} facts={facts}");
-                last_delivery_facts = facts;
-            }
-            rows.iter().any(|row| {
-                row["recipient_session"] == controller.sid
-                    && matches!(row["state"].as_str(), Some("delivered" | "acked"))
-            })
-        },
+    let message_id = String::from_utf8(sent.stdout).unwrap().trim().to_string();
+    assert!(
+        message_id.starts_with("m_"),
+        "actual send must return its exact message id"
     );
+    controller.assert_committed_delivery(&message_id);
     std::thread::sleep(Duration::from_millis(500));
     let journal = records(&env.nexus_home.join("native-inputs.jsonl"));
     assert_eq!(

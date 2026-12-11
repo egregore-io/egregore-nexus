@@ -11,9 +11,9 @@ cwd = os.getcwd()
 conv_id = None
 args = sys.argv[1:]
 for i, a in enumerate(args):
-    if a == "--resume" and i + 1 < len(args):
+    if a == "--conversation" and i + 1 < len(args):
         conv_id = args[i + 1]
-    elif a.startswith("--resume="):
+    elif a.startswith("--conversation="):
         conv_id = a.split("=", 1)[1]
 if not conv_id:
     conv_id = "agy-native-" + uuid.uuid4().hex
