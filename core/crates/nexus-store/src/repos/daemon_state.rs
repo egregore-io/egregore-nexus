@@ -20,6 +20,35 @@ pub const STARTUP_REVIVE_STATE_KEY: &str = "startup_revive_state";
 pub const STARTUP_REVIVE_OPERATOR_STOPPED_KEY: &str = "startup_revive_operator_stopped";
 pub const RUNTIME_BINDING_EPOCH_PREFIX: &str = "runtime_binding_epoch:";
 
+/// Neutral lifecycle intent lives beside the existing stop tombstones and binding epochs.
+pub const RUNTIME_RECOVERY_INTENT_PREFIX: &str = "runtime_recovery_intent:";
+
+pub fn runtime_recovery_intent_key(runtime_id: &str) -> String {
+    format!("{RUNTIME_RECOVERY_INTENT_PREFIX}{runtime_id}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeRecoveryIntent {
+    pub agent_id: String,
+    pub revision: u64,
+    pub desired: HarnessDesiredState,
+}
+
+impl RuntimeRecoveryIntent {
+    fn validate(&self) -> Result<(), NexusError> {
+        if self.agent_id.is_empty()
+            || self.revision == 0
+            || self.revision >= MAX_RUNTIME_SUPERVISION_REVISION
+        {
+            return Err(NexusError::Store(
+                "runtime recovery intent is invalid or exhausted".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub fn runtime_binding_epoch_key(runtime_id: &str) -> String {
     format!("{RUNTIME_BINDING_EPOCH_PREFIX}{runtime_id}")
 }
@@ -386,6 +415,25 @@ impl<'a> DaemonState<'a> {
             &mut StartupReviveOperatorStopped,
         ) -> Result<R, NexusError>,
     {
+        self.mutate_startup_revive_and_intent_checked_tx(label, now_ms, None, mutate)
+            .await
+    }
+
+    /// Optional intent metadata must never make an operator Stop, resume, or boot fail. Corrupt
+    /// or exhausted records stay invalid (conditional recovery fails closed); tombstones still win.
+    async fn mutate_startup_revive_and_intent_checked_tx<F, R>(
+        &self,
+        label: &str,
+        now_ms: i64,
+        intent: Option<(&str, &str, HarnessDesiredState, bool)>,
+        mutate: F,
+    ) -> Result<R, NexusError>
+    where
+        F: FnOnce(
+            &mut Option<StartupReviveState>,
+            &mut StartupReviveOperatorStopped,
+        ) -> Result<R, NexusError>,
+    {
         let txn = self.store.begin_identity_write_txn(label).await?;
         let res: Result<R, NexusError> = async {
             let mut state: Option<StartupReviveState> =
@@ -419,6 +467,38 @@ impl<'a> DaemonState<'a> {
                 write_json_in_txn(&txn, STARTUP_REVIVE_OPERATOR_STOPPED_KEY, &stopped, now_ms)
                     .await?;
             }
+            if let Some((rid, aid, desired, renew)) =
+                intent.filter(|(_, aid, _, _)| !aid.is_empty())
+            {
+                let key = runtime_recovery_intent_key(rid);
+                let raw = get_raw_in_txn(&txn, &key).await?;
+                let before = raw
+                    .as_deref()
+                    .map(serde_json::from_str::<RuntimeRecoveryIntent>);
+                // A bad counter is not a veto on an explicit lifecycle action.
+                let next = match before {
+                    None => Some(RuntimeRecoveryIntent {
+                        agent_id: aid.into(),
+                        revision: 1,
+                        desired,
+                    }),
+                    Some(Ok(old)) if old.validate().is_ok() && old.agent_id == aid => {
+                        if renew || old.desired != desired {
+                            Some(RuntimeRecoveryIntent {
+                                revision: old.revision + 1,
+                                desired,
+                                ..old
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    write_json_in_txn(&txn, &key, &next, now_ms).await?;
+                }
+            }
             Ok(output)
         }
         .await;
@@ -430,6 +510,98 @@ impl<'a> DaemonState<'a> {
             Err(err) => {
                 let _ = txn.rollback(&err).await;
                 Err(err)
+            }
+        }
+    }
+
+    pub async fn runtime_recovery_intent(
+        &self,
+        runtime_id: &str,
+    ) -> Result<Option<RuntimeRecoveryIntent>, NexusError> {
+        let intent = self
+            .get_raw(&runtime_recovery_intent_key(runtime_id))
+            .await?
+            .map(|raw| decode_json::<RuntimeRecoveryIntent>("runtime recovery intent", &raw))
+            .transpose()?;
+        if let Some(intent) = &intent {
+            intent.validate()?;
+        }
+        Ok(intent)
+    }
+
+    /// Native readiness enrolls intent regardless of boot-revive configuration. A stop is never
+    /// cleared, and an existing running revision/budget is never renewed by ordinary readiness.
+    pub async fn enroll_runtime_recovery_intent(
+        &self,
+        runtime_id: &str,
+        agent_id: &str,
+        now_ms: i64,
+    ) -> Result<(), NexusError> {
+        self.mutate_startup_revive_and_intent_checked_tx(
+            "recovery_intent_enroll",
+            now_ms,
+            Some((runtime_id, agent_id, HarnessDesiredState::Running, false)),
+            |_, stopped| {
+                if stopped.contains(runtime_id, agent_id) {
+                    return Err(NexusError::Invalid("runtime is operator stopped".into()));
+                }
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    /// Single-use conditional admission in the same identity transaction as stop intent. Caller
+    /// holds the canonical lifecycle lease and spawn reservation and has verified native absence.
+    pub async fn claim_runtime_recovery(
+        &self,
+        runtime_id: &str,
+        agent_id: &str,
+        expected_revision: u64,
+        now_ms: i64,
+    ) -> Result<u64, NexusError> {
+        let txn = self
+            .store
+            .begin_identity_write_txn("runtime_recovery_claim")
+            .await?;
+        let result: Result<u64, NexusError> = async {
+            if expected_revision == 0 || expected_revision >= MAX_RUNTIME_SUPERVISION_REVISION {
+                return Err(NexusError::Invalid("invalid recovery revision".into()));
+            }
+            let stopped: StartupReviveOperatorStopped =
+                get_raw_in_txn(&txn, STARTUP_REVIVE_OPERATOR_STOPPED_KEY)
+                    .await?
+                    .map(|raw| decode_json(STARTUP_REVIVE_OPERATOR_STOPPED_KEY, &raw))
+                    .transpose()?
+                    .unwrap_or_default();
+            let key = runtime_recovery_intent_key(runtime_id);
+            let mut intent: RuntimeRecoveryIntent = get_raw_in_txn(&txn, &key)
+                .await?
+                .ok_or_else(|| NexusError::Invalid("runtime has no managed running intent".into()))
+                .and_then(|raw| decode_json("runtime recovery intent", &raw))?;
+            intent.validate()?;
+            if stopped.contains(runtime_id, agent_id)
+                || intent.agent_id != agent_id
+                || intent.desired != HarnessDesiredState::Running
+                || intent.revision != expected_revision
+            {
+                return Err(NexusError::Invalid(
+                    "runtime recovery intent changed or was stopped".into(),
+                ));
+            }
+            intent.revision += 1;
+            write_json_in_txn(&txn, &key, &intent, now_ms).await?;
+            Ok(intent.revision)
+        }
+        .await;
+        match result {
+            Ok(revision) => {
+                txn.commit().await?;
+                Ok(revision)
+            }
+            Err(error) => {
+                let _ = txn.rollback(&error).await;
+                Err(error)
             }
         }
     }
@@ -455,9 +627,15 @@ impl<'a> DaemonState<'a> {
         now_ms: i64,
     ) -> Result<bool, NexusError> {
         let agent = agent_id.unwrap_or_default();
-        self.mutate_startup_revive_checked_tx(
+        self.mutate_startup_revive_and_intent_checked_tx(
             "startup_revive_operator_stop",
             now_ms,
+            Some((
+                runtime_id,
+                agent,
+                HarnessDesiredState::OperatorStopped,
+                true,
+            )),
             |state, stopped| {
                 let mut changed = stopped.insert(runtime_id, agent);
                 if let Some(plan) = state.as_mut() {
@@ -485,39 +663,44 @@ impl<'a> DaemonState<'a> {
         now_ms: i64,
     ) -> Result<bool, NexusError> {
         let agent = agent_id.unwrap_or_default();
-        self.mutate_startup_revive_tx("startup_revive_operator_clear", now_ms, |state, stopped| {
-            let mut changed = stopped.remove(runtime_id, agent_id);
-            if let Some(plan) = state.as_mut() {
-                for c in &mut plan.candidates {
-                    if !c.matches(runtime_id, agent) {
-                        continue;
-                    }
-                    if c.state.is_unfinished() {
-                        c.state = StartupReviveCandidateState::Skipped;
-                        c.notice_status = StartupReviveNoticeStatus::None;
-                        c.reason_code = Some(if c.runtime_id == runtime_id {
-                            "resumed_by_operator".to_string()
-                        } else {
-                            "replaced".to_string()
-                        });
-                        changed = true;
-                    } else if c.state == StartupReviveCandidateState::Failed
-                        && c.runtime_id == runtime_id
-                    {
-                        c.state = StartupReviveCandidateState::Skipped;
-                        c.notice_status = StartupReviveNoticeStatus::None;
-                        c.reason_code = Some("resumed_by_operator".to_string());
-                        changed = true;
-                    } else if c.runtime_id != runtime_id
-                        && c.notice_status == StartupReviveNoticeStatus::Pending
-                    {
-                        c.notice_status = StartupReviveNoticeStatus::None;
-                        changed = true;
+        self.mutate_startup_revive_and_intent_checked_tx(
+            "startup_revive_operator_clear",
+            now_ms,
+            Some((runtime_id, agent, HarnessDesiredState::Running, true)),
+            |state, stopped| {
+                let mut changed = stopped.remove(runtime_id, agent_id);
+                if let Some(plan) = state.as_mut() {
+                    for c in &mut plan.candidates {
+                        if !c.matches(runtime_id, agent) {
+                            continue;
+                        }
+                        if c.state.is_unfinished() {
+                            c.state = StartupReviveCandidateState::Skipped;
+                            c.notice_status = StartupReviveNoticeStatus::None;
+                            c.reason_code = Some(if c.runtime_id == runtime_id {
+                                "resumed_by_operator".to_string()
+                            } else {
+                                "replaced".to_string()
+                            });
+                            changed = true;
+                        } else if c.state == StartupReviveCandidateState::Failed
+                            && c.runtime_id == runtime_id
+                        {
+                            c.state = StartupReviveCandidateState::Skipped;
+                            c.notice_status = StartupReviveNoticeStatus::None;
+                            c.reason_code = Some("resumed_by_operator".to_string());
+                            changed = true;
+                        } else if c.runtime_id != runtime_id
+                            && c.notice_status == StartupReviveNoticeStatus::Pending
+                        {
+                            c.notice_status = StartupReviveNoticeStatus::None;
+                            changed = true;
+                        }
                     }
                 }
-            }
-            changed
-        })
+                Ok(changed)
+            },
+        )
         .await
     }
 

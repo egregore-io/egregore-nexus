@@ -1,4 +1,5 @@
-//! Continuous, silent harness supervision through the existing revive coordinator.
+//! Boot recovery compatibility and durable lifecycle evidence.
+//! Continuous restart policy belongs to optional operator tooling.
 //! Durable desired intent is independent of process presence; input is never a recovery signal.
 
 use super::*;
@@ -46,13 +47,6 @@ impl AppState {
         row: &SessionRow,
         explicit_reset: bool,
     ) -> Result<(), NexusError> {
-        if !self.startup_revive.enabled
-            || self.startup_revive.shutdown.is_cancelled()
-            || self.presence.is_background_offline_fenced()
-            || self.is_startup_revive_degraded()
-        {
-            return Ok(());
-        }
         let Some(aid) = row.agent_id.as_deref().filter(|a| !a.is_empty()) else {
             return Ok(());
         };
@@ -73,6 +67,22 @@ impl AppState {
         if runtime.agent_id != aid
             || self.is_runtime_replaced(aid, &runtime.runtime_id).await?
             || !self.is_agent_revive_eligible(aid).await?
+        {
+            return Ok(());
+        }
+        // Universal neutral intent is independent of the boot-recovery configuration. Invalid
+        // optional counters never veto native readiness, boot, or an explicit lifecycle action.
+        if let Err(error) = self
+            .ds()
+            .enroll_runtime_recovery_intent(&row.session_id.0, aid, now())
+            .await
+        {
+            tracing::warn!(target: "nexus::revive", session=%row.session_id, %error, "could not enroll neutral recovery intent");
+        }
+        if !self.startup_revive.enabled
+            || self.startup_revive.shutdown.is_cancelled()
+            || self.presence.is_background_offline_fenced()
+            || self.is_startup_revive_degraded()
         {
             return Ok(());
         }
@@ -210,25 +220,21 @@ impl AppState {
         let ts = now();
         let _ = self
             .ds()
-            .mutate_startup_revive_checked_tx(
-                "supervision_transport_sync",
-                ts,
-                |plan, stopped| {
-                    if self.startup_revive.shutdown.is_cancelled()
-                        || stopped.contains(&row.session_id.0, aid)
-                    {
-                        return Ok(());
-                    }
-                    if let Some(c) = plan.as_mut().and_then(|p| {
-                        p.candidates
-                            .iter_mut()
-                            .find(|c| c.runtime_id == row.session_id.0 && c.agent_id == aid)
-                    }) {
-                        c.transport = transport.to_string();
-                    }
-                    Ok(())
-                },
-            )
+            .mutate_startup_revive_checked_tx("supervision_transport_sync", ts, |plan, stopped| {
+                if self.startup_revive.shutdown.is_cancelled()
+                    || stopped.contains(&row.session_id.0, aid)
+                {
+                    return Ok(());
+                }
+                if let Some(c) = plan.as_mut().and_then(|p| {
+                    p.candidates
+                        .iter_mut()
+                        .find(|c| c.runtime_id == row.session_id.0 && c.agent_id == aid)
+                }) {
+                    c.transport = transport.to_string();
+                }
+                Ok(())
+            })
             .await?;
         Ok(())
     }
@@ -308,9 +314,7 @@ impl AppState {
                 message: "runtime was stopped by operator during revive".into(),
             });
         }
-        self.admit_supervision_failure(row)
-            .await
-            .map_err(|e| e.to_contract_error())
+        Ok(false)
     }
 
     pub(super) async fn project_supervision(
@@ -417,7 +421,6 @@ impl AppState {
         // Monotonic in-process observation window for `Adopted` runtimes carrying prior
         // `attempts > 0`: tracks `(generation, attempts, started_at)`. Immune to daemon
         // downtime and wall-clock jumps; resets on exit, generation change, or attempt change.
-        let mut adopted_watch: Option<(u64, u32, tokio::time::Instant)> = None;
         loop {
             if self.startup_revive.shutdown.is_cancelled()
                 || self.presence.is_background_offline_fenced()
@@ -452,7 +455,11 @@ impl AppState {
                     return false
                 }
                 State::Pending | State::Failed => {
-                    adopted_watch = None;
+                    // Boot recovery retains the existing durable attempt budget. Steady-state
+                    // paced retries are an external policy, never a daemon scheduler.
+                    if c.attempts >= self.startup_revive.max_attempts {
+                        return false;
+                    }
                     let delay = c
                         .supervision
                         .as_ref()
@@ -474,7 +481,6 @@ impl AppState {
                     continue;
                 }
                 State::InProgress => {
-                    adopted_watch = None;
                     // A committed claim may outlive its checkpoint write (or a worker).
                     // Reconcile the existing attempt; never charge another launch just
                     // because storage recovered or this worker was rescheduled.
@@ -487,44 +493,7 @@ impl AppState {
                         }
                     }
                 }
-                State::Respawned | State::Adopted => {
-                    let Ok(Some(row)) = Sessions::new(&self.store)
-                        .find_by_session_id(&SessionId(rid.into()))
-                        .await
-                    else {
-                        return false;
-                    };
-                    if !self.supervised_process_alive(&row) {
-                        adopted_watch = None;
-                        if let Err(error) = self.admit_supervision_failure(&row).await {
-                            tracing::warn!(target: "nexus::revive", runtime_id=rid, %error, "supervision exit admission failed closed");
-                        }
-                    } else if c.state == State::Adopted && c.attempts > 0 {
-                        let gen = c.supervision.as_ref().map(|s| s.generation).unwrap_or(1);
-                        let started = match adopted_watch {
-                            Some((g, a, t)) if g == gen && a == c.attempts => t,
-                            _ => {
-                                let t = tokio::time::Instant::now();
-                                adopted_watch = Some((gen, c.attempts, t));
-                                t
-                            }
-                        };
-                        if started.elapsed()
-                            >= Duration::from_millis(self.startup_revive.crash_loop_window_ms)
-                        {
-                            if let Err(error) = self
-                                .certify_adopted_stability(epoch, rid, aid, gen, c.attempts)
-                                .await
-                            {
-                                tracing::warn!(target: "nexus::revive", runtime_id=rid, %error, "adopted stability certification failed closed");
-                            } else {
-                                adopted_watch = None;
-                            }
-                        }
-                    } else {
-                        adopted_watch = None;
-                    }
-                }
+                State::Respawned | State::Adopted => return false,
             }
             tokio::select! { biased;
                 _ = self.startup_revive.shutdown.cancelled() => return false,

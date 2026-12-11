@@ -124,6 +124,60 @@ pub struct ReviveRequest {
     pub launch_config: Option<crate::LaunchConfig>,
 }
 
+/// Exact canonical runtime whose neutral lifecycle intent is requested.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecoverySnapshotRequest {
+    pub session_id: SessionId,
+}
+
+/// Durable lifecycle intent, independent of process presence and optional operator policy.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryDesired {
+    Running,
+    OperatorStopped,
+    Unmanaged,
+}
+
+/// Native owner observation. Uncertain ownership never permits conditional recovery.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryStatus {
+    Running,
+    Exited,
+    Unverified,
+}
+
+/// Neutral lifecycle evidence; no restart schedule, policy budget, or synthetic input.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoverySnapshot {
+    pub agent_id: AgentId,
+    pub session_id: SessionId,
+    /// Positive JavaScript-safe durable revision, or zero for unmanaged intent.
+    #[typeshare(serialized_as = "number")]
+    pub revision: u64,
+    pub desired: RecoveryDesired,
+    pub status: RecoveryStatus,
+    pub resumable: bool,
+}
+
+/// Attempt one same-conversation native recovery against exact, unchanged running intent.
+/// Never clears operator stop or resets a restart budget. Returns [`SpawnResponse`].
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecoverRequest {
+    pub session_id: SessionId,
+    #[typeshare(serialized_as = "number")]
+    pub expected_revision: u64,
+}
+
 /// Switch one registered canonical Nexus agent runtime between headed (`pty`) and headless (`acp`)
 /// modes while preserving its exact agent identity, canonical Nexus session id, and native
 /// conversation. Operator lifecycle action; never mints a new session or guesses by mutable name.
@@ -610,6 +664,7 @@ pub struct McpGrantEntry {
 #[serde(rename_all = "camelCase")]
 pub struct McpGrantMutationResponse {
     #[typeshare(serialized_as = "number")]
+    #[typeshare(serialized_as = "number")]
     pub revision: u64,
     pub entry: McpGrantEntry,
     pub changed: bool,
@@ -620,6 +675,7 @@ pub struct McpGrantMutationResponse {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpGrantResetResponse {
+    #[typeshare(serialized_as = "number")]
     #[typeshare(serialized_as = "number")]
     pub revision: u64,
     pub agent_id: String,
@@ -633,6 +689,7 @@ pub struct McpGrantResetResponse {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpGrantListResponse {
+    #[typeshare(serialized_as = "number")]
     #[typeshare(serialized_as = "number")]
     pub revision: u64,
     pub default_policy: String,
@@ -680,6 +737,7 @@ pub struct McpGrantEffectiveProvider {
 #[serde(rename_all = "camelCase")]
 pub struct McpGrantEffectiveResponse {
     #[typeshare(serialized_as = "number")]
+    #[typeshare(serialized_as = "number")]
     pub revision: u64,
     pub agent_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -695,6 +753,7 @@ pub struct McpGrantEffectiveResponse {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpGrantAuditEntry {
+    #[typeshare(serialized_as = "number")]
     #[typeshare(serialized_as = "number")]
     pub revision: u64,
     #[typeshare(serialized_as = "number")]
@@ -719,6 +778,7 @@ pub struct McpGrantAuditEntry {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpGrantAuditResponse {
+    #[typeshare(serialized_as = "number")]
     #[typeshare(serialized_as = "number")]
     pub revision: u64,
     pub entries: Vec<McpGrantAuditEntry>,
