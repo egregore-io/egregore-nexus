@@ -16,7 +16,7 @@ for i, a in enumerate(args):
     elif a.startswith("--resume="):
         csid = a.split("=", 1)[1]
 if not csid:
-    csid = f"claude-native-{sid}"
+    csid = "claude-native-" + uuid.uuid4().hex
 
 fixture = NativeFixture("claude", csid)
 

@@ -261,6 +261,21 @@ impl<'a> Controller<'a> {
                     && r["agentId"] == self.aid),
                 "recovery changed native/SID/AID ownership: {ours:?}"
             );
+            if matches!(self.harness, "claude" | "agy") {
+                for resumed in ours.iter().skip(1) {
+                    let args = resumed["argv"].as_array().unwrap();
+                    let exact_resume = args.iter().enumerate().any(|(i, arg)| {
+                        arg == "--resume" && args.get(i + 1) == Some(&first["nativeId"])
+                            || arg.as_str().is_some_and(|arg| {
+                                arg == format!("--resume={}", first["nativeId"].as_str().unwrap())
+                            })
+                    });
+                    assert!(
+                        exact_resume,
+                        "successor must explicitly resume the exact native conversation: {resumed}"
+                    );
+                }
+            }
             if self.harness == "opencode" {
                 let roots = records(&self.env.home.join("native-launches.jsonl"));
                 let ready: Vec<_> = roots.iter().filter(|r| !r["root"].is_null()).collect();

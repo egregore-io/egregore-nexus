@@ -16,7 +16,7 @@ for i, a in enumerate(args):
     elif a.startswith("--resume="):
         conv_id = a.split("=", 1)[1]
 if not conv_id:
-    conv_id = f"agy-native-{sid}"
+    conv_id = "agy-native-" + uuid.uuid4().hex
 
 fixture = NativeFixture("agy", conv_id)
 
