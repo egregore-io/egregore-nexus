@@ -206,6 +206,21 @@ impl AntigravityAdapter {
             Ok(())
         })()
         .err();
+        // The ACP MCP bridge is already in the session request. Supply its
+        // instructions without installing the headed plugin or changing policy.
+        if binary_error.is_none()
+            && hub_error.is_none()
+            && !ctx.suppress_acp_mcp
+            && (ctx.mcp_hub.is_some() || (ctx.bus_name.is_some() && ctx.bus_project.is_some()))
+            && !launch_env_flag(&ctx, "NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL")
+            && !launch_env_flag(&ctx, "NEXUS_SKIP_AGENT_SKILL_INSTALL")
+        {
+            if let Some(cwd) = launch_cwd {
+                if let Err(error) = crate::native::bridge::install_headless_bus_skill(cwd) {
+                    tracing::warn!(%error, "could not install the Antigravity ACP bus skill");
+                }
+            }
+        }
         let stripped_env: Vec<String> = STRIPPED_AMBIENT_API_KEYS
             .iter()
             .filter(|&&key| !ctx.env.iter().any(|(explicit, _)| explicit == key))
@@ -302,6 +317,14 @@ impl AntigravityAdapter {
             .unwrap_or(crate::headed::DEFAULT_HEADED_MODE);
         let _ = self.engine.apply_session_mode(desired).await;
     }
+}
+
+fn launch_env_flag(ctx: &LaunchCtx, name: &str) -> bool {
+    if let Some((_, value)) = ctx.env.iter().rev().find(|(key, _)| key == name) {
+        return value == "1";
+    }
+    !ctx.env_remove.iter().any(|key| key == name)
+        && std::env::var(name).ok().as_deref() == Some("1")
 }
 
 /// Returns true for semantic versions `>= 1.5.0`, where `agy acp` accepts a concurrent
