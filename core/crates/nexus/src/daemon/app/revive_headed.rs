@@ -543,8 +543,8 @@ impl AppState {
             );
         }
         if !matches!(
-            row.transport.as_deref(),
-            Some("pty" | "codex-appserver" | "opencode-plugin")
+            revive_route(row.transport.as_deref()),
+            ReviveRoute::Pty | ReviveRoute::CodexAppServer | ReviveRoute::OpenCodePlugin
         ) {
             return Ok(nexus_contracts::RecoveryStatus::Unverified);
         }
@@ -564,8 +564,8 @@ impl AppState {
             }
             nexus_mux::MuxOwnerProbe::NoOwner { .. } => {}
         }
-        // A Codex owner may outlive its mux viewer. Never treat a failed probe as native absence.
-        if row.transport.as_deref() == Some("codex-appserver") {
+        // An upstream owner may outlive its mux viewer. A failed probe is not native absence.
+        if revive_route(row.transport.as_deref()) == ReviveRoute::CodexAppServer {
             let (socket, _) = self.codex_upstream_socket_and_pid(sid).await?;
             match nexus_harness_codex::CodexAppServer::probe_socket_state_with_peer_pid(&socket)
                 .await
