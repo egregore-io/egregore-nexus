@@ -84,9 +84,9 @@ class Controller:
                 # Keep its key, so a later exit cannot accidentally mint a second command.
                 self.event('recovery_uncertain', agent_id, sessionId=session)
                 return
-            if snapshot['revision'] != pending['revision']:
-                self.ledger.finish(pending['key'], 'invalidated')
-                return
+            # Our accepted conditional claim can itself advance the observed revision before
+            # its receipt arrives. Replay the original body/key to discover that receipt;
+            # server idempotency lookup precedes admission of any new recovery claim.
             if now - pending['last_sent'] < policy.backoff_seconds:
                 return
         if snapshot['status'] != 'exited' or not snapshot['resumable'] or snapshot['revision'] <= 0:

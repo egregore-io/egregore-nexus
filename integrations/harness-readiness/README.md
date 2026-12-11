@@ -48,7 +48,10 @@ This tool does not call the explicit `resume` operation, which has different ope
 
 Keep the same dedicated state path across restarts and config toggles. Its real SQLite ledger
 commits each attempt and exact idempotency key before HTTP. Accepted commands are reconciled through
-`lifecycle_status`; ambiguous acceptance replays the same request/key after backoff. Unknown accepted
+`lifecycle_status`; ambiguous acceptance replays the same request/key after backoff, including the
+original expected revision when the accepted claim itself advances the observed revision. A changed
+revision alone cannot discard an uncertain key or justify a second command; server idempotency
+lookup discovers the original receipt before admitting a new recovery claim. Unknown accepted
 commands remain pending and emit `recovery_uncertain`; they never become a second command just
 because a window elapsed. Stop and replacement invalidate pending work without refunding attempts.
 Opt-out and notify suspend pending recovery; re-enabling recovery retains its original key and
