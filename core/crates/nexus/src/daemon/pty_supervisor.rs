@@ -4993,7 +4993,7 @@ impl HarnessInput for ClaudeNativeHarness {
     }
 
     fn admits_operator_prompt_while_busy(&self) -> bool {
-        false
+        self.accepts_prompt_while_busy()
     }
 
     async fn submit_prompt_observed(
