@@ -626,9 +626,14 @@ fn t636_actual_headless_acp_failed_open_resumes_exact_root_and_newer_stop_wins()
     fs::create_dir_all(&control).unwrap();
     let wire = env.root.path().join("headless-acp-wire.jsonl");
     // Substitute only the provider executable; the daemon's actual ACP engine opens a real
-    // subprocess and performs initialize/session-new/session-load over its normal stdio transport.
+    // subprocess and performs initialize/session-new/session-resume over its normal transport.
+    // The existing raw peer handles resume; advertise that capability explicitly for AGY's
+    // canonical resume route rather than bypassing the daemon's exact-resume refusal.
+    let initialize = json!({"protocolVersion":1,"agentCapabilities":{
+        "loadSession":true,"sessionCapabilities":{"resume":{}}
+    }});
     let wrapper = format!(
-        "#!/bin/sh\necho $$ >> '{}'\nif [ -f '{}' ]; then exit 42; fi\nexport FAKE_ACP_SESSION_PROTOCOL=1\nexport FAKE_ACP_PROTOCOL_WIRE_WITNESS='{}'\nexport FAKE_ACP_PROMPT_JOURNAL='{}'\nexec '{}' \"$@\"\n",
+        "#!/bin/sh\necho $$ >> '{}'\nif [ -f '{}' ]; then exit 42; fi\nexport FAKE_ACP_SESSION_PROTOCOL=1\nexport FAKE_ACP_PROTOCOL_INITIALIZE_RESULT='{initialize}'\nexport FAKE_ACP_PROTOCOL_WIRE_WITNESS='{}'\nexport FAKE_ACP_PROMPT_JOURNAL='{}'\nexec '{}' \"$@\"\n",
         env.pid_log.display(), control.join("unavailable").display(), wire.display(),
         env.root.path().join("acp-prompts.jsonl").display(), ACP_BIN,
     );
