@@ -388,27 +388,43 @@ fn scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stoppe
         );
     }
 
-    let mut received = String::new();
+    // Local-operator DMs are committed read-view rows, deliberately without an in_flight
+    // runtime inbox (see command_intents_message_post's local-operator DM control). Preserve
+    // all three RECEIVE+SEND assertions against that authoritative representation.
+    let replies = [
+        ("agy-e2e", agy_sid.as_str(), "PONG_FROM_AGY"),
+        ("claude-e2e", claude_sid.as_str(), "PONG_FROM_CLAUDE"),
+        ("codex-e2e", codex_sid.as_str(), "PONG_FROM_CODEX"),
+    ];
+    let mut committed_counts = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        let out = env.cli_as_operator(&["listen", "--once", "--timeout-ms", "1500", "--json"]);
-        if out.status.success() {
-            received.push_str(&String::from_utf8_lossy(&out.stdout));
-            received.push('\n');
-        }
-        if received.contains("PONG_FROM_AGY")
-            && received.contains("PONG_FROM_CLAUDE")
-            && received.contains("PONG_FROM_CODEX")
-        {
+        committed_counts = rt.block_on(async {
+            let db = libsql::Builder::new_local(&db_path).build().await.unwrap();
+            let conn = db.connect().unwrap();
+            let mut counts = Vec::new();
+            for (sender, sid, body) in replies {
+                let candidate = cands.iter().find(|c| c["runtime_id"] == sid).unwrap();
+                let aid = candidate["agent_id"].as_str().unwrap();
+                let mut rows = conn.query(
+                    "SELECT COUNT(*) FROM messages m WHERE from_name=?1 AND from_agent_id=?2 AND to_name='operator' AND to_agent_id IS NULL AND kind='dm' AND body=?3 AND NOT EXISTS (SELECT 1 FROM in_flight i WHERE i.message_id=m.message_id)",
+                    libsql::params![sender, aid, body],
+                ).await.unwrap();
+                counts.push(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap());
+            }
+            counts
+        });
+        if committed_counts.iter().all(|count| *count == 1) {
             break;
         }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    for expected_reply in ["PONG_FROM_AGY", "PONG_FROM_CLAUDE", "PONG_FROM_CODEX"] {
-        assert!(
-            received.contains(expected_reply),
-            "operator never received {expected_reply} on daemon #2 bus:\nreceived:\n{received}"
-        );
-    }
+    assert_eq!(
+        committed_counts,
+        vec![1, 1, 1],
+        "each exact native agent must commit one operator reply"
+    );
+    eprintln!("T636_REBOOT_NATIVE_REPLIES exact_agent_ids=3 recipient=local-operator committed_once_each=3 runtime_inbox_rows=0");
 
     // Confirm the 4th intentionally stopped agent stayed offline / not active on the bus.
     let members_out = env.cli_ok(&["members", "--json"]);
