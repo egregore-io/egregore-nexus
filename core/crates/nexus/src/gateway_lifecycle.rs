@@ -688,7 +688,9 @@ pub(crate) fn probe_gateway_health_storage(
     merge_gateway_storage(home, probe_health(base_url))
 }
 
-/// Projection health of a live Gateway, if its health endpoint reports one.
+/// Projection health of a live Gateway, if its health endpoint reports one. Test-only: `nexus
+/// gateway status` reads it from the same probe through `GatewayStatusReport::projection`.
+#[cfg(test)]
 pub(crate) fn probe_gateway_health_projection(base_url: &str) -> Option<GatewayProjectionHealth> {
     probe_health(base_url).and_then(|probe| probe.projection)
 }

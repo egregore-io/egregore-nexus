@@ -123,6 +123,7 @@ const CLASS_DESCRIPTIONS: Record<SafeStatusErrorClass, string> = {
   hook_receipt_error: "hook receipt error",
   hook_merge_error: "hook merge error",
   integrity_failure: "integrity failure",
+  projection_stalled: "projection stalled",
   unavailable: "service unavailable",
   backpressure: "backpressure",
   invalid_request: "invalid request",
