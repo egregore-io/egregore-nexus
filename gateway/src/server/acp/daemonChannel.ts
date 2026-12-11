@@ -7,6 +7,8 @@ const FRAME_BYTES = 16 * 1024 * 1024;
 const QUEUE_BYTES = 32 * 1024 * 1024;
 const QUEUE_FRAMES = 16;
 const ACK_BYTES = 64 * 1024;
+const DEFAULT_BACKPRESSURE_TIMEOUT_MS = 30_000;
+const MAX_BACKPRESSURE_TIMEOUT_MS = 300_000;
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 /**
  * The ONLY names of the private context-descriptor seam with Core (rename here).
@@ -52,9 +54,11 @@ type Write = { bytes: Buffer; resolve(): void; reject(error: Error): void };
 export async function connectAcpChannel(
   endpoint: string, request: DaemonIpcRequest, selector: AcpChannelSelector,
   timeoutMs: number, signal?: AbortSignal,
+  backpressureTimeoutMs = DEFAULT_BACKPRESSURE_TIMEOUT_MS,
 ): Promise<DaemonAcpChannel> {
   signal?.throwIfAborted();
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 60_000) throw new AcpChannelError("invalid_ack");
+  if (!Number.isSafeInteger(backpressureTimeoutMs) || backpressureTimeoutMs <= 0 || backpressureTimeoutMs > MAX_BACKPRESSURE_TIMEOUT_MS) throw new AcpChannelError("invalid_ack");
   // What was sent decides what the ACK must prove; there is no reopen without the field.
   const seam = request.call.mode === "query" && (request.call.params as Record<string, unknown> | null)?.[ACP_SEAM_OPEN_FIELD] === true;
   const socket = net.createConnection({ path: endpoint });
@@ -70,15 +74,35 @@ export async function connectAcpChannel(
   let receiver: { resolve(raw: string | null): void; reject(error: Error): void } | undefined;
   const writes: Write[] = []; let active: Write | undefined; let writeBytes = 0;
   const header = Buffer.alloc(4); let headerUsed = 0; let body: Buffer | undefined; let bodyUsed = 0;
+  const pendingChunks: Buffer[] = []; let pendingChunkBytes = 0; let pendingFrameSize: number | undefined;
+  let paused = false; let eof = false;
   let timer: ReturnType<typeof setTimeout>;
+  let stallTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearStallTimer = () => {
+    if (stallTimer !== undefined) { clearTimeout(stallTimer); stallTimer = undefined; }
+  };
+  const armStallTimer = () => {
+    clearStallTimer();
+    stallTimer = setTimeout(() => stop(new AcpChannelError("capacity")), backpressureTimeoutMs);
+  };
+  const hasInboundCapacity = (size: number) =>
+    incoming.length + Number(delivered) < QUEUE_FRAMES && incomingBytes + size <= QUEUE_BYTES;
+  const pauseInbound = () => {
+    if (!paused) {
+      paused = true;
+      socket.pause();
+      armStallTimer();
+    }
+  };
   const settleReceiver = () => {
     const pending = receiver; receiver = undefined;
     if (pending) { if (failure) pending.reject(failure); else pending.resolve(null); }
   };
   const stop = (error?: AcpChannelError, discard = true) => {
     if (closed) return;
-    closed = true; failure = error; clearTimeout(timer); signal?.removeEventListener("abort", abort);
+    closed = true; failure = error; clearTimeout(timer); clearStallTimer(); signal?.removeEventListener("abort", abort);
     if (discard) { incoming.length = 0; incomingBytes = 0; deliveredBytes = 0; delivered = false; }
+    pendingChunks.length = 0; pendingChunkBytes = 0; pendingFrameSize = undefined; paused = false;
     body = undefined;
     const rejection = error ?? new AcpChannelError("closed");
     if (!opened) openReject(rejection);
@@ -87,6 +111,11 @@ export async function connectAcpChannel(
     writeBytes = 0; settleReceiver(); socket.destroy();
   };
   const abort = () => stop(new AcpChannelError("aborted"));
+  const finishEofIfDrained = () => {
+    if (closed || !eof || pendingChunks.length || paused) return;
+    if (opened && !headerUsed && !body && pendingFrameSize === undefined) stop(undefined, false);
+    else stop(new AcpChannelError("protocol"));
+  };
   const pump = () => {
     if (closed || active || !writes.length) return;
     const job = writes.shift()!; active = job;
@@ -96,28 +125,6 @@ export async function connectAcpChannel(
       if (error) { job.reject(new AcpChannelError("unavailable")); stop(new AcpChannelError("unavailable")); }
       else { job.resolve(); pump(); }
     });
-  };
-  const channel: DaemonAcpChannel = {
-    get profile() { return profile; },
-    async send(raw) {
-      if (closed) throw failure ?? new AcpChannelError("closed");
-      parseAcpWire(raw);
-      const size = Buffer.byteLength(raw);
-      if (size > FRAME_BYTES || writeBytes + size + 4 > QUEUE_BYTES || writes.length + Number(Boolean(active)) >= QUEUE_FRAMES) throw new AcpChannelError("capacity");
-      const bytes = Buffer.allocUnsafe(size + 4); bytes.writeUInt32BE(size); bytes.write(raw, 4, "utf8");
-      writeBytes += bytes.length;
-      return new Promise<void>((resolve, reject) => { writes.push({ bytes, resolve, reject }); pump(); });
-    },
-    async receive() {
-      if (failure) throw failure;
-      incomingBytes -= deliveredBytes; deliveredBytes = 0; delivered = false;
-      const next = incoming.shift();
-      if (next) { deliveredBytes = next.bytes; delivered = true; return next.raw; }
-      if (closed) return null;
-      if (receiver) throw new AcpChannelError("capacity");
-      return new Promise<string | null>((resolve, reject) => { receiver = { resolve, reject }; });
-    },
-    async close() { incoming.length = 0; incomingBytes = 0; deliveredBytes = 0; delivered = false; stop(); await joined; },
   };
   const accept = (bytes: Buffer) => {
     let raw: string;
@@ -134,33 +141,122 @@ export async function connectAcpChannel(
       incoming.push({ raw, bytes: bytes.length }); incomingBytes += bytes.length;
     }
   };
-  socket.on("data", chunk => {
+  const drainPending = () => {
     if (closed) return;
     try {
-      let offset = 0;
-      while (offset < chunk.length && !closed) {
-        if (!body) {
-          const count = Math.min(4 - headerUsed, chunk.length - offset);
-          chunk.copy(header, headerUsed, offset, offset + count); headerUsed += count; offset += count;
-          if (headerUsed !== 4) continue;
-          const size = header.readUInt32BE(0); headerUsed = 0;
-          const max = opened ? FRAME_BYTES : ACK_BYTES;
-          if (!size || size > max) throw new AcpChannelError("protocol");
-          if (opened && (incoming.length + Number(delivered) >= QUEUE_FRAMES || incomingBytes + size > QUEUE_BYTES)) throw new AcpChannelError("capacity");
-          body = Buffer.allocUnsafe(size); bodyUsed = 0;
+      while (!closed) {
+        if (pendingFrameSize !== undefined) {
+          if (!hasInboundCapacity(pendingFrameSize)) {
+            pauseInbound();
+            return;
+          }
+          body = Buffer.allocUnsafe(pendingFrameSize); bodyUsed = 0; pendingFrameSize = undefined;
         }
-        const count = Math.min(body.length - bodyUsed, chunk.length - offset);
-        chunk.copy(body, bodyUsed, offset, offset + count); bodyUsed += count; offset += count;
-        if (bodyUsed === body.length) { const complete = body; body = undefined; accept(complete); }
+        const chunk = pendingChunks[0];
+        if (!chunk) {
+          if (paused) {
+            paused = false;
+            clearStallTimer();
+            if (!eof) socket.resume();
+          }
+          finishEofIfDrained();
+          return;
+        }
+        let offset = 0;
+        let blocked = false;
+        while (offset < chunk.length && !closed) {
+          if (!body) {
+            const count = Math.min(4 - headerUsed, chunk.length - offset);
+            chunk.copy(header, headerUsed, offset, offset + count); headerUsed += count; offset += count;
+            if (headerUsed !== 4) continue;
+            const size = header.readUInt32BE(0); headerUsed = 0;
+            const max = opened ? FRAME_BYTES : ACK_BYTES;
+            if (!size || size > max) throw new AcpChannelError("protocol");
+            if (opened && !hasInboundCapacity(size)) {
+              pendingFrameSize = size;
+              blocked = true;
+              break;
+            }
+            body = Buffer.allocUnsafe(size); bodyUsed = 0;
+          }
+          const count = Math.min(body.length - bodyUsed, chunk.length - offset);
+          chunk.copy(body, bodyUsed, offset, offset + count); bodyUsed += count; offset += count;
+          if (bodyUsed === body.length) { const complete = body; body = undefined; accept(complete); }
+        }
+        if (offset >= chunk.length) {
+          pendingChunks.shift();
+          pendingChunkBytes -= chunk.length;
+        } else if (offset > 0) {
+          pendingChunks[0] = chunk.subarray(offset);
+          pendingChunkBytes -= offset;
+        }
+        if (blocked) {
+          pauseInbound();
+          return;
+        }
       }
     } catch (error) { stop(error instanceof AcpChannelError ? error : new AcpChannelError("protocol")); }
+  };
+  const channel: DaemonAcpChannel = {
+    get profile() { return profile; },
+    async send(raw) {
+      if (closed) throw failure ?? new AcpChannelError("closed");
+      parseAcpWire(raw);
+      const size = Buffer.byteLength(raw);
+      if (size > FRAME_BYTES || writeBytes + size + 4 > QUEUE_BYTES || writes.length + Number(Boolean(active)) >= QUEUE_FRAMES) throw new AcpChannelError("capacity");
+      const bytes = Buffer.allocUnsafe(size + 4); bytes.writeUInt32BE(size); bytes.write(raw, 4, "utf8");
+      writeBytes += bytes.length;
+      return new Promise<void>((resolve, reject) => { writes.push({ bytes, resolve, reject }); pump(); });
+    },
+    async receive() {
+      if (failure) throw failure;
+      incomingBytes -= deliveredBytes; deliveredBytes = 0; delivered = false;
+      const next = incoming.shift();
+      if (next) {
+        deliveredBytes = next.bytes; delivered = true;
+        if (paused) { armStallTimer(); drainPending(); }
+        return next.raw;
+      }
+      if (paused) {
+        armStallTimer();
+        drainPending();
+        const drained = incoming.shift();
+        if (drained) {
+          deliveredBytes = drained.bytes; delivered = true;
+          if (paused) drainPending();
+          return drained.raw;
+        }
+      }
+      if (failure) throw failure;
+      if (closed) return null;
+      if (receiver) throw new AcpChannelError("capacity");
+      return new Promise<string | null>((resolve, reject) => { receiver = { resolve, reject }; });
+    },
+    async close() { incoming.length = 0; incomingBytes = 0; deliveredBytes = 0; delivered = false; stop(); await joined; },
+  };
+  socket.on("data", chunk => {
+    if (closed || !chunk.length) return;
+    if (pendingChunkBytes + chunk.length > QUEUE_BYTES) {
+      stop(new AcpChannelError("capacity"));
+      return;
+    }
+    pendingChunks.push(chunk);
+    pendingChunkBytes += chunk.length;
+    drainPending();
   });
   socket.once("error", () => stop(new AcpChannelError("unavailable")));
   socket.once("end", () => {
-    if (opened && !headerUsed && !body) stop(undefined, false);
-    else stop(new AcpChannelError("protocol"));
+    eof = true;
+    finishEofIfDrained();
   });
-  socket.once("close", () => { stop(); closeResolve(); });
+  socket.once("close", () => {
+    if (!closed && eof && (pendingChunks.length > 0 || pendingFrameSize !== undefined || incoming.length > 0)) {
+      closeResolve();
+      return;
+    }
+    stop();
+    closeResolve();
+  });
   socket.once("connect", () => {
     if (closed) return;
     const raw = Buffer.from(JSON.stringify(request));
