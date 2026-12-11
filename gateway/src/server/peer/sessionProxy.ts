@@ -127,6 +127,10 @@ export interface PeerSessionHomeDeps {
             onError?: (error: unknown, details?: Record<string, unknown>) => void;
             onRestored?: (seq: unknown) => void;
           },
+          options?: {
+            peerAuth?: PeerHomeAuthorizedContext;
+            queueFetch?: (request: Request) => Promise<Response>;
+          },
         ) => (() => void) | undefined;
       }
     | (() =>
@@ -141,6 +145,10 @@ export interface PeerSessionHomeDeps {
                 onTransition?: (transition: Record<string, unknown>) => void;
                 onError?: (error: unknown, details?: Record<string, unknown>) => void;
                 onRestored?: (seq: unknown) => void;
+              },
+              options?: {
+                peerAuth?: PeerHomeAuthorizedContext;
+                queueFetch?: (request: Request) => Promise<Response>;
               },
             ) => (() => void) | undefined;
           }
@@ -1429,20 +1437,23 @@ export function registerPeerSessionHandlers(
         typeof home.commandQueueHub === "function"
           ? home.commandQueueHub()
           : home.commandQueueHub;
-      if (!hub) {
+      if (!hub || !home.queue) {
         emitter.close("queue_hub_unavailable");
         return;
       }
+      const homeQueue = home.queue;
+      const localName =
+        typeof p.name === "string" && p.name.trim() ? stripNodeSuffix(p.name.trim()) : undefined;
       const url = new URL("/api/agui/ws", origin);
       url.searchParams.set("agentId", auth.target.agentId);
       url.searchParams.set("expectedSessionId", auth.target.sessionId);
-      if (typeof p.name === "string" && p.name.trim()) {
-        url.searchParams.set("session", p.name.trim());
+      if (localName) {
+        url.searchParams.set("session", localName);
       }
       const unsub = hub.subscribe(
         new Request(url, { method: "GET" }),
         {
-          ...(typeof p.name === "string" && p.name.trim() ? { name: p.name.trim() } : {}),
+          ...(localName ? { name: localName } : {}),
           agentId: auth.target.agentId,
           expectedSessionId: auth.target.sessionId,
         },
@@ -1462,6 +1473,10 @@ export function registerPeerSessionHandlers(
               },
             }),
           onRestored: (seq) => emitter.send({ kind: "frame", frame: { t: "queue.restored", seq } }),
+        },
+        {
+          peerAuth: auth,
+          queueFetch: (req) => homeQueue(req, auth),
         },
       );
       const lease = {

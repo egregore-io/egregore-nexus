@@ -1035,10 +1035,22 @@ export async function handleConversationQueueGet(
     if (!Number.isInteger(afterSeq) || afterSeq < 0) {
       return json({ error: "eventsAfter must be a non-negative integer" }, 400);
     }
+    const filterPeerEvents = (payload: QueueReadWireResponse): QueueReadWireResponse => {
+      if (!deps.peerAuth || !("events" in payload) || !Array.isArray(payload.events)) {
+        return payload;
+      }
+      const allowedSessionId = deps.peerAuth.target.sessionId;
+      return {
+        ...payload,
+        events: payload.events.filter((ev) => ev?.sessionId === allowedSessionId),
+      };
+    };
     if (!deps.getWriteDb) {
       try {
         return json(
-          await daemonQueueRead({ project: auth.project, requester: auth.requester, eventsAfter: afterSeq }, auth.requester, deps),
+          filterPeerEvents(
+            await daemonQueueRead({ project: auth.project, requester: auth.requester, eventsAfter: afterSeq }, auth.requester, deps),
+          ),
         );
       } catch (error) {
         return badGatewayResponse(error);
@@ -1057,12 +1069,12 @@ export async function handleConversationQueueGet(
     const nextSeq = Number(bounds.rows[0]?.next_seq ?? 0);
     const latestSeq = Number(bounds.rows[0]?.max_seq ?? 0);
     const gap = afterSeq > 0 && nextSeq > afterSeq + 1;
-    return json({
+    return json(filterPeerEvents({
       events: gap ? [] : events.events,
       nextSeq: gap ? nextSeq : events.scannedSeq,
       latestSeq,
       gap,
-    });
+    }));
   }
   const target = targetFromUrl(request);
   if (isResponse(target)) return target;

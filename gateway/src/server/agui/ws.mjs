@@ -1858,7 +1858,7 @@ export class CommandQueueHub {
     return false;
   }
 
-  subscribe(request, target, handlers) {
+  subscribe(request, target, handlers, options = {}) {
     const normalizedTarget = normalizeSessionLookup(target);
     if (!normalizedTarget) {
       handlers.onError(
@@ -1867,11 +1867,16 @@ export class CommandQueueHub {
       );
       return () => {};
     }
-    const authKey = commandQueueAuthKey(request);
+    const peerAuth = options?.peerAuth;
+    const queueFetch = typeof options?.queueFetch === "function" ? options.queueFetch : undefined;
+    const authKey = peerAuth
+      ? `peer:${peerAuth.peerNode}:${peerAuth.linkGeneration}:${peerAuth.caller?.principalId ?? peerAuth.caller?.name ?? ""}:${peerAuth.target?.agentId ?? ""}:${peerAuth.target?.sessionId ?? ""}`
+      : commandQueueAuthKey(request);
     let group = this.#groups.get(authKey);
     if (!group) {
       group = {
         request,
+        queueFetch,
         cursor: 0,
         ready: false,
         generation: 0,
@@ -2155,7 +2160,7 @@ export class CommandQueueHub {
     const readDirtyGeneration = subscriber.dirtyGeneration;
     const observationRevision = subscriber.observationFence?.revision;
     try {
-      let snapshot = await this.#loadSnapshot(subscriber.request, subscriber.target);
+      let snapshot = await this.#loadSnapshot(subscriber.request, subscriber.target, group);
       assertResponseSession(subscriber.target, snapshot);
       if (
         subscriber.closed
@@ -2242,7 +2247,7 @@ export class CommandQueueHub {
     }
   }
 
-  async #loadSnapshot(request, target) {
+  async #loadSnapshot(request, target, group = undefined) {
   const url = new URL(request.url);
     url.pathname = "/api/conversation/prompt";
     url.search = "";
@@ -2250,10 +2255,10 @@ export class CommandQueueHub {
     if (target.agentId) url.searchParams.set("agentId", target.agentId);
     if (target.expectedSessionId)
       url.searchParams.set("expectedSessionId", target.expectedSessionId);
-    const response = await routeThroughFetchHandler(
-      this.#deps,
-      new Request(url, { method: "GET", headers: request.headers }),
-    );
+    const snapshotReq = new Request(url, { method: "GET", headers: request.headers });
+    const response = group?.queueFetch
+      ? await group.queueFetch(snapshotReq)
+      : await routeThroughFetchHandler(this.#deps, snapshotReq);
     if (!response.ok) throw await httpStatusError(response);
     return response.json();
   }
@@ -2319,7 +2324,7 @@ export class CommandQueueHub {
     try {
       // All entries share auth + target. Fetch once, then fan the authoritative projection out to
       // every mounted client. This is event-driven reconciliation, not another polling lane.
-      let snapshot = await this.#loadSnapshot(active[0].request, active[0].target);
+      let snapshot = await this.#loadSnapshot(active[0].request, active[0].target, group);
       assertResponseSession(active[0].target, snapshot);
       if (
         this.#groups.get(active[0].authKey) !== group
@@ -2469,10 +2474,10 @@ export class CommandQueueHub {
         url.pathname = "/api/conversation/prompt";
         url.search = "";
         url.searchParams.set("eventsAfter", String(requestCursor));
-        const response = await routeThroughFetchHandler(
-          this.#deps,
-          new Request(url, { method: "GET", headers: group.request.headers }),
-        );
+        const eventsReq = new Request(url, { method: "GET", headers: group.request.headers });
+        const response = group.queueFetch
+          ? await group.queueFetch(eventsReq)
+          : await routeThroughFetchHandler(this.#deps, eventsReq);
         if (!response.ok) {
           const statusError = await httpStatusError(response);
           if (isGlobalQueueEventsForbiddenForDevice(statusError)) {
