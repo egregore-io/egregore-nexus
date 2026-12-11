@@ -57,8 +57,11 @@ assert pathlib.Path('/usr/bin/busctl').is_file(), 'production AGY readiness prer
 receipt = json.loads(os.environ.pop('T636_ARTIFACT_RECEIPT'))
 target = pathlib.Path(receipt['targetDir'])
 artifacts = receipt['artifacts']
-# Prove fresh Codex launch/default-worker-stack + owned reap/recover before the matrix.
+# Run only the exact real-process reaper probe; never the whole harness suite.
+# Then prove fresh Codex launch/default-worker-stack + owned reap/recover before the matrix.
 commands = [
+    [str(target / artifacts['app_server_supervisor']['path']), '--exact',
+     't636_owned_child_reaping_preserves_live_owner_and_reaps_exact_exit', '--test-threads=1', '--nocapture'],
     [str(target / artifacts['startup_revive_reboot_e2e']['path']), '--exact',
      'owned_root_exit_is_reaped_and_conditionally_recovered', '--test-threads=1', '--nocapture'],
     [str(target / artifacts['startup_revive_reboot_e2e']['path']), '--exact',
@@ -70,8 +73,9 @@ for index, command in enumerate(commands):
     result = subprocess.run(command)
     print('T636_RUNTIME_TEST_EXIT ' + json.dumps({'command': command, 'exit': result.returncode}), flush=True)
     if result.returncode and not code: code = result.returncode
-    if index == 0 and result.returncode:
-        print('T636_RUNTIME_SKIPPED reason=owned-root-smoke-failed remaining=2', flush=True)
+    if index in (0, 1) and result.returncode:
+        reason = 'native-reaping-probe-failed' if index == 0 else 'owned-root-smoke-failed'
+        print('T636_RUNTIME_SKIPPED reason=' + reason + ' remaining=' + str(len(commands) - index - 1), flush=True)
         break
 sys.exit(code)
 '''

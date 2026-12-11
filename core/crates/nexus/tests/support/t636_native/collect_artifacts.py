@@ -34,38 +34,45 @@ output = root / "t636-native-artifacts"
 output.mkdir()
 source = {"commit": args.source_sha, "tree": args.source_tree,
           "authority": "external exact bq/buildbox archive receipt; archive has no Git metadata"}
-command = ["cargo", "test", "--manifest-path", str(root / "core/Cargo.toml"),
-           "-p", "egregore-nexus", "--test", "t636_native_recovery",
-           "--test", "startup_revive_reboot_e2e", "--no-run", "--message-format=json"]
-proc = subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, text=True)
+commands = [
+    ["cargo", "test", "--manifest-path", str(root / "core/Cargo.toml"),
+     "-p", "egregore-nexus", "--test", "t636_native_recovery",
+     "--test", "startup_revive_reboot_e2e", "--no-run", "--message-format=json"],
+    ["cargo", "test", "--manifest-path", str(root / "core/Cargo.toml"),
+     "-p", "nexus-harness-codex", "--test", "app_server_supervisor",
+     "--no-run", "--message-format=json"],
+]
 artifacts = {}
-for line in proc.stdout:
-    try:
-        event = json.loads(line)
-    except json.JSONDecodeError:
-        print(line, end="", flush=True)
-        continue
-    if event.get("reason") == "compiler-message":
-        print(event["message"].get("rendered", ""), end="", flush=True)
-    if event.get("reason") == "compiler-artifact" and event.get("executable"):
-        path = pathlib.Path(event["executable"])
-        relative = path.relative_to(target)
-        destination = output / "target" / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, destination)
-        artifacts[event["target"]["name"]] = {
-            "path": str(relative), "embeddedPath": str(path),
-            "sha256": sha256_file(destination),
-            "ldd": subprocess.run(["ldd", str(path)], text=True, capture_output=True).stdout,
-        }
-code = proc.wait()
-if code:
-    print("T636_ARTIFACT_BUILD_FAILED exit=" + str(code), flush=True)
-    sys.exit(code)
-expected = {"nexus", "nexus_fake_codex_app_server", "t636_native_recovery", "startup_revive_reboot_e2e"}
+for command in commands:
+    proc = subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, text=True)
+    for line in proc.stdout:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            print(line, end="", flush=True)
+            continue
+        if event.get("reason") == "compiler-message":
+            print(event["message"].get("rendered", ""), end="", flush=True)
+        if event.get("reason") == "compiler-artifact" and event.get("executable"):
+            path = pathlib.Path(event["executable"])
+            relative = path.relative_to(target)
+            destination = output / "target" / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, destination)
+            artifacts[event["target"]["name"]] = {
+                "path": str(relative), "embeddedPath": str(path),
+                "sha256": sha256_file(destination),
+                "ldd": subprocess.run(["ldd", str(path)], text=True, capture_output=True).stdout,
+            }
+    code = proc.wait()
+    if code:
+        print("T636_ARTIFACT_BUILD_FAILED exit=" + str(code), flush=True)
+        sys.exit(code)
+expected = {"nexus", "nexus_fake_codex_app_server", "t636_native_recovery",
+            "startup_revive_reboot_e2e", "app_server_supervisor", "fake_codex_app_server"}
 if expected - artifacts.keys():
     raise RuntimeError("missing required binaries: " + str(expected - artifacts.keys()))
-receipt = {"source": source, "targetDir": str(target), "command": command, "artifacts": artifacts,
+receipt = {"source": source, "targetDir": str(target), "command": commands[0], "additionalCommands": commands[1:], "artifacts": artifacts,
            "runtimeTestsRun": False, "osRelease": pathlib.Path("/etc/os-release").read_text()}
 (output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
 archive = root / "t636-native-artifacts.tar.gz"
