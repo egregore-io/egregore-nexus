@@ -845,12 +845,15 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
     ? { ...body, idempotencyKey }
     : body;
   const peerBus = deps.peerBus?.() ?? gatewayPeerBusBridge();
-  const { expectedThreadId: rawExpectedThreadId, ...requestBodyBase } = requestBody;
+  const { expectedThreadId: rawExpectedThreadId, clientMessageId, ...requestBodyBase } = requestBody;
   let effectiveRequestBody: SendRequest = requestBodyBase as SendRequest;
   let mirrorThreadName: string | undefined =
     effectiveRequestBody.to.verb === "post" ? effectiveRequestBody.to.thread : undefined;
   let pinnedThreadId: string | undefined;
   let replyPeerWitness: PeerDmRouteWitness | undefined;
+  if (clientMessageId !== undefined && effectiveRequestBody.to.verb !== "post") {
+    return fail(400, "clientMessageId is only valid for thread posts", "bad_request");
+  }
   if (rawExpectedThreadId !== undefined) {
     if (effectiveRequestBody.to.verb !== "post") {
       return fail(400, "expectedThreadId is only valid for thread posts", "bad_request");
@@ -1048,6 +1051,7 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
           ...effectiveRequestBody,
           ...(resolvedExpectedThreadId ? { expectedThreadId: resolvedExpectedThreadId } : {}),
           metadata: {
+            ...(clientMessageId === undefined ? {} : { clientMessageId }),
             peerTargets: sharedThreadTarget
               ? {
                   originThreadId: sharedThreadTarget.localThreadId,

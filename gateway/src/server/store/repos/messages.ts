@@ -1,5 +1,6 @@
 import type { Client, Row } from "@libsql/client";
 
+import { isClientMessageId } from "@server/messagePost/validate";
 import type { GatewayChangeBus } from "../changeBus";
 
 export interface CanonicalGatewayMessage {
@@ -16,6 +17,8 @@ export interface CanonicalGatewayMessage {
   provenance: Record<string, unknown>;
   createdAt: number;
   autoReply?: boolean;
+  /** Origin correlation; exposed on history only after proving row authorship. */
+  clientMessageId?: string;
   metadata?: Record<string, unknown>;
 }
 
@@ -335,7 +338,9 @@ function toPage(messages: CanonicalGatewayMessage[], rebased: boolean): Canonica
 }
 
 function mapMessage(row: Row): CanonicalGatewayMessage {
-  const autoReply = isAutoReplyMetadata(row.metadata_json);
+  const metadata = parseMessageMetadata(row.metadata_json);
+  const autoReply = metadata?.auto_reply === true || metadata?.autoReply === true;
+  const clientMessageId = row.kind === "thread" ? metadata?.clientMessageId : undefined;
   return {
     messageId: String(row.message_id),
     kind: String(row.kind),
@@ -350,16 +355,19 @@ function mapMessage(row: Row): CanonicalGatewayMessage {
     provenance: JSON.parse(String(row.provenance_json)) as Record<string, unknown>,
     createdAt: Number(row.created_at),
     ...(autoReply ? { autoReply: true } : {}),
+    ...(isClientMessageId(clientMessageId) ? { clientMessageId } : {}),
   };
 }
 
-function isAutoReplyMetadata(value: unknown): boolean {
-  if (typeof value !== "string" || !value.trim()) return false;
+function parseMessageMetadata(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
   try {
-    const parsed = JSON.parse(value) as Record<string, unknown> | null;
-    return parsed?.auto_reply === true || parsed?.autoReply === true;
+    const parsed = JSON.parse(value) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 

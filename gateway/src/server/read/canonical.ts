@@ -48,6 +48,7 @@ export interface CanonicalSearchRow {
 
 export interface CanonicalHistoryRow {
   messageId: string;
+  clientMessageId?: string;
   from: string;
   fromAgentId?: string;
   fromSelf?: boolean;
@@ -1355,6 +1356,7 @@ function mapHistory(
       const fromSelf = resolveRowFromSelf(message, callerAgentId);
       return {
         messageId: message.messageId,
+        ...(fromSelf === true && message.clientMessageId ? { clientMessageId: message.clientMessageId } : {}),
         from: message.fromName ?? message.fromAgentId ?? "unknown",
         ...(message.fromAgentId ? { fromAgentId: message.fromAgentId } : {}),
         ...(fromSelf !== undefined ? { fromSelf } : {}),
