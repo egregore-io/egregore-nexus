@@ -50,6 +50,40 @@ pub(crate) fn is_verified_owner_peer_caller(caller: &Caller) -> bool {
             .is_some_and(|p| nexus_store::peer_caller::parse_peer_identity(p).is_some())
 }
 
+/// Returns true only when an IPC `caller` carries the exact Gateway-delegated Owner Peer Link
+/// shape (`access == "peer:owner"`, `Tier::Agent`, `Kind::Human`, `Locality::Trusted`,
+/// qualified peer name, `peer:*` session & principal, no `client_key`/`agent_id`/`device_authority`).
+pub(crate) fn is_verified_owner_peer_ipc_caller(caller: &DaemonIpcCaller) -> bool {
+    caller.device_authority.is_none()
+        && caller.access.as_deref() == Some("peer:owner")
+        && caller.tier == Tier::Agent
+        && caller.kind == Kind::Human
+        && caller.locality == Locality::Trusted
+        && caller.client_key.is_none()
+        && caller.agent_id.is_none()
+        && caller
+            .name
+            .as_deref()
+            .is_some_and(|n| nexus_store::peer_caller::parse_qualified_peer_name(n).is_some())
+        && matches!(
+            (
+                caller
+                    .session_id
+                    .as_deref()
+                    .and_then(nexus_store::peer_caller::parse_peer_identity),
+                caller
+                    .principal_id
+                    .as_deref()
+                    .and_then(nexus_store::peer_caller::parse_peer_identity),
+            ),
+            (Some((session_ns, _)), Some((principal_ns, _))) if session_ns == principal_ns
+        )
+        && caller
+            .runtime_id
+            .as_deref()
+            .is_none_or(|r| Some(r) == caller.session_id.as_deref())
+}
+
 /// Returns true only when `caller` carries the exact Gateway-delegated verified owner-passkey
 /// shape (`access == "owner"`, `Tier::Admin`, `Kind::Human`, non-local `Locality`, `dvs_*`
 /// session, `owner:*` principal, no `client_key` or `agent_id` or `device_authority`).

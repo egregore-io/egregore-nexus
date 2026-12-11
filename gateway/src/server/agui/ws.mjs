@@ -38,7 +38,7 @@ import {
   isAuthorizedLocalTerminalCaller,
   isTerminalWsPath,
 } from "../terminal/bridge";
-import { subscribeRemoteSessionPush } from "../peer/sessionProxy";
+import { subscribeRemoteSessionPush, subscribeRemoteSessionQueue } from "../peer/sessionProxy";
 import {
   checkDeviceOperateGrant,
   DEVICE_SESSION_COOKIE_NAME,
@@ -389,6 +389,8 @@ export function handleWs(socket, request, deps = {}) {
           }
         });
         const resolvePeerCaller = deps.fetchHandler && (async () => {
+          const localNode = stringField(deps.peerLinkManager?.localNodeName);
+          if (!localNode) return undefined;
           const whoamiRes = await deps.fetchHandler(new Request(new URL("/api/v1/whoami", request.url), {
             headers: request.headers,
             signal: abort.signal,
@@ -398,6 +400,7 @@ export function handleWs(socket, request, deps = {}) {
           if (!whoami || typeof whoami.name !== "string" || !whoami.name.trim()) return undefined;
           return {
             name: whoami.name.trim(),
+            node: localNode,
             kind: whoami.kind === "agent" ? "agent" : "human",
             tier: whoami.tier === "admin" ? "admin" : "agent",
             ...(typeof whoami.principalId === "string" && whoami.principalId
@@ -453,22 +456,25 @@ export function handleWs(socket, request, deps = {}) {
         } else if (deps.peerLinkManager && deps.peerLinkManager.currentLinkMode(remoteNode) === "owner") {
           let pushCancelled = false;
           let pushUnsub;
+          let queueUnsub;
           sessionPushUnsubscribes.push(() => {
             pushCancelled = true;
             pushUnsub?.();
+            queueUnsub?.();
           });
           void resolvePeerCaller().then((peerCaller) => {
             if (pushCancelled || finished || !peerCaller) return;
+            const remoteTarget = {
+              node: remoteNode,
+              agentId: boundTarget.agentId,
+              sessionId: boundTarget.expectedSessionId,
+              runtimeId: runtimeId ?? boundTarget.expectedSessionId,
+              remoteName: boundTarget.name,
+              qualifiedName: `${boundTarget.name}@${remoteNode}`,
+            };
             pushUnsub = subscribeRemoteSessionPush(
               deps.peerLinkManager,
-              {
-                node: remoteNode,
-                agentId: boundTarget.agentId,
-                sessionId: boundTarget.expectedSessionId,
-                runtimeId: runtimeId ?? boundTarget.expectedSessionId,
-                remoteName: boundTarget.name,
-                qualifiedName: `${boundTarget.name}@${remoteNode}`,
-              },
+              remoteTarget,
               peerCaller,
               (frame) => {
                 if (finished || !frame || typeof frame !== "object") return;
@@ -476,6 +482,19 @@ export function handleWs(socket, request, deps = {}) {
                   sendSessionModelDeduped(frame);
                 } else {
                   sendJson(socket, frame);
+                }
+              },
+            );
+            queueUnsub = subscribeRemoteSessionQueue(
+              deps.peerLinkManager,
+              remoteTarget,
+              peerCaller,
+              (frame) => {
+                if (finished || !frame || typeof frame !== "object") return;
+                sendJson(socket, frame);
+                if (frame.t === "command.transition") {
+                  const receipt = completedCommandReceipt(frame);
+                  if (receipt) sendJson(socket, { t: "command.receipt", ...receipt });
                 }
               },
             );
@@ -910,6 +929,7 @@ export async function attachAguiWsUpgrade(server, options = {}) {
   const upgrade = (req, socket, head) => dispatchUpgrade(req, socket, head);
   server.on("upgrade", upgrade);
   return Object.assign(wss, {
+    commandQueueHub,
     handleTunneledUpgrade(req, socket, head, override = {}) {
       dispatchUpgrade(req, socket, head, { ...override, fromTunnel: true });
     },
@@ -1838,7 +1858,7 @@ export class CommandQueueHub {
     return false;
   }
 
-  subscribe(request, target, handlers) {
+  subscribe(request, target, handlers, options = {}) {
     const normalizedTarget = normalizeSessionLookup(target);
     if (!normalizedTarget) {
       handlers.onError(
@@ -1847,11 +1867,16 @@ export class CommandQueueHub {
       );
       return () => {};
     }
-    const authKey = commandQueueAuthKey(request);
+    const peerAuth = options?.peerAuth;
+    const queueFetch = typeof options?.queueFetch === "function" ? options.queueFetch : undefined;
+    const authKey = peerAuth
+      ? `peer:${peerAuth.peerNode}:${peerAuth.linkGeneration}:${peerAuth.caller?.principalId ?? peerAuth.caller?.name ?? ""}:${peerAuth.target?.agentId ?? ""}:${peerAuth.target?.sessionId ?? ""}`
+      : commandQueueAuthKey(request);
     let group = this.#groups.get(authKey);
     if (!group) {
       group = {
         request,
+        queueFetch,
         cursor: 0,
         ready: false,
         generation: 0,
@@ -2135,7 +2160,7 @@ export class CommandQueueHub {
     const readDirtyGeneration = subscriber.dirtyGeneration;
     const observationRevision = subscriber.observationFence?.revision;
     try {
-      let snapshot = await this.#loadSnapshot(subscriber.request, subscriber.target);
+      let snapshot = await this.#loadSnapshot(subscriber.request, subscriber.target, group);
       assertResponseSession(subscriber.target, snapshot);
       if (
         subscriber.closed
@@ -2222,7 +2247,7 @@ export class CommandQueueHub {
     }
   }
 
-  async #loadSnapshot(request, target) {
+  async #loadSnapshot(request, target, group = undefined) {
   const url = new URL(request.url);
     url.pathname = "/api/conversation/prompt";
     url.search = "";
@@ -2230,10 +2255,10 @@ export class CommandQueueHub {
     if (target.agentId) url.searchParams.set("agentId", target.agentId);
     if (target.expectedSessionId)
       url.searchParams.set("expectedSessionId", target.expectedSessionId);
-    const response = await routeThroughFetchHandler(
-      this.#deps,
-      new Request(url, { method: "GET", headers: request.headers }),
-    );
+    const snapshotReq = new Request(url, { method: "GET", headers: request.headers });
+    const response = group?.queueFetch
+      ? await group.queueFetch(snapshotReq)
+      : await routeThroughFetchHandler(this.#deps, snapshotReq);
     if (!response.ok) throw await httpStatusError(response);
     return response.json();
   }
@@ -2299,7 +2324,7 @@ export class CommandQueueHub {
     try {
       // All entries share auth + target. Fetch once, then fan the authoritative projection out to
       // every mounted client. This is event-driven reconciliation, not another polling lane.
-      let snapshot = await this.#loadSnapshot(active[0].request, active[0].target);
+      let snapshot = await this.#loadSnapshot(active[0].request, active[0].target, group);
       assertResponseSession(active[0].target, snapshot);
       if (
         this.#groups.get(active[0].authKey) !== group
@@ -2449,10 +2474,10 @@ export class CommandQueueHub {
         url.pathname = "/api/conversation/prompt";
         url.search = "";
         url.searchParams.set("eventsAfter", String(requestCursor));
-        const response = await routeThroughFetchHandler(
-          this.#deps,
-          new Request(url, { method: "GET", headers: group.request.headers }),
-        );
+        const eventsReq = new Request(url, { method: "GET", headers: group.request.headers });
+        const response = group.queueFetch
+          ? await group.queueFetch(eventsReq)
+          : await routeThroughFetchHandler(this.#deps, eventsReq);
         if (!response.ok) {
           const statusError = await httpStatusError(response);
           if (isGlobalQueueEventsForbiddenForDevice(statusError)) {

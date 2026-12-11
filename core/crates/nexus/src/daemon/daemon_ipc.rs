@@ -2061,7 +2061,9 @@ async fn resolve_queue_requester(
     if project != Some(evidence.project.as_str()) {
         return None;
     }
-    if is_local_operator_or_gateway_owner(evidence) {
+    if is_local_operator_or_gateway_owner(evidence)
+        || super::device_authority::is_verified_owner_peer_ipc_caller(evidence)
+    {
         return Some(evidence.clone());
     }
     if evidence.kind != Kind::Human

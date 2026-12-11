@@ -36,7 +36,16 @@ import {
   reconcilePendingCoreDeviceAuthoritySync,
 } from "@server/devices/store";
 import { webAuthModeFromEnv } from "@server/auth/webAuthMode";
+import type { PeerLinkManager } from "@server/peer/manager";
 import { parseQualifiedRemoteAddress } from "@server/peer/protocol";
+import { gatewayPeerLinkManager } from "@server/peer/registry";
+import {
+  authorizeOriginRemoteSessionCaller,
+  proxyRemoteSessionQueueSnapshot,
+  resolveRemoteSessionTarget,
+  type PeerHomeAuthorizedContext,
+} from "@server/peer/sessionProxy";
+import { getGatewayStore } from "@server/store/client";
 import {
   CommandQueueAction,
   CommandQueueState,
@@ -199,6 +208,10 @@ export interface ConversationQueueDeps {
   verifyLocalOperatorToken?: GatewayIdentityDeps["verifyLocalOperatorToken"];
   /** Optional Core device-authority sync client for pending reduction reconciliation. */
   syncDeviceAuthority?: DeviceAuthoritySync;
+  /** Process-local peer link manager for Owner-link remote queue snapshot proxying. */
+  peerLinks?: () => PeerLinkManager | undefined;
+  /** Verified home-side delegated peer caller context (Owner-only). */
+  peerAuth?: PeerHomeAuthorizedContext;
 }
 
 function json(body: unknown, status = 200): Response {
@@ -213,6 +226,27 @@ export async function authorizedProject(
   deps: ConversationQueueDeps,
   requiredDeviceScope: DevicePrincipalScope = "operate",
 ): Promise<{ project: string; requester: DaemonIpcCaller; caller: GatewayCallerIdentity } | Response> {
+  if (deps.peerAuth) {
+    if (deps.peerAuth.linkMode !== "owner") {
+      return json({ error: "queue operations are restricted to owner links" }, 403);
+    }
+    const caller = deps.peerAuth.caller;
+    return {
+      project: caller.project,
+      requester: {
+        name: caller.name,
+        project: caller.project,
+        ...(caller.sessionId ? { sessionId: caller.sessionId } : {}),
+        ...(caller.runtimeId ? { runtimeId: caller.runtimeId } : {}),
+        kind: caller.kind as DaemonIpcCaller["kind"],
+        locality: caller.locality,
+        access: "peer:owner",
+        ...(caller.principalId ? { principalId: caller.principalId } : {}),
+        tier: caller.tier as DaemonIpcCaller["tier"],
+      },
+      caller,
+    };
+  }
   const mode = webAuthModeFromEnv(deps.env ?? process.env);
   const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
   const identityDb = deps.getIdentityDb ?? deps.getWriteDb ?? getIdentityDbLazy;
@@ -918,12 +952,60 @@ export async function handleConversationQueueGet(
 ): Promise<Response> {
   const url = new URL(request.url);
   const requestedName = url.searchParams.get("name")?.trim();
-  if (
+  const hasRemoteHint =
     url.searchParams.has("node") ||
-    (requestedName && Boolean(parseQualifiedRemoteAddress(requestedName)))
-  ) {
-    return json({ error: "queue operations are not supported on remote peer sessions" }, 501);
+    Boolean(requestedName && parseQualifiedRemoteAddress(requestedName));
+  if (!deps.peerAuth && hasRemoteHint) {
+    const peerManager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+    if (!peerManager) {
+      return json({ error: "queue operations are not supported on remote peer sessions" }, 501);
+    }
+    const auth = await authorizedProject(request, deps, "read");
+    if (isResponse(auth)) return auth;
+    const db = await Promise.resolve()
+      .then(() => (deps.canonicalDb ?? getGatewayStore)())
+      .catch(() => undefined);
+    if (!db) {
+      return json({ error: "queue operations are not supported on remote peer sessions" }, 501);
+    }
+    const remoteNode = url.searchParams.has("node")
+      ? (url.searchParams.get("node") ?? "")
+      : undefined;
+    const remoteLookup = await resolveRemoteSessionTarget(db, {
+      node: remoteNode,
+      name: requestedName || undefined,
+      agentId: url.searchParams.get("agentId")?.trim() || undefined,
+      sessionId: url.searchParams.get("expectedSessionId")?.trim() || undefined,
+    }).catch(() => null);
+    if (!remoteLookup || "notFound" in remoteLookup) {
+      return json({ error: "queue operations are not supported on remote peer sessions" }, 501);
+    }
+    if (peerManager.currentLinkMode(remoteLookup.target.node) !== "owner") {
+      return json({ error: "queue operations are not supported on remote peer sessions" }, 501);
+    }
+    const originAuth = authorizeOriginRemoteSessionCaller(
+      auth.caller,
+      peerManager.localNodeName,
+      "session.read",
+    );
+    if (!originAuth.ok) {
+      return json({ error: originAuth.message }, originAuth.status);
+    }
+    return proxyRemoteSessionQueueSnapshot(
+      peerManager,
+      remoteLookup.target,
+      originAuth.peerCaller,
+      { clientMessageId: url.searchParams.get("clientMessageId") },
+    );
   }
+  const withPeerBinding = (res: Response): Response => {
+    if (!deps.peerAuth || !res.ok) return res;
+    const headers = new Headers(res.headers);
+    headers.set("x-nexus-agent-id", deps.peerAuth.target.agentId);
+    headers.set("x-nexus-session-id", deps.peerAuth.target.sessionId);
+    headers.set("x-nexus-runtime-id", deps.peerAuth.target.runtimeId);
+    return new Response(res.body, { status: res.status, headers });
+  };
   const auth = await authorizedProject(request, deps, "read");
   if (isResponse(auth)) return auth;
   const clientMessageId = url.searchParams.get("clientMessageId");
@@ -944,10 +1026,10 @@ export async function handleConversationQueueGet(
     }
     try {
       // Lookup is a daemon read, never an enqueue/retry or a viewport scan.
-      return json(await daemonQueueRead({
+      return withPeerBinding(json(await daemonQueueRead({
         project: auth.project, requester: auth.requester, agentId: target.agentId, expectedSessionId: target.expectedSessionId,
         clientMessageId,
-      }, auth.requester, deps));
+      }, auth.requester, deps)));
     } catch (error) {
       return daemonQueueErrorResponse(error, Boolean(target.expectedSessionId));
     }
@@ -970,10 +1052,22 @@ export async function handleConversationQueueGet(
     if (!Number.isInteger(afterSeq) || afterSeq < 0) {
       return json({ error: "eventsAfter must be a non-negative integer" }, 400);
     }
+    const filterPeerEvents = (payload: QueueReadWireResponse): QueueReadWireResponse => {
+      if (!deps.peerAuth || !("events" in payload) || !Array.isArray(payload.events)) {
+        return payload;
+      }
+      const allowedSessionId = deps.peerAuth.target.sessionId;
+      return {
+        ...payload,
+        events: payload.events.filter((ev) => ev?.sessionId === allowedSessionId),
+      };
+    };
     if (!deps.getWriteDb) {
       try {
         return json(
-          await daemonQueueRead({ project: auth.project, requester: auth.requester, eventsAfter: afterSeq }, auth.requester, deps),
+          filterPeerEvents(
+            await daemonQueueRead({ project: auth.project, requester: auth.requester, eventsAfter: afterSeq }, auth.requester, deps),
+          ),
         );
       } catch (error) {
         return badGatewayResponse(error);
@@ -992,12 +1086,12 @@ export async function handleConversationQueueGet(
     const nextSeq = Number(bounds.rows[0]?.next_seq ?? 0);
     const latestSeq = Number(bounds.rows[0]?.max_seq ?? 0);
     const gap = afterSeq > 0 && nextSeq > afterSeq + 1;
-    return json({
+    return json(filterPeerEvents({
       events: gap ? [] : events.events,
       nextSeq: gap ? nextSeq : events.scannedSeq,
       latestSeq,
       gap,
-    });
+    }));
   }
   const target = targetFromUrl(request);
   if (isResponse(target)) return target;
@@ -1009,7 +1103,7 @@ export async function handleConversationQueueGet(
   }
   if (!deps.getWriteDb) {
     try {
-      return json(
+      return withPeerBinding(json(
         await daemonQueueRead(
           {
             project: auth.project,
@@ -1023,7 +1117,7 @@ export async function handleConversationQueueGet(
           auth.requester,
           deps,
         ),
-      );
+      ));
     } catch (error) {
       return daemonQueueErrorResponse(error, Boolean(target.expectedSessionId));
     }
