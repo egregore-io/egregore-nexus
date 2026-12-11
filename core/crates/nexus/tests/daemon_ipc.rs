@@ -3355,6 +3355,286 @@ async fn t1261_tier_change_applies_immediately_with_stale_client_tier_env() {
     );
 }
 
+#[tokio::test]
+async fn t1084_owner_peer_prompt_lookup_and_restart_recovery_correlation() {
+    let state = state().await;
+    DaemonState::new(&state.store)
+        .set_boot_epoch("boot_t1084_r3", 1)
+        .await
+        .unwrap();
+
+    // Register an active target agent in the real Store.
+    let registered = state
+        .identity
+        .register(RegisterRequest {
+            agent_id: None,
+            name: Some("vox-t1084".into()),
+            harness: hid("claude"),
+            harness_session_id: "hs_vox_t1084".into(),
+            project: "default".into(),
+            client_key: "ck_vox_t1084".into(),
+            runtime_credential: None,
+            tier: Tier::Agent,
+            kind: Some(Kind::Agent),
+            locality: Locality::Local,
+            access: None,
+            role: None,
+            cwd: None,
+        })
+        .await
+        .unwrap();
+    let agent_id = registered.agent_id.as_ref().unwrap().0.clone();
+    let session_id = registered.session_id.0.clone();
+    state
+        .store
+        .identity_conn()
+        .execute(
+            "INSERT OR IGNORE INTO agent_runtimes (runtime_id, agent_id, harness, active, started_at) VALUES (?1, ?2, 'claude', 1, 1)",
+            libsql::params![session_id.as_str(), agent_id.as_str()],
+        )
+        .await
+        .unwrap();
+
+    let owner_peer_caller = DaemonIpcCaller {
+        name: Some("earl@pop-os".into()),
+        project: "default".into(),
+        session_id: Some("peer:link1:local-operator".into()),
+        agent_id: None,
+        runtime_id: Some("peer:link1:local-operator".into()),
+        client_key: None,
+        kind: Kind::Human,
+        locality: Locality::Trusted,
+        access: Some("peer:owner".into()),
+        principal_id: Some("peer:link1:earl".into()),
+        tier: Tier::Agent,
+        device_authority: None,
+    };
+    let other_peer_caller = DaemonIpcCaller {
+        name: Some("other@peer2".into()),
+        project: "default".into(),
+        session_id: Some("peer:link2:local-operator".into()),
+        agent_id: None,
+        runtime_id: Some("peer:link2:local-operator".into()),
+        client_key: None,
+        kind: Kind::Human,
+        locality: Locality::Trusted,
+        access: Some("peer:owner".into()),
+        principal_id: Some("peer:link2:other".into()),
+        tier: Tier::Agent,
+        device_authority: None,
+    };
+    let talk_peer_caller = DaemonIpcCaller {
+        access: Some("peer".into()),
+        ..owner_peer_caller.clone()
+    };
+
+    // 1. Enqueue a real harness.prompt under the verified delegated peer:owner caller.
+    let enqueue_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1084-peer-prompt".into(),
+            caller: Some(owner_peer_caller.clone()),
+            call: DaemonIpcCall::Enqueue {
+                command_id: "cmd_t1084_peer_1".into(),
+                kind: nexus_store::command_kinds::harness::PROMPT.into(),
+                params: serde_json::json!({
+                    "name": "vox-t1084",
+                    "agentId": agent_id,
+                    "expectedSessionId": session_id,
+                    "text": "helloo from pop-os",
+                    "clientMessageId": "cm_t1084_peer_1",
+                }),
+                idempotency_key: Some("cm_t1084_peer_1".into()),
+            },
+        },
+    )
+    .await;
+    assert!(
+        enqueue_resp.error.is_none(),
+        "peer:owner harness.prompt enqueue must succeed: {:?}",
+        enqueue_resp.error
+    );
+
+    // 2. Same-client clientMessageId lookup succeeds and marks correlationOwned=true.
+    let lookup_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1084-peer-lookup".into(),
+            caller: Some(owner_peer_caller.clone()),
+            call: DaemonIpcCall::Query {
+                method: "local.sessionQueue.read".into(),
+                params: serde_json::json!({
+                    "project": "default",
+                    "agentId": agent_id,
+                    "expectedSessionId": session_id,
+                    "clientMessageId": "cm_t1084_peer_1",
+                    "requester": owner_peer_caller,
+                }),
+            },
+        },
+    )
+    .await;
+    assert!(
+        lookup_resp.error.is_none(),
+        "peer:owner clientMessageId lookup must succeed: {:?}",
+        lookup_resp.error
+    );
+    let lookup_val = lookup_resp.result.expect("lookup result");
+    let lookup_cmds = lookup_val["commands"].as_array().expect("lookup commands");
+    assert_eq!(lookup_cmds.len(), 1);
+    assert_eq!(lookup_cmds[0]["commandId"], "cmd_t1084_peer_1");
+    assert_eq!(lookup_cmds[0]["correlationOwned"], serde_json::json!(true));
+
+    // 3. Restart/reconnect recovery: fresh snapshot + eventsAfter under same peer:owner caller
+    //    report correlationOwned=true for the peer's own intent.
+    let snapshot_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1084-peer-snapshot".into(),
+            caller: Some(owner_peer_caller.clone()),
+            call: DaemonIpcCall::Query {
+                method: "local.sessionQueue.read".into(),
+                params: serde_json::json!({
+                    "project": "default",
+                    "agentId": agent_id,
+                    "expectedSessionId": session_id,
+                    "requester": owner_peer_caller,
+                }),
+            },
+        },
+    )
+    .await;
+    assert!(snapshot_resp.error.is_none(), "{:?}", snapshot_resp.error);
+    let snap_val = snapshot_resp.result.expect("snapshot result");
+    let snap_cmds = snap_val["commands"].as_array().expect("snapshot commands");
+    assert_eq!(snap_cmds.len(), 1);
+    assert_eq!(snap_cmds[0]["correlationOwned"], serde_json::json!(true));
+
+    let events_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1084-peer-events".into(),
+            caller: Some(owner_peer_caller.clone()),
+            call: DaemonIpcCall::Query {
+                method: "local.sessionQueue.read".into(),
+                params: serde_json::json!({
+                    "project": "default",
+                    "eventsAfter": 0,
+                    "requester": owner_peer_caller,
+                }),
+            },
+        },
+    )
+    .await;
+    assert!(events_resp.error.is_none(), "{:?}", events_resp.error);
+    let ev_val = events_resp.result.expect("events result");
+    let events = ev_val["events"].as_array().expect("events array");
+    let peer_ev = events
+        .iter()
+        .find(|e| e["commandId"] == "cmd_t1084_peer_1")
+        .expect("peer command transition event");
+    assert_eq!(peer_ev["correlationOwned"], serde_json::json!(true));
+
+    // 4. Negative controls:
+    //    (a) Different peer:owner does NOT own correlation and gets empty clientMessageId lookup.
+    let foreign_lookup = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1084-foreign-lookup".into(),
+            caller: Some(other_peer_caller.clone()),
+            call: DaemonIpcCall::Query {
+                method: "local.sessionQueue.read".into(),
+                params: serde_json::json!({
+                    "project": "default",
+                    "agentId": agent_id,
+                    "expectedSessionId": session_id,
+                    "clientMessageId": "cm_t1084_peer_1",
+                    "requester": other_peer_caller,
+                }),
+            },
+        },
+    )
+    .await;
+    assert!(foreign_lookup.error.is_none(), "{:?}", foreign_lookup.error);
+    assert_eq!(
+        foreign_lookup.result.unwrap()["commands"].as_array().unwrap().len(),
+        0,
+        "different peer:owner must not recover another peer's clientMessageId"
+    );
+
+    //    (b) Talk peer (access="peer", not "peer:owner") is strictly denied UNAUTHORIZED.
+    let talk_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1084-talk-read".into(),
+            caller: Some(talk_peer_caller.clone()),
+            call: DaemonIpcCall::Query {
+                method: "local.sessionQueue.read".into(),
+                params: serde_json::json!({
+                    "project": "default",
+                    "agentId": agent_id,
+                    "expectedSessionId": session_id,
+                    "requester": talk_peer_caller,
+                }),
+            },
+        },
+    )
+    .await;
+    assert_eq!(
+        talk_resp.error.expect("talk peer must be denied").code,
+        nexus_contracts::codes::UNAUTHORIZED
+    );
+
+    //    (c) peer:owner is still denied local.sessionQueue.mutate (no local-admin escalation).
+    let mutate_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1084-peer-mutate".into(),
+            caller: Some(owner_peer_caller),
+            call: DaemonIpcCall::Query {
+                method: "local.sessionQueue.mutate".into(),
+                params: serde_json::json!({
+                    "project": "default",
+                    "request": {
+                        "action": "cancel",
+                        "commandId": "cmd_t1084_peer_1",
+                        "expectedRevision": 1,
+                        "clientMutationId": "mut_1",
+                        "agentId": agent_id,
+                        "expectedSessionId": session_id,
+                    }
+                }),
+            },
+        },
+    )
+    .await;
+    assert_eq!(
+        mutate_resp.error.expect("peer:owner must not gain local.sessionQueue.mutate").code,
+        nexus_contracts::codes::UNAUTHORIZED
+    );
+}
+
 /// A validated [`nexus_contracts::HarnessId`] from a literal (panics on invalid — test-only).
 fn hid(s: &str) -> nexus_contracts::HarnessId {
     nexus_contracts::HarnessId::new(s).expect("valid harness id literal")
