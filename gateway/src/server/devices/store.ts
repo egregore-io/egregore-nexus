@@ -1881,7 +1881,28 @@ export async function revokeDevice(
     });
     revokedSessions = sessionRes.rowsAffected;
 
+    const priorPolicy = await readRemoteAccessPolicy(tx);
     policyRevision = await bumpPolicyRevisionInTx(tx, now, Boolean(params.sync && syncCols));
+    // T-1229: Revoking a device bumps the global policy revision to invalidate
+    // unrelated device sessions, but currently-active unrevoked owner sessions
+    // must remain signed in. Only sessions already at priorPolicy.policyRevision
+    // advance so sessions invalidated by an earlier policy cutover are never resurrected.
+    await tx.execute({
+      sql: `UPDATE device_sessions
+            SET policy_revision = ?
+            WHERE revoked_at IS NULL
+              AND expires_at > ?
+              AND policy_revision = ?
+              AND device_id != ?
+              AND EXISTS (
+                SELECT 1 FROM owner_devices d
+                WHERE d.device_id = device_sessions.device_id
+                  AND COALESCE(d.role, 'device') = 'owner'
+                  AND d.status = 'active'
+                  AND d.key_epoch = device_sessions.key_epoch
+              )`,
+      args: [policyRevision, now, priorPolicy.policyRevision, params.deviceId],
+    });
     const policy = await readRemoteAccessPolicy(tx);
     policyEnabled = policy.enabled;
 
@@ -2798,38 +2819,58 @@ export async function resolveActiveDeviceSession(
 ): Promise<ResolveDeviceSessionResult> {
   const now = params.now ?? Date.now();
   const idleTimeoutMs = params.idleTimeoutMs ?? DEFAULT_DEVICE_IDLE_TIMEOUT_MS;
-  const policy = await readRemoteAccessPolicy(db);
-  if (params.enforceRemoteAccessEnabled !== false && !policy.enabled) {
-    return { ok: false, reason: "remote_access_disabled" };
-  }
-
   const token = params.token.trim();
-  if (!token.startsWith("nx_dev_") || token.length < 16) {
+  const validTokenShape = token.startsWith("nx_dev_") && token.length >= 16;
+  const tokenHash = validTokenShape ? sha256Hex(token) : "";
+
+  let res;
+  try {
+    // Read remote_access_policy, device_sessions, and owner_devices in one atomic statement
+    // so an overlapping unrelated device revoke (which bumps policy_revision and carries active
+    // owner sessions forward in one write transaction) can never produce a torn policy/session read.
+    res = await db.execute({
+      sql: `SELECT COALESCE((SELECT enabled FROM remote_access_policy WHERE id = 1 LIMIT 1), 0) AS policy_enabled,
+                   COALESCE((SELECT policy_revision FROM remote_access_policy WHERE id = 1 LIMIT 1), 1) AS current_policy_revision,
+                   s.session_id, s.device_id, s.key_epoch AS session_key_epoch,
+                   s.policy_revision, s.expires_at, s.revoked_at, s.created_at, s.last_seen_at, s.last_activity_at,
+                   COALESCE(d.role, 'device') AS role, d.owner_name,
+                   d.label, d.device_kind, d.auth_kind, d.key_epoch AS device_key_epoch, d.status,
+                   d.grant_revision, d.resources_json, d.operate_expires_at
+            FROM (SELECT 1 AS anchor) _anchor
+            LEFT JOIN device_sessions s ON s.token_hash = ? AND ? = 1
+            LEFT JOIN owner_devices d ON d.device_id = s.device_id
+            LIMIT 1`,
+      args: [tokenHash, validTokenShape ? 1 : 0],
+    });
+  } catch {
+    if (params.enforceRemoteAccessEnabled !== false) {
+      return { ok: false, reason: "remote_access_disabled" };
+    }
     return { ok: false, reason: "invalid_session" };
   }
-
-  const tokenHash = sha256Hex(token);
-  const res = await db.execute({
-    sql: `SELECT s.session_id, s.device_id, s.key_epoch AS session_key_epoch,
-                 s.policy_revision, s.expires_at, s.revoked_at, s.created_at, s.last_seen_at, s.last_activity_at,
-                 COALESCE(d.role, 'device') AS role, d.owner_name,
-                 d.label, d.device_kind, d.auth_kind, d.key_epoch AS device_key_epoch, d.status,
-                 d.grant_revision, d.resources_json, d.operate_expires_at
-          FROM device_sessions s
-          JOIN owner_devices d ON d.device_id = s.device_id
-          WHERE s.token_hash = ?
-          LIMIT 1`,
-    args: [tokenHash],
-  });
   const row = res.rows[0];
-  if (!row) {
+  const policyEnabled = Number(row?.policy_enabled ?? 0) === 1;
+  const currentPolicyRevision = Number(row?.current_policy_revision ?? 1);
+  if (params.enforceRemoteAccessEnabled !== false && !policyEnabled) {
+    return { ok: false, reason: "remote_access_disabled" };
+  }
+  if (!validTokenShape) {
+    return { ok: false, reason: "invalid_session" };
+  }
+  if (
+    !row ||
+    row.session_id === null ||
+    row.session_id === undefined ||
+    row.device_key_epoch === null ||
+    row.device_key_epoch === undefined
+  ) {
     return { ok: false, reason: "invalid_session" };
   }
   if (
     (row.revoked_at !== null && row.revoked_at !== undefined) ||
     String(row.status) !== "active" ||
     Number(row.session_key_epoch) !== Number(row.device_key_epoch) ||
-    Number(row.policy_revision) !== policy.policyRevision
+    Number(row.policy_revision) !== currentPolicyRevision
   ) {
     return { ok: false, reason: "invalid_session" };
   }
@@ -2913,30 +2954,40 @@ export async function isDeviceSessionStillActive(
 ): Promise<{ active: boolean; reason?: string; principal?: DevicePrincipalContext }> {
   const now = options.now ?? Date.now();
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_DEVICE_IDLE_TIMEOUT_MS;
-  const policy = await readRemoteAccessPolicy(db);
-  if (!policy.enabled) {
+
+  let res;
+  try {
+    // Atomic single-statement read of policy + session + device to prevent torn policy/session
+    // reads when an unrelated device revoke commits concurrently.
+    res = await db.execute({
+      sql: `SELECT COALESCE((SELECT enabled FROM remote_access_policy WHERE id = 1 LIMIT 1), 0) AS policy_enabled,
+                   COALESCE((SELECT policy_revision FROM remote_access_policy WHERE id = 1 LIMIT 1), 1) AS current_policy_revision,
+                   s.session_id, s.device_id, s.key_epoch AS session_key_epoch,
+                   s.policy_revision, s.expires_at, s.revoked_at, s.created_at, s.last_seen_at, s.last_activity_at,
+                   COALESCE(d.role, 'device') AS role,
+                   d.key_epoch AS device_key_epoch, d.status, d.grant_revision, d.resources_json, d.operate_expires_at
+            FROM (SELECT 1 AS anchor) _anchor
+            LEFT JOIN device_sessions s ON s.session_id = ? AND s.device_id = ?
+            LEFT JOIN owner_devices d ON d.device_id = s.device_id
+            LIMIT 1`,
+      args: [sessionId, deviceId],
+    });
+  } catch {
+    return { active: false, reason: "remote_access_disabled" };
+  }
+  const row = res.rows[0];
+  const policyEnabled = Number(row?.policy_enabled ?? 0) === 1;
+  const currentPolicyRevision = Number(row?.current_policy_revision ?? 1);
+  if (!policyEnabled) {
     return { active: false, reason: "remote_access_disabled" };
   }
   if (
-    expectedPolicyRevision !== undefined &&
-    policy.policyRevision !== expectedPolicyRevision
+    !row ||
+    row.session_id === null ||
+    row.session_id === undefined ||
+    row.device_key_epoch === null ||
+    row.device_key_epoch === undefined
   ) {
-    return { active: false, reason: "policy_revision_mismatch" };
-  }
-
-  const res = await db.execute({
-    sql: `SELECT s.session_id, s.device_id, s.key_epoch AS session_key_epoch,
-                 s.policy_revision, s.expires_at, s.revoked_at, s.created_at, s.last_seen_at, s.last_activity_at,
-                 COALESCE(d.role, 'device') AS role,
-                 d.key_epoch AS device_key_epoch, d.status, d.grant_revision, d.resources_json, d.operate_expires_at
-          FROM device_sessions s
-          JOIN owner_devices d ON d.device_id = s.device_id
-          WHERE s.session_id = ? AND s.device_id = ?
-          LIMIT 1`,
-    args: [sessionId, deviceId],
-  });
-  const row = res.rows[0];
-  if (!row) {
     return { active: false, reason: "device_revoked" };
   }
   if (
@@ -2948,7 +2999,16 @@ export async function isDeviceSessionStillActive(
   if (Number(row.session_key_epoch) !== Number(row.device_key_epoch)) {
     return { active: false, reason: "key_epoch_mismatch" };
   }
-  if (Number(row.policy_revision) !== policy.policyRevision) {
+  if (Number(row.policy_revision) !== currentPolicyRevision) {
+    return { active: false, reason: "policy_revision_mismatch" };
+  }
+  const role: DeviceRole = String(row.role ?? "device") === "owner" ? "owner" : "device";
+  if (
+    expectedPolicyRevision !== undefined &&
+    (role === "owner"
+      ? currentPolicyRevision < expectedPolicyRevision
+      : currentPolicyRevision !== expectedPolicyRevision)
+  ) {
     return { active: false, reason: "policy_revision_mismatch" };
   }
   const expiresAt = Number(row.expires_at);
@@ -2964,7 +3024,6 @@ export async function isDeviceSessionStillActive(
   }
 
   const grantRevision = Number(row.grant_revision ?? 1);
-  const role: DeviceRole = String(row.role ?? "device") === "owner" ? "owner" : "device";
   if (
     role !== "owner" &&
     expectedGrantRevision !== undefined &&
@@ -2982,7 +3041,7 @@ export async function isDeviceSessionStillActive(
     deviceId,
     sessionId,
     keyEpoch: Number(row.session_key_epoch),
-    policyRevision: policy.policyRevision,
+    policyRevision: currentPolicyRevision,
     grantRevision,
     scopes: new Set(scopes),
     resources: parseResourcesJson(row.resources_json),
