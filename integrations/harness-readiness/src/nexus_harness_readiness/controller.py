@@ -16,10 +16,9 @@ class Controller:
 
     async def once(self):
         with self.ledger.exclusive():
-            now = self.ledger.now(self.clock())
             for policy in self.config.agents:
                 try:
-                    await self._agent(policy, now)
+                    await self._agent(policy)
                 except (GatewayError, ProtocolError, TransportError) as error:
                     self.event('gateway_unavailable', policy.agent_id,
                                **({'httpStatus': error.status_code} if isinstance(error, GatewayError) else {}))
@@ -44,7 +43,7 @@ class Controller:
             except TimeoutError:
                 pass
 
-    async def _agent(self, policy, now):
+    async def _agent(self, policy):
         agent_id = policy.agent_id
         detail = await self.agents.get(agent_id)
         if detail['agent'].get('agentId') != agent_id or detail['agent'].get('disabled'):
@@ -59,6 +58,7 @@ class Controller:
             return
         session = candidates[0]['runtimeId']
         snapshot = await self.agents.recovery_snapshot(agent_id, session)
+        now = self.ledger.now(self.clock())
         pending = self.ledger.pending(agent_id)
         if pending and (pending['session'] != session or snapshot['desired'] != 'running'):
             self.ledger.finish(pending['key'], 'invalidated')
@@ -96,6 +96,7 @@ class Controller:
             override = {**(current['override'] or {}), 'mode': 'custom', 'memoryMax': f'{policy.memory_max_mib}MiB'}
             if override != current['override']:
                 await self.agents.set_memory_settings(agent_id, override)
+        now = self.ledger.now(self.clock())
         pending = pending or self.ledger.reserve(policy, session, snapshot['revision'], now)
         if not pending:
             self.event('restart_budget_exhausted', agent_id, sessionId=session)

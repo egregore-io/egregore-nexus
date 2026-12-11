@@ -64,10 +64,10 @@ class Ledger:
         # Retain one day of history: changing/toggling a smaller window cannot erase the budget
         # of any supported larger window. Pending commands are never pruned by age.
         with self.db:
-            self.db.execute("DELETE FROM attempts WHERE state!='pending' AND created<?", (now - 86400,))
-            rows = self.db.execute('SELECT created FROM attempts WHERE agent=? AND created>? ORDER BY created DESC',
+            self.db.execute("DELETE FROM attempts WHERE state!='pending' AND last_sent<?", (now - 86400,))
+            rows = self.db.execute('SELECT last_sent FROM attempts WHERE agent=? AND last_sent>? ORDER BY last_sent DESC',
                                    (policy.agent_id, now - policy.restart_window_seconds)).fetchall()
-            latest = self.db.execute('SELECT MAX(created) FROM attempts WHERE agent=?', (policy.agent_id,)).fetchone()[0]
+            latest = self.db.execute('SELECT MAX(last_sent) FROM attempts WHERE agent=?', (policy.agent_id,)).fetchone()[0]
             if len(rows) >= policy.attempt_cap or (latest is not None and now - latest < policy.backoff_seconds):
                 return None
             key = 'readiness-' + uuid.uuid4().hex

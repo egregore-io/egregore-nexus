@@ -220,6 +220,43 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
         with ctl.ledger.exclusive():
             pass
 
+    async def test_slow_snapshot_does_not_age_budget_before_request_is_sent(self):
+        get = self.api.get
+
+        async def slow_once(agent_id):
+            self.now += 100
+            self.api.get = get
+            return await get(agent_id)
+
+        self.api.get = slow_once
+        self.api.phase = 'failed'
+        await self.controller().once()
+        self.now = 1102
+        await self.controller().once()
+        self.now = 1104
+        await self.controller().once()
+        self.assertEqual(len(self.api.calls), 1)
+        self.now = 1106
+        await self.controller().once()
+        self.assertEqual(len(self.api.calls), 2)
+
+    async def test_late_uncertain_replay_extends_existing_command_budget(self):
+        cfg = config(attempt_cap=1)
+        self.api.result = TransportError('uncertain')
+        await self.controller(cfg).once()
+        self.now = 1055
+        self.api.result = None
+        await self.controller(cfg).once()
+        self.now = 1056
+        self.api.phase = 'failed'
+        await self.controller(cfg).once()
+        self.now = 1061
+        await self.controller(cfg).once()
+        self.assertEqual(len({call[3] for call in self.api.calls}), 1)
+        self.now = 1116
+        await self.controller(cfg).once()
+        self.assertEqual(len({call[3] for call in self.api.calls}), 2)
+
     async def test_notify_and_opt_out_never_recover(self):
         await self.controller(config(action='notify')).once()
         await self.controller(Config.parse({'agents': []})).once()

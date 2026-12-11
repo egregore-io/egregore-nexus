@@ -53,7 +53,8 @@ commands remain pending and emit `recovery_uncertain`; they never become a secon
 because a window elapsed. Stop and replacement invalidate pending work without refunding attempts.
 Opt-out and notify suspend pending recovery; re-enabling recovery retains its original key and
 budget instead of minting a second command. Already accepted Nexus commands settle independently.
-Backoff and sliding-window budgets count failed/rejected attempts too, survive process
+Backoff and sliding-window budgets count each command by its latest send (including uncertain
+replay), count failed/rejected attempts too, survive process
 restart and tolerate backward wall-clock movement. Completed history is retained for the maximum
 supported window (one day); pending records are retained until reconciled or invalidated.
 Deleting/replacing the state database resets budgets and must be an explicit operator action.
