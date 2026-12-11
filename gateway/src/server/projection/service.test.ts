@@ -2586,4 +2586,59 @@ describe("Gateway projection service", () => {
       hotCache.close();
     }
   });
+
+  it("T-1265: default pending frame capacity absorbs a full daemon replay batch (1000 events) without overflow or resync teardown", async () => {
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const resyncs: number[] = [];
+
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      resyncProjections: () => {
+        resyncs.push(acked.length);
+      },
+      close: vi.fn(),
+    }));
+    await service.start();
+
+    // Daemon default GatewayProjectionBacklogConfig::batch_events is 1_000 (plus up to 1 gap
+    // frame). Deliver a full 1_000-frame startup/replay burst synchronously as the daemon socket
+    // does before awaiting ACK of the window's terminal sequence.
+    const batchSize = 1_000;
+    for (let seq = 1; seq <= batchSize; seq += 1) {
+      onFrame?.({
+        t: "projection",
+        event: {
+          eventId: `id_startup_${seq}`,
+          daemonEpoch: "boot-1",
+          seq,
+          occurredAt: seq,
+          kind: "identity.upserted",
+          version: 1,
+          payload: {
+            agentId: `a_${seq}`,
+            name: `agent_${seq}`,
+            owner: "local-operator",
+            role: "builder",
+            tier: "agent",
+          },
+        },
+      });
+    }
+
+    await waitFor(() => acked.at(-1) === batchSize || resyncs.length > 0, 5_000);
+    expect(resyncs).toEqual([]);
+    expect(acked.at(-1)).toBe(batchSize);
+    expect(service.status().throughSeq).toBe(batchSize);
+    expect((await db.execute("SELECT count(*) AS n FROM projection_gaps")).rows[0]?.n).toBe(0);
+    await service.close();
+  });
 });
