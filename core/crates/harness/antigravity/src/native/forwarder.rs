@@ -308,26 +308,9 @@ pub async fn forward_once_with_observations_in_brain_root(
                         let made_progress = read.cursor > old_cursor
                             || (read.reset && (read.cursor > 0 || had_values));
                         if !read.complete && made_progress {
-                            // Defer rotation: observe only pre-rotation hooks, emit this single
-                            // bounded page for `old_conv`, checkpoint both cursors right at the
-                            // rotation boundary, and return so the next poll drains the next page.
-                            if let Some(hooks) = &hooks {
-                                if rotate_idx > 0 {
-                                    hooks.observe_hooks(
-                                        &hook_records[..rotate_idx],
-                                        hook_read.file_len,
-                                        false,
-                                    );
-                                }
-                            }
-                            let pre_rotate_hook_cursor = if rotate_idx > 0 {
-                                i64::try_from(hook_records[rotate_idx - 1].end_offset)
-                                    .unwrap_or(hook_start)
-                            } else if hook_reset {
-                                0
-                            } else {
-                                hook_start
-                            };
+                            // Defer rotation and hold all unread hooks (including the previous
+                            // root's Stop) until the final page (`read.complete`) so the old
+                            // active turn stays open for every drained page before TurnEnd fires.
                             if state_ref.and_then(|s| s.transcript_path.as_deref())
                                 != Some(tpath_for_drain.as_path())
                             {
@@ -346,7 +329,7 @@ pub async fn forward_once_with_observations_in_brain_root(
                                     state_ref.and_then(|s| s.active_turn_id.clone()),
                                     state_ref.and_then(|s| s.active_turn_prompt.clone()),
                                     state_ref.and_then(|s| s.active_turn_prompt_sha256.clone()),
-                                    &old_root_hooks,
+                                    &[],
                                     &old_transcript_records,
                                     events.as_ref(),
                                     tool_observations.as_deref(),
@@ -356,9 +339,9 @@ pub async fn forward_once_with_observations_in_brain_root(
                                 .await;
                             repo.set_cursors_with_tracking(
                                 &session,
-                                Some(pre_rotate_hook_cursor),
-                                hook_reset,
-                                hook_file_id.as_deref(),
+                                None,
+                                false,
+                                None,
                                 Some(read.cursor),
                                 read.reset,
                                 read.file_id.as_deref(),
