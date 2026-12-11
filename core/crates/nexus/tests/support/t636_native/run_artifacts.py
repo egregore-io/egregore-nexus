@@ -1,0 +1,78 @@
+"""Run exact remote-built native tests in one locked, disposable local container.
+
+Fallback authority: remote bq Docker setup is unavailable (exit 70, tests unrun).
+No Cargo/compiler runs locally. Only the exact source and verified binary artifacts
+are mounted. Docker's default PID namespace is private; network is explicitly none.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--artifacts", type=pathlib.Path, required=True)
+parser.add_argument("--source", type=pathlib.Path, required=True)
+parser.add_argument("--image", required=True, help="resolved sha256 Docker image ID")
+parser.add_argument("--source-sha", required=True)
+parser.add_argument("--source-tree", required=True)
+parser.add_argument("--lock", type=pathlib.Path, default=pathlib.Path("/home/earldennison/Builds/.local-build.lock"))
+args = parser.parse_args()
+receipt = json.loads((args.artifacts / "receipt.json").read_text())
+if receipt["source"]["commit"] != args.source_sha or receipt["source"]["tree"] != args.source_tree:
+    parser.error("artifact source differs from exact bq archive receipt")
+if not re.fullmatch(r"sha256:[0-9a-f]{64}", args.image):
+    parser.error("image must be an exact resolved sha256 ID")
+target = receipt["targetDir"]
+if not re.fullmatch(r"/work/jobs/bq-[0-9a-f]{32}/\.cargo-target", target):
+    parser.error("unexpected embedded target path")
+for name, artifact in receipt["artifacts"].items():
+    path = args.artifacts / "target" / artifact["path"]
+    if not path.resolve().is_relative_to((args.artifacts / "target").resolve()):
+        parser.error("artifact escaped target mount")
+    digest = hashlib.file_digest(path.open("rb"), "sha256").hexdigest()
+    if digest != artifact["sha256"]:
+        parser.error("artifact hash mismatch: " + name)
+image = json.loads(subprocess.check_output(["docker", "image", "inspect", args.image], text=True))[0]
+print("T636_LOCAL_RUNTIME_RECEIPT " + json.dumps({"source": receipt["source"],
+    "imageId": image["Id"], "imageRepoDigests": image["RepoDigests"],
+    "binaryHashes": {k: v["sha256"] for k, v in receipt["artifacts"].items()},
+    "fallback": "bq cloud Docker unavailable exit70; tests previously UNRUN",
+    "network": "none", "privatePid": True, "memory": "8g", "cpus": 6,
+    "mounts": [str(args.source.resolve()), str((args.artifacts / "target").resolve())]}), flush=True)
+program = r'''
+import json, pathlib, subprocess, sys
+from gi.repository import Gio, GLib
+receipt = json.loads(sys.argv[1])
+target = pathlib.Path(receipt['targetDir'])
+artifacts = receipt['artifacts']
+commands = [
+    [str(target / artifacts['t636_native_recovery']['path']), '--test-threads=1', '--nocapture'],
+    [str(target / artifacts['startup_revive_reboot_e2e']['path']), '--exact',
+     'scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stopped', '--test-threads=1', '--nocapture'],
+    [str(target / artifacts['startup_revive_reboot_e2e']['path']), '--exact',
+     'owned_root_exit_is_reaped_and_conditionally_recovered', '--test-threads=1', '--nocapture'],
+]
+code = 0
+for command in commands:
+    result = subprocess.run(command)
+    print('T636_RUNTIME_TEST_EXIT ' + json.dumps({'command': command, 'exit': result.returncode}), flush=True)
+    if result.returncode and not code: code = result.returncode
+sys.exit(code)
+'''
+command = ["docker", "run", "--rm", "--network", "none", "--ipc", "private",
+    "--memory", "8g", "--cpus", "6", "--cpu-shares", "128", "--blkio-weight", "100",
+    "--pids-limit", "1024", "--read-only", "--tmpfs", "/tmp:rw,exec,size=1g",
+    "--mount", "type=bind,source=" + str(args.source.resolve()) + ",target=/work/source,readonly",
+    "--mount", "type=bind,source=" + str((args.artifacts / "target").resolve()) + ",target=" + target + ",readonly",
+    "--env", "HOME=/tmp/t636-home", "--env", "NEXUS_HOME=/tmp/t636-nexus",
+    "--env", "CODEX_HOME=/tmp/t636-home/.codex", "--env", "NEXUS_NO_SYSTEMD_SCOPE=1",
+    "--env", "NEXUS_NO_AUTOSTART=1", "--env", "NEXUS_NO_SETUP=1",
+    "--env", "NEXUS_EDGE_BIND=127.0.0.1:44163", "--env", "NEXUS_GATEWAY_PORT=44164",
+    "--workdir", "/work/source", args.image, "/usr/bin/python3", "-c", program, json.dumps(receipt)]
+with args.lock.open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    sys.exit(subprocess.run(command).returncode)
