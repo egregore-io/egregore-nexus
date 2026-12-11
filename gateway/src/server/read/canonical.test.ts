@@ -230,6 +230,41 @@ describe("canonical Gateway REST reads", () => {
     db.close();
   });
 
+  it("T-1234: agent show reads auto_reply and default_mode from the live metadata bag", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    // identity.upserted stores its whole payload; the settings live under agentMetadata, and a
+    // later identity.metadata.updated only rewrites agent_metadata.
+    await db.batch([
+      `INSERT INTO identities VALUES
+        ('a_mode','moded',NULL,'agent','agent','{"agentId":"a_mode","agentMetadata":{"auto_reply":"all","default_mode":"ask"}}',1),
+        ('a_plain','plain',NULL,'agent','agent','{"agentId":"a_plain","agentMetadata":{}}',1)`,
+      `INSERT INTO agent_metadata (agent_id, metadata_json, revision, updated_at) VALUES
+        ('a_mode', '{"auto_reply":"off","default_mode":"skip-all"}', 2, 2)`,
+    ], "write");
+
+    await expect(canonicalAgentShow(db, "a_mode")).resolves.toMatchObject({
+      agent: { agentId: "a_mode", autoReply: "off", defaultMode: "skip-all" },
+    });
+    const plain = await canonicalAgentShow(db, "a_plain");
+    expect(plain?.agent.autoReply).toBe("off");
+    expect(plain?.agent.defaultMode).toBeUndefined();
+    db.close();
+  });
+
+  it("T-1234: agent show falls back to the identity payload's agentMetadata", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.batch([
+      `INSERT INTO identities VALUES
+        ('a_payload','payload',NULL,'agent','agent','{"agentId":"a_payload","agentMetadata":{"auto_reply":"all","default_mode":"accept-edits"}}',1)`,
+    ], "write");
+    await expect(canonicalAgentShow(db, "a_payload")).resolves.toMatchObject({
+      agent: { autoReply: "all", defaultMode: "accept-edits" },
+    });
+    db.close();
+  });
+
   it("prefers an exact stable agent id over a colliding display alias on every agent read", async () => {
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);

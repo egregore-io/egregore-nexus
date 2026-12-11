@@ -115,12 +115,15 @@ pub(crate) async fn authorized_grant_for_action(
         .await
         .map_err(|e| e.to_contract_error())?
         .ok_or_else(|| error(codes::NOT_FOUND, "unknown agent"))?;
-    let caller_agent = caller.agent_id.as_ref().map(|id| id.0.as_str());
-    if caller.tier == Tier::Admin
-        || caller.session == *session
-        || caller_agent == Some(agent_id)
-        || crate::daemon::device_authority::is_verified_owner_peer_caller(caller)
-    {
+    // Self is the shared rule's first step and needs no further facts: decide it before any other
+    // store read. A channel re-check runs while lifecycle boundaries hold the store, and the
+    // target's own session must not wait behind them.
+    if caller.session == *session || caller.agent_id.as_ref().is_some_and(|id| id.0 == agent_id) {
+        return Ok(None);
+    }
+    // Authentication evidence the daemon verifies itself: the owner's own peer, then a device
+    // (re-checked against its live grant). A device never has reach.
+    if crate::daemon::device_authority::is_verified_owner_peer_caller(caller) {
         return Ok(None);
     }
     if crate::daemon::device_authority::is_verified_device_caller(caller) {
@@ -135,58 +138,79 @@ pub(crate) async fn authorized_grant_for_action(
         .await?;
         return Ok(None);
     }
-    // Never let a mutable owner name override a durable owner binding.
-    let owner = if let Some(id) = agent.owner_agent_id.as_deref() {
-        caller_agent == Some(id)
-    } else if let Some(id) = agent.owner_session_id.as_deref() {
-        caller.session.0 == id
-    } else {
-        agent.owner_project.as_deref() == Some(caller.project.as_str())
-            && agent.owner_name.as_deref() == Some(caller.name.as_str())
+    // T-1234 2(b): everything else is the one shared agent-access rule (nexus-identity
+    // agent_access, the same rule the Gateway applies). This site only gathers the facts.
+    use nexus_identity::agent_access::{
+        decide_agent_access, AgentAccessCaller, AgentAccessDecision, AgentAccessGrant,
+        AgentAccessMode, AgentAccessTarget,
     };
-    if owner {
-        return Ok(None);
-    }
-    let grants = AgentAccessGrants::new(store);
-    let allowed_role = |role: &str| role == "co_owner" || (!write && role == "viewer");
-    if let Some(id) = caller_agent {
-        if let Some(grant) = grants
-            .find_by_principal_agent_id(agent_id, id)
-            .await
-            .map_err(|e| e.to_contract_error())?
-        {
-            if allowed_role(&grant.role)
-                && grant
-                    .principal_session_id
-                    .as_deref()
-                    .is_none_or(|id| caller.session.0 == id)
-            {
-                return Ok(Some(grant));
-            }
-        }
-    }
-    if let Some(grant) = grants
-        .find(agent_id, &caller.project, &caller.name)
+    let sessions = Sessions::new(store);
+    let caller_row = sessions
+        .find_by_session_id(&caller.session)
         .await
-        .map_err(|e| e.to_contract_error())?
-    {
-        if allowed_role(&grant.role)
-            && grant
-                .principal_agent_id
-                .as_deref()
-                .is_none_or(|id| caller_agent == Some(id))
-            && grant
-                .principal_session_id
-                .as_deref()
-                .is_none_or(|id| caller.session.0 == id)
-        {
-            return Ok(Some(grant));
-        }
+        .map_err(|e| e.to_contract_error())?;
+    let human = match &caller_row {
+        Some(row) => row.is_human(),
+        None => caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID,
+    };
+    let target_row = sessions
+        .find_by_session_id(session)
+        .await
+        .map_err(|e| e.to_contract_error())?;
+    let grant_rows = AgentAccessGrants::new(store)
+        .list_for_agent(agent_id)
+        .await
+        .map_err(|e| e.to_contract_error())?;
+    let decision = {
+        let facts_caller = AgentAccessCaller {
+            human,
+            device: false,
+            tier: Some(caller.tier),
+            agent_id: caller.agent_id.as_ref().map(|id| id.0.as_str()),
+            session_id: Some(caller.session.0.as_str()),
+            project: caller.project.as_str(),
+            name: caller.name.as_str(),
+        };
+        let target = AgentAccessTarget {
+            agent_id: Some(agent_id),
+            session_id: Some(session.0.as_str()),
+            owner_agent_id: agent.owner_agent_id.as_deref(),
+            owner_session_id: agent.owner_session_id.as_deref(),
+            owner_name: agent.owner_name.as_deref(),
+            owner_project: agent.owner_project.as_deref(),
+            agent_tier: Some(agent.tier.as_str()),
+            session_kind: target_row
+                .as_ref()
+                .filter(|row| row.is_human())
+                .map(|_| "human"),
+            session_tier: target_row.as_ref().map(|row| row.tier.as_str()),
+            role: agent.role.as_deref(),
+        };
+        let grants: Vec<AgentAccessGrant<'_>> = grant_rows
+            .iter()
+            .map(|row| AgentAccessGrant {
+                role: row.role.as_str(),
+                principal_project: row.principal_project.as_str(),
+                principal_name: row.principal_name.as_str(),
+                principal_agent_id: row.principal_agent_id.as_deref(),
+                principal_session_id: row.principal_session_id.as_deref(),
+            })
+            .collect();
+        let mode = if write {
+            AgentAccessMode::Control
+        } else {
+            AgentAccessMode::Read
+        };
+        decide_agent_access(&facts_caller, &target, &grants, mode)
+    };
+    match decision {
+        AgentAccessDecision::Grant(index) => Ok(Some(grant_rows[index].clone())),
+        AgentAccessDecision::Deny => Err(error(
+            codes::UNAUTHORIZED,
+            "native ACP session requires owner/admin or an appropriately bound access grant",
+        )),
+        _ => Ok(None),
     }
-    Err(error(
-        codes::UNAUTHORIZED,
-        "native ACP session requires owner/admin or an appropriately bound access grant",
-    ))
 }
 
 // Private context for the one ACP call that creates detached work. Task-local scope
@@ -279,8 +303,8 @@ async fn check_requesting_principal(store: &Store, caller: &Caller) -> Result<()
         .map_err(|_| "authority_unavailable")?
         .ok_or("authority_revoked")?;
     let agent_id = caller.agent_id.as_ref().map(|id| id.0.as_str());
-    if row.agent_id.as_deref() != agent_id || (row.tier == "admin") != (caller.tier == Tier::Admin)
-    {
+    // The exact stored tier: a caller must not keep a reach (admin or system) its row lost.
+    if row.agent_id.as_deref() != agent_id || Tier::from_stored(&row.tier) != caller.tier {
         return Err("authority_revoked");
     }
     // Only look up the retained stable IDs. A name must never select another caller.

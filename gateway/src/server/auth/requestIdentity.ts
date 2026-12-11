@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Client } from "@libsql/client";
 import { Kind, Locality, Tier } from "@shared/types";
-import type { GatewayCallerIdentity, PrincipalScope } from "../api/http";
+import type { GatewayCallerIdentity } from "../api/http";
 import {
   resolveLocalCallerByClientKey,
   verifyDaemonOperatorToken,
@@ -10,7 +10,9 @@ import {
 import { verifyGatewayLocalBusToken } from "../gateway/discovery";
 import { currentHuman } from "../identity/human";
 import { currentBearer } from "../identity/bearer";
+import { currentScript } from "../identity/script";
 import { parseCookies } from "../http/cookies";
+import { LOCAL_IPC_BUS_SCOPES, SYSTEM_IDENTITY_SCOPES, tierFromToken } from "./principal";
 import {
   extractDeviceTokenFromRequest,
   resolveDeviceCallerFromToken,
@@ -27,12 +29,6 @@ export const LOCAL_IPC_TOKEN_HEADER = "x-nexus-local-ipc-token";
 export const LOCAL_CLIENT_KEY_HEADER = "x-nexus-client-key";
 export const LOCAL_OPERATOR_TOKEN_HEADER = "x-nexus-operator-token";
 export const LOCAL_BUS_BRIDGE_SESSION_ID = "local-bus-cli";
-const LOCAL_IPC_BUS_SCOPES: PrincipalScope[] = [
-  "message:send",
-  "message:read",
-  "search:read",
-  "thread:read",
-];
 
 const FORWARDED_PROXY_HEADERS = [
   "x-forwarded-for",
@@ -342,6 +338,7 @@ async function resolveLocalIpcCaller(
     }
     const agentId = resolved.agentId?.trim() || undefined;
     const sessionId = resolved.sessionId?.trim() || undefined;
+    const tier = tierFromToken(resolved.tier);
     return {
       caller: {
         id: agentId ?? sessionId ?? `local:${clientKey}`,
@@ -349,9 +346,11 @@ async function resolveLocalIpcCaller(
         project: resolved.project?.trim() || "default",
         kind: parseLocalCallerKind(resolved.kind),
         locality: parseLocalCallerLocality(resolved.locality),
-        tier: resolved.tier === "admin" ? Tier.Admin : Tier.Agent,
+        tier,
         credentialFacet: "machine",
-        scopes: [...LOCAL_IPC_BUS_SCOPES],
+        scopes: tier === Tier.System
+          ? [...SYSTEM_IDENTITY_SCOPES]
+          : [...LOCAL_IPC_BUS_SCOPES],
         ...(agentId ? { agentId } : {}),
         ...(sessionId ? { sessionId, runtimeId: sessionId } : {}),
         clientKey,
@@ -415,7 +414,7 @@ function remoteAccessDisabledRejection(): GatewayIdentityResult {
 }
 
 async function identityFromToken(token: string, deps: GatewayIdentityDeps): Promise<GatewayCallerIdentity | null> {
-  try { return await currentHuman(token, { db: await deps.db() }); } catch { return null; }
+  try { return await currentHuman(token, { db: await deps.db(), now: deps.now }); } catch { return null; }
 }
 
 export async function identityFromBearer(token: string, deps: GatewayIdentityDeps): Promise<GatewayCallerIdentity | null> {
@@ -429,6 +428,9 @@ export async function identityFromBearer(token: string, deps: GatewayIdentityDep
     } catch {
       return null;
     }
+  }
+  if (token.startsWith("nx_script_")) {
+    try { return await currentScript(token, { db: await deps.db(), now: deps.now ?? Date.now }); } catch { return null; }
   }
   try { return await currentBearer(token, { db: await deps.db(), now: deps.now ?? Date.now }); } catch { return null; }
 }

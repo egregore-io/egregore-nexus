@@ -12,6 +12,7 @@ import {
   type DaemonIpcCaller,
 } from "@server/daemon/ipc";
 import { currentHuman } from "@server/identity/human";
+import { clientKeyLookupForms, clientKeyMatches } from "@server/identity/clientKeyHandle";
 import { principalIdForHumanUserId } from "@server/store/repos/principals";
 import type { DevicePrincipalScope, GatewayCallerIdentity } from "@server/api/http";
 import { parseEntityKind } from "@server/identity/entityKind";
@@ -217,7 +218,7 @@ export async function authorizedProject(
   const identityDb = deps.getIdentityDb ?? deps.getWriteDb ?? getIdentityDbLazy;
   if (token) {
     const db = await identityDb();
-    const cookieIdentity = await currentHuman(token, { db }).catch(() => null);
+    const cookieIdentity = await currentHuman(token, { db, now: deps.now }).catch(() => null);
     if (cookieIdentity) {
       // A cookie row cannot choose a different account principal or project.
       const account = await db.execute({
@@ -252,6 +253,8 @@ export async function authorizedProject(
   if ("rejection" in resolved) return resolved.rejection;
   const identity = resolved.caller;
   if (!identity) return json({ error: "not logged in" }, 401);
+  // T-1234: never guess what is calling. A principal without a kind and tier is not evidence.
+  if (!identity.kind || !identity.tier) return json({ error: "caller kind is unknown" }, 401);
   const scopeDenied = deviceScopeFailureResponse(identity, requiredDeviceScope);
   if (scopeDenied) return scopeDenied;
   return { project: identity.project, requester: queueRequester(identity), caller: identity };
@@ -264,8 +267,8 @@ function queueRequester(identity: GatewayCallerIdentity): DaemonIpcCaller {
   return {
     name: identity.name,
     project: identity.project,
-    kind: identity.kind ?? "human",
-    tier: identity.tier ?? "admin",
+    kind: identity.kind!,
+    tier: identity.tier!,
     ...(identity.locality ? { locality: identity.locality } : {}),
     ...(identity.principalId ? { principalId: identity.principalId } : {}),
     ...(identity.clientKey
@@ -302,6 +305,20 @@ async function resolveDeviceQueueTargetAgentId(
   return undefined;
 }
 
+/**
+ * T-1234: the daemon caller for a queue read or mutation. A paired device is forwarded as its own
+ * evidence. A human is the operator of this Gateway and keeps today's local-operator mapping under
+ * its own name. Anything else (agent, script, app) is forwarded as itself, so the daemon's
+ * operator-only check refuses it instead of seeing the operator.
+ */
+function queueIpcCaller(requester: DaemonIpcCaller, project: string): DaemonIpcCaller {
+  if (requester.deviceAuthority) return requester;
+  if (requester.kind === "human") {
+    return { ...gatewayCaller, name: requester.name || "operator", project };
+  }
+  return requester;
+}
+
 async function daemonQueueMutation(
   input: QueueMutationInput,
   requester: DaemonIpcCaller,
@@ -309,9 +326,7 @@ async function daemonQueueMutation(
 ): Promise<QueueMutationWireResponse> {
   if (deps.daemonQueueMutation) return deps.daemonQueueMutation(input);
   const queryFn = deps.daemonQuery ?? callDaemonQuery;
-  const ipcCaller = requester.deviceAuthority
-    ? requester
-    : { ...gatewayCaller, project: input.project };
+  const ipcCaller = queueIpcCaller(requester, input.project);
   return queryFn<QueueMutationWireResponse>(
     "local.sessionQueue.mutate",
     input,
@@ -329,9 +344,7 @@ async function daemonQueueRead(
 ): Promise<QueueReadWireResponse> {
   if (deps.daemonQueueRead) return deps.daemonQueueRead(input);
   const queryFn = deps.daemonQuery ?? callDaemonQuery;
-  const ipcCaller = requester.deviceAuthority
-    ? requester
-    : { ...gatewayCaller, project: input.project };
+  const ipcCaller = queueIpcCaller(requester, input.project);
   return queryFn<QueueReadWireResponse>(
     "local.sessionQueue.read",
     input,
@@ -608,7 +621,10 @@ function correlationOwned(
   }
   if (requester.clientKey)
     return (
-      row.caller_client_key === requester.clientKey &&
+      clientKeyMatches(
+        row.caller_client_key == null ? null : String(row.caller_client_key),
+        requester.clientKey,
+      ) &&
       Boolean(requester.principalId) &&
       row.caller_principal_id === requester.principalId
     );
@@ -629,9 +645,10 @@ async function registeredReadRequester(
 ): Promise<DaemonIpcCaller | undefined> {
   if (!evidence.clientKey) return evidence;
   if (!evidence.principalId || evidence.kind !== "human") return undefined;
+  const [hashedKey, legacyKey] = clientKeyLookupForms(evidence.clientKey);
   const result = await db.execute({
-    sql: "SELECT * FROM sessions WHERE client_key = ?",
-    args: [evidence.clientKey],
+    sql: "SELECT * FROM sessions WHERE client_key = ? OR client_key = ?",
+    args: [hashedKey, legacyKey],
   });
   const row = result.rows[0];
   if (

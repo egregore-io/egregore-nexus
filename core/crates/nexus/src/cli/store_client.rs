@@ -825,17 +825,11 @@ fn ipc_err(e: std::io::Error) -> ContractError {
 }
 
 fn tier_token(tier: Tier) -> &'static str {
-    match tier {
-        Tier::Agent => "agent",
-        Tier::Admin => "admin",
-    }
+    tier.token()
 }
 
 fn tier_from_store(tier: &str) -> Tier {
-    match tier {
-        "admin" => Tier::Admin,
-        _ => Tier::Agent,
-    }
+    Tier::from_stored(tier)
 }
 
 #[cfg(test)]

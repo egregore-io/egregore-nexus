@@ -3,7 +3,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
-import { callDaemonQuery } from "./ipcQuery.mjs";
+import { callDaemonQuery, GATEWAY_SERVICE_IPC_CALLER } from "./ipcQuery.mjs";
 
 it("uses the boot-scoped daemon endpoint for a bounded plain-Node query frame", async () => {
   const home = await mkdtemp(path.join(os.tmpdir(), "nexus-plain-ipc-"));
@@ -50,7 +50,7 @@ it("uses the boot-scoped daemon endpoint for a bounded plain-Node query frame", 
     await expect(callDaemonQuery(
       "local.store.read",
       { sql: "SELECT ? AS value", args: [7] },
-      { nexusHome: home, requestId: "rpc_plain_query", timeoutMs: 1_000 },
+      { nexusHome: home, requestId: "rpc_plain_query", timeoutMs: 1_000, caller: GATEWAY_SERVICE_IPC_CALLER },
     )).resolves.toEqual({ columns: ["value"], rows: [[7]], rowsAffected: 0 });
     expect(request).toEqual({
       version: 1,
@@ -59,9 +59,12 @@ it("uses the boot-scoped daemon endpoint for a bounded plain-Node query frame", 
       caller: {
         name: "Nexus Gateway",
         project: "default",
-        sessionId: "local-operator",
-        runtimeId: "local-operator",
-        kind: "human",
+        sessionId: "gateway-service",
+        runtimeId: "gateway-service",
+        kind: "app",
+        locality: "local",
+        access: "gateway",
+        principalId: "gateway",
         tier: "admin",
       },
       call: {
@@ -75,4 +78,8 @@ it("uses the boot-scoped daemon endpoint for a bounded plain-Node query frame", 
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(home, { recursive: true, force: true });
   }
+});
+
+it("T-1234: refuses to send a daemon query without an explicit caller", async () => {
+  await expect(callDaemonQuery("local.store.read", {}, {} as never)).rejects.toThrow(/requires an explicit caller/);
 });

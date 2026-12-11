@@ -58,13 +58,27 @@ async function fixture(options: { publicOrigin?: string } = {}) {
 }
 
 describe("real-socket ACP current authority", () => {
+  it("T-1234: never forwards send_queued_now from an owning agent; a human operator may press it", async () => {
+    const sendNow = '{"jsonrpc":"2.0","id":"now","method":"_nexus/session/send_queued_now","params":{"sessionId":"primary"}}';
+    const f = await fixture();
+    try {
+      const { ws } = await f.connect({ authorization: `Bearer ${await f.bearer()}` });
+      ws.send(prompt); await vi.waitFor(() => expect(f.sent).toEqual([prompt]));
+      ws.send(sendNow);
+      await vi.waitFor(() => expect(f.sent.length > 1 || ws.readyState === WebSocket.CLOSED).toBe(true));
+      expect(f.sent).toEqual([prompt]);
+      const human = await f.human();
+      const operator = await f.connect(human, ["nexus-acp-v1", "nexus-csrf.proof"]);
+      operator.ws.send(sendNow); await vi.waitFor(() => expect(f.sent).toContain(sendNow));
+    } finally { await f.close(); }
+  });
   it("rechecks bootstrap admin before output and creation attach before helper forwarding", async () => {
     for (const missing of ['agent:admin','agent:attach']) {
       const f=await fixture();
       try {
         const scopes=['agent:read','message:send','agent:configure','agent:admin','agent:attach'];
         const {ws,frames}=await f.connect({authorization:`Bearer ${await f.bearer('owner',scopes,Tier.Admin)}`},undefined,true);
-        await f.db.execute({sql:'UPDATE rest_bearer_token SET scopes_json=?',args:[JSON.stringify(scopes.filter(scope=>scope!==missing))]});
+        await f.db.execute({sql:'UPDATE credentials SET scopes_json=? WHERE kind=\'bearer\'',args:[JSON.stringify(scopes.filter(scope=>scope!==missing))]});
         if (missing==='agent:admin') f.emit();
         else ws.send('{"jsonrpc":"2.0","id":-0,"method":"_nexus/resume_initial_launch","params":{}}');
         await vi.waitFor(()=>expect(ws.readyState).toBe(WebSocket.CLOSED));
@@ -76,7 +90,7 @@ describe("real-socket ACP current authority", () => {
     const f = await fixture();
     try {
       const { ws } = await f.connect({ authorization: `Bearer ${await f.bearer()}` });
-      await f.db.execute({ sql: "UPDATE rest_bearer_token SET scopes_json=?", args: [JSON.stringify(["agent:read", "message:send"])] });
+      await f.db.execute({ sql: "UPDATE credentials SET scopes_json=? WHERE kind='bearer'", args: [JSON.stringify(["agent:read", "message:send"])] });
       ws.send(prompt); await vi.waitFor(() => expect(f.sent).toEqual([prompt]));
       ws.send(cancel);
       await vi.waitFor(() => expect(f.sent.length > 1 || ws.readyState === WebSocket.CLOSED).toBe(true));
@@ -88,7 +102,7 @@ describe("real-socket ACP current authority", () => {
     const f = await fixture();
     try {
       const { ws } = await f.connect({ authorization: `Bearer ${await f.bearer()}` });
-      await f.db.execute({ sql: "UPDATE rest_bearer_token SET scopes_json=?", args: [JSON.stringify(["agent:read", "agent:configure"])] });
+      await f.db.execute({ sql: "UPDATE credentials SET scopes_json=? WHERE kind='bearer'", args: [JSON.stringify(["agent:read", "agent:configure"])] });
       ws.send(cancel);
       await vi.waitFor(() => expect(f.sent.length > 0 || ws.readyState === WebSocket.CLOSED).toBe(true));
       expect(f.sent).toEqual([cancel]);
@@ -113,7 +127,7 @@ describe("real-socket ACP current authority", () => {
       const { ws } = await f.connect({ authorization: `Bearer ${await f.bearer("owner", ["agent:read", "message:send", "agent:configure", "agent:attach"])}` });
       ws.send(newSession);
       await vi.waitFor(() => expect(f.sent).toEqual([newSession]));
-      await f.db.execute({ sql: "UPDATE rest_bearer_token SET scopes_json=?", args: [JSON.stringify(["agent:read", "message:send", "agent:configure"])] });
+      await f.db.execute({ sql: "UPDATE credentials SET scopes_json=? WHERE kind='bearer'", args: [JSON.stringify(["agent:read", "message:send", "agent:configure"])] });
       ws.send(prompt);
       await vi.waitFor(() => expect(f.sent).toEqual([newSession, prompt]));
       const next = newSession.replace('"id":"new"', '"id":"new-again"');
@@ -127,7 +141,7 @@ describe("real-socket ACP current authority", () => {
     const f = await fixture();
     try {
       const { ws } = await f.connect({ authorization: `Bearer ${await f.bearer()}` });
-      if (kind === "revoked") await f.db.execute("UPDATE rest_bearer_token SET revoked_at=10001");
+      if (kind === "revoked") await f.db.execute("UPDATE credentials SET revoked_at=10001 WHERE kind='bearer'");
       if (kind === "expired") f.advance();
       if (kind === "acl") await f.db.execute(`UPDATE identities SET metadata_json='{"ownerAgentId":"foreign"}'`);
       if (kind === "runtime") await f.db.execute("UPDATE runtime_descriptors SET runtime_id='successor'");
@@ -138,7 +152,7 @@ describe("real-socket ACP current authority", () => {
     const f = await fixture();
     try {
       const { ws, frames } = await f.connect({ authorization: `Bearer ${await f.bearer()}` });
-      await f.db.execute("UPDATE rest_bearer_token SET revoked_at=10001"); f.emit();
+      await f.db.execute("UPDATE credentials SET revoked_at=10001 WHERE kind='bearer'"); f.emit();
       await vi.waitFor(() => expect(ws.readyState).toBe(WebSocket.CLOSED)); expect(frames).toEqual([]);
     } finally { await f.close(); }
   });

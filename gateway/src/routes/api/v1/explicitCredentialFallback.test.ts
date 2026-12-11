@@ -8,7 +8,10 @@ import { makeDispatch } from "./$";
 
 const scopes = ["agent:read", "message:read"];
 const now = () => 10_000;
-const rows = async (db: Client) => (await db.execute("SELECT * FROM rest_bearer_token ORDER BY token_id")).rows;
+const rows = async (db: Client) => (await db.execute(`SELECT credential_id AS token_id, scopes_json, expires_at, revoked_at,
+  json_extract(metadata_json, '$.actor_name') AS actor_name,
+  json_extract(metadata_json, '$.actor_session_id') AS actor_session_id
+  FROM credentials WHERE kind = 'bearer' ORDER BY credential_id`)).rows;
 
 async function human(db: Client) {
   let id = 0;

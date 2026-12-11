@@ -1599,6 +1599,33 @@ impl AppState {
         format!("nexus_ck_{}", Self::random_suffix())
     }
 
+    /// The plaintext handle to put in a respawned harness's environment. The store keeps only the
+    /// hash, so a key this daemon process has not seen (it restarted since the launch) cannot be
+    /// reproduced: the dead process's handle is replaced by a fresh one bound to the new process.
+    /// A session whose key was cleared (revoked) keeps getting its session id, which authenticates
+    /// nothing, exactly as before.
+    pub(crate) async fn launch_client_key(
+        &self,
+        session: &nexus_contracts::SessionId,
+    ) -> Result<String, NexusError> {
+        let sessions = Sessions::new(&self.store);
+        let stored = sessions
+            .find_by_session_id(session)
+            .await?
+            .and_then(|row| row.client_key);
+        match stored {
+            None => Ok(session.0.clone()),
+            Some(stored) => match nexus_store::client_key::recover(&stored) {
+                Some(plaintext) => Ok(plaintext),
+                None => {
+                    let fresh = Self::new_client_key();
+                    sessions.rotate_client_key(session, &fresh).await?;
+                    Ok(fresh)
+                }
+            },
+        }
+    }
+
     fn harness_to_store(harness: HarnessId) -> String {
         IdentityAdminService::harness_to_store(harness)
     }

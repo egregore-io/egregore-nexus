@@ -12,7 +12,7 @@
 // Command-ingress params are contract-shaped: if a Zod schema stops matching the
 // DTO the daemon expects, this file fails to compile instead of silently
 // drifting from the wire contract.
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { gatewayPushEvents } from "@server/agui/pushEventsBus.mjs";
 import type { Client } from "@libsql/client";
 import { boundAcpGrants } from "@server/acp/authority";
@@ -121,7 +121,13 @@ import {
   agentLifecycleSchema,
   agentLifecycleStatusQuerySchema,
   lifecycleExactIdSchema,
+  systemIdentityEnsureSchema,
 } from "./schemas";
+import {
+  issueScriptCredential,
+  latestScriptBinding,
+  revokeScriptCredentials,
+} from "@server/identity/script";
 import {
   listThreads,
   threadHistory,
@@ -1726,7 +1732,7 @@ export const postAgentLifecycle: Handler = async (ctx) => {
     ctx.req.caller,
     idempotencyKey === undefined ? {} : { idempotencyKey },
   );
-  watchLifecycleSettlement(ctx.deps, receipt.commandId, agentId, body.sessionId, body.action);
+  watchLifecycleSettlement(ctx.deps, ctx.req.caller, receipt.commandId, agentId, body.sessionId, body.action);
   return ok({ ...receipt, sessionId: body.sessionId }, 202);
 };
 
@@ -1744,12 +1750,14 @@ const watchedLifecycleCommands = new Set<string>();
  */
 function watchLifecycleSettlement(
   deps: ApiDeps,
+  caller: GatewayCallerIdentity | undefined,
   commandId: string,
   agentId: string,
   sessionId: string,
   action: LifecycleAction,
 ): void {
-  if (!deps.daemonQuery || watchedLifecycleCommands.has(commandId)) return;
+  // T-1234 (2c): the watch reads as the operator who submitted the command, never as a stand-in.
+  if (!deps.daemonQuery || !caller || watchedLifecycleCommands.has(commandId)) return;
   watchedLifecycleCommands.add(commandId);
   const deadline = Date.now() + LIFECYCLE_SETTLE_WATCH_MS;
   let delay = 100;
@@ -1763,6 +1771,7 @@ function watchLifecycleSettlement(
       command = (await deps.daemonQuery!<{ command: LifecycleCommandRow | null }>(
         "local.lifecycle.status",
         { commandId },
+        caller,
       ))?.command;
     } catch {
       command = undefined; // transient daemon/IPC failure: retry until the deadline
@@ -1815,6 +1824,158 @@ function lifecyclePhase(action: LifecycleAction, status: string): string {
   }
 }
 
+// ── System identities (T-898): operator-only thin proxies to the daemon `local.system.*` queries ──
+
+// Mirrors the daemon's canonical-name rule (system_identities.rs storage_name/validate_name):
+// a name of up to 128 characters, or an absolute path of up to 4096 bytes (a default script
+// name), with no surrounding whitespace and no control characters.
+const SYSTEM_IDENTITY_NAME_MAX_CHARS = 128;
+const SYSTEM_IDENTITY_PATH_MAX_BYTES = 4096;
+
+function parseSystemIdentityName(raw: string | undefined): string {
+  const name = raw ?? "";
+  // eslint-disable-next-line no-control-regex
+  if (name.trim() === "" || name.trim() !== name || /[\u0000-\u001f\u007f-\u009f]/.test(name)) {
+    throw new GatewayError(400, "system identity name must be non-empty, have no surrounding whitespace and contain no control characters");
+  }
+  const absolutePath = name.startsWith("/") && Buffer.byteLength(name, "utf8") <= SYSTEM_IDENTITY_PATH_MAX_BYTES;
+  if ([...name].length > SYSTEM_IDENTITY_NAME_MAX_CHARS && !absolutePath) {
+    throw new GatewayError(400, `system identity name exceeds ${SYSTEM_IDENTITY_NAME_MAX_CHARS} characters`);
+  }
+  return name;
+}
+
+function assertSystemIdentityOperator(
+  caller: GatewayCallerIdentity | undefined,
+): asserts caller is GatewayCallerIdentity {
+  assertLifecycleOperator(caller);
+  // The daemon requires its own local-operator proof, so an admin that is not the verified
+  // local operator can never reach these routes.
+  if (!isLocalOperatorCaller(caller)) {
+    throw new GatewayError(403, "system identities require the local operator");
+  }
+}
+
+async function systemIdentityQuery(
+  { deps, req }: Pick<HandlerCtx, "deps" | "req">,
+  method: string,
+  params: Record<string, unknown>,
+  name?: string,
+) {
+  assertSystemIdentityOperator(req.caller);
+  if (name !== undefined) parseSystemIdentityName(name);
+  if (!deps.daemonQuery) throw new GatewayError(503, "daemon IPC query is unavailable");
+  try {
+    return ok(await deps.daemonQuery(method, params, req.caller));
+  } catch (err) {
+    const mapped = mapDaemonQueryError(err);
+    // The daemon's NOT_FOUND (-32003) is a missing identity name: surface it as 404, not 502.
+    throw mapped.code === -32003 ? new GatewayError(404, mapped.message) : mapped;
+  }
+}
+
+export const listSystemIdentities: Handler = (ctx) =>
+  systemIdentityQuery(ctx, "local.system.list", {});
+
+export const getSystemIdentity: Handler = (ctx) =>
+  systemIdentityQuery(ctx, "local.system.show", { name: ctx.params.name ?? "" }, ctx.params.name);
+
+export const revokeSystemIdentity: Handler = async (ctx) => {
+  // The daemon revokes its own credentials; the Gateway revokes the script credentials it issued.
+  // Check the credentials store first so a revoke never half-applies.
+  assertSystemIdentityOperator(ctx.req.caller);
+  const credentialDb = requireCredentialDb(ctx.deps);
+  const res = await systemIdentityQuery(
+    ctx, "local.system.revoke", { name: ctx.params.name ?? "" }, ctx.params.name,
+  );
+  const agentId = (res.body as { agentId?: unknown } | undefined)?.agentId;
+  if (typeof agentId !== "string" || !agentId) {
+    throw new GatewayError(502, "daemon revoke returned no agentId");
+  }
+  await revokeScriptCredentials(await credentialDb(), agentId, nowMs(ctx.deps));
+  return res;
+};
+
+/**
+ * Create or refresh a system identity and hand its script one Gateway `script` credential. The
+ * daemon runtime credential that `local.system.ensure` returns is spent here to register the
+ * identity's daemon session and is never returned.
+ */
+export const ensureSystemIdentity: Handler = async (ctx) => {
+  const { deps, req } = ctx;
+  assertSystemIdentityOperator(req.caller);
+  const name = parseSystemIdentityName(ctx.params.name);
+  const body = parseBody(ctx, systemIdentityEnsureSchema);
+  const credentialDb = requireCredentialDb(deps);
+  if (!deps.daemonQuery) throw new GatewayError(503, "daemon IPC query is unavailable");
+  let ensured: { agentId?: unknown; name?: unknown; credential?: unknown };
+  try {
+    ensured = await deps.daemonQuery("local.system.ensure", { name, fingerprint: body.fingerprint }, req.caller);
+  } catch (err) {
+    const mapped = mapDaemonQueryError(err);
+    throw mapped.code === -32003 ? new GatewayError(404, mapped.message) : mapped;
+  }
+  const agentId = typeof ensured?.agentId === "string" ? ensured.agentId : "";
+  const displayName = typeof ensured?.name === "string" ? ensured.name : name;
+  if (!agentId) throw new GatewayError(502, "daemon ensure returned no agentId");
+  const db = await credentialDb();
+  const now = nowMs(deps);
+  let binding: { sessionId: string; clientKey: string } | null;
+  if (typeof ensured.credential === "string" && ensured.credential) {
+    // Re-register the identity's existing daemon session when there is one (the daemon resumes it
+    // by client key); a new key would collide with that still-registered session's name.
+    const previous = await latestScriptBinding(db, agentId, now, { includeRevoked: true });
+    const clientKey = previous?.clientKey ?? `ck_${randomBytes(24).toString("base64url")}`;
+    const registered = await requireCommands(deps).submit(
+      COMMAND_KINDS.identityRegister,
+      {
+        agentId,
+        name: displayName,
+        harness: "other",
+        harnessSessionId: `hs_${clientKey}`,
+        project: req.caller.project,
+        clientKey,
+        runtimeCredential: ensured.credential,
+        tier: Tier.System,
+        // The daemon grants tier system only to an app registration that proves the identity's
+        // runtime credential (nexus-identity register); kind agent is refused.
+        kind: Kind.App,
+      },
+      req.caller,
+    ) as { sessionId?: unknown };
+    if (typeof registered?.sessionId !== "string" || !registered.sessionId) {
+      throw new GatewayError(502, "daemon registration returned no sessionId");
+    }
+    binding = { sessionId: registered.sessionId, clientKey };
+  } else {
+    binding = await latestScriptBinding(db, agentId, now);
+  }
+  if (!binding) {
+    throw new GatewayError(
+      409,
+      "system identity already has a daemon credential the Gateway did not issue; revoke and restore it, then ensure again",
+    );
+  }
+  const issued = await issueScriptCredential(
+    db,
+    { agentId, name: displayName, project: req.caller.project, ...binding },
+    { now },
+  );
+  return ok({ agentId, name: displayName, token: issued.token }, 201);
+};
+
+function requireCredentialDb(deps: ApiDeps): NonNullable<ApiDeps["credentialDb"]> {
+  if (!deps.credentialDb) throw new GatewayError(503, "the Gateway credential store is unavailable");
+  return deps.credentialDb;
+}
+
+function nowMs(deps: ApiDeps): number {
+  return (deps.now ?? Date.now)();
+}
+
+export const restoreSystemIdentity: Handler = (ctx) =>
+  systemIdentityQuery(ctx, "local.system.restore", { name: ctx.params.name ?? "" }, ctx.params.name);
+
 export const getAgentLifecycleStatus: Handler = async ({ deps, params, req }) => {
   assertLifecycleOperator(req.caller);
   const query = agentLifecycleStatusQuerySchema.safeParse(req.query);
@@ -1830,6 +1991,7 @@ export const getAgentLifecycleStatus: Handler = async ({ deps, params, req }) =>
     fetched = await deps.daemonQuery<{ command: LifecycleCommandRow | null }>(
       "local.lifecycle.status",
       { commandId },
+      req.caller,
     );
   } catch (err) {
     throw mapDaemonQueryError(err);
@@ -2448,66 +2610,66 @@ function parseAgentMemoryId(raw: string | undefined): string {
   return raw;
 }
 
-export const getAdminAgentMemory: Handler = async ({ deps }) => {
+export const getAdminAgentMemory: Handler = async ({ deps, req }) => {
   if (!deps.daemonQuery) {
     throw new GatewayError(503, "daemon IPC query is unavailable");
   }
   try {
-    return ok(await deps.daemonQuery("local.settings.agentMemory.get", {}));
+    return ok(await deps.daemonQuery("local.settings.agentMemory.get", {}, req.caller));
   } catch (err) {
     throw mapDaemonQueryError(err);
   }
 };
 
-export const putAdminAgentMemory: Handler = async ({ deps, ...rest }) => {
+export const putAdminAgentMemory: Handler = async ({ deps, req, ...rest }) => {
   if (!deps.daemonQuery) {
     throw new GatewayError(503, "daemon IPC query is unavailable");
   }
-  const body = parseBody({ deps, ...rest }, agentMemorySettingsSchema);
+  const body = parseBody({ deps, req, ...rest }, agentMemorySettingsSchema);
   try {
-    return ok(await deps.daemonQuery("local.settings.agentMemory.set", body));
+    return ok(await deps.daemonQuery("local.settings.agentMemory.set", body, req.caller));
   } catch (err) {
     throw mapDaemonQueryError(err);
   }
 };
 
-export const getAdminAgentMemoryAgent: Handler = async ({ deps, params }) => {
+export const getAdminAgentMemoryAgent: Handler = async ({ deps, req, params }) => {
   if (!deps.daemonQuery) {
     throw new GatewayError(503, "daemon IPC query is unavailable");
   }
   const agentId = parseAgentMemoryId(params.agentId);
   try {
-    return ok(await deps.daemonQuery("local.settings.agentMemory.getAgent", { agentId }));
+    return ok(await deps.daemonQuery("local.settings.agentMemory.getAgent", { agentId }, req.caller));
   } catch (err) {
     throw mapDaemonQueryError(err);
   }
 };
 
-export const putAdminAgentMemoryAgent: Handler = async ({ deps, params, ...rest }) => {
+export const putAdminAgentMemoryAgent: Handler = async ({ deps, req, params, ...rest }) => {
   if (!deps.daemonQuery) {
     throw new GatewayError(503, "daemon IPC query is unavailable");
   }
   const agentId = parseAgentMemoryId(params.agentId);
-  const body = parseBody({ deps, params, ...rest }, agentMemoryAgentOverrideSchema);
+  const body = parseBody({ deps, req, params, ...rest }, agentMemoryAgentOverrideSchema);
   try {
     return ok(
       await deps.daemonQuery("local.settings.agentMemory.setAgent", {
         agentId,
         ...body,
-      }),
+      }, req.caller),
     );
   } catch (err) {
     throw mapDaemonQueryError(err);
   }
 };
 
-export const deleteAdminAgentMemoryAgent: Handler = async ({ deps, params }) => {
+export const deleteAdminAgentMemoryAgent: Handler = async ({ deps, req, params }) => {
   if (!deps.daemonQuery) {
     throw new GatewayError(503, "daemon IPC query is unavailable");
   }
   const agentId = parseAgentMemoryId(params.agentId);
   try {
-    return ok(await deps.daemonQuery("local.settings.agentMemory.deleteAgent", { agentId }));
+    return ok(await deps.daemonQuery("local.settings.agentMemory.deleteAgent", { agentId }, req.caller));
   } catch (err) {
     throw mapDaemonQueryError(err);
   }

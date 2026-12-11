@@ -59,7 +59,7 @@ it("uses validated bearer family; refresh preserves it but an independent same-n
   await expect(f.resolve(request(undefined, `Bearer ${a.accessToken}`), binding, "connect")).rejects.toThrow();
   f.setTime(next.expiresAt);
   await expect(f.resolve(request(undefined, `Bearer ${next.accessToken}`), binding, "connect")).rejects.toThrow();
-  f.setTime(10_000); await f.db.execute({ sql: "UPDATE rest_bearer_token SET revoked_at=1 WHERE token_id=?", args: [next.tokenId] });
+  f.setTime(10_000); await f.db.execute({ sql: "UPDATE credentials SET revoked_at=1 WHERE credential_id=?", args: [next.tokenId] });
   await expect(f.resolve(request(undefined, `Bearer ${next.accessToken}`), binding, "connect")).rejects.toThrow();
 });
 
@@ -94,7 +94,7 @@ it("requires explicit trusted local mode and durable instance; never accepts amb
 
 it("does not turn ownership into scope/target access and sanitizes unavailable-store failures", async () => {
   const f = await fixture(); const b = await f.issue();
-  await f.db.execute("UPDATE rest_bearer_token SET actor_kind='local.agent',actor_tier='agent',scopes_json='[\"agent:read\"]'");
+  await f.db.execute("UPDATE credentials SET scopes_json='[\"agent:read\"]', metadata_json=json_set(metadata_json,'$.actor_kind','local.agent','$.actor_tier','agent') WHERE kind='bearer'");
   await expect(f.resolve(request(undefined, `Bearer ${b.accessToken}`), binding, "connect")).rejects.toThrow();
   await expect(f.resolve(request(undefined, `Bearer ${b.accessToken}`), binding, "read")).rejects.toThrow();
   const broken = makeAcpContextOwnerResolver({ ...f.deps, db: async (): Promise<Client> => { throw new Error("secret credential store path"); } });

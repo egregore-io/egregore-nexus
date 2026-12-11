@@ -750,10 +750,7 @@ async fn correlation_owned(
             .and_then(nexus_contracts::entity_kind::parse)
             != Some((requester.locality, requester.kind))
         || caller.caller_tier.as_deref()
-            != Some(match requester.tier {
-                Tier::Admin => "admin",
-                Tier::Agent => "agent",
-            })
+            != Some(requester.tier.token())
     {
         return Ok(false);
     }
@@ -762,7 +759,10 @@ async fn correlation_owned(
         .as_deref()
         .filter(|key| !key.is_empty())
     {
-        return Ok(caller.caller_client_key.as_deref() == Some(key)
+        return Ok(caller
+            .caller_client_key
+            .as_deref()
+            .is_some_and(|stored| crate::client_key::same_handle(stored, key))
             && requester
                 .principal_id
                 .as_deref()

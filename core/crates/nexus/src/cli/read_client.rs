@@ -1428,10 +1428,7 @@ impl ReadCaller {
 }
 
 fn tier_from_store(value: &str) -> Tier {
-    match value {
-        "admin" => Tier::Admin,
-        _ => Tier::Agent,
-    }
+    Tier::from_stored(value)
 }
 
 fn source_from_row(row: nexus_store::repos::SourceRow) -> Source {
@@ -1461,6 +1458,7 @@ fn agent_summary_from_row(row: AgentRow, active_runtime: Option<AgentRuntimeRow>
         tier: Some(row.tier),
         disabled: row.disabled_at.is_some(),
         auto_reply,
+        default_mode: nexus_store::repos::parse_agent_default_mode(row.metadata_json.as_deref()),
         active_runtime: active_runtime.map(runtime_summary_from_row),
     }
 }

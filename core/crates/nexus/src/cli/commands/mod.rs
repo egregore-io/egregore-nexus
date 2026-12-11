@@ -9,6 +9,7 @@
 //! to, not a closed list.
 
 pub mod admin;
+pub mod admin_scripts;
 pub mod agents;
 pub mod attach;
 pub mod desktop;
@@ -85,6 +86,13 @@ pub mod parse {
             "co_owner" | "coowner" => Ok(AgentAccessRole::CoOwner),
             other => Err(format!("unknown access role '{other}' (viewer|co_owner)")),
         }
+    }
+
+    /// Parse a default approval mode (`auto`|`accept-edits`|`ask`|`skip-all`).
+    pub fn approval_mode(s: &str) -> Result<nexus_contracts::ApprovalMode, String> {
+        nexus_contracts::ApprovalMode::parse(s).ok_or_else(|| {
+            format!("unknown approval mode '{s}' (auto|accept-edits|ask|skip-all)")
+        })
     }
 
     /// Parse an auto-reply policy token (`off`|`humans`|`all`).

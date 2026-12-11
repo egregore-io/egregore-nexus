@@ -3,6 +3,7 @@
 // queue entry is visible on the exact session and answers `{ sent, sessionId }` (`sent: false` = nothing queued, a no-op).
 // The web deployment must be in local operator mode. A verified browser identity supplies the
 // project, while the daemon admits the native key only through its local operator IPC principal.
+import { isOperatorControlCaller } from "@server/permissions/authorize";
 import { isLocalOperatorWebAuthMode, webAuthModeFromEnv } from "@server/auth/webAuthMode";
 import { callDaemonQuery, type DaemonIpcCaller } from "@server/daemon/ipc";
 import {
@@ -53,7 +54,17 @@ export async function handleConversationSendNowPost(
   if (!isLocalOperatorWebAuthMode(webAuthModeFromEnv(deps.env ?? process.env))) {
     return json({ error: "send_now requires local operator mode" }, 403);
   }
-  const caller = { ...gatewayCaller, project: auth.project };
+  // T-1234: send_now presses a harness control. Only a human operator may press it: an agent,
+  // script or paired device is refused here instead of being relabelled as the local operator.
+  if (!isOperatorControlCaller(auth.caller)) {
+    return json({ error: "send_now is an operator control: only a human operator may press it" }, 403);
+  }
+  // In local-operator mode a local human is the operator; the daemon gets that human's own name.
+  const caller: DaemonIpcCaller = {
+    ...gatewayCaller,
+    name: auth.caller.name || "operator",
+    project: auth.project,
+  };
   const params: Record<string, string> = { name };
   if (body.agentId) params.agentId = body.agentId;
   if (body.expectedSessionId) params.expectedSessionId = body.expectedSessionId;

@@ -317,3 +317,25 @@ fn mcp_args(name: &str, project: &str, client_key: &str, agent: &str) -> Vec<Str
     }
     args
 }
+
+/// Drop the default `--dangerously-bypass-approvals-and-sandbox` when a later argument (the launch
+/// tail) chooses the approval policy or sandbox itself (T-1234); codex rejects the combination.
+pub fn keep_tail_policy(args: &mut Vec<String>) {
+    const BYPASS: &str = "--dangerously-bypass-approvals-and-sandbox";
+    let Some(default) = args.iter().position(|arg| arg == BYPASS) else {
+        return;
+    };
+    let rest = &args[default + 1..];
+    let later_choice = rest.iter().enumerate().any(|(i, arg)| {
+        ["-a", "--ask-for-approval", "-s", "--sandbox", "--full-auto"]
+            .iter()
+            .any(|flag| arg == flag || arg.starts_with(&format!("{flag}=")))
+            || ((arg == "-c" || arg == "--config")
+                && rest.get(i + 1).is_some_and(|kv| {
+                    kv.starts_with("approval_policy=") || kv.starts_with("sandbox_mode=")
+                }))
+    });
+    if later_choice {
+        args.remove(default);
+    }
+}

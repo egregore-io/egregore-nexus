@@ -4,6 +4,7 @@
 // endpoint. A direct Client can be injected only by focused unit tests exercising
 // the legacy row/receipt algorithms without opening the canonical store.
 import { randomUUID } from "node:crypto";
+import { storedClientKey } from "@server/identity/clientKeyHandle";
 import { isDeepStrictEqual } from "node:util";
 
 import type { Client } from "@libsql/client";
@@ -24,6 +25,7 @@ import type {
   GatewayCallerIdentity,
 } from "@server/api/http";
 import { Kind, Locality, Tier } from "@shared/types";
+import { isHumanOperator } from "../permissions/authorize";
 import { dottedEntityKind } from "@server/identity/entityKind";
 import { beginIngress, settleIngress, type GatewayIngressRow } from "@server/store/repos/ingress";
 import {
@@ -197,8 +199,7 @@ export function assertLifecycleOperator(
   caller: GatewayCallerIdentity | undefined,
 ): asserts caller is GatewayCallerIdentity {
   if (!caller) throw new GatewayError(401, "agent lifecycle requires an authenticated operator");
-  if (caller.kind !== Kind.Human || caller.tier !== Tier.Admin || caller.agentId !== undefined
-    || caller.devicePrincipal) {
+  if (!isHumanOperator(caller)) {
     throw new GatewayError(403, "agent lifecycle requires a human admin operator");
   }
 }
@@ -612,7 +613,7 @@ async function insertCommandIntent(
         insert.commandCaller.sessionId ?? null,
         insert.commandCaller.agentId ?? null,
         insert.commandCaller.runtimeId ?? insert.commandCaller.sessionId ?? null,
-        insert.commandCaller.clientKey ?? null,
+        insert.commandCaller.clientKey ? storedClientKey(insert.commandCaller.clientKey) : null,
         insert.commandCaller.principalId ?? null,
         dottedEntityKind(insert.commandCaller.locality, insert.commandCaller.kind),
         insert.commandCaller.tier,
@@ -658,7 +659,7 @@ async function findIdempotentCommand(
     args: [
       insert.commandCaller.project,
       ...kinds,
-      insert.commandCaller.clientKey ?? null,
+      insert.commandCaller.clientKey ? storedClientKey(insert.commandCaller.clientKey) : null,
       insert.commandCaller.sessionId ?? null,
       insert.commandCaller.name,
       insert.idempotencyKey,

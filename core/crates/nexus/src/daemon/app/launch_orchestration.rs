@@ -409,6 +409,10 @@ impl AppState {
             &registered,
             observation.take(),
         ));
+        // T-1234: the agent's default approval mode, applied once the ACP session is open.
+        let initial_session_mode = self
+            .acp_initial_mode(Some(identity.agent_id.as_str()), req.kind.as_str(), None)
+            .await;
         let opened = match committed {
             Ok(()) => {
                 agent
@@ -423,6 +427,7 @@ impl AppState {
                         req.initial_prompt.is_some(),
                         lifecycle.clone(),
                         mcp_hub,
+                        initial_session_mode,
                     )
                     .await
             }
@@ -640,6 +645,14 @@ impl AppState {
             .cloned()
             .chain(launch_spec.extra_args.iter().cloned())
             .collect();
+        // T-1234: the agent's default approval mode, unless the tail chose one explicitly.
+        let effective_harness_args = self
+            .launch_tail_with_default_mode(
+                Some(identity.agent_id.as_str()),
+                req.kind.as_str(),
+                &effective_harness_args,
+            )
+            .await;
 
         if req.initial_prompt.is_some()
             && (claude_resume_session_id(&req.harness_args).is_some()

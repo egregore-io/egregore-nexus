@@ -265,7 +265,9 @@ async fn antigravity_split_identity_capsule_migrates_and_manual_reverse_restores
             "SELECT json_array(native_resume_key,client_key,updated_at) FROM identity_sessions"
         )
         .await,
-        r#"["native-antigravity","fixture-key",85]"#
+        // The reopen also hashes the legacy plaintext client key in place (T-1234); every other
+        // column keeps its value.
+        format!(r#"["native-antigravity","{}",85]"#, nexus_store::client_key::hash("fixture-key"))
     );
     assert_eq!(agy_non_token_witness(store).await, witness);
     // Exact manual reverse statements documented for an operator's split identity file.

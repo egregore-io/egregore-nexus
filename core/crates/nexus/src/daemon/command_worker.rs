@@ -2381,8 +2381,9 @@ async fn resolve_command_caller_with_kind(
         ));
     };
 
+    // The intent carries the stored (hashed) handle, never the presented key.
     let Some(session) = sessions
-        .find_by_client_key_any_project(client_key)
+        .find_by_stored_client_key_any_project(client_key)
         .await
         .map_err(|e| e.to_contract_error())?
     else {
@@ -2508,10 +2509,9 @@ async fn resolve_restart_validated_human_caller(
     if row.caller_runtime_id.as_deref() != Some(session_id) {
         return Ok(None);
     }
-    let tier = match row.caller_tier.as_deref() {
-        Some("admin") => Tier::Admin,
-        Some("agent") => Tier::Agent,
-        _ => return Ok(None),
+    let tier = match row.caller_tier.as_deref().and_then(Tier::from_token) {
+        Some(tier) => tier,
+        None => return Ok(None),
     };
     Ok(Some(Caller {
         agent_id: None,
@@ -2749,10 +2749,7 @@ fn unauthorized_command_caller(message: impl Into<String>) -> ContractError {
 }
 
 fn tier_from_session(session: &SessionRow) -> Tier {
-    match session.tier.as_str() {
-        "admin" => Tier::Admin,
-        _ => Tier::Agent,
-    }
+    Tier::from_stored(session.tier.as_str())
 }
 
 fn validate_command_caller_row(

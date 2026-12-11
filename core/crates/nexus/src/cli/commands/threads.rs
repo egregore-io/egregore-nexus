@@ -30,8 +30,8 @@ pub enum ThreadCmd {
     Join { name: String },
     /// Leave a thread (caller).
     Leave { name: String },
-    /// Rename a thread. Order: `<name> <new-name>`. Admin-tier callers only; daemon policy
-    /// enforces the gate.
+    /// Rename a thread. Order: `<name> <new-name>`. Admin or system-tier callers only; daemon
+    /// policy enforces the gate.
     Rename { name: String, new_name: String },
     /// Archive a thread so it no longer receives posts or appears in active lists.
     Archive { name: String },

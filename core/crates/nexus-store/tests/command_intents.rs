@@ -1560,6 +1560,8 @@ async fn null_session_inbox_consume_claims_are_expired() {
 }
 
 #[tokio::test]
+// Raw session fixtures below hold the hashed handle the store keeps at rest
+// (sha256:33ca39e7... = hash("ck_human")); a plaintext fixture would never match a stored intent.
 async fn stale_client_key_inbox_consume_without_session_id_is_expired() {
     let store = migrated().await;
     store
@@ -1567,7 +1569,7 @@ async fn stale_client_key_inbox_consume_without_session_id_is_expired() {
         .execute(
             "INSERT INTO sessions (session_id, name, kind, tier, project, presence, paused, \
              client_key, last_heartbeat, created_at) VALUES ('s_dead_keyed', 'dead-keyed', \
-             'agent', 'agent', 'default', 'online', 0, 'ck_human', 100, 1)",
+             'agent', 'agent', 'default', 'online', 0, 'sha256:33ca39e7ac15e056c25c6a090ffea398c4a8041dd52faec8f50a86b7d2329eea', 100, 1)",
             (),
         )
         .await
@@ -1608,7 +1610,7 @@ async fn fresh_client_key_inbox_consume_without_session_id_is_not_expired() {
         .execute(
             "INSERT INTO sessions (session_id, name, kind, tier, project, presence, paused, \
              client_key, last_heartbeat, created_at) VALUES ('s_live_keyed', 'live-keyed', \
-             'agent', 'agent', 'default', 'online', 0, 'ck_human', 240, 1)",
+             'agent', 'agent', 'default', 'online', 0, 'sha256:33ca39e7ac15e056c25c6a090ffea398c4a8041dd52faec8f50a86b7d2329eea', 240, 1)",
             (),
         )
         .await
@@ -1644,7 +1646,7 @@ async fn fresh_client_key_in_another_project_is_not_expired() {
             "INSERT INTO sessions (session_id, name, kind, tier, project, presence, paused, \
              client_key, last_heartbeat, created_at) VALUES ('s_cross_project_keyed', \
              'cross-project-keyed', 'agent', 'agent', 'actual-project', 'online', 0, \
-             'ck_cross_project', 240, 1)",
+             'sha256:7466e5936de43189da907535b22d240483dc992e008f18360fdba7e2c5b15ead', 240, 1)",
             (),
         )
         .await

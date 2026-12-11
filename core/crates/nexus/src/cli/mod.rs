@@ -303,6 +303,11 @@ pub async fn run(cli: Cli) -> ExitCode {
         Command::Search(a) => run_msg(MsgCmd::Search(a), json).await,
         Command::History(a) => run_msg(MsgCmd::History(a), json).await,
         Command::Read(a) => run_msg(MsgCmd::Read(a), json).await,
+        // Script management is operator-only and talks to the daemon as the local operator, so
+        // it never resolves an agent store client.
+        Command::Admin(commands::admin::AdminCmd::Scripts { cmd }) => {
+            commands::admin_scripts::run(cmd, json).await
+        }
         Command::Admin(c) => match resolve_store_client().await {
             Ok(store) => commands::admin::run(&store, c, json).await,
             Err(e) => render::finish::<serde_json::Value>(Err(e), json),

@@ -8,6 +8,7 @@ import { createHmac } from "node:crypto";
 import { createClient, type Client } from "@libsql/client";
 
 import { initSchema } from "@server/conversation/store";
+import { hashClientKey } from "@server/identity/clientKeyHandle";
 import { seedDb } from "@drizzle/__mocks__/seedDb";
 import { registerHuman } from "@server/identity/human";
 import { currentBearer, issueBearerToken } from "@server/identity/bearer";
@@ -67,7 +68,7 @@ it("preserves dotted bearer locality through the stored caller evidence", async 
     kind: Kind.Human,
     locality: Locality.External,
   });
-  expect((await db.execute("SELECT actor_kind FROM rest_bearer_token")).rows[0]?.actor_kind)
+  expect((await db.execute("SELECT json_extract(metadata_json, '$.actor_kind') AS actor_kind FROM credentials WHERE kind = 'bearer'")).rows[0]?.actor_kind)
     .toBe("external.human");
   db.close();
 });
@@ -501,7 +502,7 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
       db,
       commands: seedCommands,
       genId: () => `id_${++idSeq}`,
-      now: () => 1_000_000,
+      now: () => Date.now(),
     });
 
     const dispatch = makeDispatch({
@@ -541,7 +542,11 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
       caller_tier: "admin",
       idempotency_key: "web:post:backend:client-1",
     });
-    expect(String(row.caller_client_key)).toMatch(/^id_/);
+    // T-1234: intents carry the hashed session handle, never the plaintext key.
+    const human = await db.execute({ sql: "SELECT client_key FROM human_user WHERE name = ?", args: ["alice"] });
+    const aliceKey = String(human.rows[0]?.client_key);
+    expect(aliceKey).toMatch(/^id_/);
+    expect(row.caller_client_key).toBe(hashClientKey(aliceKey));
     expect(JSON.parse(String(row.request_json))).toEqual({
       to: { verb: "post", thread: "backend" },
       body: "hello",
@@ -557,7 +562,7 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
       db,
       commands: seedCommands,
       genId: () => `rebind_id_${++idSeq}`,
-      now: () => 1_000_000,
+      now: () => Date.now(),
     });
     const calls: Array<{ kind: string; request: unknown; caller: unknown }> = [];
 

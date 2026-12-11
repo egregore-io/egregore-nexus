@@ -1,0 +1,122 @@
+/**
+ * T-1234: the one permission module (Earl 12-10: bundled with the Gateway; the daemon stays a
+ * broker). Every permission decision is `authorize(principal, action, context)`; callers name an
+ * action and never re-derive tier, scope or locality rules themselves.
+ *
+ * Tiers: `admin` passes every tier gate; `system` (an SDK script's own tier) has the user's reach
+ * (`userReach` actions, list A) and never an admin action; `agent` passes agent-tier gates only.
+ */
+import { Kind, Locality, Tier } from "@shared/types";
+import type { GatewayCallerIdentity, PrincipalScope } from "../api/http";
+import {
+  principalHasScope,
+  principalMeetsTier,
+  tierHasUserReach,
+} from "../auth/principal";
+import { isOwnerPasskeyCaller } from "../devices/auth";
+import actionTable from "./actions.json";
+
+export interface ActionRule {
+  scope: PrincipalScope;
+  tier: Tier;
+  /** Also open to the user's reach (a system identity) on an admin-tier action. Never an admin command. */
+  userReach?: boolean;
+  /** Only a local principal (or the owner's passkey session) may act. */
+  localOnly?: boolean;
+  /** Needs the request-level local human admin / local operator check. */
+  localLinkAdmin?: boolean;
+}
+
+const { $comment: _comment, ...actionRules } = actionTable;
+
+/** The one permission table (actions.json, shared with the daemon). */
+export const ACTIONS = actionRules as unknown as { [K in keyof typeof actionRules]: ActionRule };
+
+export type Action = keyof typeof ACTIONS;
+
+export interface AuthorizeContext {
+  /** Request-level check for `localLinkAdmin` actions (socket provenance, web auth mode). */
+  localLinkAdmin?: () => boolean;
+}
+
+export type Decision =
+  | { allow: true }
+  | { allow: false; status: 403; reason: "tier" | "locality" | "scope" | "link-admin"; message: string };
+
+/** The tier half of a rule; the daemon applies exactly this half (nexus-identity permissions.rs). */
+function passesTier(principal: GatewayCallerIdentity | undefined, rule: ActionRule): boolean {
+  return principalMeetsTier(principal, rule.tier)
+    || (rule.userReach === true && tierHasUserReach(principal?.tier));
+}
+
+export function authorize(
+  principal: GatewayCallerIdentity | undefined,
+  action: Action,
+  context: AuthorizeContext = {},
+): Decision {
+  // An absent principal fails closed the same way routes did before this module: it ranks as
+  // agent for tier gates and holds no scope.
+  const rule: ActionRule = ACTIONS[action];
+  if (!passesTier(principal, rule)) {
+    return { allow: false, status: 403, reason: "tier", message: `requires ${rule.tier} tier` };
+  }
+  if (
+    rule.localOnly &&
+    !isOwnerPasskeyCaller(principal) &&
+    (principal?.locality ?? Locality.Local) !== Locality.Local
+  ) {
+    return { allow: false, status: 403, reason: "locality", message: "requires a local operator" };
+  }
+  if (!principalHasScope(principal, rule.scope)) {
+    return { allow: false, status: 403, reason: "scope", message: `missing required scope: ${rule.scope}` };
+  }
+  if (rule.localLinkAdmin && !(context.localLinkAdmin?.() ?? false)) {
+    return {
+      allow: false, status: 403, reason: "link-admin",
+      message: "peer link administration requires a local human admin or local operator",
+    };
+  }
+  return { allow: true };
+}
+
+/** The owner and session facts an agent-targeted decision needs. */
+export interface AgentTarget {
+  tier?: string;
+  sessionKind?: string;
+  sessionTier?: string;
+}
+
+/** Admin-tier agents and human sessions are protected: only a human admin reaches them unasked. */
+export function isProtectedAgentTarget(target: AgentTarget): boolean {
+  return target.tier === Tier.Admin || target.sessionKind === Kind.Human || target.sessionTier === Tier.Admin;
+}
+
+/**
+ * Reach over another agent without ownership or a grant (observe or control). A human admin
+ * reaches every agent; an admin agent or a system identity (the user's reach, list A) reaches
+ * unprotected agents; a device principal never does.
+ */
+export function hasReachOverAgent(principal: GatewayCallerIdentity | undefined, target: AgentTarget): boolean {
+  if (!principal || principal.devicePrincipal) return false;
+  if (principal.tier === Tier.Admin && principal.kind === Kind.Human) return true;
+  return passesTier(principal, ACTIONS["agent.reach"]) && !isProtectedAgentTarget(target);
+}
+
+/** T-1234: an operator control (send-now presses a harness key in someone's terminal) is a human's
+ *  act: never an agent, a script or system identity, or a device. One predicate for every path:
+ *  REST send_now, the Gateway ACP channel and the AG-UI bridge. */
+export function isOperatorControlCaller(principal: GatewayCallerIdentity | undefined): boolean {
+  return Boolean(principal && principal.kind === Kind.Human && !principal.devicePrincipal);
+}
+
+/** Operator lifecycle (restart, stop, resume, delete) needs an explicit human admin: never an
+ *  agent, a system identity or a device, and an absent kind is never human authority. */
+export function isHumanOperator(principal: GatewayCallerIdentity | undefined): boolean {
+  return Boolean(
+    principal &&
+      principal.kind === Kind.Human &&
+      principal.tier === Tier.Admin &&
+      principal.agentId === undefined &&
+      !principal.devicePrincipal,
+  );
+}

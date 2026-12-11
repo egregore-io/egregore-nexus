@@ -14,6 +14,8 @@
 
 mod binding;
 mod error;
+pub mod agent_access;
+pub mod permissions;
 pub mod presence;
 pub mod registry;
 pub mod service;

@@ -608,6 +608,26 @@ where
                 let response = failure(request.request_id, codes::UNAUTHORIZED, denial.message());
                 return write_connection_response(&mut stream, &state, &response).await;
             }
+        } else if let Some(key) = request
+            .caller
+            .as_ref()
+            .and_then(|caller| caller.client_key.as_deref())
+            .filter(|key| !key.is_empty())
+        {
+            // Same session-handle process binding as every other request (T-1234): this method is
+            // served before the ordinary request path, so it must not become a bypass for a
+            // handle copied out of an agent's environment.
+            if let Err(denied) = Box::pin(enforce_handle_binding(
+                &state,
+                key,
+                &provenance,
+                probe.as_ref(),
+            ))
+            .await
+            {
+                let response = failure(request.request_id, codes::UNAUTHORIZED, denied.message());
+                return write_connection_response(&mut stream, &state, &response).await;
+            }
         }
         let DaemonIpcCall::Query { params, .. } = request.call else {
             unreachable!()
@@ -772,6 +792,41 @@ pub async fn handle_request_with_provenance(
     handle_request_inner(state, expected_token, request, provenance, probe, None).await
 }
 
+/// A handle minted for a daemon-launched runtime is only usable from that runtime's process tree
+/// (T-1234). The bound root is the pid the launcher recorded in the runtime process ledger.
+/// Callers with no bound root (operator, humans, adopted sessions, a dead root) keep today's
+/// checks, and so does the Gateway, which forwards handles under the IPC token.
+async fn enforce_handle_binding(
+    state: &AppState,
+    key: &str,
+    provenance: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe,
+) -> Result<(), super::handle_binding::HandleBindingDenied> {
+    // Connection kinds without a peer pid source never need the lookup.
+    if !matches!(
+        provenance,
+        PeerProvenance::UnixSocket { .. } | PeerProvenance::Missing
+    ) {
+        return Ok(());
+    }
+    let Ok(Some(session)) = Sessions::new(&state.store)
+        .find_by_client_key_any_project(key)
+        .await
+    else {
+        return Ok(());
+    };
+    let root = nexus_store::repos::AgentRuntimes::new(&state.store)
+        .find_by_runtime_id(&session.session_id.0)
+        .await
+        .ok()
+        .flatten()
+        .filter(|runtime| runtime.active && runtime.stopped_at.is_none())
+        .and_then(|runtime| runtime.runtime_process_ids())
+        .map(|ids| ids.os_pid);
+    let forwarder = super::handle_binding::gateway_pid(&crate::daemon::lifecycle::nexus_home());
+    super::handle_binding::verify_handle_binding(provenance, root, forwarder, probe)
+}
+
 async fn handle_request_inner(
     state: &AppState,
     expected_token: &str,
@@ -805,6 +860,15 @@ async fn handle_request_inner(
     {
         if let Err(denial) = verify_operator_provenance_with_probe(provenance, probe) {
             return failure(request_id, codes::UNAUTHORIZED, denial.message());
+        }
+    } else if let Some(key) = request
+        .caller
+        .as_ref()
+        .and_then(|caller| caller.client_key.as_deref())
+        .filter(|key| !key.is_empty())
+    {
+        if let Err(denied) = Box::pin(enforce_handle_binding(state, key, provenance, probe)).await {
+            return failure(request_id, codes::UNAUTHORIZED, denied.message());
         }
     }
 
@@ -846,8 +910,15 @@ async fn handle_request_inner(
             .await
         }
         DaemonIpcCall::Query { method, params } => {
-            handle_query_boxed(state, request_id, request.caller, method, params, boot_secrets)
-                .await
+            handle_query_boxed(
+                state,
+                request_id,
+                request.caller,
+                method,
+                params,
+                boot_secrets,
+            )
+            .await
         }
     }
 }
@@ -990,7 +1061,10 @@ async fn handle_query(
     boot_secrets: Option<&DaemonIpcBootSecrets>,
 ) -> DaemonIpcResponse {
     if method == "local.operator.token" {
-        if !caller.as_ref().is_some_and(is_local_operator) {
+        if !caller
+            .as_ref()
+            .is_some_and(is_local_operator_or_gateway_service)
+        {
             return failure(
                 request_id,
                 codes::FORBIDDEN,
@@ -1019,6 +1093,27 @@ async fn handle_query(
                 "project": project,
             }),
         );
+    }
+    if method.starts_with(super::system_identities::METHOD_PREFIX) {
+        // T-898: system identities are created and controlled only with local operator proof.
+        if !caller.as_ref().is_some_and(is_local_operator) {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                format!("{method} requires local operator authority"),
+            );
+        }
+        let caller = caller.expect("checked above");
+        let project = if caller.project.trim().is_empty() {
+            state.project.clone()
+        } else {
+            caller.project
+        };
+        return match super::system_identities::handle(&state.store, &method, params, &project).await
+        {
+            Ok(result) => DaemonIpcResponse::success(request_id, result),
+            Err(error) => store_failure(request_id, error),
+        };
     }
     if method == "local.peerVisibility.resolveGroup" {
         return peer_visibility_group::handle_query(state, request_id, caller, params).await;
@@ -1124,13 +1219,15 @@ async fn handle_query(
     }
     if matches!(
         method.as_str(),
-        "local.terminal.describe"
-            | "local.terminal.revivePlan"
-            | "local.terminal.switchSession"
+        "local.terminal.describe" | "local.terminal.revivePlan" | "local.terminal.switchSession"
     ) {
         return handle_local_terminal_query(state, request_id, caller, &method, &params).await;
     }
-    if method == "whoami" && caller.as_ref().is_some_and(is_local_operator_or_gateway_owner) {
+    if method == "whoami"
+        && caller
+            .as_ref()
+            .is_some_and(is_local_operator_or_gateway_owner)
+    {
         let caller = caller.expect("checked above");
         let (session_id, name) =
             if let Some(owner) = super::device_authority::gateway_owner_caller_from_ipc(&caller) {
@@ -1170,6 +1267,28 @@ async fn handle_query(
             }),
             None,
         ),
+        Some(evidence) if is_gateway_service(&evidence) => {
+            if !GATEWAY_SERVICE_RPC_METHODS.contains(&method.as_str()) {
+                return failure(
+                    request_id,
+                    codes::UNAUTHORIZED,
+                    format!("the Gateway service principal may not call {method}"),
+                );
+            }
+            (
+                Some(Caller {
+                    agent_id: None,
+                    session: SessionId(GATEWAY_SERVICE_SESSION_ID.into()),
+                    name: "Nexus Gateway".into(),
+                    project: evidence.project,
+                    tier: Tier::Admin,
+                    locality: Locality::Local,
+                    access: Some("gateway".into()),
+                    principal_id: Some("gateway".into()),
+                }),
+                None,
+            )
+        }
         Some(evidence)
             if super::device_authority::is_verified_gateway_owner_ipc_caller(&evidence) =>
         {
@@ -1508,7 +1627,10 @@ async fn handle_local_store_export_query(
     caller: Option<DaemonIpcCaller>,
     params: Value,
 ) -> DaemonIpcResponse {
-    if !caller.as_ref().is_some_and(is_local_operator) {
+    if !caller
+        .as_ref()
+        .is_some_and(is_local_operator_or_gateway_service)
+    {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
@@ -1630,7 +1752,10 @@ async fn handle_local_human_read_settlement(
     caller: Option<DaemonIpcCaller>,
     params: Value,
 ) -> DaemonIpcResponse {
-    if !caller.as_ref().is_some_and(is_local_operator) {
+    if !caller
+        .as_ref()
+        .is_some_and(is_local_operator_or_gateway_service)
+    {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
@@ -1956,7 +2081,11 @@ async fn resolve_queue_requester(
     let sessions = Sessions::new(&state.store).list_all().await.ok()?;
     if sessions
         .iter()
-        .filter(|row| row.client_key.as_deref() == Some(key))
+        .filter(|row| {
+            row.client_key
+                .as_deref()
+                .is_some_and(|stored| nexus_store::client_key::matches(stored, key))
+        })
         .count()
         != 1
     {
@@ -2085,7 +2214,10 @@ async fn handle_local_store_read_query(
     caller: Option<DaemonIpcCaller>,
     params: Value,
 ) -> DaemonIpcResponse {
-    if !caller.as_ref().is_some_and(is_local_operator) {
+    if !caller
+        .as_ref()
+        .is_some_and(is_local_operator_or_gateway_service)
+    {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
@@ -2221,7 +2353,10 @@ async fn handle_local_mcp_identity_query(
     caller: Option<DaemonIpcCaller>,
     params: Value,
 ) -> DaemonIpcResponse {
-    if !caller.as_ref().is_some_and(is_local_operator) {
+    if !caller
+        .as_ref()
+        .is_some_and(is_local_operator_or_gateway_service)
+    {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
@@ -2252,7 +2387,10 @@ async fn handle_local_daemon_status_query(
     request_id: String,
     caller: Option<DaemonIpcCaller>,
 ) -> DaemonIpcResponse {
-    if !caller.as_ref().is_some_and(is_local_operator) {
+    if !caller
+        .as_ref()
+        .is_some_and(is_local_operator_or_gateway_service)
+    {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
@@ -2682,7 +2820,10 @@ async fn handle_local_caller_resolve_query(
     caller: Option<DaemonIpcCaller>,
     params: Value,
 ) -> DaemonIpcResponse {
-    if !caller.as_ref().is_some_and(is_local_operator) {
+    if !caller
+        .as_ref()
+        .is_some_and(is_local_operator_or_gateway_service)
+    {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
@@ -2762,10 +2903,7 @@ async fn resolve_registered_client_key(
                 session: session.session_id.clone(),
                 name: agent.name.unwrap_or_else(|| session.display_name()),
                 project: agent.project,
-                tier: match session.tier.as_str() {
-                    "admin" => Tier::Admin,
-                    _ => Tier::Agent,
-                },
+                tier: Tier::from_stored(session.tier.as_str()),
                 locality: session
                     .entity_kind()
                     .map_err(|error| error.to_contract_error())?
@@ -2789,10 +2927,7 @@ async fn resolve_registered_client_key(
                     unauthorized("daemon IPC human caller session has no canonical name")
                 })?,
                 project: session.project.clone(),
-                tier: match session.tier.as_str() {
-                    "admin" => Tier::Admin,
-                    _ => Tier::Agent,
-                },
+                tier: Tier::from_stored(session.tier.as_str()),
                 locality: session
                     .entity_kind()
                     .map_err(|error| error.to_contract_error())?
@@ -2900,6 +3035,39 @@ fn is_local_operator(caller: &DaemonIpcCaller) -> bool {
         && caller.tier == Tier::Admin
 }
 
+/// T-1234: session id of the Gateway's own service principal on daemon IPC.
+pub const GATEWAY_SERVICE_SESSION_ID: &str = "gateway-service";
+
+/// T-1234: generic RPCs the Gateway service principal may call. Everything else is refused: the
+/// service is never the operator and never acts for a human.
+const GATEWAY_SERVICE_RPC_METHODS: &[&str] = &[
+    "hook.metadata.merge",
+    "source.list",
+    "source.show",
+    "source.token",
+];
+
+/// T-1234: the Gateway's own background principal (projection reads, device-authority sync, hook
+/// metadata merge, delivery settlement, caller resolution). It is an app, never a human, so it
+/// cannot satisfy [`is_local_operator`] or any human or operator check.
+pub(super) fn is_gateway_service(caller: &DaemonIpcCaller) -> bool {
+    caller.kind == Kind::App
+        && caller.locality == Locality::Local
+        && caller.device_authority.is_none()
+        && caller.client_key.is_none()
+        && caller.agent_id.is_none()
+        && caller.session_id.as_deref() == Some(GATEWAY_SERVICE_SESSION_ID)
+        && caller
+            .runtime_id
+            .as_deref()
+            .is_none_or(|runtime| runtime == GATEWAY_SERVICE_SESSION_ID)
+}
+
+/// T-1234: Gateway-internal daemon methods admit the local operator or the Gateway service.
+fn is_local_operator_or_gateway_service(caller: &DaemonIpcCaller) -> bool {
+    is_local_operator(caller) || is_gateway_service(caller)
+}
+
 fn is_local_operator_or_gateway_owner(caller: &DaemonIpcCaller) -> bool {
     is_local_operator(caller)
         || super::device_authority::is_verified_gateway_owner_ipc_caller(caller)
@@ -2912,7 +3080,10 @@ async fn handle_local_device_authority_query(
     method: &str,
     params: Value,
 ) -> DaemonIpcResponse {
-    if !caller.as_ref().is_some_and(is_local_operator) {
+    if !caller
+        .as_ref()
+        .is_some_and(is_local_operator_or_gateway_service)
+    {
         return failure(
             request_id,
             codes::FORBIDDEN,
@@ -3032,7 +3203,12 @@ async fn handle_local_device_authority_query(
                 Ok(policy) => policy,
                 Err(error) => return store_failure(request_id, error.to_contract_error()),
             };
-            let device = match req.device_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let device = match req
+                .device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(device_id) => match state.store.get_remote_device(device_id).await {
                     Ok(device) => device,
                     Err(error) => return store_failure(request_id, error.to_contract_error()),
@@ -3047,7 +3223,11 @@ async fn handle_local_device_authority_query(
                 }),
             )
         }
-        _ => failure(request_id, codes::METHOD_NOT_FOUND, "unknown deviceAuthority method"),
+        _ => failure(
+            request_id,
+            codes::METHOD_NOT_FOUND,
+            "unknown deviceAuthority method",
+        ),
     }
 }
 
@@ -3056,7 +3236,10 @@ async fn handle_local_runtime_subagents_query(
     request_id: String,
     caller: Option<DaemonIpcCaller>,
 ) -> DaemonIpcResponse {
-    if !caller.as_ref().is_some_and(is_local_operator) {
+    if !caller
+        .as_ref()
+        .is_some_and(is_local_operator_or_gateway_service)
+    {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
@@ -3260,12 +3443,11 @@ async fn command_row_for_acceptance(
             now(),
         )
         .await?;
-        let device_authority_json = serde_json::to_string(&verified.authority).map_err(|error| {
-            ContractError {
+        let device_authority_json =
+            serde_json::to_string(&verified.authority).map_err(|error| ContractError {
                 code: codes::INTERNAL_ERROR,
                 message: format!("serialize device authority: {error}"),
-            }
-        })?;
+            })?;
         let canonical = DaemonIpcCaller {
             name: Some(verified.caller.name),
             project: verified.caller.project,
@@ -3293,7 +3475,12 @@ async fn command_row_for_acceptance(
         || is_gateway_transport_external_principal(&kind, &evidence)
         || is_gateway_local_bus_bridge_principal(&kind, &evidence)
         || is_gateway_delegated_peer_principal(&kind, &evidence)
-        || super::peer_delivery_failure::valid_request(&kind, &evidence, &params, idempotency_key.as_deref())
+        || super::peer_delivery_failure::valid_request(
+            &kind,
+            &evidence,
+            &params,
+            idempotency_key.as_deref(),
+        )
     {
         return Ok((
             command_row(Some(evidence), command_id, kind, params, idempotency_key),
@@ -3450,7 +3637,12 @@ fn command_row(
         .clone()
         .or_else(|| caller.agent_id.clone())
         .or_else(|| caller.session_id.clone())
-        .or_else(|| caller.client_key.clone())
+        .or_else(|| {
+            caller
+                .client_key
+                .as_deref()
+                .map(nexus_store::client_key::to_stored)
+        })
         .unwrap_or_else(|| "anonymous".into());
     NewCommandIntent {
         command_id,
@@ -3488,10 +3680,7 @@ fn anonymous_caller() -> DaemonIpcCaller {
 }
 
 fn tier_token(tier: Tier) -> &'static str {
-    match tier {
-        Tier::Agent => "agent",
-        Tier::Admin => "admin",
-    }
+    tier.token()
 }
 
 fn session_queue_failure(request_id: String, error: nexus_common::NexusError) -> DaemonIpcResponse {

@@ -319,3 +319,22 @@ pub fn build_revive_tail(
     }
     tail
 }
+
+/// Drop the default `--permission-mode bypassPermissions` pair when a later argument (the
+/// launch tail) chooses the permission mode itself, so Claude sees exactly one choice (T-1234).
+pub fn keep_tail_permission_mode(args: &mut Vec<String>) {
+    let Some(default) = args
+        .windows(2)
+        .position(|pair| pair[0] == "--permission-mode" && pair[1] == "bypassPermissions")
+    else {
+        return;
+    };
+    let later_choice = args[default + 2..].iter().any(|arg| {
+        arg == "--permission-mode"
+            || arg.starts_with("--permission-mode=")
+            || arg == "--dangerously-skip-permissions"
+    });
+    if later_choice {
+        args.drain(default..default + 2);
+    }
+}

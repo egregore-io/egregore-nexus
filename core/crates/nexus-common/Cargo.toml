@@ -26,6 +26,16 @@ figment = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { workspace = true, features = ["async-secret-service", "tokio", "crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { workspace = true, features = ["apple-native"] }
+
+[target.'cfg(windows)'.dependencies.keyring]
+workspace = true
+features = ["windows-native"]
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

@@ -4,6 +4,7 @@
 // plain Node without TypeScript transforms or path aliases.
 
 import { randomUUID } from "node:crypto";
+import { agentAccessCaller, canAccessAgent, matchingGrants } from "../permissions/agentAccess";
 
 export const NOW_TOPICS = Object.freeze([
   "now.agent.status",
@@ -132,13 +133,6 @@ function parseGrants(raw, agentId) {
   return grants;
 }
 
-function isProtectedAgentObserveTarget(owner) {
-  return (
-    owner.tier === "admin"
-    || owner.sessionKind === "human"
-    || owner.sessionTier === "admin"
-  );
-}
 
 export function hasDeviceReadScope(dp) {
   if (!dp || !dp.scopes) return false;
@@ -168,43 +162,17 @@ export function isDeviceResourceAllowedSync(dp, kind, id) {
   return false;
 }
 
-function hasObserveAdminOverride(owner, caller) {
-  if (caller?.tier !== "admin") return false;
-  if (caller.devicePrincipal) return false;
-  if (caller.kind === "human") return true;
-  return !isProtectedAgentObserveTarget(owner);
-}
 
+/** T-1234 2(b): observation goes through the one shared agent-access rule (permissions/agentAccess). */
 export function canObserveOwnerSync(owner, caller, permittedGrants = []) {
   if (!caller) return false;
   if (caller.devicePrincipal && !hasDeviceReadScope(caller.devicePrincipal)) return false;
-  if (!owner || (!owner.ownerAgentId && !owner.ownerName)) return true;
-  if (owner.ownerAgentId) {
-    if (owner.ownerAgentId === caller.agentId) return true;
-  } else if (owner.ownerSessionId) {
-    if (owner.ownerSessionId === caller.sessionId) return true;
-  } else if (owner.ownerName === caller.name) {
-    return true;
-  }
-  if (hasObserveAdminOverride(owner, caller)) return true;
-  return permittedGrants.some((grant) => {
-    const principalMatches = grant.principalAgentId
-      ? grant.principalAgentId === caller.agentId
-      : grant.principalSessionId
-        ? grant.principalSessionId === caller.sessionId
-        : grant.principalName === caller.name;
-    return principalMatches && (grant.role === "viewer" || grant.role === "co_owner");
-  });
+  return canAccessAgent(caller, owner, permittedGrants, "observe");
 }
 
 function filterBoundObserveGrants(grants, caller) {
   if (!caller || !Array.isArray(grants)) return [];
-  return grants.filter((grant) =>
-    grant.principalProject === (caller.project ?? "default")
-    && (grant.role === "co_owner" || grant.role === "viewer")
-    && (!grant.principalAgentId || grant.principalAgentId === caller.agentId)
-    && (!grant.principalSessionId || grant.principalSessionId === caller.sessionId),
-  );
+  return matchingGrants(grants, agentAccessCaller(caller), "observe");
 }
 
 function isAgentMemberKind(kind) {
@@ -1298,6 +1266,10 @@ export function createGatewayNowStore(options = {}) {
       const autoReply = typeof rawAutoReply === "string" && ["off", "humans", "all"].includes(rawAutoReply.trim().toLowerCase())
         ? rawAutoReply.trim().toLowerCase()
         : (effectiveTransport === "acp" ? "humans" : "off");
+      // T-1234: the stored default approval mode, when the operator set one.
+      const rawMode = identity.metadata?.default_mode ?? identity.metadata?.defaultMode;
+      const modeToken = typeof rawMode === "string" ? rawMode.trim().toLowerCase().replace(/_/g, "-") : undefined;
+      const defaultMode = ["auto", "accept-edits", "ask", "skip-all"].includes(modeToken) ? modeToken : undefined;
       return {
         agent: {
           agentId: identity.agentId,
@@ -1306,6 +1278,7 @@ export function createGatewayNowStore(options = {}) {
           tier: identity.tier,
           disabled: identity.metadata?.disabledAt !== undefined && identity.metadata?.disabledAt !== null,
           autoReply,
+          ...(defaultMode ? { defaultMode } : {}),
           activeRuntime,
         },
         runtimes: list,
@@ -1482,7 +1455,8 @@ export function createGatewayNowStore(options = {}) {
       return false;
     }
     if (head.scope === "thread") {
-      if (isHumanAdmin) return true;
+      // A system identity sees every thread (list A) but never other agents' DMs (list B).
+      if (isHumanAdmin || caller.tier === "system") return true;
       const byId = head.threadId ? threadMembers.get(head.threadId) : undefined;
       const byName = head.threadName ? threadMembers.get(head.threadName) : undefined;
       const byTarget = head.target ? threadMembers.get(head.target) : undefined;

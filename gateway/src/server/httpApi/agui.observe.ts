@@ -16,6 +16,7 @@ import type { Client } from "@libsql/client";
 
 import { handleObserve, handleAgentSession } from "@server/agui/http";
 import { getReadDb } from "@drizzle/client";
+import { canAccessAgent } from "@server/permissions/agentAccess";
 import {
   agentAccessGrantsByAgentId,
   agentOwnerByName,
@@ -46,7 +47,7 @@ import { sharedDeviceSessionHub, type DeviceSessionHub } from "@server/devices/s
 import type { GatewayCallerIdentity } from "@server/api/http";
 import { getConversationStore } from "@server/conversation/store";
 import { COMMAND_KINDS, submitCommandIntent } from "@server/command/ingress";
-import { Kind, Locality, Tier } from "@shared/types";
+import { Kind, Locality } from "@shared/types";
 import {
   canonicalAgentAccessGrantsByAgentId,
   canonicalAgentSessionTarget,
@@ -174,22 +175,6 @@ function warmSession(
   ).catch(() => {});
 }
 
-function isProtectedAgentObserveTarget(agent: AgentOwnerRow): boolean {
-  return (
-    agent.tier === Tier.Admin ||
-    agent.sessionKind === Kind.Human ||
-    agent.sessionTier === Tier.Admin
-  );
-}
-
-function hasObserveAdminOverride(
-  agent: AgentOwnerRow,
-  identity: GatewayCallerIdentity,
-): boolean {
-  if (identity.tier !== Tier.Admin) return false;
-  if (identity.kind === Kind.Human) return true;
-  return !isProtectedAgentObserveTarget(agent);
-}
 
 /** Managed `/agent` panes allow the owner, explicit delegates, or #48-gated admin override. */
 export function canObserveAgentSession(
@@ -207,25 +192,8 @@ export function canObserveAgentSession(
     ) {
       return true;
     }
-  }
-  if (!agent || (!agent.ownerAgentId && !agent.ownerName)) return true;
-  if (agent.ownerAgentId) {
-    if (agent.ownerAgentId === identity.agentId) return true;
-  } else if (agent.ownerSessionId) {
-    if (agent.ownerSessionId === identity.sessionId) return true;
-  } else if (agent.ownerName === identity.name) {
-    return true;
-  }
-  if (hasObserveAdminOverride(agent, identity)) return true;
-  return grants.some((grant) => {
-      const principalMatches = grant.principalAgentId
-        ? grant.principalAgentId === identity.agentId
-        : grant.principalSessionId
-          ? grant.principalSessionId === identity.sessionId
-          : grant.principalName === identity.name;
-    return ( principalMatches && (grant.role === "viewer" || grant.role === "co_owner")
-    );
-  });
+  }  // T-1234 2(b): the one shared agent-access rule (permissions/agentAccess).
+  return canAccessAgent(identity, agent, grants, "observe");
 }
 
 /** Attach the immutable lane identity that WebSocket mutation handling binds once per socket. */

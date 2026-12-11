@@ -513,6 +513,7 @@ mod agents {
             disabled: false,
             active_runtime: Some(runtime()),
             auto_reply: None,
+            default_mode: Some(nexus_contracts::ApprovalMode::AcceptEdits),
         };
         let list = AgentRuntimeListResponse {
             agent_id: AgentId("a_1".into()),

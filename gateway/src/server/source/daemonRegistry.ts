@@ -3,6 +3,7 @@ import {
   DaemonIpcError,
   type DaemonIpcCallOptions,
   type DaemonIpcCaller,
+  GATEWAY_SERVICE_IPC_CALLER,
 } from "@server/daemon/ipc";
 import { GatewayError, type SourceRegistryReader } from "@server/api/http";
 import type { SourceRow, SourceSecretRow } from "@server/read/queries";
@@ -19,14 +20,7 @@ export interface DaemonSourceRegistryOptions {
   query?: Query;
 }
 
-const gatewayCaller: DaemonIpcCaller = {
-  name: "Nexus Gateway",
-  project: "default",
-  sessionId: "local-operator",
-  runtimeId: "local-operator",
-  kind: "human",
-  tier: "admin",
-};
+const gatewayCaller: DaemonIpcCaller = GATEWAY_SERVICE_IPC_CALLER;
 
 /**
  * Typed identity seam for notification sources.

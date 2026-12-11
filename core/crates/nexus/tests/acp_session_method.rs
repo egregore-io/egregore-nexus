@@ -484,3 +484,92 @@ async fn typed_and_picker_switch_share_bound_control_and_never_submit_a_turn() {
     }
     assert_eq!(*terminal.0.lock().unwrap(), vec![choice.clone(), choice]);
 }
+
+/// T-1234 2(b): the daemon applies the one shared agent-access rule, protection included. An
+/// admin-tier agent reaches only unprotected agents (as on the Gateway); the local operator, a
+/// human admin, reaches every agent. Before 2(b) the daemon's reach ignored protection.
+#[tokio::test]
+async fn t1234_admin_agent_reach_stops_at_protected_agents_on_the_daemon_too() {
+    let (mut state, store, mut caller) = fixture().await;
+    state.agent = Arc::new(NativeFixture::default());
+    Agents::new(&store)
+        .create(NewAgent {
+            agent_id: "agent-protected".into(),
+            project: "demo".into(),
+            name: Some("protected".into()),
+            default_harness: Some("claude".into()),
+            role: None,
+            tier: Some("admin".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    Sessions::new(&store)
+        .create(NewSession {
+            session_id: SessionId("runtime-protected".into()),
+            name: Some("protected".into()),
+            agent: Some("claude".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "admin".into(),
+            harness_session_id: None,
+            client_key: Some("protected-key".into()),
+            cwd: None,
+            project: "demo".into(),
+            transport: Some("acp".into()),
+        })
+        .await
+        .unwrap();
+    Sessions::new(&store)
+        .set_agent_id(&SessionId("runtime-protected".into()), "agent-protected")
+        .await
+        .unwrap();
+    AgentRuntimes::new(&store)
+        .create(NewAgentRuntime {
+            runtime_id: "runtime-protected".into(),
+            agent_id: "agent-protected".into(),
+            harness: "claude".into(),
+            cwd: None,
+            transport: Some("acp".into()),
+            presence: Some("online".into()),
+            active: true,
+        })
+        .await
+        .unwrap();
+    let protected = json!({"agentId":"agent-protected","expectedSessionId":"runtime-protected"});
+    let ordinary = json!({"agentId":"agent-config","expectedSessionId":"runtime-config"});
+    // An admin-tier agent (not a human): reaches the ordinary agent, not the protected one.
+    caller.agent_id = Some(nexus_contracts::AgentId("agent-admin".into()));
+    caller.session = SessionId("admin-agent-session".into());
+    caller.name = "admin-agent".into();
+    assert!(dispatch(
+        &state,
+        Some(caller.clone()),
+        request("agent.acp.state", ordinary)
+    )
+    .await
+    .error
+    .is_none());
+    assert_eq!(
+        dispatch(
+            &state,
+            Some(caller.clone()),
+            request("agent.acp.state", protected.clone())
+        )
+        .await
+        .error
+        .unwrap()
+        .code,
+        codes::UNAUTHORIZED
+    );
+    // The local operator (a human admin) reaches it.
+    caller.agent_id = None;
+    caller.session = SessionId("local-operator".into());
+    caller.name = "operator".into();
+    assert!(
+        dispatch(&state, Some(caller), request("agent.acp.state", protected))
+            .await
+            .error
+            .is_none()
+    );
+}

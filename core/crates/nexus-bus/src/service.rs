@@ -1765,9 +1765,7 @@ impl BusPort for Bus {
     /// memberships stay intact, only the display name changes.
     async fn rename_thread(&self, caller: &Caller, req: RenameThreadRequest) -> PortResult<()> {
         let result: Result<(), NexusError> = async {
-            if caller.tier != nexus_contracts::Tier::Admin {
-                return Err(NexusError::Unauthorized);
-            }
+            nexus_identity::permissions::authorize(caller, "thread.write")?;
 
             if req.name == req.new_name {
                 return Ok(());

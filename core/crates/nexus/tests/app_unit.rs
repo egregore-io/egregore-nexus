@@ -166,10 +166,7 @@ fn kind_token(kind: Kind) -> &'static str {
 }
 
 fn tier_token(tier: Tier) -> &'static str {
-    match tier {
-        Tier::Admin => "admin",
-        Tier::Agent => "agent",
-    }
+    tier.token()
 }
 
 /// Build a minimal in-memory store suitable for wiring tests (no live I/O).

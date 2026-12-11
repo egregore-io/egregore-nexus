@@ -1021,7 +1021,11 @@ impl AppState {
                 }
                 let fresh_kind = harness_from_token(fresh_row.agent.as_deref());
                 let fresh_name = fresh_row.name.as_deref().unwrap_or(&name);
-                let fresh_ck = fresh_row.client_key.as_deref().unwrap_or(&sid.0);
+                let fresh_ck_owned = self
+                    .launch_client_key(sid)
+                    .await
+                    .map_err(|e| PlanRejection::Ineligible(e.to_contract_error()))?;
+                let fresh_ck = fresh_ck_owned.as_str();
                 self.revive_readiness_for_row(&fresh_row)
                     .await
                     .map_err(PlanRejection::ReadinessHold)?;
@@ -1126,6 +1130,14 @@ impl AppState {
                 } else {
                     (Vec::new(), None)
                 };
+                // T-1234: the agent's default approval mode replaces a captured mode on resume.
+                let initial_session_mode = self
+                    .acp_initial_mode(
+                        fresh_row.agent_id.as_deref(),
+                        fresh_kind.as_str(),
+                        initial_session_mode,
+                    )
+                    .await;
                 let mut acp_meta = meta(cwd.clone().unwrap_or_default(), None);
                 acp_meta.kind = fresh_kind;
                 acp_meta.row = fresh_row.clone();
@@ -1631,6 +1643,10 @@ impl AppState {
                         tail.extend(pair.iter().cloned());
                     }
                 }
+                // T-1234: reapply the agent's default approval mode on every headed resume.
+                let tail = self
+                    .revive_tail_with_default_mode(row.agent_id.as_deref(), kind.as_str(), &tail)
+                    .await;
                 let fb = (backend == "tmux").then_some("legacy_backend_fallback_to_pty");
                 Ok(RevivePlan::HeadedPty(meta(cwd, fb), tail, gw))
             }
@@ -1693,6 +1709,19 @@ impl AppState {
         &self,
         plan: &mut RevivePlan,
     ) -> Result<Option<String>, ContractError> {
+        // A respawn hands the new process a handle this daemon can still produce in plaintext
+        // (the store keeps only its hash); adopted live processes keep theirs.
+        if let RevivePlan::Acp(m, ..)
+        | RevivePlan::CodexAppServer(m, ..)
+        | RevivePlan::OpenCodePlugin(m, ..)
+        | RevivePlan::HeadedPty(m, ..) = plan
+        {
+            let key = self
+                .launch_client_key(&m.row.session_id)
+                .await
+                .map_err(|error| error.to_contract_error())?;
+            m.row.client_key = Some(key);
+        }
         let meta = match plan {
             RevivePlan::AlreadyLive | RevivePlan::AdoptMux(_) => return Ok(None),
             RevivePlan::CodexAppServer(_, _, _, _, _, _, true, ..) => return Ok(None),

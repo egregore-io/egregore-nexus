@@ -111,6 +111,11 @@ pub enum AdminCmd {
         #[command(subcommand)]
         cmd: AdminDlqCmd,
     },
+    /// Manage your scripts' system identities (list, show, revoke, restore). Operator-only.
+    Scripts {
+        #[command(subcommand)]
+        cmd: crate::cli::commands::admin_scripts::ScriptsCmd,
+    },
 }
 
 /// `nexus admin group <op>`.
@@ -387,6 +392,8 @@ pub async fn run(client: &StoreClient, cmd: AdminCmd, json: bool) -> ExitCode {
             finish(res, json)
         }
         AdminCmd::Dlq { cmd } => run_dlq(client, cmd, json).await,
+        // Dispatched by the CLI before a store client is resolved; kept total here.
+        AdminCmd::Scripts { cmd } => crate::cli::commands::admin_scripts::run(cmd, json).await,
     }
 }
 
@@ -478,8 +485,5 @@ async fn run_dlq(client: &StoreClient, cmd: AdminDlqCmd, json: bool) -> ExitCode
 }
 
 fn tier_label(tier: Tier) -> &'static str {
-    match tier {
-        Tier::Agent => "agent",
-        Tier::Admin => "admin",
-    }
+    tier.token()
 }

@@ -13,6 +13,7 @@ description = "Nexus bus (backend spec §3): the one `to` routing contract (DM |
 nexus-contracts = { workspace = true }
 nexus-common = { workspace = true }
 nexus-store = { workspace = true }
+nexus-identity = { workspace = true }
 async-trait = { workspace = true }
 libsql = { workspace = true }
 serde_json = { workspace = true }

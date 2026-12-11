@@ -11,7 +11,7 @@ import type {
 } from "@shared/types";
 
 import type { CanonicalProjectionEvent } from "../projection/apply";
-import { callDaemonQuery, type DaemonIpcCaller } from "../daemon/ipc";
+import { GATEWAY_SERVICE_IPC_CALLER, callDaemonQuery, type DaemonIpcCaller } from "../daemon/ipc";
 import {
   formatErrorForLog,
   sanitizeStatusErrorClass,
@@ -76,14 +76,7 @@ export interface AfterReceiptProcessorOptions {
   hotCache?: HotCacheStore;
 }
 
-const gatewayCaller: DaemonIpcCaller = {
-  name: "Nexus Gateway",
-  project: "default",
-  sessionId: "local-operator",
-  runtimeId: "local-operator",
-  kind: "human",
-  tier: "admin",
-};
+const gatewayCaller: DaemonIpcCaller = GATEWAY_SERVICE_IPC_CALLER;
 
 export function createDaemonHookMetadataMerger(options: { nexusHome?: string } = {}) {
   return (request: MessageMetadataMergeRequest): Promise<unknown> =>

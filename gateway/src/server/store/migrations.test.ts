@@ -295,7 +295,7 @@ describe("Gateway v0.1.0 store baseline", () => {
     expect(user).toMatchObject({ name: "Legacy Human", client_key: "ck_legacy" });
 
     const session = (await db.execute(
-      "SELECT human_user_id, principal_id, cookie_token FROM human_session WHERE cookie_token = 'cookie_legacy'",
+      "SELECT human_user_id, principal_id FROM human_session WHERE name = 'Legacy Human'",
     )).rows[0]!;
     expect(session.human_user_id).toBe(user.human_user_id);
     expect(String(session.principal_id)).toMatch(/^h_[a-f0-9]{24}$/);

@@ -14,18 +14,12 @@ use crate::presence::presence_from_str;
 
 /// The tier token stored on `sessions.tier`.
 pub(crate) fn tier_str(t: Tier) -> &'static str {
-    match t {
-        Tier::Agent => "agent",
-        Tier::Admin => "admin",
-    }
+    t.token()
 }
 
 /// Parse a stored tier string back into [`Tier`]. Unknown → `Agent` (least privilege).
 pub(crate) fn tier_from_str(s: &str) -> Tier {
-    match s {
-        "admin" => Tier::Admin,
-        _ => Tier::Agent,
-    }
+    Tier::from_stored(s)
 }
 
 /// The kind token stored on `sessions.kind`. Defaults to `agent` when the request omits it

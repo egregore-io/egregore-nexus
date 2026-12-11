@@ -1,0 +1,21 @@
+{
+  "$comment": "T-1234: the one permission table. The Gateway (authorize.ts) and the daemon (nexus-identity permissions.rs, include_str!) both read this file. tier: the lowest tier that passes; userReach: a system identity (the user's reach) also passes; localOnly / localLinkAdmin: Gateway request checks.",
+  "agent.read": { "scope": "agent:read", "tier": "agent" },
+  "agent.configure": { "scope": "agent:configure", "tier": "agent" },
+  "agent.attach": { "scope": "agent:attach", "tier": "agent" },
+  "agent.reach": { "scope": "agent:read", "tier": "admin", "userReach": true },
+  "agent.admin": { "scope": "agent:admin", "tier": "admin" },
+  "agent.lifecycle": { "scope": "agent:lifecycle", "tier": "admin" },
+  "agent.launch": { "scope": "agent:launch", "tier": "admin" },
+  "runtime.register": { "scope": "runtime:register", "tier": "agent" },
+  "message.send": { "scope": "message:send", "tier": "agent" },
+  "message.read": { "scope": "message:read", "tier": "agent" },
+  "message.reach": { "scope": "message:send", "tier": "admin", "userReach": true },
+  "thread.write": { "scope": "thread:write", "tier": "admin", "userReach": true },
+  "search.read": { "scope": "search:read", "tier": "agent" },
+  "mcp.provide": { "scope": "mcp:provide", "tier": "agent" },
+  "mcp.policy": { "scope": "admin:*", "tier": "admin", "localOnly": true },
+  "peer.link": { "scope": "admin:*", "tier": "admin", "localLinkAdmin": true },
+  "source.manage": { "scope": "source:manage", "tier": "admin" },
+  "admin": { "scope": "admin:*", "tier": "admin" }
+}

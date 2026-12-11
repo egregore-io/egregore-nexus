@@ -3,6 +3,7 @@ import { makeAcpAuthorizer, sameAcpPrincipal } from "./authority";
 import { isLocalOperatorWebAuthMode } from "../auth/webAuthMode";
 import { parseCookies } from "../http/cookies";
 import { principalIdForHumanUserId } from "../store/repos/principals";
+import { hashCredentialSecret } from "../identity/credentials";
 
 export type AcpContextOwner = Readonly<{
   namespace: "human" | "bearer-family" | "local-store";
@@ -58,11 +59,13 @@ export function makeAcpContextOwnerResolver(deps: AcpContextOwnerDeps) {
         const db = await deps.db();
         const rows = await db.execute({
           sql: `SELECT s.human_user_id, s.principal_id, s.project
-                FROM human_session s
-                JOIN human_user u ON u.human_user_id=s.human_user_id AND u.client_key=s.client_key AND u.project=s.project
+                FROM credentials c
+                JOIN human_session s ON s.cookie_token=c.credential_id
+                JOIN human_user u ON u.human_user_id=s.human_user_id AND u.project=s.project
                 JOIN principals p ON p.principal_id=s.principal_id AND p.kind='local.human' AND p.access='admin'
                 JOIN principal_aliases a ON a.principal_id=p.principal_id AND a.alias='human:' || s.human_user_id
-                WHERE s.cookie_token=?`, args: [cookie],
+                WHERE c.secret_hash=? AND c.kind='human' AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at>?)`,
+          args: [hashCredentialSecret(cookie), (deps.now ?? Date.now)()],
         });
         const row = rows.rows[0];
         if (rows.rows.length !== 1 || !row || typeof row.human_user_id !== "string" || row.principal_id !== caller.principalId || row.project !== caller.project || principalIdForHumanUserId(row.human_user_id) !== row.principal_id) throw new AcpContextAuthorityError();
@@ -70,8 +73,10 @@ export function makeAcpContextOwnerResolver(deps: AcpContextOwnerDeps) {
       } else if (caller.credentialFacet === "machine" && caller.tokenId) {
         requireContextText(caller.tokenId);
         const db = await deps.db();
-        const rows = await db.execute({ sql: `SELECT family_id, actor_project FROM rest_bearer_token
-          WHERE token_id=? AND revoked_at IS NULL AND expires_at>?`, args: [caller.tokenId, (deps.now ?? Date.now)()] });
+        const rows = await db.execute({ sql: `SELECT json_extract(metadata_json,'$.family_id') AS family_id,
+                 json_extract(metadata_json,'$.actor_project') AS actor_project
+          FROM credentials
+          WHERE credential_id=? AND kind='bearer' AND revoked_at IS NULL AND expires_at>?`, args: [caller.tokenId, (deps.now ?? Date.now)()] });
         const row = rows.rows[0];
         if (rows.rows.length !== 1 || !row || row.actor_project !== caller.project || typeof row.family_id !== "string") throw new AcpContextAuthorityError();
         owner = { namespace: "bearer-family", id: row.family_id, project: caller.project };

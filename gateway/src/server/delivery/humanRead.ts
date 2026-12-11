@@ -7,7 +7,7 @@
 // remains SELECT-only.
 import type { Client } from "@libsql/client";
 
-import { callDaemonQuery, type DaemonIpcCaller } from "@server/daemon/ipc";
+import { GATEWAY_SERVICE_IPC_CALLER, callDaemonQuery, type DaemonIpcCaller } from "@server/daemon/ipc";
 
 type ClientProvider = Client | (() => Client | Promise<Client>);
 
@@ -27,14 +27,7 @@ interface HumanReadSettlementRequest {
   now: number;
 }
 
-const gatewayCaller: DaemonIpcCaller = {
-  name: "Nexus Gateway",
-  project: "default",
-  sessionId: "local-operator",
-  runtimeId: "local-operator",
-  kind: "human",
-  tier: "admin",
-};
+const gatewayCaller: DaemonIpcCaller = GATEWAY_SERVICE_IPC_CALLER;
 
 /** Build a marker backed by the daemon DB client. */
 export function createHumanReadDeliveryMarker(

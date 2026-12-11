@@ -20,10 +20,10 @@ use nexus_contracts::{
     Presence, RpcError, RuntimeSubagentSummary, RuntimeSupervisionReport, Tier, WsEvent,
 };
 use nexus_store::repos::{
-    agent_acl_audit_with_event, AgentAccessGrants, AgentCredentials, AgentGroups,
-    AgentMetadataWriter, AgentOwner, AgentRef, AgentRuntimes, Agents, DaemonState, DeveloperEvents,
-    Metadata, MetadataEntity, NewAgent, NewAgentAccessGrant, NewAgentCredential, Sessions,
-    AGENT_ACL_AUDIT_METADATA_KEY, ROLE_CO_OWNER, ROLE_VIEWER,
+    agent_acl_audit_with_event, agent_metadata_is_system_identity, AgentAccessGrants,
+    AgentCredentials, AgentGroups, AgentMetadataWriter, AgentOwner, AgentRef, AgentRuntimes,
+    Agents, DaemonState, DeveloperEvents, Metadata, MetadataEntity, NewAgent, NewAgentAccessGrant,
+    NewAgentCredential, Sessions, AGENT_ACL_AUDIT_METADATA_KEY, ROLE_CO_OWNER, ROLE_VIEWER,
 };
 use nexus_store::types::{AgentRow, AgentRuntimeRow, SessionRow};
 use nexus_store::Store;
@@ -207,6 +207,8 @@ impl IdentityAdminService {
             row.metadata_json.as_deref(),
             active_transport,
         ));
+        let default_mode =
+            nexus_store::repos::parse_agent_default_mode(row.metadata_json.as_deref());
         AgentSummary {
             agent_id: AgentId(row.agent_id),
             name: row.name,
@@ -216,6 +218,7 @@ impl IdentityAdminService {
             tier: Some(row.tier),
             disabled: row.disabled_at.is_some(),
             auto_reply,
+            default_mode,
             active_runtime: active_runtime.map(|rt| {
                 Self::row_to_runtime_summary_with_subagents(
                     rt,
@@ -728,7 +731,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: AdminGroupAssignRequest,
     ) -> Result<AdminGroupAssignResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         let group = req.group.trim();
         if group.is_empty() {
             return Err(Self::invalid_agent_params("group name is required (usage: nexus admin group assign <group> <name> — group first)"));
@@ -764,7 +767,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: AssignRoleRequest,
     ) -> Result<AssignRoleResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         let Some(agent_id) = req.agent_id.as_ref() else {
             return self.admin.assign_role(caller, req).await;
         };
@@ -799,7 +802,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: AssignProjectRequest,
     ) -> Result<AssignProjectResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         let Some(agent_id) = req.agent_id.as_ref() else {
             return self.admin.assign_project(caller, req).await;
         };
@@ -881,12 +884,28 @@ impl IdentityAdminService {
         caller: &Caller,
         req: GrantTierRequest,
     ) -> Result<GrantTierResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         self.require_human_admin(caller).await?;
+        if req.tier == Tier::System {
+            return Err(NexusError::Invalid(
+                "tier system is never granted; only local.system.ensure creates it".into(),
+            )
+            .to_contract_error());
+        }
 
         let row = self
             .resolve_agent(req.agent_id.as_ref(), Some(&req.name))
             .await?;
+        // A system identity keeps its own tier: its admin commands come only from a declared,
+        // operator-approved grant (Earl 12-10), never from a tier change.
+        if row.tier == Tier::System.token()
+            || agent_metadata_is_system_identity(row.metadata_json.as_deref())
+        {
+            return Err(NexusError::Forbidden(
+                "a system identity's tier cannot be changed".into(),
+            )
+            .to_contract_error());
+        }
         let sessions = Sessions::new(&self.store);
         let session = self.session_row_for_agent_id(&row.agent_id).await?;
         if matches!(session.as_ref(), Some(s) if !s.is_agent()) {
@@ -917,7 +936,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: AgentCreateRequest,
     ) -> Result<AgentCreateResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         let name = req.name.trim();
         if name.is_empty() {
             return Err(Self::invalid_agent_params("agent name is required"));
@@ -1222,7 +1241,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: AgentCredentialCreateRequest,
     ) -> Result<AgentCredentialCreateResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         let row = self
             .resolve_agent(req.agent_id.as_ref(), req.name.as_deref())
             .await?;
@@ -1259,7 +1278,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: AgentCredentialRevokeRequest,
     ) -> Result<AgentCredentialRevokeResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         let credentials = AgentCredentials::new(&self.store);
         let credential = credentials
             .find_by_id(&req.credential_id.0)
@@ -1462,10 +1481,7 @@ impl IdentityAdminService {
 
 /// The tier token stored on `sessions.tier`.
 fn tier_token(t: Tier) -> &'static str {
-    match t {
-        Tier::Agent => "agent",
-        Tier::Admin => "admin",
-    }
+    t.token()
 }
 
 fn protected_remove_target(row: &SessionRow) -> bool {

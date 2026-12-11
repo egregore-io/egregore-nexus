@@ -320,6 +320,14 @@ export const registerSchema = z.object({
   cwd: z.string().optional(),
 });
 
+/** POST /system-identities/:name/ensure → local.system.ensure, then the Gateway script credential (T-1234). */
+export const systemIdentityEnsureSchema = z.object({
+  fingerprint: z.object({
+    path: z.string().min(1).max(4096),
+    sha256: z.string().regex(/^[0-9a-f]{64}$/, "sha256 must be 64 lowercase hex characters"),
+  }).strict(),
+}).strict();
+
 /** POST /admin/channel → admin.channel */
 export const channelSchema = z.object({
   op: channelOpSchema,

@@ -301,6 +301,16 @@ fn require_admin<'a>(caller: &'a Option<Caller>) -> Result<&'a Caller, RpcError>
     }
 }
 
+/// The user's reach (admin, or a system identity; the `thread.write` action) without any admin
+/// command. Used for user abilities such as thread management.
+fn require_user_reach<'a>(caller: &'a Option<Caller>) -> Result<&'a Caller, RpcError> {
+    let c = require(caller)?;
+    match nexus_identity::permissions::authorize(c, "thread.write") {
+        Ok(()) => Ok(c),
+        Err(_) => Err(unauthorized("admin or system tier required")),
+    }
+}
+
 fn require_admin_or_owner_peer<'a>(caller: &'a Option<Caller>) -> Result<&'a Caller, RpcError> {
     let c = require(caller)?;
     if c.tier == Tier::Admin || super::device_authority::is_verified_owner_peer_caller(c) {
@@ -620,7 +630,7 @@ async fn session_client_key(state: &AppState, caller: &Caller) -> Result<Option<
 
 /// The verified local operator (zero-login local mode): the only principal allowed to press
 /// harness controls such as send_now.
-fn is_local_operator_caller(caller: &Caller) -> bool {
+pub(crate) fn is_local_operator_caller(caller: &Caller) -> bool {
     caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
         && caller.tier == Tier::Admin
         && caller.locality == nexus_contracts::Locality::Local
@@ -1999,7 +2009,7 @@ async fn route_request_inner(
             Ok(Value::Null)
         }
         "thread.rename" => {
-            let c = require_admin(caller)?;
+            let c = require_user_reach(caller)?;
             let r: RenameThreadRequest = parse(p)?;
             state
                 .bus

@@ -19,6 +19,7 @@ pub mod node_identity;
 pub mod presence;
 pub mod process_ids;
 pub mod provenance;
+pub mod secret_store;
 pub mod systemd_scope;
 pub mod time;
 

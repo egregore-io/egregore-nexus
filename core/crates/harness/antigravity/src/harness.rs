@@ -315,7 +315,7 @@ impl AntigravityAdapter {
             .filter(|m| !m.is_empty())
             .or(launch_cfg_mode)
             .unwrap_or(crate::headed::DEFAULT_HEADED_MODE);
-        let _ = self.engine.apply_session_mode(desired).await;
+        let _ = self.engine.apply_session_mode_candidates(desired).await;
     }
 }
 

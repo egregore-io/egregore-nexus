@@ -7,7 +7,7 @@ import type {
   Row,
 } from "@libsql/client";
 
-import { callDaemonQuery, type DaemonIpcCaller } from "./ipc";
+import { GATEWAY_SERVICE_IPC_CALLER, callDaemonQuery, type DaemonIpcCaller } from "./ipc";
 
 interface DaemonSqlReadRequest {
   sql: string;
@@ -25,14 +25,7 @@ export interface DaemonReadClientOptions {
   query?: (params: DaemonSqlReadRequest) => Promise<DaemonSqlReadResponse>;
 }
 
-const gatewayCaller: DaemonIpcCaller = {
-  name: "Nexus Gateway",
-  project: "default",
-  sessionId: "local-operator",
-  runtimeId: "local-operator",
-  kind: "human",
-  tier: "admin",
-};
+const gatewayCaller: DaemonIpcCaller = GATEWAY_SERVICE_IPC_CALLER;
 
 /**
  * LibSQL-compatible read client whose actual SQL connection remains inside the daemon.

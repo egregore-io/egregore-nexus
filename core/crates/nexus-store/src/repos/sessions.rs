@@ -304,7 +304,7 @@ impl<'a> Sessions<'a> {
                         s.role,
                         s.tier,
                         s.harness_session_id,
-                        s.client_key,
+                        s.client_key.as_deref().map(crate::client_key::to_stored),
                         s.cwd,
                         s.project,
                         ts,
@@ -508,7 +508,7 @@ impl<'a> Sessions<'a> {
                     s.role,
                     s.tier,
                     s.harness_session_id,
-                    s.client_key,
+                    s.client_key.as_deref().map(crate::client_key::to_stored),
                     s.cwd,
                     s.project,
                     ts,
@@ -527,11 +527,17 @@ impl<'a> Sessions<'a> {
         project: &str,
         client_key: &str,
     ) -> Result<Option<SessionRow>, NexusError> {
-        self.query_one(
-            "WHERE project = ?1 AND client_key = ?2",
-            params![project, client_key],
-        )
-        .await
+        let (hashed, legacy) = crate::client_key::lookup_forms(client_key);
+        let row = self
+            .query_one(
+                "WHERE project = ?1 AND (client_key = ?2 OR client_key = ?3)",
+                params![project, hashed, legacy],
+            )
+            .await?;
+        if row.is_some() {
+            crate::client_key::remember(client_key);
+        }
+        Ok(row)
     }
 
     /// Find a session by its globally unique client key. Project is descriptive metadata and must
@@ -540,8 +546,34 @@ impl<'a> Sessions<'a> {
         &self,
         client_key: &str,
     ) -> Result<Option<SessionRow>, NexusError> {
-        self.query_one("WHERE client_key = ?1", params![client_key])
-            .await
+        let (hashed, legacy) = crate::client_key::lookup_forms(client_key);
+        let row = self
+            .query_one(
+                "WHERE client_key = ?1 OR client_key = ?2",
+                params![hashed, legacy],
+            )
+            .await?;
+        if row.is_some() {
+            crate::client_key::remember(client_key);
+        }
+        Ok(row)
+    }
+
+    /// Find a session by a handle that already came out of the store (a command intent's caller
+    /// copy, a resurrection capsule). Never accepts a value presented by an external caller:
+    /// those go through [`Self::find_by_client_key_any_project`], which hashes them.
+    pub async fn find_by_stored_client_key_any_project(
+        &self,
+        stored: &str,
+    ) -> Result<Option<SessionRow>, NexusError> {
+        // A row written by an older Gateway may still carry the plaintext; accept it as the
+        // internal copy it is by hashing it into stored form before the comparison.
+        let stored = if crate::client_key::is_stored(stored) {
+            stored.to_string()
+        } else {
+            crate::client_key::hash(stored)
+        };
+        self.query_one("WHERE client_key = ?1", params![stored]).await
     }
 
     /// Find a session by its unique `name`, scoped to the project.
@@ -801,7 +833,7 @@ impl<'a> Sessions<'a> {
                     s.role,
                     s.tier,
                     s.harness_session_id,
-                    s.client_key,
+                    s.client_key.as_deref().map(crate::client_key::to_stored),
                     s.cwd,
                     s.project,
                     ts,
@@ -857,6 +889,36 @@ impl<'a> Sessions<'a> {
             )
             .await
             .map_err(store_err)?;
+        Ok(())
+    }
+
+    /// Replace a session's handle with a fresh one (the respawn path: the daemon launches a new
+    /// process and must hand it a plaintext it can still produce). Stores only the hash, in
+    /// `sessions` and, when split, `identity_sessions`.
+    pub async fn rotate_client_key(
+        &self,
+        session: &SessionId,
+        fresh_plaintext: &str,
+    ) -> Result<(), NexusError> {
+        let stored = crate::client_key::to_stored(fresh_plaintext);
+        self.store
+            .conn
+            .execute(
+                "UPDATE sessions SET client_key = ?2 WHERE session_id = ?1",
+                params![session.0.clone(), stored.clone()],
+            )
+            .await
+            .map_err(store_err)?;
+        if self.store.has_split_authority() {
+            self.store
+                .identity_conn()
+                .execute(
+                    "UPDATE identity_sessions SET client_key = ?2 WHERE runtime_id = ?1",
+                    params![session.0.clone(), stored],
+                )
+                .await
+                .map_err(store_err)?;
+        }
         Ok(())
     }
 

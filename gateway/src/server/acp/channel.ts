@@ -255,7 +255,9 @@ function policy(frame: AcpWireFrame): AcpAuthorityOperation {
     case "session/new": return "create";
     case "session/prompt": return "prompt";
     // Pushes already-queued native input into the turn, backgrounds an active task, or mutates pending session queue rows.
-    case "_nexus/session/send_queued_now": case "_nexus/session/background_task": case "_nexus/session/queue/mutate": return "prompt";
+    // T-1234: send-now presses a harness key in the agent's terminal: an operator control, not prompt authority.
+    case "_nexus/session/send_queued_now": return "operator-control";
+    case "_nexus/session/background_task": case "_nexus/session/queue/mutate": return "prompt";
     case "session/cancel": case "session/set_config_option": case "session/set_mode": case "session/set_model": return "configure";
     case "authenticate": case "logout": return "admin";
     case "_nexus/resume_initial_launch": return "bootstrap-create";

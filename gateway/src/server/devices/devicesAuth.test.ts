@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
+import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1049,6 +1049,64 @@ describe("T-956 owner devices pairing, crypto auth, anti-escalation, and persist
       );
       expect(whoamiRevoked.status).toBe(401);
     }
+  });
+
+  it("T-1234: a device session is one device credential, stored only as a hash, revoked with its session", async () => {
+    const env = await createTestEnv();
+    await updateRemoteAccessPolicy(env.db, { enabled: true, carrierMode: "direct", now: env.getClock() });
+    const dev = await pairEd25519Device(env, "Credential Desktop");
+    const ch = (await (await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/device-auth/challenge", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ deviceId: dev.device.deviceId }),
+      }),
+    )).json()) as { challengeId: string; challengeB64: string; nodeId: string; keyEpoch: number };
+    const { token } = (await (await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/device-auth/verify", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          deviceId: dev.device.deviceId,
+          challengeId: ch.challengeId,
+          keyEpoch: ch.keyEpoch,
+          signatureB64: dev.key.sign(
+            canonicalDeviceAuthPayload({
+              nodeId: ch.nodeId,
+              deviceId: dev.device.deviceId,
+              keyEpoch: ch.keyEpoch,
+              challengeB64: ch.challengeB64,
+            }),
+          ),
+        }),
+      }),
+    )).json()) as { token: string };
+
+    const hash = createHash("sha256").update(token).digest("hex");
+    const cred = (await env.db.execute({
+      sql: "SELECT credential_id, principal_id, kind, revoked_at FROM credentials WHERE secret_hash = ?",
+      args: [hash],
+    })).rows[0]!;
+    expect(cred).toMatchObject({ kind: "device", principal_id: dev.device.deviceId, revoked_at: null });
+    const session = (await env.db.execute({
+      sql: "SELECT session_id FROM device_sessions WHERE session_id = ?",
+      args: [String(cred.credential_id)],
+    })).rows;
+    expect(session).toHaveLength(1);
+    for (const table of ["credentials", "device_sessions"]) {
+      const dump = JSON.stringify((await env.db.execute(`SELECT * FROM ${table}`)).rows.map((r) => Object.values(r)));
+      expect(dump).not.toContain(token);
+    }
+    expect(await resolveActiveDeviceSession(env.db, { token, now: env.getClock() })).toMatchObject({ ok: true });
+    await env.db.execute({
+      sql: "UPDATE device_sessions SET revoked_at = ? WHERE session_id = ?",
+      args: [env.getClock(), String(cred.credential_id)],
+    });
+    expect(await resolveActiveDeviceSession(env.db, { token, now: env.getClock() })).toMatchObject({ ok: false });
+    expect(Number((await env.db.execute({
+      sql: "SELECT revoked_at FROM credentials WHERE secret_hash = ?",
+      args: [hash],
+    })).rows[0]!.revoked_at)).toBe(env.getClock());
   });
 
   it("enforces 15m idle timeout (sliding on active use) and 8h max session TTL", async () => {

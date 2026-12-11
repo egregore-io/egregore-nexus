@@ -31,14 +31,8 @@ import {
   revokeBearerToken,
 } from "@server/identity/bearer";
 import type { GatewayCallerIdentity } from "@server/api/http";
-import {
-  AGENT_ATTACH_SCOPE,
-  AGENT_LIFECYCLE_SCOPE,
-  AGENT_LAUNCH_SCOPE,
-  MCP_PROVIDE_SCOPE,
-  principalHasScope,
-  principalMeetsTier,
-} from "@server/auth/principal";
+import { daemonIpcCallerFor } from "@server/api/daemonQueryCaller";
+import { authorize, type Action } from "@server/permissions/authorize";
 import { Kind, Locality, Tier, type RuntimeSubagentSummary } from "@shared/types";
 import { gatewayNowStore } from "@server/now/index";
 import type { GatewayNowStore } from "@server/now/nowStore.mjs";
@@ -130,7 +124,7 @@ import {
 } from "@server/mcp/acl";
 import { browserMutationCsrfFailure } from "@server/auth/browserMutationAuth.mjs";
 import { DaemonIpcError } from "@server/daemon/ipc";
-import { callDaemonQuery } from "@server/daemon/ipcQuery.mjs";
+import { callDaemonQuery, GATEWAY_SERVICE_IPC_CALLER } from "@server/daemon/ipcQuery.mjs";
 import { boundAcpGrants, canAccessAcpTarget } from "@server/acp/authority";
 import {
   QUEUE_MODEL_SWITCH,
@@ -300,8 +294,9 @@ export interface DispatchDeps {
   /** Typed daemon query seam for settings and authenticated canonical metadata backfill. */
   daemonQuery?: <T = unknown>(
     method: string,
-    params?: unknown,
-    caller?: GatewayCallerIdentity,
+    params: unknown,
+    /** Required: pass the request's caller even when the type allows undefined (refused with 401). */
+    caller: GatewayCallerIdentity | undefined,
   ) => Promise<T>;
   /** Getter for the write-capable webconsole DB (for currentHuman). */
   db: () => Promise<Client>;
@@ -419,13 +414,13 @@ function getWriteDbLazy(): Promise<Client> {
 const realDispatchDeps: DispatchDeps = {
   sendNowAvailable: async () =>
     (await callDaemonQuery<{ available?: unknown }>(
-      "local.daemon.sendNowCapability", {}, { timeoutMs: 500 },
+      "local.daemon.sendNowCapability", {}, { timeoutMs: 500, caller: GATEWAY_SERVICE_IPC_CALLER },
     ))?.available === true,
   fetchRuntimeSubagents: async () => {
     try {
       const result = await callDaemonQuery<{
         byRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
-      }>("local.runtime.subagents", {}, { timeoutMs: 250 });
+      }>("local.runtime.subagents", {}, { timeoutMs: 250, caller: GATEWAY_SERVICE_IPC_CALLER });
       return result?.byRuntimeId && typeof result.byRuntimeId === "object"
         ? result.byRuntimeId
         : {};
@@ -435,46 +430,11 @@ const realDispatchDeps: DispatchDeps = {
   },
   daemonQuery: async <T = unknown>(
     method: string,
-    params: unknown = {},
-    caller?: GatewayCallerIdentity,
+    params: unknown,
+    caller: GatewayCallerIdentity | undefined,
   ): Promise<T> => {
-    const ipcCaller = caller?.devicePrincipal
-      ? toDeviceDaemonIpcCaller(caller)
-      : isOwnerPasskeyCaller(caller) && caller?.ownerSession
-        ? {
-            name: caller.name || "owner",
-            project: caller.project || "default",
-            sessionId: caller.ownerSession.sessionId,
-            runtimeId: caller.ownerSession.sessionId,
-            kind: "human" as const,
-            locality: "external" as const,
-            access: "owner",
-            principalId: `owner:${caller.ownerSession.deviceId}`,
-            tier: "admin" as const,
-          }
-      : caller?.clientKey
-        ? await daemonQueryCaller(caller)
-        : caller && isLocalOperatorCaller(caller)
-          ? {
-              name: caller.name || "operator",
-              project: caller.project || "default",
-              sessionId: "local-operator",
-              runtimeId: "local-operator",
-              kind: "human" as const,
-              locality: "local" as const,
-              tier: "admin" as const,
-            }
-          : !caller
-            ? {
-                name: "Nexus Gateway",
-                project: "default",
-                sessionId: "local-operator",
-                runtimeId: "local-operator",
-                kind: "human" as const,
-                locality: "local" as const,
-                tier: "admin" as const,
-              }
-            : await daemonQueryCaller(caller);
+    // T-1234 (2c): always the request's own principal; no admin stand-in for a missing caller.
+    const ipcCaller = await daemonIpcCallerFor(caller);
     return callDaemonQuery<T>(method, params, { caller: ipcCaller });
   },
   syncDeviceAuthority: createDaemonDeviceAuthoritySync(),
@@ -720,41 +680,16 @@ export function makeDispatch(deps: DispatchDeps) {
       }
 
       const policy = routePolicyFor(apiReq);
-      if (policy.tier && !principalMeetsTier(apiReq.caller, policy.tier)) {
-        return json(
-          { error: { code: "forbidden", message: `requires ${policy.tier} tier` } },
-          403,
-        );
-      }
-      if (
-        policy.localOnly &&
-        !isOwnerPasskeyCaller(apiReq.caller) &&
-        (apiReq.caller?.locality ?? Locality.Local) !== Locality.Local
-      ) {
-        return json(
-          { error: { code: "forbidden", message: "requires a local operator" } },
-          403,
-        );
-      }
-      if (policy.scope && !principalHasScope(apiReq.caller, policy.scope)) {
-        if (apiReq.caller && apiReq.path.startsWith("/api/v1/mcp/providers")) {
-          await recordMcpDenial(mcpAcl, apiReq.caller, mcpProviderIdOf(apiReq), "provide", "scope");
+      if (policy.action) {
+        const decision = authorize(apiReq.caller, policy.action, {
+          localLinkAdmin: () => isLocalLinkAdminRequest(request, apiReq.caller, deps, mode),
+        });
+        if (!decision.allow) {
+          if (decision.reason === "scope" && apiReq.caller && apiReq.path.startsWith("/api/v1/mcp/providers")) {
+            await recordMcpDenial(mcpAcl, apiReq.caller, mcpProviderIdOf(apiReq), "provide", "scope");
+          }
+          return json({ error: { code: "forbidden", message: decision.message } }, decision.status);
         }
-        return json(
-          { error: { code: "forbidden", message: `missing required scope: ${policy.scope}` } },
-          403,
-        );
-      }
-      if (policy.localLinkAdmin && !isLocalLinkAdminRequest(request, apiReq.caller, deps, mode)) {
-        return json(
-          {
-            error: {
-              code: "forbidden",
-              message: "peer link administration requires a local human admin or local operator",
-            },
-          },
-          403,
-        );
       }
       if (
         apiReq.caller?.devicePrincipal &&
@@ -2074,6 +2009,7 @@ export function makeDispatch(deps: DispatchDeps) {
       messagePost,
       commands,
       daemonQuery: deps.daemonQuery,
+      credentialDb: deps.db,
       sourceRegistry: deps.sourceRegistry,
       hooks: deps.hookDiagnostics?.(),
       hookDecisions: deps.hookDecisions ?? getSharedHookDecisionsClient(),
@@ -2115,11 +2051,10 @@ async function handleBearerTokenRoute(
     if (!apiReq.caller) {
       return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
     }
-    if (!principalMeetsTier(apiReq.caller, Tier.Admin)) {
-      return json({ error: { code: "forbidden", message: "requires admin tier" } }, 403);
-    }
-    if (!principalHasScope(apiReq.caller, "admin:*")) {
-      return json({ error: { code: "forbidden", message: "requires admin tier and admin:* scope" } }, 403);
+    const tokenAdmin = authorize(apiReq.caller, "admin");
+    if (!tokenAdmin.allow) {
+      const message = tokenAdmin.reason === "scope" ? "requires admin tier and admin:* scope" : tokenAdmin.message;
+      return json({ error: { code: "forbidden", message } }, 403);
     }
     const body = recordBody(apiReq);
     const scopes = stringArray(body?.scopes);
@@ -2166,11 +2101,10 @@ async function handleBearerTokenRoute(
     if (!apiReq.caller) {
       return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
     }
-    if (!principalMeetsTier(apiReq.caller, Tier.Admin)) {
-      return json({ error: { code: "forbidden", message: "requires admin tier" } }, 403);
-    }
-    if (!principalHasScope(apiReq.caller, "admin:*")) {
-      return json({ error: { code: "forbidden", message: "requires admin tier and admin:* scope" } }, 403);
+    const tokenAdmin = authorize(apiReq.caller, "admin");
+    if (!tokenAdmin.allow) {
+      const message = tokenAdmin.reason === "scope" ? "requires admin tier and admin:* scope" : tokenAdmin.message;
+      return json({ error: { code: "forbidden", message } }, 403);
     }
     const tokenId = decodeURIComponent(revokeMatch[1]!);
     const revoked = await revokeBearerToken(tokenId, await bearerDeps(deps));
@@ -2245,10 +2179,8 @@ async function bearerDeps(deps: DispatchDeps) {
 }
 
 interface RoutePolicy {
-  scope?: PrincipalScope;
-  tier?: Tier;
-  localOnly?: boolean;
-  localLinkAdmin?: boolean;
+  /** The permission-module action this route performs; absent = no permission gate. */
+  action?: Action;
 }
 
 function isLocalLinkAdminRequest(
@@ -2293,11 +2225,11 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
   const method = apiReq.method.toUpperCase();
   const path = apiReq.path.replace(/\/+$/, "") || "/";
 
-  if (method === "GET" && /^\/api\/v1\/sessions\/[^/]+\/(config|models|acp-requests|hitl-status)$/.test(path)) return { scope: "agent:read", tier: Tier.Agent };
-  if (method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/acp-requests\/[^/]+\/respond$/.test(path)) return { scope: "agent:configure", tier: Tier.Agent };
+  if (method === "GET" && /^\/api\/v1\/sessions\/[^/]+\/(config|models|acp-requests|hitl-status)$/.test(path)) return { action: "agent.read" };
+  if (method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/acp-requests\/[^/]+\/respond$/.test(path)) return { action: "agent.configure" };
   if (method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/acp$/.test(path)) {
     const read = ACP_READ_METHODS.includes((recordBody(apiReq)?.method ?? "") as any);
-    return { scope: read ? "agent:read" : "agent:configure", tier: Tier.Agent };
+    return { action: read ? "agent.read" : "agent.configure" };
   }
 
   if (
@@ -2309,7 +2241,7 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
     return {};
   }
   if (method === "GET" && /^\/api\/v1\/agents\/[^/]+\/terminal$/.test(path)) {
-    return { scope: AGENT_ATTACH_SCOPE, tier: Tier.Agent };
+    return { action: "agent.attach" };
   }
   if (
     /^(GET|PATCH)$/.test(method) &&
@@ -2322,60 +2254,60 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
     /^\/api\/v1\/agents\/[^/]+\/runtimes$/.test(path) ||
     path === "/api/v1/runtimes"
   )) {
-    return { scope: "agent:read", tier: Tier.Agent };
+    return { action: "agent.read" };
   }
   if (
     (method === "POST" && /^\/api\/v1\/agents\/[^/]+\/credentials$/.test(path)) ||
     (method === "DELETE" && /^\/api\/v1\/agents\/[^/]+\/credentials\/[^/]+$/.test(path))
   ) {
-    return { scope: "agent:admin", tier: Tier.Admin };
+    return { action: "agent.admin" };
   }
   if (method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/switch-mode$/.test(path)) {
-    return { scope: AGENT_LIFECYCLE_SCOPE, tier: Tier.Admin };
+    return { action: "agent.lifecycle" };
   }
   if (
     (method === "POST" && /^\/api\/v1\/agents\/[^/]+\/lifecycle$/.test(path)) ||
     (method === "GET" && /^\/api\/v1\/agents\/[^/]+\/lifecycle\/[^/]+$/.test(path))
   ) {
-    return { scope: AGENT_LIFECYCLE_SCOPE, tier: Tier.Admin };
+    return { action: "agent.lifecycle" };
   }
   if (method === "POST" && path === "/api/v1/agents") {
-    return { scope: AGENT_LAUNCH_SCOPE, tier: Tier.Admin };
+    return { action: "agent.launch" };
   }
   if (isAgentLifecyclePath(path)) {
     // Operator restart/stop/resume submit and status; same narrow scope as DELETE /agents/:id.
-    return { scope: AGENT_LIFECYCLE_SCOPE, tier: Tier.Admin };
+    return { action: "agent.lifecycle" };
   }
   if (method === "DELETE" && /^\/api\/v1\/agents\/[^/]+$/.test(path)) {
     // Kill / evict / delete one agent. A narrow scope so an operator control
     // credential (Lens) can manage agent lifecycle without holding admin:*.
     // The daemon still requires admin tier and a human admin for protected targets.
-    return { scope: AGENT_LIFECYCLE_SCOPE, tier: Tier.Admin };
+    return { action: "agent.lifecycle" };
   }
   if (method === "POST" && path === "/api/v1/register") {
-    return { scope: "runtime:register", tier: Tier.Agent };
+    return { action: "runtime.register" };
   }
   if (method === "POST" && path === "/api/v1/rename") {
-    return { scope: "message:send", tier: Tier.Agent };
+    return { action: "message.send" };
   }
   if (
     (method === "POST" && /^\/api\/v1\/threads\/[^/]+\/archive$/.test(path)) ||
     (method === "PATCH" && /^\/api\/v1\/threads\/[^/]+$/.test(path)) ||
     (method === "DELETE" && /^\/api\/v1\/threads\/[^/]+$/.test(path))
   ) {
-    return { scope: "thread:write", tier: Tier.Admin };
+    return { action: "thread.write" };
   }
   if (method === "POST" && path === "/api/v1/messages") {
-    return { scope: "message:send", tier: Tier.Agent };
+    return { action: "message.send" };
   }
   if (method === "POST" && path === "/api/v1/notifications") {
-    return { scope: "message:send", tier: Tier.Agent };
+    return { action: "message.send" };
   }
   if (method === "POST" && path === "/api/v1/notify") {
     return {};
   }
   if (method === "GET" && path === "/api/v1/members/events") {
-    return { scope: "message:read", tier: Tier.Agent };
+    return { action: "message.read" };
   }
   if (
     path === "/api/v1/mcp/acl"
@@ -2385,32 +2317,32 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
   ) {
     // MCP ACL and Nexus-owned MCP grant routes: local operators only (a remote Admin
     // must not edit policy to authorize itself). Must precede the provider catch-all below.
-    return { scope: "admin:*", tier: Tier.Admin, localOnly: true };
+    return { action: "mcp.policy" };
   }
   if (path === "/api/v1/mcp" || path.startsWith("/api/v1/mcp/")) {
     // Hub provider proxy: needs mcp:provide; ownership is also enforced per provider id.
-    return { scope: MCP_PROVIDE_SCOPE, tier: Tier.Agent };
+    return { action: "mcp.provide" };
   }
   if (method === "GET" && path === "/api/v1/search") {
-    return { scope: "search:read", tier: Tier.Agent };
+    return { action: "search.read" };
   }
   if (path === "/api/v1/links" || path.startsWith("/api/v1/links/")) {
-    return { scope: "admin:*", tier: Tier.Admin, localLinkAdmin: true };
+    return { action: "peer.link" };
   }
   if (path === "/api/v1/relay" || path.startsWith("/api/v1/relay/")) {
-    return { scope: "admin:*", tier: Tier.Admin, localLinkAdmin: true };
+    return { action: "peer.link" };
   }
   if (path.startsWith("/api/v1/admin/settings/")) {
-    return { scope: "admin:*", tier: Tier.Admin };
+    return { action: "admin" };
   }
   if (method === "GET") {
-    return { scope: "message:read", tier: Tier.Agent };
+    return { action: "message.read" };
   }
   if (path.startsWith("/api/v1/admin/") || path.startsWith("/api/v1/agents")) {
-    return { scope: "admin:*", tier: Tier.Admin };
+    return { action: "admin" };
   }
   if (path.startsWith("/api/v1/sources") && !path.endsWith("/push")) {
-    return { scope: "source:manage", tier: Tier.Admin };
+    return { action: "source.manage" };
   }
   return {};
 }

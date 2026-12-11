@@ -398,7 +398,7 @@ impl AutoReplyEngine {
                     completed.started_at_ms,
                     completed.completed_at_ms,
                     &nexus_home,
-                    session_row.client_key.as_deref(),
+                    presented_client_key(&session_row).as_deref(),
                     turn_state.as_ref(),
                 )
                 .await
@@ -469,7 +469,7 @@ impl AutoReplyEngine {
                     &group,
                     &send_req,
                     &nexus_home,
-                    session_row.client_key.as_deref(),
+                    presented_client_key(&session_row).as_deref(),
                 )
                 .await
             {
@@ -1281,4 +1281,14 @@ fn extract_peer_from_agent_id(metadata_json: Option<&str>) -> Option<String> {
         .and_then(serde_json::Value::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// The row stores only the hashed session handle; delivery on the agent's behalf presents the
+/// plaintext this daemon process has seen (launch, registration or a prior authenticated call).
+/// After a daemon restart an agent that has not yet called in has none, and the caller reports
+/// the missing credential instead of presenting a hash.
+fn presented_client_key(row: &nexus_store::types::SessionRow) -> Option<String> {
+    row.client_key
+        .as_deref()
+        .and_then(nexus_store::client_key::recover)
 }

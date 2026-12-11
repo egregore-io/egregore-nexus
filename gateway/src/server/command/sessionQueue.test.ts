@@ -8,6 +8,7 @@ import {
 import { DaemonIpcError } from "@server/daemon/ipc";
 import { CommandQueueState, SteerCapability } from "@shared/types";
 import { asLocalOperatorHandler } from "../../test/localOperator";
+import { CREDENTIALS_SCHEMA, migrateLegacyCredentials } from "../identity/credentials";
 
 const DDL = `
 CREATE TABLE daemon_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
@@ -1080,6 +1081,9 @@ describe("durable session command queue", () => {
         ('cookie-1', 'Alex', 'client-1', 'default', 'human-session-1', 1,
          'hu_aaaaaaaaaaaaaaaaaaaaaaaa', 'h_aaaaaaaaaaaaaaaaaaaaaaaa');
     `);
+    // The cookie above is a pre-credentials row: migrate it the way the store does on open.
+    for (const statement of CREDENTIALS_SCHEMA) await identityDb.execute(statement);
+    await migrateLegacyCredentials(identityDb);
 
     const response = await asLocalOperatorHandler(handleConversationQueueGet)(
       new Request("http://localhost/api/conversation/prompt?name=otto", {
@@ -1487,6 +1491,9 @@ describe("durable session command queue", () => {
         ('cookie-int', 'Alex', 'client-1', 'default', 'human-1', 1,
          'hu_aaaaaaaaaaaaaaaaaaaaaaaa', 'h_aaaaaaaaaaaaaaaaaaaaaaaa');
     `);
+    // The cookie above is a pre-credentials row: migrate it the way the store does on open.
+    for (const statement of CREDENTIALS_SCHEMA) await identityDb.execute(statement);
+    await migrateLegacyCredentials(identityDb);
     try {
       await insertCommand(db, "cmd_int", "claimed", 10, 11);
       await db.execute({

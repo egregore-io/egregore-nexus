@@ -295,7 +295,23 @@ async fn select_register(
 }
 
 fn require_matching_client_key(row: &SessionRow, req: &RegisterRequest) -> Result<(), NexusError> {
-    if row.client_key.as_deref() == Some(req.client_key.as_str()) {
+    if row
+        .client_key
+        .as_deref()
+        .is_some_and(|stored| nexus_store::client_key::matches(stored, &req.client_key))
+    {
+        return Ok(());
+    }
+    // A system-identity app whose key was cleared by an owner revoke may establish a new binding.
+    // Only reachable after the service verified the identity's fresh runtime credential, the row
+    // is that same identity's non-agent session, and it holds no key to resurrect.
+    if row.client_key.is_none()
+        && !row.is_agent()
+        && req.kind == Some(nexus_contracts::Kind::App)
+        && req.runtime_credential.is_some()
+        && req.agent_id.as_ref().map(|id| id.0.as_str()) == row.agent_id.as_deref()
+        && row.agent_id.is_some()
+    {
         return Ok(());
     }
     Err(NexusError::Unauthorized)

@@ -349,6 +349,18 @@ export interface AgentCreateRequest {
 	autoReply?: AutoReplyMode;
 }
 
+/**
+ * Per-agent default approval mode (`T-1234`), applied on every launch, resume and headed/headless
+ * switch through the harness's own flag or ACP `session/set_mode`. Unset keeps each harness's
+ * historical default.
+ */
+export enum ApprovalMode {
+	Auto = "auto",
+	AcceptEdits = "accept-edits",
+	Ask = "ask",
+	SkipAll = "skip-all",
+}
+
 /** Presence state (backend §8). */
 export enum Presence {
 	Online = "online",
@@ -562,6 +574,8 @@ export interface AgentSummary {
 	disabled: boolean;
 	/** Effective auto-reply policy (`off` | `humans` | `all`). */
 	autoReply?: AutoReplyMode;
+	/** Stored default approval mode (`T-1234`); `None` means each harness's historical default. */
+	defaultMode?: ApprovalMode;
 	activeRuntime?: AgentRuntimeSummary;
 }
 
@@ -1247,10 +1261,18 @@ export enum Locality {
 	Trusted = "trusted",
 }
 
-/** Privilege tier (overview §5). The human user sits above tiers and is not represented here. */
+/**
+ * Privilege tier (overview §5). The human user sits above tiers and is not represented here.
+ *
+ * `System` (T-898, Earl 12-10) is the tier of an SDK program's system identity. It is separate
+ * from `Agent` and `Admin`: it has the message-path reach an admin has (any thread, DMs across
+ * policy groups) but none of the admin commands. Only `local.system.ensure` creates it; an
+ * ordinary registration or a tier grant can never claim it.
+ */
 export enum Tier {
 	Agent = "agent",
 	Admin = "admin",
+	System = "system",
 }
 
 /** Typed remote owner-device authority evidence carried on daemon IPC requests. */

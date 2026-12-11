@@ -6,7 +6,7 @@
  *
  * Precedent for the .mjs twin pattern: `daemonPushRelay.mjs`.
  */
-import { callDaemonQuery } from "../daemon/ipcQuery.mjs";
+import { callDaemonQuery, GATEWAY_SERVICE_IPC_CALLER } from "../daemon/ipcQuery.mjs";
 
 const SINCE_SQL =
   "SELECT topic, seq, kind, message_id, thread_name, dm_name, from_name, agent_name, " +
@@ -55,7 +55,7 @@ export function createDeveloperEventSource(options = {}) {
     ? options.query
     : typeof options.execute === "function"
       ? async (_method, params) => options.execute(params)
-      : callDaemonQuery;
+      : (method, params) => callDaemonQuery(method, params, { caller: GATEWAY_SERVICE_IPC_CALLER });
   return {
     async since(topic, afterSeq) {
       const result = await query("local.store.read", {

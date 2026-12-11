@@ -296,7 +296,7 @@ describe("POST /api/login", () => {
       .find((c) => c.startsWith("nexus_human="))!
       .split(";")[0]!
       .slice("nexus_human=".length);
-    const identity = await currentHuman(token, { db });
+    const identity = await currentHuman(token, { db, now: () => 1_000_001 });
     expect(identity).toMatchObject({
       name: "loopback-admin",
       sessionLocality: "local",
@@ -386,7 +386,7 @@ describe("POST /api/login", () => {
       .find((c) => c.startsWith("nexus_human="))!
       .split(";")[0]!
       .slice("nexus_human=".length);
-    const identity = await currentHuman(token, { db });
+    const identity = await currentHuman(token, { db, now: () => 1_000_001 });
     expect(identity).toMatchObject({
       name: "earl",
       sessionLocality: "remote",
@@ -502,7 +502,7 @@ describe("GET /api/login — session check", () => {
     };
     const { cookieToken } = await registerHuman({ name: "blake", password: "pw" }, humanDeps);
 
-    const handler = makeGetLoginHandler({ db: async () => db });
+    const handler = makeGetLoginHandler({ db: async () => db, now: () => 1_000_000 });
     const req = new Request("http://localhost/api/login", {
       headers: { cookie: `nexus_human=${cookieToken}` },
     });
@@ -859,7 +859,7 @@ describe("GET /api/login — session check", () => {
       },
     );
 
-    const principal = await currentHuman(cookieToken, { db });
+    const principal = await currentHuman(cookieToken, { db, now: () => 1_000_001 });
 
     expect(principal).toMatchObject({
       name: "principal-human",
