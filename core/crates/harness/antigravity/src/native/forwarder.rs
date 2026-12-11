@@ -229,93 +229,152 @@ pub async fn forward_once_with_observations_in_brain_root(
         .iter()
         .map(|(value, offset)| parse_hook_record(value, *offset))
         .collect();
-    if let Some(hooks) = &hooks {
-        hooks.observe_hooks(&hook_records, hook_read.file_len, hook_read.complete);
-        hooks.resolve_pending_model_source(brain_root).await;
-    }
-
-    // If this poll rotates from a previously bound root conversation to a new verified root
-    // `SessionStart`, drain any unread hooks and transcript tail from the previous root BEFORE
-    // binding the new root so its final reply / Stop is never lost between polls.
+    // If this poll sees a verified root `SessionStart` for a different conversation while a
+    // previous root is still bound, drain the previous root's unread hooks and transcript tail
+    // within the per-poll work budget (MAX_FORWARDER_PASS_BYTES / MAX_FORWARDER_PASS_RECORDS).
+    // If more than one bounded page remains on the old root, checkpoint the old transcript cursor
+    // and the hook cursor right before the rotation boundary and return early so subsequent polls
+    // finish draining before binding the new root.
+    let mut final_old_drain: Option<(&str, Vec<&AntigravityHookRecord>, Vec<AntigravityTranscriptRecord>)> =
+        None;
     if let Some(old_conv) = state_ref
         .and_then(|s| s.antigravity_session_id.as_deref())
         .filter(|id| crate::native::bridge::validate_conversation_id(id))
     {
-        if let Some((rotate_idx, new_conv)) = hook_records
+        if let Some((rotate_idx, _new_conv)) = hook_records
             .iter()
             .enumerate()
-            .rev()
-            .find_map(|(idx, r)| verified_root_session_start_id(r).map(|cid| (idx, cid)))
+            .find_map(|(idx, r)| {
+                verified_root_session_start_id(r)
+                    .filter(|cid| *cid != old_conv)
+                    .map(|cid| (idx, cid))
+            })
         {
-            if new_conv != old_conv {
-                let old_root_hooks: Vec<&AntigravityHookRecord> = hook_records[..rotate_idx]
+            let old_root_hooks: Vec<&AntigravityHookRecord> = hook_records[..rotate_idx]
+                .iter()
+                .filter(|r| r.valid && r.conversation_id.as_deref() == Some(old_conv))
+                .collect();
+            let placeholder_path = paths.bridge_dir.join("transcript.jsonl");
+            let old_tpath = brain_root.and_then(|root| {
+                old_root_hooks
                     .iter()
-                    .filter(|r| r.valid && r.conversation_id.as_deref() == Some(old_conv))
-                    .collect();
-                let placeholder_path = paths.bridge_dir.join("transcript.jsonl");
-                let old_tpath = brain_root.and_then(|root| {
-                    old_root_hooks
-                        .iter()
-                        .rev()
-                        .find_map(|r| {
-                            let raw = r.transcript_path.as_deref()?;
-                            crate::native::bridge::validate_transcript_path_under_brain_root(
-                                root,
-                                old_conv,
-                                Path::new(raw),
-                            )
-                        })
-                        .or_else(|| {
-                            state_ref
-                                .and_then(|s| s.transcript_path.as_deref())
-                                .filter(|p| *p != placeholder_path.as_path())
-                                .and_then(|p| {
-                                    crate::native::bridge::validate_transcript_path_under_brain_root(
-                                        root, old_conv, p,
-                                    )
-                                })
-                        })
-                });
-                let old_transcript_records = if let Some(tpath_blocking) = old_tpath {
-                    let mut old_cursor = state_ref.map_or(0, |s| s.transcript_cursor.max(0));
-                    let mut old_fid = state_ref.and_then(|s| s.transcript_file_id.clone());
-                    let (records, err) = tokio::task::spawn_blocking(move || {
-                        let mut records = Vec::new();
-                        loop {
-                            match read_transcript_records_bounded(
-                                &tpath_blocking,
-                                old_cursor,
-                                old_fid.as_deref(),
-                                None,
-                                false,
-                                MAX_FORWARDER_PASS_BYTES,
-                                MAX_FORWARDER_PASS_RECORDS,
-                            ) {
-                                Ok(read) => {
-                                    let had_values = !read.values.is_empty();
-                                    records.extend(
-                                        read.values
-                                            .iter()
-                                            .filter_map(|(value, _)| parse_transcript_value(value)),
-                                    );
-                                    let next_cursor = read.cursor;
-                                    let made_progress = next_cursor > old_cursor
-                                        || (read.reset && (next_cursor > 0 || had_values));
-                                    old_cursor = next_cursor;
-                                    old_fid = read.file_id;
-                                    if read.complete || !made_progress {
-                                        return (records, None);
-                                    }
-                                }
-                                Err(error) => return (records, Some(error)),
-                            }
-                        }
+                    .rev()
+                    .find_map(|r| {
+                        let raw = r.transcript_path.as_deref()?;
+                        crate::native::bridge::validate_transcript_path_under_brain_root(
+                            root,
+                            old_conv,
+                            Path::new(raw),
+                        )
                     })
-                    .await
-                    .map_err(|error| {
-                        NexusError::Internal(format!("drain old transcript task failed: {error}"))
-                    })?;
-                    if let Some(error) = err {
+                    .or_else(|| {
+                        state_ref
+                            .and_then(|s| s.transcript_path.as_deref())
+                            .filter(|p| *p != placeholder_path.as_path())
+                            .and_then(|p| {
+                                crate::native::bridge::validate_transcript_path_under_brain_root(
+                                    root, old_conv, p,
+                                )
+                            })
+                    })
+            });
+            if let Some(tpath_for_drain) = old_tpath {
+                let old_cursor = state_ref.map_or(0, |s| s.transcript_cursor.max(0));
+                let old_fid = state_ref.and_then(|s| s.transcript_file_id.clone());
+                let tpath_blocking = tpath_for_drain.clone();
+                let read_res = tokio::task::spawn_blocking(move || {
+                    read_transcript_records_bounded(
+                        &tpath_blocking,
+                        old_cursor,
+                        old_fid.as_deref(),
+                        None,
+                        false,
+                        MAX_FORWARDER_PASS_BYTES,
+                        MAX_FORWARDER_PASS_RECORDS,
+                    )
+                })
+                .await
+                .map_err(|error| {
+                    NexusError::Internal(format!("drain old transcript task failed: {error}"))
+                })?;
+                match read_res {
+                    Ok(read) => {
+                        let had_values = !read.values.is_empty();
+                        let old_transcript_records: Vec<AntigravityTranscriptRecord> = read
+                            .values
+                            .iter()
+                            .filter_map(|(value, _)| parse_transcript_value(value))
+                            .collect();
+                        let made_progress = read.cursor > old_cursor
+                            || (read.reset && (read.cursor > 0 || had_values));
+                        if !read.complete && made_progress {
+                            // Defer rotation: observe only pre-rotation hooks, emit this single
+                            // bounded page for `old_conv`, checkpoint both cursors right at the
+                            // rotation boundary, and return so the next poll drains the next page.
+                            if let Some(hooks) = &hooks {
+                                if rotate_idx > 0 {
+                                    hooks.observe_hooks(
+                                        &hook_records[..rotate_idx],
+                                        hook_read.file_len,
+                                        false,
+                                    );
+                                }
+                            }
+                            let pre_rotate_hook_cursor = if rotate_idx > 0 {
+                                i64::try_from(hook_records[rotate_idx - 1].end_offset)
+                                    .unwrap_or(hook_start)
+                            } else if hook_reset {
+                                0
+                            } else {
+                                hook_start
+                            };
+                            if state_ref.and_then(|s| s.transcript_path.as_deref())
+                                != Some(tpath_for_drain.as_path())
+                            {
+                                repo.bind_session_transcript_and_cursor(
+                                    &session,
+                                    old_conv,
+                                    Some(tpath_for_drain),
+                                    read.cursor,
+                                )
+                                .await?;
+                            }
+                            let (next_active, next_prompt, next_prompt_sha256) =
+                                emit_correlated_pass(
+                                    &session,
+                                    Some(old_conv),
+                                    state_ref.and_then(|s| s.active_turn_id.clone()),
+                                    state_ref.and_then(|s| s.active_turn_prompt.clone()),
+                                    state_ref.and_then(|s| s.active_turn_prompt_sha256.clone()),
+                                    &old_root_hooks,
+                                    &old_transcript_records,
+                                    events.as_ref(),
+                                    tool_observations.as_deref(),
+                                    hooks.as_deref(),
+                                    &mut stats,
+                                )
+                                .await;
+                            repo.set_cursors_with_tracking(
+                                &session,
+                                Some(pre_rotate_hook_cursor),
+                                hook_reset,
+                                hook_file_id.as_deref(),
+                                Some(read.cursor),
+                                read.reset,
+                                read.file_id.as_deref(),
+                                Some(next_active.as_deref()),
+                                Some(next_prompt.as_deref()),
+                                Some(next_prompt_sha256.as_deref()),
+                            )
+                            .await?;
+                            return Ok(stats);
+                        }
+                        if !old_root_hooks.is_empty() || !old_transcript_records.is_empty() {
+                            final_old_drain =
+                                Some((old_conv, old_root_hooks, old_transcript_records));
+                        }
+                    }
+                    Err(error) => {
                         tracing::debug!(
                             target: "nexus::antigravity_native_forwarder",
                             session = %session,
@@ -323,29 +382,37 @@ pub async fn forward_once_with_observations_in_brain_root(
                             error = %error,
                             "failed to drain previous root transcript tail before rotation"
                         );
+                        if !old_root_hooks.is_empty() {
+                            final_old_drain = Some((old_conv, old_root_hooks, Vec::new()));
+                        }
                     }
-                    records
-                } else {
-                    Vec::new()
-                };
-                if !old_root_hooks.is_empty() || !old_transcript_records.is_empty() {
-                    let _ = emit_correlated_pass(
-                        &session,
-                        Some(old_conv),
-                        state_ref.and_then(|s| s.active_turn_id.clone()),
-                        state_ref.and_then(|s| s.active_turn_prompt.clone()),
-                        state_ref.and_then(|s| s.active_turn_prompt_sha256.clone()),
-                        &old_root_hooks,
-                        &old_transcript_records,
-                        events.as_ref(),
-                        tool_observations.as_deref(),
-                        hooks.as_deref(),
-                        &mut stats,
-                    )
-                    .await;
                 }
+            } else if !old_root_hooks.is_empty() {
+                final_old_drain = Some((old_conv, old_root_hooks, Vec::new()));
             }
         }
+    }
+
+    if let Some(hooks) = &hooks {
+        hooks.observe_hooks(&hook_records, hook_read.file_len, hook_read.complete);
+        hooks.resolve_pending_model_source(brain_root).await;
+    }
+
+    if let Some((old_conv, old_root_hooks, old_transcript_records)) = final_old_drain {
+        let _ = emit_correlated_pass(
+            &session,
+            Some(old_conv),
+            state_ref.and_then(|s| s.active_turn_id.clone()),
+            state_ref.and_then(|s| s.active_turn_prompt.clone()),
+            state_ref.and_then(|s| s.active_turn_prompt_sha256.clone()),
+            &old_root_hooks,
+            &old_transcript_records,
+            events.as_ref(),
+            tool_observations.as_deref(),
+            hooks.as_deref(),
+            &mut stats,
+        )
+        .await;
     }
 
     let ResolvedTail {
