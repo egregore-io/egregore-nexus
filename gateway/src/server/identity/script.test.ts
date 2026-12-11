@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { Kind, Locality, Tier } from "@shared/types";
 
+import { SYSTEM_IDENTITY_SCOPES } from "../auth/principal";
 import { identityFromBearer } from "../auth/requestIdentity";
 import { initSchema } from "../conversation/store";
 import {
@@ -73,6 +74,16 @@ describe("script credentials", () => {
       clientKey: "ck_backup_session",
       tokenId: credentialId,
     });
+  });
+
+  it("carries exactly the system identity scope list (Earl's list A), never admin or provider scopes", async () => {
+    const db = await freshDb();
+    const { token } = await issueScriptCredential(db, SCRIPT, { now: NOW });
+    const principal = await currentScript(token, { db, now: () => NOW + 1 });
+    expect(principal?.scopes).toEqual([...SYSTEM_IDENTITY_SCOPES].sort());
+    for (const forbidden of ["admin:*", "mcp:provide", "runtime:register", "agent:lifecycle", "agent:launch"]) {
+      expect(principal?.scopes).not.toContain(forbidden);
+    }
   });
 
   it("is accepted as an Authorization bearer by the request identity resolver", async () => {
