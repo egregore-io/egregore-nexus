@@ -7,6 +7,9 @@ import { Kind, Tier } from "@shared/types";
 import { localOperatorCaller } from "@server/auth/webAuthMode";
 import { handle, restCapabilityRoutes, type ApiDeps, type ApiRequest } from "./router";
 import { GatewayError, type GatewayCallerIdentity } from "./http";
+import { createClient, type Client } from "@libsql/client";
+import { initSchema } from "@server/conversation/store";
+import { currentScript } from "@server/identity/script";
 
 const OPERATOR: GatewayCallerIdentity = {
   name: "operator",
@@ -50,6 +53,11 @@ function depsWith(daemonQuery?: unknown): ApiDeps {
   return {
     db: () => db,
     commands: { submit: vi.fn(async () => ({})) } as never,
+    credentialDb: async () => {
+      const client = createClient({ url: ":memory:" });
+      await initSchema(client);
+      return client;
+    },
     ...(daemonQuery ? { daemonQuery: daemonQuery as ApiDeps["daemonQuery"] } : {}),
   };
 }
@@ -225,5 +233,137 @@ describe("system identity routes validate and map errors", () => {
     );
     // A plain transport failure is a 503, exactly as mapDaemonQueryError does for every handler.
     expect(plain.status).toBe(503);
+  });
+});
+
+// T-1234: the Gateway, not the script, holds the daemon runtime credential. Ensure registers the
+// identity's daemon session and hands the script one `nx_script_*` credential; revoke kills it.
+describe("POST /system-identities/:name/ensure issues the Gateway script credential", () => {
+  const FINGERPRINT = { path: "/opt/jobs/backup.py", sha256: "a".repeat(64) };
+  const DAEMON_SECRET = "nxrc_daemon_runtime_secret_fixture";
+  let credentialDb: Client;
+
+  beforeEach(async () => {
+    credentialDb = createClient({ url: ":memory:" });
+    await initSchema(credentialDb);
+  });
+
+  function ensureDeps(daemonQuery: unknown, submit = vi.fn(async () => ({ sessionId: "s_script" }))) {
+    return {
+      deps: {
+        ...depsWith(daemonQuery),
+        commands: { submit } as never,
+        credentialDb: async () => credentialDb,
+      } as ApiDeps,
+      submit,
+    };
+  }
+
+  function ensureReq(overrides: Partial<ApiRequest> = {}): ApiRequest {
+    return req({
+      method: "POST",
+      path: "/api/v1/system-identities/backup-job/ensure",
+      body: { fingerprint: FINGERPRINT },
+      ...overrides,
+    });
+  }
+
+  it("registers the daemon session with the fresh runtime credential and returns only an nx_script token", async () => {
+    const daemonQuery = vi.fn(async () => ({ agentId: "a_1", name: "backup-job", credential: DAEMON_SECRET }));
+    const { deps, submit } = ensureDeps(daemonQuery);
+    const res = await handle(ensureReq(), deps);
+    expect(res.status).toBe(201);
+    expect(daemonQuery).toHaveBeenCalledExactlyOnceWith(
+      "local.system.ensure",
+      { name: "backup-job", fingerprint: FINGERPRINT },
+      LOCAL_OPERATOR,
+    );
+    expect(submit).toHaveBeenCalledTimes(1);
+    const [kind, body] = submit.mock.calls[0] as unknown as [string, Record<string, unknown>];
+    expect(kind).toBe("identity.register");
+    expect(body).toMatchObject({
+      agentId: "a_1",
+      name: "backup-job",
+      runtimeCredential: DAEMON_SECRET,
+      tier: Tier.System,
+      kind: Kind.Agent,
+    });
+    expect(String(body.clientKey)).not.toBe("");
+    const out = res.body as { agentId: string; name: string; token: string };
+    expect(out).toMatchObject({ agentId: "a_1", name: "backup-job" });
+    expect(out.token).toMatch(/^nx_script_/);
+    expect(JSON.stringify(res.body)).not.toContain(DAEMON_SECRET);
+    const principal = await currentScript(out.token, { db: credentialDb, now: Date.now });
+    expect(principal).toMatchObject({
+      agentId: "a_1",
+      sessionId: "s_script",
+      clientKey: body.clientKey,
+      tier: Tier.System,
+    });
+  });
+
+  it("reuses the live script session when the daemon has no new credential, and revokes the old token", async () => {
+    const fresh = vi.fn(async () => ({ agentId: "a_1", name: "backup-job", credential: DAEMON_SECRET }));
+    const first = ensureDeps(fresh);
+    const before = (await handle(ensureReq(), first.deps)).body as { token: string };
+    const again = vi.fn(async () => ({ agentId: "a_1", name: "backup-job" }));
+    const second = ensureDeps(again);
+    const res = await handle(ensureReq(), second.deps);
+    expect(res.status).toBe(201);
+    expect(second.submit).not.toHaveBeenCalled();
+    const token = (res.body as { token: string }).token;
+    expect(token).not.toBe(before.token);
+    expect(await currentScript(before.token, { db: credentialDb, now: Date.now })).toBeNull();
+    expect(await currentScript(token, { db: credentialDb, now: Date.now })).toMatchObject({
+      sessionId: "s_script",
+    });
+  });
+
+  it("is 409 without minting when the daemon has no new credential and no script session exists", async () => {
+    const daemonQuery = vi.fn(async () => ({ agentId: "a_1", name: "backup-job" }));
+    const { deps, submit } = ensureDeps(daemonQuery);
+    const res = await handle(ensureReq(), deps);
+    expect(res.status).toBe(409);
+    expect(submit).not.toHaveBeenCalled();
+    const rows = await credentialDb.execute("SELECT COUNT(*) AS n FROM credentials");
+    expect(Number(rows.rows[0]?.n)).toBe(0);
+  });
+
+  it("refuses non-operators and bad bodies before calling the daemon", async () => {
+    for (const caller of [undefined, OPERATOR, AGENT, DEVICE, NON_ADMIN]) {
+      const daemonQuery = vi.fn(async () => ({}));
+      const { deps } = ensureDeps(daemonQuery);
+      const res = await handle(ensureReq({ caller }), deps);
+      expect(res.status).toBe(caller ? 403 : 401);
+      expect(daemonQuery).not.toHaveBeenCalled();
+    }
+    for (const body of [undefined, {}, { fingerprint: { path: "/x" } }, { fingerprint: FINGERPRINT, extra: 1 }]) {
+      const daemonQuery = vi.fn(async () => ({}));
+      const { deps } = ensureDeps(daemonQuery);
+      const res = await handle(ensureReq({ body }), deps);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(daemonQuery).not.toHaveBeenCalled();
+    }
+  });
+
+  it("revoke also revokes the identity's script credentials", async () => {
+    const daemonQuery = vi.fn(async (method: string) =>
+      method === "local.system.ensure"
+        ? { agentId: "a_1", name: "backup-job", credential: DAEMON_SECRET }
+        : { agentId: "a_1", name: "backup-job", state: "revoked", revokedCredentials: 1 });
+    const { deps } = ensureDeps(daemonQuery);
+    const token = ((await handle(ensureReq(), deps)).body as { token: string }).token;
+    const res = await handle(
+      req({ method: "POST", path: "/api/v1/system-identities/backup-job/revoke" }),
+      deps,
+    );
+    expect(res.status).toBe(200);
+    expect(await currentScript(token, { db: credentialDb, now: Date.now })).toBeNull();
+  });
+
+  it("is listed in the capability projection", () => {
+    expect(restCapabilityRoutes().some(
+      (r) => r.method === "POST" && r.path === "/api/v1/system-identities/{name}/ensure",
+    )).toBe(true);
   });
 });
