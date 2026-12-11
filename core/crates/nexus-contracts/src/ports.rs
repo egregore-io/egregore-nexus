@@ -1259,4 +1259,11 @@ pub trait EventSink: Send + Sync {
     /// This is not a new spawn or a compatibility presence transition. The production sink
     /// re-reads and validates both identities; embedders without projections remain unchanged.
     async fn project_runtime_binding(&self, _session: &SessionId, _agent: &AgentId) {}
+
+    /// Re-emit the current runtime descriptor for a live binding after the Gateway accepted a
+    /// projection loss (T-1004), bypassing any already-projected dedupe. Sinks without a Gateway
+    /// projection ignore it.
+    async fn resync_runtime_binding(&self, session: &SessionId, agent: &AgentId) {
+        self.project_runtime_binding(session, agent).await;
+    }
 }

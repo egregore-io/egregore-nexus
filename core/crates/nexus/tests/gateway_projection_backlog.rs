@@ -397,3 +397,79 @@ fn acking_past_an_overflow_gap_requests_a_state_resync() {
     );
     assert!(!backlog.take_resync_required());
 }
+
+#[test]
+fn ack_of_delivered_then_evicted_events_shrinks_the_unsent_gap() {
+    let backlog = GatewayProjectionBacklog::with_epoch(config(2, 100_000, 2), "boot-a");
+    for id in ["m1", "m2"] {
+        append(&backlog, id, GatewayProjectionKind::MessageAccepted, id);
+    }
+    assert_eq!(
+        backlog
+            .replay_batch()
+            .events
+            .iter()
+            .map(|e| e.seq)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    for id in ["m3", "m4"] {
+        append(&backlog, id, GatewayProjectionKind::MessageAccepted, id);
+    }
+    // seq 1 and 2 were delivered, then evicted behind a not-yet-sent gap.
+    backlog
+        .ack(&GatewayProjectionAck {
+            daemon_epoch: "boot-a".into(),
+            through_seq: 1,
+        })
+        .unwrap();
+    let replay = backlog.replay_batch();
+    let gap = replay
+        .gap
+        .expect("seq 2 is still unacknowledged and evicted");
+    assert_eq!((gap.after_seq, gap.through_seq), (1, 2));
+    assert_eq!(
+        replay.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        [3, 4]
+    );
+    assert!(!backlog.take_resync_required());
+}
+
+#[test]
+fn republished_state_is_deferred_instead_of_evicting_retained_events() {
+    let backlog = GatewayProjectionBacklog::with_epoch(config(2, 100_000, 2), "boot-a");
+    for id in ["m1", "m2"] {
+        append(&backlog, id, GatewayProjectionKind::MessageAccepted, id);
+    }
+    assert!(matches!(
+        append(
+            &backlog,
+            "resync:identity:a1:x",
+            GatewayProjectionKind::IdentityUpserted,
+            "a1"
+        ),
+        AppendProjection::Deferred
+    ));
+    let stats = backlog.stats();
+    assert_eq!(
+        (stats.events, stats.gaps, stats.deferred, stats.next_seq),
+        (2, 0, 1, 2)
+    );
+    assert!(backlog.take_resync_required());
+    backlog.replay_batch();
+    backlog
+        .ack(&GatewayProjectionAck {
+            daemon_epoch: "boot-a".into(),
+            through_seq: 2,
+        })
+        .unwrap();
+    assert!(matches!(
+        append(
+            &backlog,
+            "resync:identity:a1:y",
+            GatewayProjectionKind::IdentityUpserted,
+            "a1"
+        ),
+        AppendProjection::Buffered(_)
+    ));
+}

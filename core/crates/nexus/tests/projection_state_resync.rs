@@ -36,6 +36,7 @@ impl EventSink for CaptureEvents {
 
 async fn seeded_store() -> Arc<Store> {
     let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
     for (id, name) in [("a_milan_agent", "milan-agent"), ("a_mike", "mike")] {
         Agents::new(&store)
             .create(NewAgent {

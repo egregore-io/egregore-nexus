@@ -394,7 +394,8 @@ impl GatewayStreamPublisher {
                     self.projection_backlog.note_live_drop();
                 }
             }
-            AppendProjection::Duplicate => {}
+            // A deferred republish is retried after the next ACK frees capacity.
+            AppendProjection::Duplicate | AppendProjection::Deferred => {}
         }
         outcome
     }

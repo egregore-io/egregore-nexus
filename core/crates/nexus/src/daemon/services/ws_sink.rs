@@ -733,6 +733,33 @@ impl EventSink for WsSink {
             .await;
     }
 
+    async fn resync_runtime_binding(
+        &self,
+        session: &nexus_contracts::SessionId,
+        agent: &nexus_contracts::AgentId,
+    ) {
+        // Same canonical builder and store validation as a binding refresh, but never suppressed
+        // by the already-projected cache: the Gateway lost the earlier descriptor (T-1004). The
+        // resync id lets the bounded backlog defer it rather than evict a retained event.
+        let binding = WsEvent::AgentSpawned {
+            session_id: session.clone(),
+            name: None,
+            agent_id: Some(agent.0.clone()),
+        };
+        let _serial = self.projection_serial.lock().await;
+        for mut effect in self.lifecycle_projection_effects(&binding).await {
+            if effect.kind != GatewayProjectionKind::RuntimeUpserted {
+                continue;
+            }
+            effect.event_id = format!(
+                "{}{}",
+                crate::daemon::gateway_projection_backlog::RESYNC_EVENT_PREFIX,
+                effect.event_id
+            );
+            self.project(effect).await;
+        }
+    }
+
     async fn project(&self, effect: GatewayProjectionEffect) {
         let mut cache = self.projection_cache.lock().unwrap();
         cache.sync_epoch(self.gateway_stream.as_ref());

@@ -21,7 +21,15 @@ pub enum AppendProjection {
     Buffered(GatewayProjectionEvent),
     LiveOnly(GatewayProjectionEvent),
     Duplicate,
+    /// A republished-state event (see [`RESYNC_EVENT_PREFIX`]) that would have evicted a
+    /// retained event. It was not sequenced; the backlog asks for another resync instead.
+    Deferred,
 }
+
+/// Event-id prefix for republished durable state (T-1004). Such an event is regenerable from the
+/// store, so the backlog never evicts a retained, non-replayable event to make room for it: it
+/// defers the event and requests another resync once ACKs free capacity.
+pub const RESYNC_EVENT_PREFIX: &str = "resync:";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +57,8 @@ pub struct GatewayProjectionBacklogStats {
     pub gaps: u64,
     pub dropped: u64,
     pub coalesced: u64,
+    /// Republished-state events deferred because the backlog had no free capacity.
+    pub deferred: u64,
     pub acked_through: i64,
     pub next_seq: i64,
     pub resync_required: bool,
@@ -100,6 +110,7 @@ struct State {
     gap_count: u64,
     dropped: u64,
     coalesced: u64,
+    deferred: u64,
     resync_required: bool,
 }
 
@@ -129,6 +140,7 @@ impl GatewayProjectionBacklog {
                 gap_count: 0,
                 dropped: 0,
                 coalesced: 0,
+                deferred: 0,
                 resync_required: false,
             })),
         }
@@ -148,6 +160,25 @@ impl GatewayProjectionBacklog {
             .expect("Gateway projection backlog poisoned");
         if state.seen.contains(&event_id) {
             return AppendProjection::Duplicate;
+        }
+        let regenerable = event_id.starts_with(RESYNC_EVENT_PREFIX);
+        if regenerable && state.config.delivery_mode == GatewayProjectionDeliveryMode::Buffered {
+            let size = event_size(&GatewayProjectionEvent {
+                event_id: event_id.clone(),
+                daemon_epoch: state.daemon_epoch.clone(),
+                seq: state.next_seq + 1,
+                occurred_at,
+                kind,
+                version: GATEWAY_PROJECTION_VERSION,
+                payload: payload.clone(),
+            });
+            if state.events.len() >= state.config.max_events
+                || state.bytes + size > state.config.max_bytes
+            {
+                state.resync_required = true;
+                state.deferred += 1;
+                return AppendProjection::Deferred;
+            }
         }
         state.next_seq += 1;
         let event = GatewayProjectionEvent {
@@ -232,7 +263,13 @@ impl GatewayProjectionBacklog {
             return Ok(0);
         }
         if let Some(pending) = &state.pending_gap {
-            if !pending.sent && ack.through_seq > pending.gap.after_seq {
+            // An ACK may cover events this connection already delivered even if overflow then
+            // evicted them behind a not-yet-sent gap: the Gateway holds those events, so nothing
+            // up to the ACK is lost. Only an ACK beyond what was delivered must see the gap first.
+            if !pending.sent
+                && ack.through_seq > pending.gap.after_seq
+                && ack.through_seq > state.sent_through
+            {
                 return Err(GatewayProjectionBacklogError::AckBeyondUnseenGap);
             }
         }
@@ -262,6 +299,18 @@ impl GatewayProjectionBacklog {
             // state they carried (identities, threads, memberships) must be republished (T-1004).
             state.pending_gap = None;
             state.resync_required = true;
+        } else if let Some(pending) = state
+            .pending_gap
+            .as_mut()
+            .filter(|pending| !pending.sent && pending.gap.after_seq < ack.through_seq)
+        {
+            // The ACK covers delivered events that were later evicted. They are not lost; shrink
+            // the unsent boundary to what this Gateway never received, or drop it entirely.
+            if pending.gap.through_seq <= ack.through_seq {
+                state.pending_gap = None;
+            } else {
+                pending.gap.after_seq = ack.through_seq;
+            }
         }
         state.acked_through = ack.through_seq;
         Ok(trimmed)
@@ -345,6 +394,7 @@ impl GatewayProjectionBacklog {
             gaps: state.gap_count,
             dropped: state.dropped,
             coalesced: state.coalesced,
+            deferred: state.deferred,
             acked_through: state.acked_through,
             next_seq: state.next_seq,
             resync_required: state.resync_required,
