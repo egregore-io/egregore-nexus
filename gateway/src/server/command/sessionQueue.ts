@@ -253,6 +253,8 @@ export async function authorizedProject(
   if ("rejection" in resolved) return resolved.rejection;
   const identity = resolved.caller;
   if (!identity) return json({ error: "not logged in" }, 401);
+  // T-1234: never guess what is calling. A principal without a kind and tier is not evidence.
+  if (!identity.kind || !identity.tier) return json({ error: "caller kind is unknown" }, 401);
   const scopeDenied = deviceScopeFailureResponse(identity, requiredDeviceScope);
   if (scopeDenied) return scopeDenied;
   return { project: identity.project, requester: queueRequester(identity), caller: identity };
@@ -265,8 +267,8 @@ function queueRequester(identity: GatewayCallerIdentity): DaemonIpcCaller {
   return {
     name: identity.name,
     project: identity.project,
-    kind: identity.kind ?? "human",
-    tier: identity.tier ?? "admin",
+    kind: identity.kind!,
+    tier: identity.tier!,
     ...(identity.locality ? { locality: identity.locality } : {}),
     ...(identity.principalId ? { principalId: identity.principalId } : {}),
     ...(identity.clientKey
@@ -303,6 +305,20 @@ async function resolveDeviceQueueTargetAgentId(
   return undefined;
 }
 
+/**
+ * T-1234: the daemon caller for a queue read or mutation. A paired device is forwarded as its own
+ * evidence. A human is the operator of this Gateway and keeps today's local-operator mapping under
+ * its own name. Anything else (agent, script, app) is forwarded as itself, so the daemon's
+ * operator-only check refuses it instead of seeing the operator.
+ */
+function queueIpcCaller(requester: DaemonIpcCaller, project: string): DaemonIpcCaller {
+  if (requester.deviceAuthority) return requester;
+  if (requester.kind === "human") {
+    return { ...gatewayCaller, name: requester.name || "operator", project };
+  }
+  return requester;
+}
+
 async function daemonQueueMutation(
   input: QueueMutationInput,
   requester: DaemonIpcCaller,
@@ -310,9 +326,7 @@ async function daemonQueueMutation(
 ): Promise<QueueMutationWireResponse> {
   if (deps.daemonQueueMutation) return deps.daemonQueueMutation(input);
   const queryFn = deps.daemonQuery ?? callDaemonQuery;
-  const ipcCaller = requester.deviceAuthority
-    ? requester
-    : { ...gatewayCaller, project: input.project };
+  const ipcCaller = queueIpcCaller(requester, input.project);
   return queryFn<QueueMutationWireResponse>(
     "local.sessionQueue.mutate",
     input,
@@ -330,9 +344,7 @@ async function daemonQueueRead(
 ): Promise<QueueReadWireResponse> {
   if (deps.daemonQueueRead) return deps.daemonQueueRead(input);
   const queryFn = deps.daemonQuery ?? callDaemonQuery;
-  const ipcCaller = requester.deviceAuthority
-    ? requester
-    : { ...gatewayCaller, project: input.project };
+  const ipcCaller = queueIpcCaller(requester, input.project);
   return queryFn<QueueReadWireResponse>(
     "local.sessionQueue.read",
     input,
