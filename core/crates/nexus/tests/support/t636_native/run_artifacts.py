@@ -70,7 +70,7 @@ for command in commands:
     if result.returncode and not code: code = result.returncode
 sys.exit(code)
 '''
-command = ["docker", "run", "--rm", "--interactive", "--network", "none", "--ipc", "private",
+command = ["docker", "run", "--rm", "--init", "--interactive", "--network", "none", "--ipc", "private",
     "--memory", "8g", "--cpus", "6", "--cpu-shares", "128", "--blkio-weight", "100",
     "--pids-limit", "1024", "--read-only", "--tmpfs", "/tmp:rw,exec,size=1g",
     "--mount", "type=bind,source=" + str(args.source.resolve()) + ",target=/work/source,readonly",

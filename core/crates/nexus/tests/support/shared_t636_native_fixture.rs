@@ -175,6 +175,9 @@ impl ScratchEnv {
             !sysbin_dir.join("tmux").exists() && !bin_dir.join("tmux").exists(),
             "tmux must not exist on scratch PATH"
         );
+        // Name the real daemon-owned local operator deterministically; do not register a second
+        // app identity over its reserved name.
+        fs::write(nexus_home.join("operator.json"), r#"{"name":"operator"}"#).unwrap();
         // Short crash-loop window (1s) so reboot acceptance runs fast & deterministically.
         fs::write(
             nexus_home.join("nexus.toml"),
@@ -257,15 +260,8 @@ impl ScratchEnv {
     }
 
     pub(crate) fn cli_as_operator(&self, args: &[&str]) -> Output {
-        self.base_cmd(NEXUS_BIN)
-            .env("NEXUS_NAME", "operator")
-            .env("NEXUS_CLIENT_KEY", "ck_operator_e2e")
-            .env("NEXUS_KIND", "app")
-            .env("NEXUS_PROJECT", "default")
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .expect("run nexus cli as operator")
+        // env_clear + private PID namespace leaves the verified local operator provenance intact.
+        self.cli(args)
     }
 
     pub(crate) fn cli_ok(&self, args: &[&str]) -> String {
@@ -366,6 +362,11 @@ impl ScratchEnv {
                 .unwrap()
                 .as_nanos()
         );
+        let label = match &call {
+            nexus_contracts::DaemonIpcCall::Query { method, .. } => method.clone(),
+            nexus_contracts::DaemonIpcCall::Command { kind, .. }
+            | nexus_contracts::DaemonIpcCall::Enqueue { kind, .. } => kind.clone(),
+        };
         rt.block_on(nexus::daemon::daemon_ipc::call_daemon_ipc(
             &self.nexus_home,
             DaemonIpcRequest {
@@ -390,7 +391,7 @@ impl ScratchEnv {
             },
             Duration::from_secs(25),
         ))
-        .expect("real isolated daemon IPC")
+        .unwrap_or_else(|error| panic!("real isolated daemon IPC method={label}: {error}"))
     }
 
     pub(crate) fn recorded_pids(path: &Path) -> Vec<libc::pid_t> {
@@ -546,6 +547,21 @@ while True:
 impl Drop for ScratchEnv {
     fn drop(&mut self) {
         if std::thread::panicking() {
+            let mut pids = Self::recorded_pids(&self.pid_log);
+            pids.extend(Self::recorded_pids(&self.codex_pid_log));
+            pids.push(1); // Docker --init must reap intentionally detached native owners.
+            for pid in pids {
+                let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+                let facts: Vec<_> = status
+                    .lines()
+                    .filter(|line| {
+                        line.starts_with("Name:")
+                            || line.starts_with("State:")
+                            || line.starts_with("PPid:")
+                    })
+                    .collect();
+                eprintln!("private fixture process pid={pid} {}", facts.join("; "));
+            }
             for entry in fs::read_dir(self.root.path()).unwrap().flatten() {
                 if entry.path().extension().is_some_and(|ext| ext == "log") {
                     let data = fs::read_to_string(entry.path()).unwrap_or_default();
@@ -563,10 +579,22 @@ impl Drop for ScratchEnv {
                 "native-inputs.jsonl",
                 "native-exits.jsonl",
             ] {
-                eprintln!(
-                    "private fixture {name}: {}",
-                    fs::read_to_string(self.nexus_home.join(name)).unwrap_or_default()
-                );
+                let raw = fs::read_to_string(self.nexus_home.join(name)).unwrap_or_default();
+                let sanitized = if name == "native-launches.jsonl" {
+                    raw.lines()
+                        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                        .map(|mut row| {
+                            if let Some(object) = row.as_object_mut() {
+                                object.remove("argv");
+                            }
+                            row.to_string()
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    raw
+                };
+                eprintln!("private fixture {name}: {sanitized}");
             }
         }
         while !self.daemons.is_empty() {

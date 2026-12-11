@@ -47,21 +47,10 @@ fn scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stoppe
     // --- Boot Scratch Daemon #1 ---
     env.start_daemon("daemon1.log");
 
-    // Register operator identity so agents can DM replies back to `operator` on the bus.
-    let reg = env.cli_as_operator(&[
-        "register",
-        "--name",
-        "operator",
-        "--kind",
-        "app",
-        "--project",
-        "default",
-    ]);
-    assert!(
-        reg.status.success(),
-        "register operator failed: {}",
-        String::from_utf8_lossy(&reg.stderr)
-    );
+    // Use the real daemon-owned local operator; its reserved name cannot be registered as an app.
+    let operator: serde_json::Value =
+        serde_json::from_str(&env.cli_ok(&["whoami", "--json"])).unwrap();
+    assert_eq!(operator["sessionId"], "local-operator");
 
     // 1. Launch `agy-e2e` (headed PTY inside detached `nexus mux-host`, no tmux at all).
     let agy_out = env.cli_ok(&[
@@ -358,20 +347,9 @@ fn scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stoppe
     assert_eq!(codex_cand["notice_status"].as_str(), Some("none"));
 
     // --- Prove all 3 revived agents RECEIVE and SEND messages on the bus ---
-    let reg2 = env.cli_as_operator(&[
-        "register",
-        "--name",
-        "operator",
-        "--kind",
-        "app",
-        "--project",
-        "default",
-    ]);
-    assert!(
-        reg2.status.success(),
-        "re-register operator on daemon #2 failed: {}",
-        String::from_utf8_lossy(&reg2.stderr)
-    );
+    let operator_after: serde_json::Value =
+        serde_json::from_str(&env.cli_ok(&["whoami", "--json"])).unwrap();
+    assert_eq!(operator_after["sessionId"], operator["sessionId"]);
     for (target, body) in [
         ("agy-e2e", "PING_AGY"),
         ("claude-e2e", "PING_CLAUDE"),

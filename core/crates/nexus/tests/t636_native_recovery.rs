@@ -8,6 +8,7 @@
 use nexus_contracts::{DaemonIpcCall, DaemonIpcResponse};
 use serde_json::{json, Value};
 use std::{
+    cell::Cell,
     fs,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
@@ -45,6 +46,7 @@ struct Controller<'a> {
     harness: &'a str,
     sid: String,
     aid: String,
+    attempts: Cell<u32>,
 }
 
 impl<'a> Controller<'a> {
@@ -74,6 +76,16 @@ impl<'a> Controller<'a> {
     }
 
     fn recover(&self, revision: &Value) -> DaemonIpcResponse {
+        let attempt = self.attempts.get() + 1;
+        self.attempts.set(attempt);
+        assert!(
+            attempt <= 8,
+            "test-side controller exceeded its explicit recovery-call budget"
+        );
+        eprintln!(
+            "T636_TEST_CONTROLLER harness={} attempt={attempt} revision={revision}",
+            self.harness
+        );
         self.ipc(DaemonIpcCall::Command {
             command_id: format!("t636-recover-{}", REQUEST.fetch_add(1, Ordering::Relaxed)),
             kind: "harness.recover".into(),
@@ -214,6 +226,10 @@ impl<'a> Controller<'a> {
     }
 
     fn exit(&self, mode: &str) {
+        eprintln!(
+            "T636_NATIVE_CHECKPOINT harness={} phase=exit mode={mode}",
+            self.harness
+        );
         let pid = self.alive();
         assert_eq!(pid.len(), 1);
         if mode == "crash" {
@@ -229,6 +245,29 @@ impl<'a> Controller<'a> {
         wait_for("snapshot observes native exit", || {
             self.snapshot()["status"] == "exited"
         });
+    }
+
+    fn unavailable_attempt(&self) {
+        let reply = self.recover(&self.snapshot()["revision"]);
+        let verdict = if reply.error.is_some() {
+            "native-open-error"
+        } else {
+            assert_eq!(reply.result.unwrap()["sessionId"], self.sid);
+            "native-spawn-admitted-then-exited"
+        };
+        // Headed PTY publication acknowledges a spawned mux/native process, not a stable future
+        // process or a native SessionStart handshake (revive_headed.rs::HeadedPty publication).
+        // The former direct-error-only assertion overstated that admission contract. Keep the
+        // stronger readiness verdict: failed native open MUST settle Exited with zero owners
+        // while the unavailable gate is still closed, before any clear/retry or Running claim.
+        wait_for(
+            "unavailable native attempt settles exited with zero owners",
+            || self.alive().is_empty() && self.snapshot()["status"] == "exited",
+        );
+        eprintln!(
+            "T636_NATIVE_ATTEMPT harness={} verdict={verdict} status=exited owners=0",
+            self.harness
+        );
     }
 
     fn resume(&self) {
@@ -339,17 +378,22 @@ fn qualify(harness: &str) {
         args.extend(["resume", "codex-thread-e2e"]);
     }
     let launch: Value = serde_json::from_str(&env.cli_ok(&args)).unwrap();
+    eprintln!("T636_NATIVE_CHECKPOINT harness={harness} phase=launched");
     let mut controller = Controller {
         env: &env,
         rt: tokio::runtime::Runtime::new().unwrap(),
         harness,
         sid: launch["sessionId"].as_str().unwrap().into(),
         aid: String::new(),
+        attempts: Cell::new(0),
     };
     controller.aid = controller.snapshot()["agentId"].as_str().unwrap().into();
     controller.running();
+    eprintln!("T636_NATIVE_CHECKPOINT harness={harness} phase=running");
     controller.native_identity_ready();
+    eprintln!("T636_NATIVE_CHECKPOINT harness={harness} phase=native-id-durable");
     controller.silent();
+    eprintln!("T636_NATIVE_CHECKPOINT harness={harness} phase=silent");
 
     for mode in ["crash", "ordinary", "simulated-quota"] {
         if mode == "simulated-quota" {
@@ -365,12 +409,7 @@ fn qualify(harness: &str) {
         assert!(controller.alive().is_empty());
         controller.silent();
         if mode == "simulated-quota" {
-            let failed = controller.recover(&controller.snapshot()["revision"]);
-            assert!(
-                failed.error.is_some(),
-                "unavailable native open must fail honestly"
-            );
-            assert!(controller.alive().is_empty());
+            controller.unavailable_attempt();
             controller.silent();
             std::thread::sleep(Duration::from_millis(250)); // external test-controller backoff
             controller.clear("unavailable");
@@ -397,20 +436,8 @@ fn qualify(harness: &str) {
     controller.clear("unresponsive");
 
     // One actual user message after recovery yields exactly one native input and completion.
-    let reg = env.cli_as_operator(&[
-        "register",
-        "--name",
-        "operator",
-        "--kind",
-        "app",
-        "--project",
-        "default",
-    ]);
-    assert!(
-        reg.status.success(),
-        "operator registration: {}",
-        String::from_utf8_lossy(&reg.stderr)
-    );
+    let operator: Value = serde_json::from_str(&env.cli_ok(&["whoami", "--json"])).unwrap();
+    assert_eq!(operator["sessionId"], "local-operator");
     let message = format!("T636_ACTUAL_FIXTURE_MESSAGE_{harness}");
     let sent = env.cli_as_operator(&["dm", &name, "-m", &message]);
     assert!(
@@ -462,10 +489,7 @@ fn qualify(harness: &str) {
     // Stop linearizes during test-controller failed-open backoff; an old or fresh recover loses.
     controller.control("unavailable", "1");
     controller.exit("simulated-quota");
-    assert!(controller
-        .recover(&controller.snapshot()["revision"])
-        .error
-        .is_some());
+    controller.unavailable_attempt();
     let before_stop = controller.snapshot();
     let launched = controller.native_pids();
     env.cli_ok(&["admin", "remove", &name, "--kill"]);
@@ -484,6 +508,11 @@ fn qualify(harness: &str) {
             .filter(|r| r["phase"] == "input")
             .count(),
         1
+    );
+    assert_eq!(
+        controller.attempts.get(),
+        8,
+        "bounded explicit controller call ledger"
     );
     eprintln!("T636_NATIVE_QUALIFIED harness={harness} aid={} sid={} modes=crash,self-exit,simulated-quota,operator-stop,alive-unresponsive; test-side-controller only", controller.aid, controller.sid);
 }
