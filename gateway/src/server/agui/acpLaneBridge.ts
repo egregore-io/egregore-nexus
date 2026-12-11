@@ -519,7 +519,7 @@ export function createAguiAcpLaneBridge(options: AguiAcpLaneBridgeOptions): Agui
       const reply = await callRpc(
         request,
         target,
-        "prompt",
+        "operator-control", // T-1234: an operator control, never prompt authority
         aguiSendNowToAcp(id),
         true,
         signal,

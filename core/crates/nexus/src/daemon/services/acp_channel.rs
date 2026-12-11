@@ -217,6 +217,13 @@ impl Authority {
                     Some("initialize" | "authenticate" | "logout" | "_nexus/resume_initial_launch")
                 );
         }
+        // T-1234: send-now presses a harness key in the agent's terminal, an operator control
+        // like the `send_now` RPC: only the verified local operator, whatever the channel access.
+        if method == Some(crate::daemon::headed_acp::SEND_QUEUED_NOW)
+            && !crate::daemon::routing::is_local_operator_caller(&self.caller)
+        {
+            return false;
+        }
         match kind {
             AcpMessageKind::Response => self.access == Access::Control,
             _ => {
@@ -333,8 +340,7 @@ pub async fn handle_session_queue_request(
                         }
                         snapshot.observation =
                             Some(QueueTurnObservation::from_observation(session, observed));
-                        if let Some(native_queue) =
-                            authority.state.agent.observe_native_queue(&sid)
+                        if let Some(native_queue) = authority.state.agent.observe_native_queue(&sid)
                         {
                             snapshot.native_queue = Some(
                                 crate::daemon::antigravity_native_forwarder::enrich_native_queue_state(

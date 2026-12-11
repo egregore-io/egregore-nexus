@@ -630,7 +630,7 @@ async fn session_client_key(state: &AppState, caller: &Caller) -> Result<Option<
 
 /// The verified local operator (zero-login local mode): the only principal allowed to press
 /// harness controls such as send_now.
-fn is_local_operator_caller(caller: &Caller) -> bool {
+pub(crate) fn is_local_operator_caller(caller: &Caller) -> bool {
     caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
         && caller.tier == Tier::Admin
         && caller.locality == nexus_contracts::Locality::Local

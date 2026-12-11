@@ -102,6 +102,13 @@ export function hasReachOverAgent(principal: GatewayCallerIdentity | undefined, 
   return passesTier(principal, ACTIONS["agent.reach"]) && !isProtectedAgentTarget(target);
 }
 
+/** T-1234: an operator control (send-now presses a harness key in someone's terminal) is a human's
+ *  act: never an agent, a script or system identity, or a device. One predicate for every path:
+ *  REST send_now, the Gateway ACP channel and the AG-UI bridge. */
+export function isOperatorControlCaller(principal: GatewayCallerIdentity | undefined): boolean {
+  return Boolean(principal && principal.kind === Kind.Human && !principal.devicePrincipal);
+}
+
 /** Operator lifecycle (restart, stop, resume, delete) needs an explicit human admin: never an
  *  agent, a system identity or a device, and an absent kind is never human authority. */
 export function isHumanOperator(principal: GatewayCallerIdentity | undefined): boolean {

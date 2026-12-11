@@ -2,6 +2,7 @@ import type { Client } from "@libsql/client";
 import type { GatewayCallerIdentity } from "../api/http";
 import { resolveGatewayCaller, type GatewayIdentityDeps } from "../auth/requestIdentity";
 import { principalHasScope } from "../auth/principal";
+import { isOperatorControlCaller } from "../permissions/authorize";
 import { agentAccessCaller, agentAccessTarget, decideAgentAccess, matchingGrants } from "../permissions/agentAccess";
 import { browserMutationCsrfFailure, bindWebSocketCsrf } from "../auth/browserMutationAuth.mjs";
 import { isLocalOperatorWebAuthMode, webAuthModeFromEnv } from "../auth/webAuthMode";
@@ -10,7 +11,7 @@ import type { AgentOwnerRow, AgentAccessGrantRow } from "../read/queries";
 import { Tier } from "@shared/types";
 
 export interface AcpChannelBinding { agentId: string; runtimeId: string; sessionId: string }
-export type AcpAuthorityOperation = "connect" | "read" | "prompt" | "configure" | "create" | "respond" | "resources" | "admin" | "bootstrap" | "bootstrap-create";
+export type AcpAuthorityOperation = "connect" | "read" | "prompt" | "operator-control" | "configure" | "create" | "respond" | "resources" | "admin" | "bootstrap" | "bootstrap-create";
 export interface AcpAuthorityDeps extends GatewayIdentityDeps { canonicalDb?(): Promise<Client> | Client }
 export interface AcpChannelAuthority { caller: GatewayCallerIdentity; binding: AcpChannelBinding }
 
@@ -25,6 +26,8 @@ const scopes: Record<AcpAuthorityOperation, readonly string[]> = {
   connect: ["agent:read", "message:send", "agent:configure"],
   read: ["agent:read"],
   prompt: ["agent:read", "message:send"],
+  // T-1234: send-now presses a harness key; on top of prompt scopes, only a human operator.
+  "operator-control": ["agent:read", "message:send"],
   configure: ["agent:read", "agent:configure"],
   // Even same-process creation may execute existing workspace bootstrap/hooks.
   // This surface scope does not grant Core's independent captured workspace policy.
@@ -59,6 +62,7 @@ export function makeAcpAuthorizer(deps: AcpAuthorityDeps) {
       if (browserMutationCsrfFailure(post, { enforce: !isLocalOperatorWebAuthMode(mode) })) throw new AcpAuthorityError(403);
     }
     if (caller.devicePrincipal && operation === "respond") throw new AcpAuthorityError(403);
+    if (operation === "operator-control" && !isOperatorControlCaller(caller)) throw new AcpAuthorityError(403);
     if (!scopes[operation].every(scope => principalHasScope(caller, scope))) throw new AcpAuthorityError(403);
     if ((operation === "bootstrap" || operation === "bootstrap-create") && caller.tier !== Tier.Admin) throw new AcpAuthorityError(403);
     if (!deps.canonicalDb) throw new AcpAuthorityError(503);
