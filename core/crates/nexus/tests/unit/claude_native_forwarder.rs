@@ -1157,6 +1157,48 @@ async fn t1255_auto_compaction_does_not_credit_pending_manual_compact() {
 }
 
 #[test]
+fn t1255_delayed_manual_compact_completion_cannot_clear_newer_submit_hook() {
+    let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+    let mut observe = |offset, payload| {
+        let hook =
+            nexus_harness_claude::native::transcript::parse_hook_record(&payload, offset);
+        owner.observe_hooks(&[hook], Some(offset), true);
+    };
+    observe(
+        100,
+        json!({"event":"UserPromptSubmit", "at":1_000,
+               "payload":{"session_id":"native","prompt_id":"old","prompt":"old prompt"}}),
+    );
+    observe(
+        200,
+        json!({"event":"PreCompact", "at":2_000,
+               "payload":{"session_id":"native","trigger":"manual"}}),
+    );
+    observe(
+        300,
+        json!({"event":"UserPromptSubmit", "at":4_000,
+               "payload":{"session_id":"native","prompt_id":"new","prompt":"new prompt"}}),
+    );
+    assert!(owner.has_open_turn());
+    // Hook ingestion has observed the new submit, but the independently read
+    // transcript has not observed it. A delayed completion for the earlier
+    // compaction keeps its original event time.
+    observe(
+        400,
+        json!({"event":"SessionStart", "at":3_000,
+               "payload":{"session_id":"native","source":"compact"}}),
+    );
+    assert!(
+        owner.has_open_turn(),
+        "an older compaction completion must not close a newer submit visible only in hooks"
+    );
+    assert_ne!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
+}
+
+#[test]
 fn t1255_in_turn_auto_compaction_does_not_end_the_foreground_prompt() {
     let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
     let records = [
