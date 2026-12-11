@@ -446,3 +446,50 @@ async fn durable_recovery_command_rejects_stale_stop_without_reset_or_launch() {
         .contains(&entry.session_id.0, &aid.0));
     assert_eq!(executor.0.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn recovery_empty_acp_registry_never_proves_retained_native_owner_exited() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let config = nexus_common::Config {
+        revive_on_startup: false,
+        ..Default::default()
+    };
+    let state = AppState::wire_with_registry(store, &config, nexus_agent::AdapterRegistry::new());
+    state.wait_for_runtime_identity_ready().await.unwrap();
+    let entry = registered(&state, Kind::Agent).await;
+    Sessions::new(&state.store)
+        .set_transport(&entry.session_id, "acp")
+        .await
+        .unwrap();
+    nexus_store::repos::DaemonState::new(&state.store)
+        .enroll_runtime_recovery_intent(&entry.session_id.0, &entry.agent_id.as_ref().unwrap().0, 1)
+        .await
+        .unwrap();
+    let response = route_request(
+        &state,
+        Some(operator()),
+        serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"method":"recoverySnapshot",
+            "params":{"sessionId":entry.session_id}}))
+        .unwrap(),
+    )
+    .await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let snapshot = response.result.unwrap();
+    assert_eq!(snapshot["desired"], "running");
+    assert_eq!(
+        snapshot["status"], "unverified",
+        "absence of a local binding is not a native exit fact"
+    );
+    assert_eq!(snapshot["resumable"], false);
+    let denied = route_request(
+        &state,
+        Some(operator()),
+        serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"method":"recover",
+            "params":{"sessionId":entry.session_id,"expectedRevision":snapshot["revision"]}}))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(denied.error.unwrap().code, codes::CONFLICT);
+    state.shutdown_startup_revive_coordinator().await;
+}
