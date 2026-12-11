@@ -369,7 +369,7 @@ class NexusAdapter(BasePlatformAdapter):
         # Hermes while it is still generating. This hook is the real turn boundary:
         # it runs after model processing and final platform delivery have settled.
         if event.message_id:
-            self._client.delivered(event.message_id)
+            self._client.delivered(event.message_id, getattr(outcome, "value", None))
             try:
                 runner = getattr(self._message_handler, "__self__", None)
                 session_key = runner._session_key_for_source(event.source)
@@ -611,8 +611,8 @@ class BridgeClient:
     def model_config_result(self, request_id: int, root: str, outcome: str) -> None:
         self._send({"t": "model_config_result", "requestId": request_id, "sessionId": root, "outcome": outcome})
 
-    def delivered(self, msg_id: str) -> None:
-        self._send({"t": "delivered", "id": msg_id})
+    def delivered(self, msg_id: str, outcome: Optional[str]) -> None:
+        self._send({"t": "delivered", "id": msg_id, "outcome": outcome})
 
     def processing_started(self, msg_id: str, text: str) -> None:
         self._send({"t": "processing_started", "id": msg_id, "text": text})
