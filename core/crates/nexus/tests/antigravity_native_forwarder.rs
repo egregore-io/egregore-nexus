@@ -2801,7 +2801,7 @@ async fn t1269_root_session_start_rotates_conversation_transcript_and_completion
     // The old reply is already durable and must not disappear from the forwarder.
     let old_tail = "final reply from the previous root";
     let limit = nexus_harness_antigravity::native::forwarder::MAX_FORWARDER_PASS_RECORDS;
-    for i in 1..=limit {
+    for i in 1..=(limit * 3) {
         append(
             &tpath1,
             json!({
@@ -2817,7 +2817,7 @@ async fn t1269_root_session_start_rotates_conversation_transcript_and_completion
     append(
         &tpath1,
         json!({
-            "step_index": limit + 1,
+            "step_index": limit * 3 + 1,
             "source": "MODEL",
             "type": "PLANNER_RESPONSE",
             "status": "DONE",
@@ -2919,6 +2919,17 @@ async fn t1269_root_session_start_rotates_conversation_transcript_and_completion
     )
     .await
     .unwrap();
+
+    // Each file is read with a per-poll budget. A rotation must not turn the
+    // old root backlog into one unbounded read/accumulate/emit pass.
+    let old_page_events = sink.0.lock().unwrap().iter().filter(|event| {
+        matches!(event, WsEvent::AgentUpdate { data, .. }
+            if data["text"].as_str().is_some_and(|text| text.starts_with("previous-root chunk ")))
+    }).count();
+    assert!(
+        old_page_events <= limit,
+        "rotation emitted {old_page_events} old-root records in one poll; budget is {limit}"
+    );
 
     // A bounded drain may defer rotation. Give subsequent polls a chance to
     // recover the final record before testing that it was permanently skipped.
