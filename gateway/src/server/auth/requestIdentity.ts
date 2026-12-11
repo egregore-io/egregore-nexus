@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Client } from "@libsql/client";
 import { Kind, Locality, Tier } from "@shared/types";
-import type { GatewayCallerIdentity, PrincipalScope } from "../api/http";
+import type { GatewayCallerIdentity } from "../api/http";
 import {
   resolveLocalCallerByClientKey,
   verifyDaemonOperatorToken,
@@ -12,7 +12,7 @@ import { currentHuman } from "../identity/human";
 import { currentBearer } from "../identity/bearer";
 import { currentScript } from "../identity/script";
 import { parseCookies } from "../http/cookies";
-import { tierFromToken } from "./principal";
+import { LOCAL_IPC_BUS_SCOPES, SYSTEM_IDENTITY_SCOPES, tierFromToken } from "./principal";
 import {
   extractDeviceTokenFromRequest,
   resolveDeviceCallerFromToken,
@@ -29,22 +29,6 @@ export const LOCAL_IPC_TOKEN_HEADER = "x-nexus-local-ipc-token";
 export const LOCAL_CLIENT_KEY_HEADER = "x-nexus-client-key";
 export const LOCAL_OPERATOR_TOKEN_HEADER = "x-nexus-operator-token";
 export const LOCAL_BUS_BRIDGE_SESSION_ID = "local-bus-cli";
-const LOCAL_IPC_BUS_SCOPES: PrincipalScope[] = [
-  "message:send",
-  "message:read",
-  "search:read",
-  "thread:read",
-];
-
-/**
- * A system identity (an SDK script) also gets the user's reach without admin commands (Earl 12-10,
- * list A): observe and control agents, manage threads. Lifecycle, launch and admin stay out.
- */
-const SYSTEM_IDENTITY_EXTRA_SCOPES: PrincipalScope[] = [
-  "thread:write",
-  "agent:read",
-  "agent:configure",
-];
 
 const FORWARDED_PROXY_HEADERS = [
   "x-forwarded-for",
@@ -365,7 +349,7 @@ async function resolveLocalIpcCaller(
         tier,
         credentialFacet: "machine",
         scopes: tier === Tier.System
-          ? [...LOCAL_IPC_BUS_SCOPES, ...SYSTEM_IDENTITY_EXTRA_SCOPES]
+          ? [...SYSTEM_IDENTITY_SCOPES]
           : [...LOCAL_IPC_BUS_SCOPES],
         ...(agentId ? { agentId } : {}),
         ...(sessionId ? { sessionId, runtimeId: sessionId } : {}),

@@ -116,6 +116,27 @@ export function tierFromToken(value: unknown): Tier {
   }
 }
 
+/** Bus scopes every local CLI/MCP caller gets over the local IPC bridge. */
+export const LOCAL_IPC_BUS_SCOPES: readonly PrincipalScope[] = [
+  "message:send",
+  "message:read",
+  "search:read",
+  "thread:read",
+];
+
+/**
+ * The one scope list of a system identity (an SDK script), whether it arrives over the local IPC
+ * bridge or with its Gateway `script` credential: the bus scopes plus the user's reach without
+ * admin commands (Earl 12-10, list A): observe and control agents, manage threads. Lifecycle,
+ * launch, admin and MCP provider scopes stay out.
+ */
+export const SYSTEM_IDENTITY_SCOPES: readonly PrincipalScope[] = [
+  ...LOCAL_IPC_BUS_SCOPES,
+  "thread:write",
+  "agent:read",
+  "agent:configure",
+];
+
 /**
  * The user's reach across agents without any admin command (mirrors the daemon's
  * `Tier::has_user_reach`): admin, or a system identity (Earl 12-10, list A).

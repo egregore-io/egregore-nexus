@@ -10,9 +10,8 @@
  */
 import { Kind, Locality, Tier } from "@shared/types";
 
-import type { GatewayCallerIdentity, PrincipalScope } from "../api/http";
-import { principalMeetsTier, tierHasUserReach } from "../auth/principal";
-import { ACTIONS } from "../permissions/authorize";
+import type { GatewayCallerIdentity } from "../api/http";
+import { SYSTEM_IDENTITY_SCOPES } from "../auth/principal";
 import {
   mintCredential,
   touchCredential,
@@ -36,20 +35,6 @@ export interface ScriptBinding {
   clientKey: string;
 }
 
-/**
- * Every scope the system tier can use, read from the one permission table: the scope of each
- * action whose tier gate a system identity passes. Admin-only actions are never included.
- */
-export function systemTierScopes(): PrincipalScope[] {
-  const scopes = new Set<PrincipalScope>();
-  for (const rule of Object.values(ACTIONS)) {
-    const passes = principalMeetsTier({ tier: Tier.System } as GatewayCallerIdentity, rule.tier)
-      || (rule.userReach === true && tierHasUserReach(Tier.System));
-    if (passes && rule.scope !== "admin:*") scopes.add(rule.scope);
-  }
-  return [...scopes].sort();
-}
-
 /** Mint the identity's script credential, revoking any earlier live one for the same identity. */
 export async function issueScriptCredential(
   db: CredentialDb,
@@ -60,7 +45,7 @@ export async function issueScriptCredential(
   const minted = await mintCredential(db, {
     kind: "script",
     principalId: identity.agentId,
-    scopes: systemTierScopes(),
+    scopes: [...SYSTEM_IDENTITY_SCOPES],
     now: opts.now,
     metadata: {
       actor_name: identity.name,
