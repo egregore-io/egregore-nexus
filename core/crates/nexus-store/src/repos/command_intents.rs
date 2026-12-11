@@ -16,7 +16,7 @@ use crate::peer_caller::{
 };
 use crate::repos::sessions::{get_opt_int, get_opt_text, get_text};
 use crate::repos::{AgentRef, Agents, Sessions};
-use crate::state::Store;
+use crate::state::{Store, WriteTxn};
 use crate::types::{AgentRow, SessionRow};
 
 /// One queued daemon command row.
@@ -114,25 +114,128 @@ impl<'a> CommandIntents<'a> {
         claim: &CommandIntentRow,
         now: i64,
     ) -> Result<bool, NexusError> {
+        if !matches!(claim.kind.as_str(), "harness.prompt" | "harness.steer") {
+            return Ok(false);
+        }
         let updated = self
             .store
             .identity_conn()
             .execute(
-                "UPDATE command_intents SET started_at = ?4, revision = revision + 1 \
-             WHERE command_id = ?1 AND claimed_at = ?2 AND attempts = ?3 \
-               AND status = 'claimed' AND started_at IS NULL AND lease_until > ?4 \
-               AND kind IN ('harness.prompt', 'harness.steer') AND lease_until = ?5",
+                ARM_CURRENT_CLAIM_SQL,
                 params![
                     claim.command_id.as_str(),
                     claim.claimed_at,
                     claim.attempts,
                     now,
-                    claim.lease_until
+                    claim.lease_until,
+                    claim.kind.as_str()
                 ],
             )
             .await
             .map_err(store_err)?;
         Ok(updated == 1)
+    }
+
+    /// Durable registration effect arm. Caller must COMMIT this transaction before any filesystem
+    /// publication, then recheck the returned exact row under the publication identity writer.
+    pub async fn arm_registration_in_txn(
+        &self,
+        tx: &WriteTxn,
+        claim: &CommandIntentRow,
+        now: i64,
+    ) -> Result<Option<CommandIntentRow>, NexusError> {
+        if claim.kind != "plugin.register"
+            || claim.started_at.is_some()
+            || !self
+                .registration_claim_is_current_in_txn(tx, claim, now)
+                .await?
+        {
+            return Ok(None);
+        }
+        let count = tx
+            .execute(
+                ARM_CURRENT_CLAIM_SQL,
+                params![
+                    claim.command_id.as_str(),
+                    claim.claimed_at,
+                    claim.attempts,
+                    now,
+                    claim.lease_until,
+                    claim.kind.as_str()
+                ],
+            )
+            .await?;
+        if count != 1 {
+            return Ok(None);
+        }
+        self.registration_row_in_txn(tx, &claim.command_id).await
+    }
+
+    async fn registration_row_in_txn(
+        &self,
+        tx: &WriteTxn,
+        id: &str,
+    ) -> Result<Option<CommandIntentRow>, NexusError> {
+        let mut rows = tx
+            .query(
+                &format!("SELECT {COLUMNS} FROM command_intents WHERE command_id=?1"),
+                params![id],
+            )
+            .await?;
+        rows.next()
+            .await
+            .map_err(store_err)?
+            .map(|row| row_to_command_intent(&row))
+            .transpose()
+    }
+
+    pub async fn registration_claim_is_current_in_txn(
+        &self,
+        tx: &WriteTxn,
+        claim: &CommandIntentRow,
+        now: i64,
+    ) -> Result<bool, NexusError> {
+        if claim.kind != "plugin.register"
+            || claim.status != "claimed"
+            || !claim.lease_until.is_some_and(|until| until > now)
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .registration_row_in_txn(tx, &claim.command_id)
+            .await?
+            .as_ref()
+            == Some(claim))
+    }
+
+    /// Full-claim settlement; success may be committed atomically with the registry write.
+    /// None/None is the existing uncertain outcome, never evidence of no filesystem effect.
+    pub async fn settle_registration_in_txn(
+        &self,
+        tx: &WriteTxn,
+        claim: &CommandIntentRow,
+        result: Option<&str>,
+        error: Option<&str>,
+        now: i64,
+    ) -> Result<bool, NexusError> {
+        if result.is_some() && error.is_some() {
+            return Err(NexusError::Invalid("invalid registration outcome".into()));
+        }
+        if !self
+            .registration_claim_is_current_in_txn(tx, claim, now)
+            .await?
+        {
+            return Ok(false);
+        }
+        let uncertain = registration_uncertain_error_json();
+        let error = if result.is_none() {
+            Some(error.unwrap_or(&uncertain))
+        } else {
+            None
+        };
+        let count = tx.execute("UPDATE command_intents SET status=?2,result_json=?3,error_json=?4,completed_at=?5,lease_until=NULL,revision=revision+1 WHERE command_id=?1 AND status='claimed'",
+            params![claim.command_id.as_str(), if result.is_some() { "done" } else { "error" }, result, error, now]).await?;
+        Ok(count == 1)
     }
 
     /// Release the current prompt attempt only after typed native nonacceptance. This must never
@@ -440,11 +543,11 @@ impl<'a> CommandIntents<'a> {
             .identity_conn()
             .execute(
                 &format!(
-                    "UPDATE command_intents SET status = 'error', error_json = ?2, \
+                    "UPDATE command_intents SET status = 'error', error_json = CASE WHEN kind='plugin.register' THEN ?3 ELSE ?2 END, \
              completed_at = ?1, lease_until = NULL, revision = revision + 1 \
              WHERE status = 'claimed' AND lease_until <= ?1 AND NOT ({PROMPT_RECLAIM_SAFE})"
                 ),
-                params![now, prompt_uncertain_error_json()],
+                params![now, prompt_uncertain_error_json(), registration_uncertain_error_json()],
             )
             .await
             .map_err(store_err)?;
@@ -547,12 +650,8 @@ impl<'a> CommandIntents<'a> {
         row: NewCommandIntent,
         device_authority_json: &str,
     ) -> Result<String, NexusError> {
-        self.insert_pending_or_resume_with_caller_validation(
-            row,
-            None,
-            Some(device_authority_json),
-        )
-        .await
+        self.insert_pending_or_resume_with_caller_validation(row, None, Some(device_authority_json))
+            .await
     }
 
     async fn insert_pending_or_resume_with_caller_validation(
@@ -693,12 +792,8 @@ impl<'a> CommandIntents<'a> {
         if self.pending_session_prompt_count(&row).await? >= max_pending {
             return Err(NexusError::CommandQueueFull);
         }
-        self.insert_pending_or_resume_with_caller_validation(
-            row,
-            caller_validated_boot_epoch,
-            None,
-        )
-        .await
+        self.insert_pending_or_resume_with_caller_validation(row, caller_validated_boot_epoch, None)
+            .await
     }
 
     async fn pending_session_prompt_count(
@@ -1570,7 +1665,7 @@ impl<'a> CommandIntents<'a> {
             .execute(
                 "UPDATE command_intents SET started_at = ?3, revision = revision + 1 WHERE command_id = ?1 \
                  AND status = 'claimed' AND claimed_at = ?2 AND started_at IS NULL \
-                 AND kind NOT IN ('harness.prompt', 'harness.steer')",
+                 AND kind NOT IN ('harness.prompt', 'harness.steer', 'plugin.register')",
                 params![command_id, claimed_at, started_at],
             )
             .await
@@ -1929,10 +2024,10 @@ impl<'a> CommandIntents<'a> {
             .execute(
                 &format!(
                     "UPDATE command_intents SET status = 'error', revision = revision + 1, \
-                 error_json = CASE WHEN {PROMPT_RECLAIM_SAFE} THEN ?2 ELSE ?3 END, \
+                 error_json = CASE WHEN {PROMPT_RECLAIM_SAFE} THEN ?2 WHEN kind='plugin.register' THEN ?4 ELSE ?3 END, \
                  completed_at = ?1, lease_until = NULL WHERE status = 'claimed'"
                 ),
-                params![now, error_json, uncertain],
+                params![now, error_json, uncertain, registration_uncertain_error_json()],
             )
             .await
             .map_err(store_err)?;
@@ -2056,15 +2151,26 @@ enum ClaimFilter<'a> {
 // expired lease cannot prove zero effect, so no claim path may replay an armed row. Other
 // commands retain their existing reclaim behavior. This lives in the identity store and thus
 // survives replacement of the daemon's boot-scoped transport database.
-const PROMPT_RECLAIM_SAFE: &str = "NOT (kind IN ('harness.prompt', 'harness.steer') \
+const ARM_CURRENT_CLAIM_SQL: &str = "UPDATE command_intents SET started_at=?4,revision=revision+1 \
+    WHERE command_id=?1 AND claimed_at=?2 AND attempts=?3 AND status='claimed' \
+    AND started_at IS NULL AND lease_until>?4 AND lease_until=?5 AND kind=?6";
+
+pub fn registration_uncertain_error_json() -> String {
+    serde_json::json!({ "code": nexus_contracts::codes::DELIVERY_UNCERTAIN,
+        "message": "Registration outcome is unknown; private files may exist. Do not automatically retry." }).to_string()
+}
+
+const PROMPT_RECLAIM_SAFE: &str =
+    "NOT (kind IN ('harness.prompt', 'harness.steer', 'plugin.register') \
     AND started_at IS NOT NULL)";
 
-const GENERIC_SETTLEMENT_SAFE: &str = "NOT (kind IN ('harness.prompt', 'harness.steer') \
-    AND (started_at IS NOT NULL OR COALESCE(json_extract(CASE WHEN json_valid(request_json) THEN request_json ELSE '{}' END, '$.delivery') = 'auto', 0)))";
+const GENERIC_SETTLEMENT_SAFE: &str = "NOT ((kind IN ('harness.prompt', 'harness.steer') \
+    AND (started_at IS NOT NULL OR COALESCE(json_extract(CASE WHEN json_valid(request_json) THEN request_json ELSE '{}' END, '$.delivery') = 'auto', 0))) \
+    OR (kind = 'plugin.register' AND started_at IS NOT NULL))";
 
 // Unknown delivery remains an unresolved obligation. Removing its receipt would allow a
 // reconnect with the same id to create a new send. Known outcomes retain normal retention.
-const PROMPT_TERMINAL_REAP_SAFE: &str = "NOT (kind IN ('harness.prompt', 'harness.steer') \
+const PROMPT_TERMINAL_REAP_SAFE: &str = "NOT (kind IN ('harness.prompt', 'harness.steer', 'plugin.register') \
     AND COALESCE(json_extract(CASE WHEN json_valid(error_json) THEN error_json ELSE '{}' END, '$.code') = -32011, 0))";
 
 fn prompt_uncertain_error_json() -> String {

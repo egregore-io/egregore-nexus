@@ -19,6 +19,7 @@ pub mod node_identity;
 pub mod presence;
 pub mod process_ids;
 pub mod provenance;
+pub mod proxy;
 pub mod secret_store;
 pub mod systemd_scope;
 pub mod time;
@@ -79,3 +80,8 @@ pub use provenance::{
     render_injected_turn_for, render_nexus, OutboundMsg, OutboundTarget,
 };
 pub use time::now;
+
+pub use proxy::{
+    new_proxy_opaque_id, proxy_owned_path_metadata, read_proxy_owned_file, sha256_hex,
+    validate_proxy_id_segment, ProxyCapability, MAX_PROXY_INSTALLATION_FILE_BYTES,
+};

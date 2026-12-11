@@ -25,6 +25,7 @@ pub mod mcp_hub_broker;
 pub mod mcp_proxy;
 pub mod memory;
 pub mod notify;
+pub mod plugin;
 pub mod presence;
 pub mod pty_attach;
 pub mod remote_access;

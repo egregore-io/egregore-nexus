@@ -1578,6 +1578,14 @@ async fn route_request_inner(
         }
 
         // ---- Identity (authenticated) ----
+        "plugin.status" => {
+            let caller = require(caller)?;
+            let request: nexus_contracts::ProxyStatusRequest = parse(p)?;
+            let out = super::proxy_control::discovery::inspect(state, caller, request)
+                .await
+                .map_err(|error| contract_to_rpc(&error))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
         "whoami" => {
             let c = require(caller)?;
             let out = state
@@ -2383,6 +2391,14 @@ async fn route_request_inner(
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
             Ok(serde_json::to_value(out).unwrap())
+        }
+        "plugin.register" => {
+            let caller = require(caller)?;
+            let request: nexus_contracts::RegisterPlugin = parse(p)?;
+            let result = super::proxy_control::registration::register(state, caller, request)
+                .await
+                .map_err(|error| contract_to_rpc(&error))?;
+            Ok(serde_json::to_value(result).unwrap())
         }
         "mcp_hub.grant" => {
             let c = require(caller)?;

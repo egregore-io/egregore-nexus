@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { access, lstat, mkdir, open, readdir, readFile, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { writePrivateFileExclusive } from "../../../../packages/nexus/lib/private-file.mjs";
 import { acquireKernelFence, type RecordingRootOwner } from "./ownership";
 
 export interface RecordingConfig { python: string; root: string; tokenFile?: string; gatewayUrl?: string }
@@ -106,9 +107,7 @@ export async function acquireRecordingRoot(root: string, gateway: string, python
     if (!known) {
       const fenceFiles = new Set(["", "-journal", "-wal", "-shm"].map(suffix => `.gateway-owner.sqlite3${suffix}`));
       if ((await readdir(root)).some(name => !fenceFiles.has(name))) throw new RecordingError("recording_root_identity_missing");
-      const file = await open(manifest, "wx", 0o600);
-      try { await file.writeFile(JSON.stringify({ version: 1, gateway })); await file.sync(); }
-      finally { await file.close(); }
+      await writePrivateFileExclusive(manifest, JSON.stringify({ version: 1, gateway }));
     }
     release.assertHeld(); return release;
   } catch (error) { await release(); throw error; }

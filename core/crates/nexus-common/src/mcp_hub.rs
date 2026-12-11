@@ -84,7 +84,9 @@ impl McpHubLaunchConfig {
             ));
         }
         if self.token.trim().is_empty() || self.token.chars().any(char::is_control) {
-            return Err("MCP hub bearer token must be non-empty and free of control characters".into());
+            return Err(
+                "MCP hub bearer token must be non-empty and free of control characters".into(),
+            );
         }
         Ok(())
     }
@@ -167,7 +169,9 @@ pub fn is_loopback_http_url(url: &str) -> bool {
     }
     match port_part {
         None => true,
-        Some(port_str) => !port_str.is_empty() && port_str.parse::<u16>().is_ok_and(|port| port > 0),
+        Some(port_str) => {
+            !port_str.is_empty() && port_str.parse::<u16>().is_ok_and(|port| port > 0)
+        }
     }
 }
 
@@ -236,7 +240,7 @@ pub fn write_private_file_atomic(path: &Path, content: &str) -> std::io::Result<
 /// Test/seam variant of [`write_private_file_atomic`] accepting a custom atomic replacement fn.
 pub fn write_private_file_atomic_with_replace<F>(
     path: &Path,
-    content: &str,
+    content: impl AsRef<[u8]>,
     replace: F,
 ) -> std::io::Result<()>
 where
@@ -266,7 +270,7 @@ where
     }
     let mut file = opts.open(&tmp)?;
     let write_res = file
-        .write_all(content.as_bytes())
+        .write_all(content.as_ref())
         .and_then(|()| file.sync_all());
     drop(file);
     if let Err(err) = write_res {
@@ -276,9 +280,7 @@ where
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Err(err) =
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-        {
+        if let Err(err) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)) {
             let _ = std::fs::remove_file(&tmp);
             return Err(err);
         }

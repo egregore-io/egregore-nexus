@@ -55,7 +55,7 @@ fn generate_operator_secret() -> String {
     format!("{OPERATOR_SECRET_PREFIX}{}", encode_base64url_nopad(&bytes))
 }
 
-fn fill_csprng_bytes(out: &mut [u8]) {
+pub(crate) fn fill_csprng_bytes(out: &mut [u8]) {
     #[cfg(target_os = "linux")]
     {
         let mut filled = 0;

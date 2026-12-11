@@ -122,6 +122,9 @@ pub enum Command {
     // agents roster (§3-ext)
     #[command(subcommand)]
     Agents(commands::agents::AgentsCmd),
+    /// Inspect separately installed, operator-registered Nexus plugins.
+    #[command(subcommand)]
+    Plugin(commands::plugin::PluginCmd),
     /// Manage the separately installed Nexus REST/WebSocket gateway.
     #[command(subcommand)]
     Gateway(commands::gateway::GatewayCmd),
@@ -323,6 +326,7 @@ pub async fn run(cli: Cli) -> ExitCode {
             };
             commands::agents::run(&store, &read, c, json).await
         }
+        Command::Plugin(c) => commands::plugin::run(c, json).await,
         Command::Gateway(c) => commands::gateway::run(c, json).await,
         Command::Link(c) => commands::link::run(c, json).await,
         Command::Device(c) => commands::device::run(c, json).await,

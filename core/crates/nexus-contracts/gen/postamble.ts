@@ -25,6 +25,12 @@ export type ThreadId = string;
 export type TopicId = string;
 export type ProjectId = string;
 
+/** Read-only discovery projection; matches src/proxy.rs and its golden fixtures. */
+export type ProxyPluginStatusWire =
+  | { state: "absent"; schemaVersion: 1; pluginId: string; error: ProxyDiscoveryError }
+  | { state: "unavailable"; schemaVersion: 1; pluginId: string; error: ProxyDiscoveryError }
+  | { state: "ready"; schemaVersion: 1; pluginId: string; registration: ProxyRegistrationSummary; health: ProxyDiscoveryHealth };
+
 /** JSON-RPC request id — a bare number or string ([`RequestId`], `#[serde(untagged)]`). */
 export type RequestIdWire = number | string;
 

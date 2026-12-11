@@ -243,6 +243,44 @@ impl ReadClient {
         serde_json::from_value(response.result.unwrap_or(serde_json::Value::Null)).map_err(json_err)
     }
 
+    /// Inspect proxy registration through daemon IPC without opening or creating its database.
+    pub async fn proxy_status(
+        &self,
+        req: nexus_contracts::ProxyStatusRequest,
+    ) -> Result<nexus_contracts::ProxyPluginStatus, ContractError> {
+        if req.plugin_id != "egregore.proxy" {
+            return Err(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "unsupported plugin id; expected egregore.proxy".into(),
+            });
+        }
+        let ReadClientBackend::Daemon(home) = &self.backend else {
+            return Err(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "plugin status requires authenticated daemon IPC".into(),
+            });
+        };
+        // Only a genuinely nonexistent home proves no registration. An existing home with a
+        // missing/stale daemon is unavailable, never inferred absent by probing its database.
+        match std::fs::symlink_metadata(home) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(nexus_contracts::ProxyPluginStatus::absent(req.plugin_id));
+            }
+            Err(_) => {
+                return Ok(nexus_contracts::ProxyPluginStatus::unavailable(
+                    req.plugin_id,
+                    "Nexus Proxy registration authority is unavailable.",
+                ))
+            }
+            Ok(_) => {}
+        }
+        match self.daemon_query("plugin.status", &req).await {
+            Ok(value) => Ok(value),
+            Err(error) if error.code == codes::UNAUTHORIZED || error.code == codes::INVALID_PARAMS => Err(error),
+            Err(_) => Ok(nexus_contracts::ProxyPluginStatus::unavailable(req.plugin_id,"The Nexus daemon is unavailable; proxy registration cannot be inspected without authenticated daemon IPC.")),
+        }
+    }
+
     /// Resolve the current caller's identity.
     pub async fn whoami(&self) -> Result<Whoami, ContractError> {
         if matches!(self.backend, ReadClientBackend::Daemon(_)) {
@@ -1168,7 +1206,11 @@ impl ReadClient {
         if !row.is_agent() {
             return Err(ContractError {
                 code: codes::INVALID_PARAMS,
-                message: format!("{}:{} is not an agent runtime", row.display_name(), row.session_id.0),
+                message: format!(
+                    "{}:{} is not an agent runtime",
+                    row.display_name(),
+                    row.session_id.0
+                ),
             });
         }
         Ok(row.session_id)
