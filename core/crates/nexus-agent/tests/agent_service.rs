@@ -1064,6 +1064,10 @@ fn is_harness_alive_returns_some_false_for_errored_session() {
         Some(false),
         "is_harness_alive must return Some(false) for an errored ACP session"
     );
+    assert_eq!(agent.native_owner_alive(&session), Some(true),
+        "errored readiness is not proof that the retained native process exited");
+    assert_eq!(agent.native_owner_alive(&SessionId("absent".into())), None);
+
 }
 
 /// A live-relay adapter that streams one model event for the turn, then holds the turn open

@@ -1140,6 +1140,13 @@ impl Agent {
             .collect()
     }
 
+    /// Native process liveness of the exact retained adapter, independent of usable readiness.
+    /// An errored or awaiting-setup session can still own a living process; lifecycle recovery
+    /// must not mistake that projection state for permission to replace the native owner.
+    pub fn native_owner_alive(&self, session: &SessionId) -> Option<bool> {
+        self.sessions.lock().unwrap().get(session).map(|entry| entry.adapter.is_alive())
+    }
+
     /// True only if the session has a USABLE (non-errored) adapter — i.e. a turn can actually be
     /// injected. A bound-but-errored session (adapter never opened, retained for retry) is NOT live.
     /// `ensure_live` uses this to decide whether to (re-)spawn: `has_session` is insufficient because

@@ -118,7 +118,7 @@ impl AppState {
         let sid = &row.session_id;
         if row.transport.as_deref() == Some("acp") {
             return Ok(match self.agent_concrete.as_ref() {
-                Some(agent) if agent.is_live(sid) => RecoveryStatus::Running,
+                Some(agent) if agent.native_owner_alive(sid) == Some(true) => RecoveryStatus::Running,
                 Some(_) => RecoveryStatus::Exited,
                 None => RecoveryStatus::Unverified,
             });
