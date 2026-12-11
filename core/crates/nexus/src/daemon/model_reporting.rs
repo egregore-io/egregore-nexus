@@ -778,6 +778,15 @@ impl ModelObservationSink for ModelObserverHandle {
         }
     }
 
+    fn rotate_native_root(&self, root: &str) -> bool {
+        let mut state = self.cell.state.lock().unwrap();
+        if state.closed || root.trim().is_empty() {
+            return false;
+        }
+        state.native_root = Some(root.into());
+        true
+    }
+
     fn observe(&self, update: NativeModelUpdate) -> bool {
         let mut state = self.cell.state.lock().unwrap();
         if state.closed || state.native_root.as_deref() != Some(&update.native_session_id) {

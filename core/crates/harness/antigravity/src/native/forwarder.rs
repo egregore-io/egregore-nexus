@@ -229,9 +229,173 @@ pub async fn forward_once_with_observations_in_brain_root(
         .iter()
         .map(|(value, offset)| parse_hook_record(value, *offset))
         .collect();
+    // If this poll sees a verified root `SessionStart` for a different conversation while a
+    // previous root is still bound, drain the previous root's unread hooks and transcript tail
+    // within the per-poll work budget (MAX_FORWARDER_PASS_BYTES / MAX_FORWARDER_PASS_RECORDS).
+    // If more than one bounded page remains on the old root, checkpoint the old transcript cursor
+    // and the hook cursor right before the rotation boundary and return early so subsequent polls
+    // finish draining before binding the new root.
+    let mut final_old_drain: Option<(&str, Vec<&AntigravityHookRecord>, Vec<AntigravityTranscriptRecord>)> =
+        None;
+    if let Some(old_conv) = state_ref
+        .and_then(|s| s.antigravity_session_id.as_deref())
+        .filter(|id| crate::native::bridge::validate_conversation_id(id))
+    {
+        if let Some((rotate_idx, _new_conv)) = hook_records
+            .iter()
+            .enumerate()
+            .find_map(|(idx, r)| {
+                verified_root_session_start_id(r)
+                    .filter(|cid| *cid != old_conv)
+                    .map(|cid| (idx, cid))
+            })
+        {
+            let old_root_hooks: Vec<&AntigravityHookRecord> = hook_records[..rotate_idx]
+                .iter()
+                .filter(|r| r.valid && r.conversation_id.as_deref() == Some(old_conv))
+                .collect();
+            let placeholder_path = paths.bridge_dir.join("transcript.jsonl");
+            let old_tpath = brain_root.and_then(|root| {
+                old_root_hooks
+                    .iter()
+                    .rev()
+                    .find_map(|r| {
+                        let raw = r.transcript_path.as_deref()?;
+                        crate::native::bridge::validate_transcript_path_under_brain_root(
+                            root,
+                            old_conv,
+                            Path::new(raw),
+                        )
+                    })
+                    .or_else(|| {
+                        state_ref
+                            .and_then(|s| s.transcript_path.as_deref())
+                            .filter(|p| *p != placeholder_path.as_path())
+                            .and_then(|p| {
+                                crate::native::bridge::validate_transcript_path_under_brain_root(
+                                    root, old_conv, p,
+                                )
+                            })
+                    })
+            });
+            if let Some(tpath_for_drain) = old_tpath {
+                let old_cursor = state_ref.map_or(0, |s| s.transcript_cursor.max(0));
+                let old_fid = state_ref.and_then(|s| s.transcript_file_id.clone());
+                let tpath_blocking = tpath_for_drain.clone();
+                let read_res = tokio::task::spawn_blocking(move || {
+                    read_transcript_records_bounded(
+                        &tpath_blocking,
+                        old_cursor,
+                        old_fid.as_deref(),
+                        None,
+                        false,
+                        MAX_FORWARDER_PASS_BYTES,
+                        MAX_FORWARDER_PASS_RECORDS,
+                    )
+                })
+                .await
+                .map_err(|error| {
+                    NexusError::Internal(format!("drain old transcript task failed: {error}"))
+                })?;
+                match read_res {
+                    Ok(read) => {
+                        let had_values = !read.values.is_empty();
+                        let old_transcript_records: Vec<AntigravityTranscriptRecord> = read
+                            .values
+                            .iter()
+                            .filter_map(|(value, _)| parse_transcript_value(value))
+                            .collect();
+                        let made_progress = read.cursor > old_cursor
+                            || (read.reset && (read.cursor > 0 || had_values));
+                        if !read.complete && made_progress {
+                            // Defer rotation and hold all unread hooks (including the previous
+                            // root's Stop) until the final page (`read.complete`) so the old
+                            // active turn stays open for every drained page before TurnEnd fires.
+                            if state_ref.and_then(|s| s.transcript_path.as_deref())
+                                != Some(tpath_for_drain.as_path())
+                            {
+                                repo.bind_session_transcript_and_cursor(
+                                    &session,
+                                    old_conv,
+                                    Some(tpath_for_drain),
+                                    read.cursor,
+                                )
+                                .await?;
+                            }
+                            let (next_active, next_prompt, next_prompt_sha256) =
+                                emit_correlated_pass(
+                                    &session,
+                                    Some(old_conv),
+                                    state_ref.and_then(|s| s.active_turn_id.clone()),
+                                    state_ref.and_then(|s| s.active_turn_prompt.clone()),
+                                    state_ref.and_then(|s| s.active_turn_prompt_sha256.clone()),
+                                    &[],
+                                    &old_transcript_records,
+                                    events.as_ref(),
+                                    tool_observations.as_deref(),
+                                    hooks.as_deref(),
+                                    &mut stats,
+                                )
+                                .await;
+                            repo.set_cursors_with_tracking(
+                                &session,
+                                None,
+                                false,
+                                None,
+                                Some(read.cursor),
+                                read.reset,
+                                read.file_id.as_deref(),
+                                Some(next_active.as_deref()),
+                                Some(next_prompt.as_deref()),
+                                Some(next_prompt_sha256.as_deref()),
+                            )
+                            .await?;
+                            return Ok(stats);
+                        }
+                        if !old_root_hooks.is_empty() || !old_transcript_records.is_empty() {
+                            final_old_drain =
+                                Some((old_conv, old_root_hooks, old_transcript_records));
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            target: "nexus::antigravity_native_forwarder",
+                            session = %session,
+                            old_conversation_id = old_conv,
+                            error = %error,
+                            "failed to drain previous root transcript tail before rotation"
+                        );
+                        if !old_root_hooks.is_empty() {
+                            final_old_drain = Some((old_conv, old_root_hooks, Vec::new()));
+                        }
+                    }
+                }
+            } else if !old_root_hooks.is_empty() {
+                final_old_drain = Some((old_conv, old_root_hooks, Vec::new()));
+            }
+        }
+    }
+
     if let Some(hooks) = &hooks {
         hooks.observe_hooks(&hook_records, hook_read.file_len, hook_read.complete);
         hooks.resolve_pending_model_source(brain_root).await;
+    }
+
+    if let Some((old_conv, old_root_hooks, old_transcript_records)) = final_old_drain {
+        let _ = emit_correlated_pass(
+            &session,
+            Some(old_conv),
+            state_ref.and_then(|s| s.active_turn_id.clone()),
+            state_ref.and_then(|s| s.active_turn_prompt.clone()),
+            state_ref.and_then(|s| s.active_turn_prompt_sha256.clone()),
+            &old_root_hooks,
+            &old_transcript_records,
+            events.as_ref(),
+            tool_observations.as_deref(),
+            hooks.as_deref(),
+            &mut stats,
+        )
+        .await;
     }
 
     let ResolvedTail {
@@ -239,6 +403,7 @@ pub async fn forward_once_with_observations_in_brain_root(
         transcript_path,
         start_cursor: transcript_start_cursor,
         stored_file_id: stored_transcript_file_id,
+        rotated,
     } = resolve_transcript_tail(
         &repo,
         &session,
@@ -299,9 +464,15 @@ pub async fn forward_once_with_observations_in_brain_root(
         None
     };
 
-    let initial_active_turn = state_ref.and_then(|s| s.active_turn_id.clone());
-    let initial_active_prompt = state_ref.and_then(|s| s.active_turn_prompt.clone());
-    let initial_active_prompt_sha256 = state_ref.and_then(|s| s.active_turn_prompt_sha256.clone());
+    let (initial_active_turn, initial_active_prompt, initial_active_prompt_sha256) = if rotated {
+        (None, None, None)
+    } else {
+        (
+            state_ref.and_then(|s| s.active_turn_id.clone()),
+            state_ref.and_then(|s| s.active_turn_prompt.clone()),
+            state_ref.and_then(|s| s.active_turn_prompt_sha256.clone()),
+        )
+    };
 
     match transcript_result {
         Some((tpath, Err(error))) => {
@@ -1147,6 +1318,18 @@ struct ResolvedTail {
     transcript_path: Option<PathBuf>,
     start_cursor: i64,
     stored_file_id: Option<String>,
+    rotated: bool,
+}
+
+fn verified_root_session_start_id(record: &AntigravityHookRecord) -> Option<&str> {
+    if !record.valid || record.event.as_deref() != Some("SessionStart") {
+        return None;
+    }
+    let conv_id = record.conversation_id.as_deref()?;
+    if !crate::native::bridge::validate_conversation_id(conv_id) {
+        return None;
+    }
+    (record.root_conversation_id.as_deref() == Some(conv_id)).then_some(conv_id)
 }
 
 async fn resolve_transcript_tail(
@@ -1167,11 +1350,23 @@ async fn resolve_transcript_tail(
 
     // Once a root conversation is bound (explicit `--conversation` or first valid root hook),
     // keep it pinned so subagents firing hooks with foreign conversationIds cannot hijack it.
+    // A verified root `SessionStart` (`rootConversationId == conversationId`) rotates the active
+    // root conversation (e.g. account switch, `/new`, or fresh conversation after a 429).
+    let rotated_root_session = hook_records
+        .iter()
+        .rev()
+        .find_map(verified_root_session_start_id)
+        .map(str::to_owned);
     let first_hook_session = hook_records
         .iter()
         .find(|r| r.valid)
         .and_then(|r| r.conversation_id.clone());
-    let current_session = stored_session.clone().or(first_hook_session);
+    let rotated = rotated_root_session
+        .as_deref()
+        .is_some_and(|new_id| stored_session.as_deref() != Some(new_id));
+    let current_session = rotated_root_session
+        .or_else(|| stored_session.clone())
+        .or(first_hook_session);
 
     let Some(conv_id) = current_session.as_deref() else {
         return Ok(ResolvedTail {
@@ -1179,6 +1374,7 @@ async fn resolve_transcript_tail(
             transcript_path: None,
             start_cursor: 0,
             stored_file_id: None,
+            rotated: false,
         });
     };
 
@@ -1211,13 +1407,19 @@ async fn resolve_transcript_tail(
 
     let Some(discovered_path) = discovered_path else {
         if stored_session.as_deref() != Some(conv_id) {
-            repo.bind_session_transcript_and_cursor(session, conv_id, None, 0)
-                .await?;
+            if rotated {
+                repo.rotate_session_transcript_and_cursor(session, conv_id, None, 0)
+                    .await?;
+            } else {
+                repo.bind_session_transcript_and_cursor(session, conv_id, None, 0)
+                    .await?;
+            }
             return Ok(ResolvedTail {
                 conversation_id: current_session,
                 transcript_path: None,
                 start_cursor: 0,
                 stored_file_id: None,
+                rotated,
             });
         }
         return Ok(ResolvedTail {
@@ -1225,6 +1427,7 @@ async fn resolve_transcript_tail(
             transcript_path: validated_stored_path,
             start_cursor: stored_cursor,
             stored_file_id,
+            rotated: false,
         });
     };
 
@@ -1236,14 +1439,15 @@ async fn resolve_transcript_tail(
             transcript_path: Some(discovered_path),
             start_cursor: stored_cursor,
             stored_file_id,
+            rotated: false,
         });
     }
 
-    // First discovery of the real `transcript_full.jsonl` for a fresh session starts at byte 0 so
-    // Turn 1's response is never dropped even if written before Poll 1 or discovered in Poll 2+
-    // after `SessionStart` already recorded `conversation_id`. When resuming an external
-    // conversation or adopting after restart (`resumed_origin == Some(true)`), start at EOF so
-    // prior history is never replayed.
+    // First discovery of the real `transcript_full.jsonl` for a fresh session (or a freshly rotated
+    // root conversation via `SessionStart`) starts at byte 0 so Turn 1's response is never dropped
+    // even if written before Poll 1 or discovered in Poll 2+ after `SessionStart` already recorded
+    // `conversation_id`. When resuming an external conversation or adopting after restart
+    // (`resumed_origin == Some(true)`), start at EOF so prior history is never replayed.
     let discovered_for_stat = discovered_path.clone();
     let (end_offset, discovered_file_id) =
         tokio::task::spawn_blocking(move || file_end_offset_and_id(&discovered_for_stat))
@@ -1251,22 +1455,37 @@ async fn resolve_transcript_tail(
             .map_err(|error| {
                 NexusError::Internal(format!("stat transcript task failed: {error}"))
             })??;
-    let seed_eof = state
-        .and_then(|s| s.resumed_origin)
-        .unwrap_or(stored_session.is_some());
+    let seed_eof = if rotated {
+        false
+    } else {
+        state
+            .and_then(|s| s.resumed_origin)
+            .unwrap_or(stored_session.is_some())
+    };
     let start_cursor = if seed_eof { end_offset } else { 0 };
-    repo.bind_session_transcript_and_cursor(
-        session,
-        conv_id,
-        Some(discovered_path.clone()),
-        start_cursor,
-    )
-    .await?;
+    if rotated {
+        repo.rotate_session_transcript_and_cursor(
+            session,
+            conv_id,
+            Some(discovered_path.clone()),
+            start_cursor,
+        )
+        .await?;
+    } else {
+        repo.bind_session_transcript_and_cursor(
+            session,
+            conv_id,
+            Some(discovered_path.clone()),
+            start_cursor,
+        )
+        .await?;
+    }
     Ok(ResolvedTail {
         conversation_id: current_session,
         transcript_path: Some(discovered_path),
         start_cursor,
         stored_file_id: discovered_file_id,
+        rotated,
     })
 }
 
