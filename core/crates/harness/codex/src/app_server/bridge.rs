@@ -924,6 +924,24 @@ impl CodexBridge {
         self.handles.lock().unwrap().keys().cloned().collect()
     }
 
+    /// Physical cleanup of kernel-confirmed owned-child exits, without changing bindings,
+    /// inspecting input health, scheduling replacements, or charging a restart budget.
+    pub fn reap_exited_owned_children(&self) {
+        for handle in self.handles.lock().unwrap().values_mut() {
+            if let ServerRef::Exclusive(server) = &mut handle.server {
+                server.reap_exited_owned_child();
+            }
+        }
+        let slots: Vec<_> = self.shared_servers.lock().unwrap().values().cloned().collect();
+        for slot in slots {
+            if let Some(entry) = slot.entry.lock().unwrap().as_ref() {
+                if let Some(server) = entry.server.lock().unwrap().as_mut() {
+                    server.reap_exited_owned_child();
+                }
+            }
+        }
+    }
+
     /// Return the current app-server process ledger for a live handle this bridge spawned.
     pub fn process_ledger(&self, session: &SessionId) -> Option<RuntimeProcessIds> {
         self.handles

@@ -493,3 +493,109 @@ async fn recovery_empty_acp_registry_never_proves_retained_native_owner_exited()
     assert_eq!(denied.error.unwrap().code, codes::CONFLICT);
     state.shutdown_startup_revive_coordinator().await;
 }
+
+#[tokio::test]
+async fn recovery_historical_owner_stays_replaced_after_successor_exits_with_boot_opted_out() {
+    use nexus_store::repos::{AgentRuntimes, DaemonState, NewAgentRuntime, NewSession};
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let config = nexus_common::Config {
+        revive_on_startup: false,
+        ..Default::default()
+    };
+    let state = AppState::wire_with_registry(store, &config, nexus_agent::AdapterRegistry::new());
+    state.wait_for_runtime_identity_ready().await.unwrap();
+    let old = registered(&state, Kind::Agent).await;
+    let aid = old.agent_id.as_ref().unwrap();
+    Sessions::new(&state.store)
+        .set_transport(&old.session_id, "acp")
+        .await
+        .unwrap();
+    AgentRuntimes::new(&state.store)
+        .stop(&old.session_id.0)
+        .await
+        .unwrap();
+    let ds = DaemonState::new(&state.store);
+    ds.enroll_runtime_recovery_intent(&old.session_id.0, &aid.0, 1)
+        .await
+        .unwrap();
+    let revision = ds
+        .runtime_recovery_intent(&old.session_id.0)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let epoch = ds.runtime_binding_epoch(&old.session_id.0).await.unwrap();
+    assert!(ds
+        .attest_runtime_native_absence(&old.session_id.0, &aid.0, revision, &epoch, 2)
+        .await
+        .unwrap());
+    let newer = SessionId("s_recovery_successor".into());
+    AgentRuntimes::new(&state.store)
+        .create(NewAgentRuntime {
+            runtime_id: newer.0.clone(),
+            agent_id: aid.0.clone(),
+            harness: "other".into(),
+            transport: Some("acp".into()),
+            cwd: Some("/fixture".into()),
+            presence: Some("online".into()),
+            active: true,
+        })
+        .await
+        .unwrap();
+    Sessions::new(&state.store)
+        .create(NewSession {
+            session_id: newer.clone(),
+            kind: "agent".into(),
+            name: Some("successor".into()),
+            project: "default".into(),
+            client_key: Some("successor-key".into()),
+            agent: Some("other".into()),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: Some("new-native-conversation".into()),
+            cwd: Some("/fixture".into()),
+            transport: Some("acp".into()),
+        })
+        .await
+        .unwrap();
+    Sessions::new(&state.store)
+        .set_agent_id(&newer, &aid.0)
+        .await
+        .unwrap();
+    ds.enroll_runtime_recovery_intent(&newer.0, &aid.0, 3)
+        .await
+        .unwrap();
+    AgentRuntimes::new(&state.store)
+        .stop(&newer.0)
+        .await
+        .unwrap();
+    Sessions::new(&state.store)
+        .set_presence(&newer, Presence::Offline)
+        .await
+        .unwrap();
+    let response = route_request(
+        &state,
+        Some(operator()),
+        serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"method":"recoverySnapshot",
+            "params":{"sessionId":old.session_id}}))
+        .unwrap(),
+    )
+    .await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let snapshot = response.result.unwrap();
+    assert_eq!(
+        snapshot["resumable"], false,
+        "an exited successor does not restore an older runtime's execution ownership"
+    );
+    let denied = route_request(
+        &state,
+        Some(operator()),
+        serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"method":"recover",
+            "params":{"sessionId":old.session_id,"expectedRevision":revision}}))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(denied.error.unwrap().code, codes::CONFLICT);
+    state.shutdown_startup_revive_coordinator().await;
+}
