@@ -13,6 +13,13 @@ import re
 import subprocess
 import sys
 
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
 parser = argparse.ArgumentParser()
 parser.add_argument("--artifacts", type=pathlib.Path, required=True)
 parser.add_argument("--source", type=pathlib.Path, required=True)
@@ -33,7 +40,7 @@ for name, artifact in receipt["artifacts"].items():
     path = args.artifacts / "target" / artifact["path"]
     if not path.resolve().is_relative_to((args.artifacts / "target").resolve()):
         parser.error("artifact escaped target mount")
-    digest = hashlib.file_digest(path.open("rb"), "sha256").hexdigest()
+    digest = sha256_file(path)
     if digest != artifact["sha256"]:
         parser.error("artifact hash mismatch: " + name)
 image = json.loads(subprocess.check_output(["docker", "image", "inspect", args.image], text=True))[0]

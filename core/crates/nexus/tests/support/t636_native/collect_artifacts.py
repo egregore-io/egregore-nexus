@@ -14,6 +14,13 @@ import subprocess
 import sys
 import tarfile
 
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
 parser = argparse.ArgumentParser()
 parser.add_argument("--source-sha", required=True)
 parser.add_argument("--source-tree", required=True)
@@ -48,7 +55,7 @@ for line in proc.stdout:
         shutil.copy2(path, destination)
         artifacts[event["target"]["name"]] = {
             "path": str(relative), "embeddedPath": str(path),
-            "sha256": hashlib.file_digest(destination.open("rb"), "sha256").hexdigest(),
+            "sha256": sha256_file(destination),
             "ldd": subprocess.run(["ldd", str(path)], text=True, capture_output=True).stdout,
         }
 code = proc.wait()
@@ -65,4 +72,4 @@ archive = root / "t636-native-artifacts.tar.gz"
 with tarfile.open(archive, "w:gz") as tar:
     tar.add(output, arcname="t636-native-artifacts")
 print("T636_ARTIFACT_RECEIPT " + json.dumps({"source": source, "archive": str(archive),
-    "sha256": hashlib.file_digest(archive.open("rb"), "sha256").hexdigest(), "runtimeTestsRun": False}), flush=True)
+    "sha256": sha256_file(archive), "runtimeTestsRun": False}), flush=True)
