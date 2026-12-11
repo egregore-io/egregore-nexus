@@ -57,18 +57,22 @@ assert pathlib.Path('/usr/bin/busctl').is_file(), 'production AGY readiness prer
 receipt = json.loads(os.environ.pop('T636_ARTIFACT_RECEIPT'))
 target = pathlib.Path(receipt['targetDir'])
 artifacts = receipt['artifacts']
+# Prove fresh Codex launch/default-worker-stack + owned reap/recover before the matrix.
 commands = [
-    [str(target / artifacts['t636_native_recovery']['path']), '--test-threads=1', '--nocapture'],
-    [str(target / artifacts['startup_revive_reboot_e2e']['path']), '--exact',
-     'scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stopped', '--test-threads=1', '--nocapture'],
     [str(target / artifacts['startup_revive_reboot_e2e']['path']), '--exact',
      'owned_root_exit_is_reaped_and_conditionally_recovered', '--test-threads=1', '--nocapture'],
+    [str(target / artifacts['startup_revive_reboot_e2e']['path']), '--exact',
+     'scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stopped', '--test-threads=1', '--nocapture'],
+    [str(target / artifacts['t636_native_recovery']['path']), '--test-threads=1', '--nocapture'],
 ]
 code = 0
-for command in commands:
+for index, command in enumerate(commands):
     result = subprocess.run(command)
     print('T636_RUNTIME_TEST_EXIT ' + json.dumps({'command': command, 'exit': result.returncode}), flush=True)
     if result.returncode and not code: code = result.returncode
+    if index == 0 and result.returncode:
+        print('T636_RUNTIME_SKIPPED reason=owned-root-smoke-failed remaining=2', flush=True)
+        break
 sys.exit(code)
 '''
 command = ["docker", "run", "--rm", "--init", "--interactive", "--network", "none", "--ipc", "private",
