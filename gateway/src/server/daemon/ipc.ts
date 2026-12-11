@@ -371,7 +371,7 @@ export async function readDaemonBootId(options: DaemonIpcCallOptions = {}): Prom
 export async function openDaemonAcpChannel(
   target: AcpChannelSelector,
   caller: DaemonIpcCaller,
-  options: DaemonIpcCallOptions & { intent?: "initial-launch-authentication"; contextDescriptor?: boolean } = {},
+  options: DaemonIpcCallOptions & { intent?: "initial-launch-authentication"; contextDescriptor?: boolean; backpressureTimeoutMs?: number } = {},
 ): Promise<DaemonAcpChannel> {
   if (options.intent !== undefined && options.intent !== "initial-launch-authentication") throw new TypeError("invalid ACP channel intent");
   // Initial-launch channels have no descriptor seam; never request one there.
@@ -385,7 +385,7 @@ export async function openDaemonAcpChannel(
     call: { mode: "query", method: "agent.acp.channel.open", params: { protocolVersion: 1, ...target, access: "control", ...(options.intent === undefined ? {} : { intent: options.intent }),
       ...(options.contextDescriptor ? { [ACP_SEAM_OPEN_FIELD]: true } : {}) } },
   };
-  return connectAcpChannel(endpoint.path, request, target, options.timeoutMs ?? DEFAULT_TIMEOUT_MS, options.signal);
+  return connectAcpChannel(endpoint.path, request, target, options.timeoutMs ?? DEFAULT_TIMEOUT_MS, options.signal, options.backpressureTimeoutMs);
 }
 
 export class DaemonIpcError extends Error {

@@ -155,7 +155,7 @@ describe("owned raw daemon ACP channel", () => {
   it("bounds retained inbound frames even if the caller never consumes them", async () => {
     const fx = await fixture();
     try {
-      const channel = await openDaemonAcpChannel(target, caller, { nexusHome: fx.home });
+      const channel = await openDaemonAcpChannel(target, caller, { nexusHome: fx.home, backpressureTimeoutMs: 50 });
       fx.peer().write(Buffer.concat(Array.from({ length: 17 }, () => frame(response))));
       await vi.waitFor(() => expect(fx.sockets.size).toBe(0)); await expect(channel.receive()).rejects.toThrow(); await channel.close();
     } finally { await fx.close(); }
@@ -163,7 +163,7 @@ describe("owned raw daemon ACP channel", () => {
   it("keeps the currently delivered frame charged until the consumer advances", async () => {
     const fx = await fixture();
     try {
-      const channel = await openDaemonAcpChannel(target, caller, { nexusHome: fx.home });
+      const channel = await openDaemonAcpChannel(target, caller, { nexusHome: fx.home, backpressureTimeoutMs: 50 });
       expect(await channel.receive()).toBe(response);
       fx.peer().write(Buffer.concat(Array.from({ length: 16 }, () => frame(response))));
       await vi.waitFor(() => expect(fx.sockets.size).toBe(0)); await expect(channel.receive()).rejects.toThrow("capacity"); await channel.close();
