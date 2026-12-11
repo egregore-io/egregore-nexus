@@ -210,11 +210,13 @@ export interface ApiDeps {
   sendNowAvailable?: () => Promise<boolean>;
   /** Best-effort daemon query returning live subagents keyed by runtimeId. */
   fetchRuntimeSubagents?: () => Promise<Record<string, RuntimeSubagentSummary[]>>;
-  /** Typed daemon query seam for settings and authenticated canonical metadata backfill. */
+  /** Typed daemon query seam for settings and authenticated canonical metadata backfill.
+   * T-1234 (2c): the caller is required. The daemon always learns which principal asked. */
   daemonQuery?: <T = unknown>(
     method: string,
-    params?: unknown,
-    caller?: GatewayCallerIdentity,
+    params: unknown,
+    /** Required: pass the request's caller even when the type allows undefined (refused with 401). */
+    caller: GatewayCallerIdentity | undefined,
   ) => Promise<T>;
   /** Shared secret used only at the public notification HMAC edge. Empty/unset disables ingress. */
   notifyHmacSecret?: string;

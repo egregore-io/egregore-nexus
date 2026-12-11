@@ -1717,7 +1717,7 @@ export const postAgentLifecycle: Handler = async (ctx) => {
     ctx.req.caller,
     idempotencyKey === undefined ? {} : { idempotencyKey },
   );
-  watchLifecycleSettlement(ctx.deps, receipt.commandId, agentId, body.sessionId, body.action);
+  watchLifecycleSettlement(ctx.deps, ctx.req.caller, receipt.commandId, agentId, body.sessionId, body.action);
   return ok({ ...receipt, sessionId: body.sessionId }, 202);
 };
 
@@ -1735,12 +1735,14 @@ const watchedLifecycleCommands = new Set<string>();
  */
 function watchLifecycleSettlement(
   deps: ApiDeps,
+  caller: GatewayCallerIdentity | undefined,
   commandId: string,
   agentId: string,
   sessionId: string,
   action: LifecycleAction,
 ): void {
-  if (!deps.daemonQuery || watchedLifecycleCommands.has(commandId)) return;
+  // T-1234 (2c): the watch reads as the operator who submitted the command, never as a stand-in.
+  if (!deps.daemonQuery || !caller || watchedLifecycleCommands.has(commandId)) return;
   watchedLifecycleCommands.add(commandId);
   const deadline = Date.now() + LIFECYCLE_SETTLE_WATCH_MS;
   let delay = 100;
@@ -1754,6 +1756,7 @@ function watchLifecycleSettlement(
       command = (await deps.daemonQuery!<{ command: LifecycleCommandRow | null }>(
         "local.lifecycle.status",
         { commandId },
+        caller,
       ))?.command;
     } catch {
       command = undefined; // transient daemon/IPC failure: retry until the deadline
@@ -1973,6 +1976,7 @@ export const getAgentLifecycleStatus: Handler = async ({ deps, params, req }) =>
     fetched = await deps.daemonQuery<{ command: LifecycleCommandRow | null }>(
       "local.lifecycle.status",
       { commandId },
+      req.caller,
     );
   } catch (err) {
     throw mapDaemonQueryError(err);
@@ -2591,66 +2595,66 @@ function parseAgentMemoryId(raw: string | undefined): string {
   return raw;
 }
 
-export const getAdminAgentMemory: Handler = async ({ deps }) => {
+export const getAdminAgentMemory: Handler = async ({ deps, req }) => {
   if (!deps.daemonQuery) {
     throw new GatewayError(503, "daemon IPC query is unavailable");
   }
   try {
-    return ok(await deps.daemonQuery("local.settings.agentMemory.get", {}));
+    return ok(await deps.daemonQuery("local.settings.agentMemory.get", {}, req.caller));
   } catch (err) {
     throw mapDaemonQueryError(err);
   }
 };
 
-export const putAdminAgentMemory: Handler = async ({ deps, ...rest }) => {
+export const putAdminAgentMemory: Handler = async ({ deps, req, ...rest }) => {
   if (!deps.daemonQuery) {
     throw new GatewayError(503, "daemon IPC query is unavailable");
   }
-  const body = parseBody({ deps, ...rest }, agentMemorySettingsSchema);
+  const body = parseBody({ deps, req, ...rest }, agentMemorySettingsSchema);
   try {
-    return ok(await deps.daemonQuery("local.settings.agentMemory.set", body));
+    return ok(await deps.daemonQuery("local.settings.agentMemory.set", body, req.caller));
   } catch (err) {
     throw mapDaemonQueryError(err);
   }
 };
 
-export const getAdminAgentMemoryAgent: Handler = async ({ deps, params }) => {
+export const getAdminAgentMemoryAgent: Handler = async ({ deps, req, params }) => {
   if (!deps.daemonQuery) {
     throw new GatewayError(503, "daemon IPC query is unavailable");
   }
   const agentId = parseAgentMemoryId(params.agentId);
   try {
-    return ok(await deps.daemonQuery("local.settings.agentMemory.getAgent", { agentId }));
+    return ok(await deps.daemonQuery("local.settings.agentMemory.getAgent", { agentId }, req.caller));
   } catch (err) {
     throw mapDaemonQueryError(err);
   }
 };
 
-export const putAdminAgentMemoryAgent: Handler = async ({ deps, params, ...rest }) => {
+export const putAdminAgentMemoryAgent: Handler = async ({ deps, req, params, ...rest }) => {
   if (!deps.daemonQuery) {
     throw new GatewayError(503, "daemon IPC query is unavailable");
   }
   const agentId = parseAgentMemoryId(params.agentId);
-  const body = parseBody({ deps, params, ...rest }, agentMemoryAgentOverrideSchema);
+  const body = parseBody({ deps, req, params, ...rest }, agentMemoryAgentOverrideSchema);
   try {
     return ok(
       await deps.daemonQuery("local.settings.agentMemory.setAgent", {
         agentId,
         ...body,
-      }),
+      }, req.caller),
     );
   } catch (err) {
     throw mapDaemonQueryError(err);
   }
 };
 
-export const deleteAdminAgentMemoryAgent: Handler = async ({ deps, params }) => {
+export const deleteAdminAgentMemoryAgent: Handler = async ({ deps, req, params }) => {
   if (!deps.daemonQuery) {
     throw new GatewayError(503, "daemon IPC query is unavailable");
   }
   const agentId = parseAgentMemoryId(params.agentId);
   try {
-    return ok(await deps.daemonQuery("local.settings.agentMemory.deleteAgent", { agentId }));
+    return ok(await deps.daemonQuery("local.settings.agentMemory.deleteAgent", { agentId }, req.caller));
   } catch (err) {
     throw mapDaemonQueryError(err);
   }

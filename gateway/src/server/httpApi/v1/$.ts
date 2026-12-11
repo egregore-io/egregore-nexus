@@ -31,6 +31,7 @@ import {
   revokeBearerToken,
 } from "@server/identity/bearer";
 import type { GatewayCallerIdentity } from "@server/api/http";
+import { daemonIpcCallerFor } from "@server/api/daemonQueryCaller";
 import { authorize, type Action } from "@server/permissions/authorize";
 import { Kind, Locality, Tier, type RuntimeSubagentSummary } from "@shared/types";
 import { gatewayNowStore } from "@server/now/index";
@@ -293,8 +294,9 @@ export interface DispatchDeps {
   /** Typed daemon query seam for settings and authenticated canonical metadata backfill. */
   daemonQuery?: <T = unknown>(
     method: string,
-    params?: unknown,
-    caller?: GatewayCallerIdentity,
+    params: unknown,
+    /** Required: pass the request's caller even when the type allows undefined (refused with 401). */
+    caller: GatewayCallerIdentity | undefined,
   ) => Promise<T>;
   /** Getter for the write-capable webconsole DB (for currentHuman). */
   db: () => Promise<Client>;
@@ -428,46 +430,11 @@ const realDispatchDeps: DispatchDeps = {
   },
   daemonQuery: async <T = unknown>(
     method: string,
-    params: unknown = {},
-    caller?: GatewayCallerIdentity,
+    params: unknown,
+    caller: GatewayCallerIdentity | undefined,
   ): Promise<T> => {
-    const ipcCaller = caller?.devicePrincipal
-      ? toDeviceDaemonIpcCaller(caller)
-      : isOwnerPasskeyCaller(caller) && caller?.ownerSession
-        ? {
-            name: caller.name || "owner",
-            project: caller.project || "default",
-            sessionId: caller.ownerSession.sessionId,
-            runtimeId: caller.ownerSession.sessionId,
-            kind: "human" as const,
-            locality: "external" as const,
-            access: "owner",
-            principalId: `owner:${caller.ownerSession.deviceId}`,
-            tier: "admin" as const,
-          }
-      : caller?.clientKey
-        ? await daemonQueryCaller(caller)
-        : caller && isLocalOperatorCaller(caller)
-          ? {
-              name: caller.name || "operator",
-              project: caller.project || "default",
-              sessionId: "local-operator",
-              runtimeId: "local-operator",
-              kind: "human" as const,
-              locality: "local" as const,
-              tier: "admin" as const,
-            }
-          : !caller
-            ? {
-                name: "Nexus Gateway",
-                project: "default",
-                sessionId: "local-operator",
-                runtimeId: "local-operator",
-                kind: "human" as const,
-                locality: "local" as const,
-                tier: "admin" as const,
-              }
-            : await daemonQueryCaller(caller);
+    // T-1234 (2c): always the request's own principal; no admin stand-in for a missing caller.
+    const ipcCaller = await daemonIpcCallerFor(caller);
     return callDaemonQuery<T>(method, params, { caller: ipcCaller });
   },
   syncDeviceAuthority: createDaemonDeviceAuthoritySync(),
