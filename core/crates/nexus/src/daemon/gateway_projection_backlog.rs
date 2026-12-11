@@ -188,6 +188,15 @@ impl GatewayProjectionBacklog {
                 version: GATEWAY_PROJECTION_VERSION,
                 payload: payload.clone(),
             });
+            if size > state.config.max_bytes {
+                // An individual resync row larger than the configured byte cap can
+                // never fit even in an empty backlog. Skip it with an explicit drop
+                // + deferred count without latching `resync_blocked` or looping
+                // `resync_required`, so later recoverable rows still land.
+                state.deferred += 1;
+                state.dropped += 1;
+                return AppendProjection::Deferred;
+            }
             if state.resync_blocked
                 || state.events.len() >= state.config.max_events
                 || state.bytes + size > state.config.max_bytes
