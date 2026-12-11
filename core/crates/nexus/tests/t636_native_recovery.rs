@@ -109,7 +109,6 @@ impl<'a> Controller<'a> {
             let snapshot = self.snapshot();
             snapshot["status"] == "running"
                 && snapshot["desired"] == "running"
-                && snapshot["resumable"] == true
                 && self.alive().len() == 1
         });
     }
