@@ -95,7 +95,10 @@ while True:
                     prompt_id = uuid.uuid4().hex
                     user_uuid = str(uuid.uuid4())
                     emit("UserPromptSubmit", {"hook_event_name": "UserPromptSubmit", "session_id": csid, "prompt_id": prompt_id, "prompt": submitted, "transcript_path": transcript_path})
-                    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                    # Preserve actual clock precision: rounding to milliseconds can backdate
+                    # a genuinely post-Enter row behind the daemon's nanosecond receipt fence.
+                    now_ns = time.time_ns()
+                    stamp = datetime.datetime.fromtimestamp(now_ns // 1_000_000_000, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + f".{now_ns % 1_000_000_000:09d}Z"
                     with open(transcript_path, "a", encoding="utf-8") as f:
                         f.write(json.dumps({"type": "user", "uuid": user_uuid, "parentUuid": None, "sessionId": csid, "timestamp": stamp, "promptId": prompt_id, "message": {"role": "user", "content": submitted}}) + "\n")
                         f.write(json.dumps({"type": "assistant", "uuid": str(uuid.uuid4()), "parentUuid": user_uuid, "sessionId": csid, "timestamp": stamp, "message": {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "fixture-completed"}], "stop_reason": "end_turn"}}) + "\n")
