@@ -45,6 +45,8 @@ struct T1021FakeState {
     pastes: usize,
     send_now: usize,
     escape_moves_queue_to_composer: bool,
+    escape_returns_last_submitted_to_composer: bool,
+    footer_busy: bool,
     collapse_on_escape: Option<String>,
     clear_notify: Option<Arc<tokio::sync::Notify>>,
     clear_writes: usize,
@@ -118,7 +120,11 @@ impl T1021FakeClaude {
         }
         frame.push_str(RULE);
         frame.push_str("\r\n");
-        frame.push_str("  ⏵⏵ bypass permissions on (shift+tab to cycle)");
+        if state.footer_busy {
+            frame.push_str("  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt");
+        } else {
+            frame.push_str("  ⏵⏵ bypass permissions on (shift+tab to cycle)");
+        }
         let last = rest.last().copied().unwrap_or(&first);
         frame.push_str(&format!(
             "\x1b[{};{}H",
@@ -218,6 +224,11 @@ impl TerminalWriter for T1021FakeClaude {
             if let Some(placeholder) = state.collapse_on_escape.take() {
                 state.queue.clear();
                 state.composer = placeholder;
+            } else if state.escape_returns_last_submitted_to_composer {
+                state.footer_busy = false;
+                if let Some(last) = state.submitted_log.last().cloned() {
+                    state.composer = last;
+                }
             } else if state.escape_moves_queue_to_composer && !state.queue.is_empty() {
                 let queued = std::mem::take(&mut state.queue);
                 state.composer = queued.join("\n");
@@ -6199,5 +6210,235 @@ async fn t1255_headed_claude_compact_succeeds_after_reused_prompt_id_stop() {
     assert_eq!(
         rig.fake.snapshot(|s| s.submitted_log.clone()),
         vec!["/compact".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn t1254_pre_assistant_stop_returns_prompt_to_composer_and_next_prompt_delivers() {
+    // Reproduces Earl's exact 3-step T-1254 flow on real Claude Code 2.1.334:
+    // 1. Type Prompt 1 -> delivered, UserPromptSubmit opens turn, footer shows `esc to interrupt`.
+    // 2. Press Stop (`harness.interrupt`) -> pre-assistant Esc fires NO Stop hook and NO
+    //    transcript Interrupted row; Claude clears `esc to interrupt` and returns Prompt 1 into
+    //    the composer.
+    // 3. Type Prompt 2 and press Enter -> must NOT stay stuck queued in `command_intents`;
+    //    the turn must close, Prompt 1 must be cleared from composer, and Prompt 2 must deliver.
+    let rig = make_t1021_rig(T1021OnEnter::Accept, true).await;
+    rig.fake.show(|s| {
+        s.escape_returns_last_submitted_to_composer = true;
+    });
+    let session_id = "s_t1254_stop_next";
+    let (state, operator, worker) = setup_t1029_worker_state(&rig, session_id).await;
+    let repo = CommandIntents::new(&state.store);
+
+    // 1. Deliver Prompt 1 through command_intents.
+    let prompt_1 = "write a long essay about ocean tides";
+    repo.insert_pending(t1029_prompt_intent(
+        "cmd_t1254_1",
+        "cm_t1254_1",
+        &operator,
+        session_id,
+        prompt_1,
+    ))
+    .await
+    .unwrap();
+    let d1 = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if repo.get("cmd_t1254_1").await.unwrap().unwrap().status == "done"
+            && rig.completion.has_open_turn()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < d1,
+            "Prompt 1 must deliver and open the turn"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    rig.fake.show(|s| s.footer_busy = true);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // 2. Press Stop (`harness.interrupt`) — NO Stop hook or Interrupted transcript row arrives.
+    let caller = nexus_contracts::Caller {
+        agent_id: operator.agent_id.clone(),
+        session: operator.session_id.clone(),
+        name: "operator".into(),
+        project: "default".into(),
+        tier: nexus_contracts::Tier::Admin,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+    };
+    let resp = crate::daemon::routing::route_request(
+        &state,
+        Some(caller),
+        nexus_contracts::Request {
+            jsonrpc: nexus_contracts::JSONRPC_VERSION.to_string(),
+            id: Some(nexus_contracts::RequestId::Num(1)),
+            method: "interrupt".into(),
+            params: Some(serde_json::json!({
+                "name": "claude-t1029",
+                "agentId": "a_t1029",
+                "expectedSessionId": session_id,
+            })),
+        },
+    )
+    .await;
+    assert!(resp.error.is_none(), "harness.interrupt must succeed: {resp:?}");
+
+    // 3. Immediately enqueue Prompt 2 and verify it is NOT stuck queued.
+    let prompt_2 = "reply with just OK";
+    repo.insert_pending(t1029_prompt_intent(
+        "cmd_t1254_2",
+        "cm_t1254_2",
+        &operator,
+        session_id,
+        prompt_2,
+    ))
+    .await
+    .unwrap();
+    let d2 = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        if repo.get("cmd_t1254_2").await.unwrap().unwrap().status == "done" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < d2,
+            "T-1254: Prompt 2 stayed stuck queued after pre-assistant Stop (has_open_turn={})",
+            rig.completion.has_open_turn()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        rig.fake.snapshot(|s| s.submitted_log.clone()),
+        vec![prompt_1, prompt_2],
+        "Prompt 2 must deliver cleanly after clearing returned Prompt 1"
+    );
+    worker.abort();
+}
+
+#[tokio::test]
+async fn t1254_pre_assistant_stop_does_not_close_turn_while_footer_busy_or_human_typed() {
+    // Negative controls:
+    // (a) If Claude's footer still shows `esc to interrupt`, returning text must NOT close the turn.
+    let rig = make_t1021_rig(T1021OnEnter::Accept, true).await;
+    rig.fake.emit_user_prompt_submit_hook("active prompt");
+    rig.fake.show(|s| {
+        s.footer_busy = true;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    rig.harness.stop_active_turn().await.unwrap();
+    // Simulate text appearing in composer while footer is STILL busy.
+    rig.fake.show(|s| {
+        s.composer = "active prompt".into();
+        s.footer_busy = true;
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        rig.completion.has_open_turn(),
+        "must not close open turn while Claude footer still shows `esc to interrupt`"
+    );
+
+    // (b) If a human typed after Stop (advancing key_seq), composer text matching open prompt
+    //     must NOT close the turn.
+    let rig2 = make_t1021_rig(T1021OnEnter::Accept, true).await;
+    rig2.fake.emit_user_prompt_submit_hook("active prompt");
+    rig2.fake.show(|s| s.footer_busy = true);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    rig2.harness.stop_active_turn().await.unwrap();
+    rig2.screen.record_human_input();
+    rig2.fake.show(|s| {
+        s.composer = "active prompt".into();
+        s.footer_busy = false;
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        rig2.completion.has_open_turn(),
+        "must not close open turn after human input advanced key_seq"
+    );
+}
+
+#[test]
+fn t1254_closed_composer_without_footer_is_not_idle_evidence() {
+    let pane = format!("{RULE}\n❯ active prompt\n{RULE}");
+    assert_eq!(
+        TuiSubmitStrategy::Claude.claude_footer_shows_interrupt_hint(&pane),
+        None,
+        "a clipped or partially redrawn footer cannot prove the interrupt hint has gone"
+    );
+}
+
+#[tokio::test]
+async fn t1254_wrapped_draft_present_before_stop_is_not_a_return_witness() {
+    let rig = make_t1021_rig(T1021OnEnter::Accept, true).await;
+    let prompt = "cut here report back";
+    rig.fake.emit_user_prompt_submit_hook(prompt);
+    rig.fake.show(|s| s.composer = "cut here\nreport back".into());
+    let strategy = TuiSubmitStrategy::Claude;
+    let ready = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let (full, non_dim) = rig.screen.draft_panes_for(strategy);
+        if let nexus_pty::ComposerDraftState::Readable(draft) =
+            strategy.inspect_composer_draft(&full, &non_dim)
+        {
+            if nexus_harness_claude::native::input_recovery::matches_interrupted_composer_text(
+                prompt, &draft,
+            ) {
+                assert!(!nexus_harness_claude::native::receipt::matches_submitted_prompt(
+                    prompt, &draft,
+                ));
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < ready, "wrapped draft never painted");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(rig.completion.has_open_turn());
+    rig.harness.stop_active_turn().await.unwrap();
+    assert_eq!(rig.fake.snapshot(|s| s.escapes), 1);
+    assert_eq!(rig.fake.snapshot(|s| s.composer.clone()), "cut here\nreport back");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        rig.completion.has_open_turn(),
+        "the unchanged wrapped composer is not evidence that Escape returned the open prompt"
+    );
+}
+
+#[test]
+fn t1254_clipped_busy_hint_is_not_idle_evidence() {
+    let pane = format!(
+        "{RULE}\n❯ active prompt\n{RULE}\n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interru"
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Claude.claude_footer_shows_interrupt_hint(&pane),
+        None,
+        "the visible prefix of the busy hint makes idle unproven"
+    );
+}
+
+#[tokio::test]
+async fn t1254_other_queued_draft_in_composer_does_not_close_the_open_prompt() {
+    let rig = make_t1021_rig(T1021OnEnter::Accept, true).await;
+    let queued = "the separate native queued prompt";
+    rig.fake.emit_user_prompt_submit_hook("the active foreground prompt");
+    let reg = rig.completion.register_accepted_input(
+        queued,
+        Arc::new(RecordingAcceptance::default()),
+    );
+    reg.mark_delivered_to_tui(true);
+    rig.fake.show(|s| {
+        s.footer_busy = true;
+        s.queue.push(queued.into());
+        s.escape_moves_queue_to_composer = true;
+    });
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    rig.harness.interrupt_active_turn().await.unwrap();
+    assert_eq!(rig.fake.snapshot(|s| s.composer.clone()), queued);
+    rig.fake.show(|s| s.footer_busy = false);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    assert!(
+        rig.completion.has_open_turn(),
+        "the separate queued draft is not a receipt for returning the active foreground prompt"
     );
 }

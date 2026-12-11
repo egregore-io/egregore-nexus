@@ -226,6 +226,18 @@ fn slash_compact_matches_instructions(text: &str, custom_instructions: Option<&s
     args.trim() == custom_instructions.unwrap_or("").trim()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeOpenTurnStopSnapshot {
+    pub(crate) end_offset: u64,
+    pub(crate) session_id: Option<String>,
+    pub(crate) prompt_id: Option<String>,
+    pub(crate) prompt: Option<String>,
+    /// Native-input fence: monotonic count of native root inputs seen at Stop. A newer native
+    /// input (even in the same millisecond) invalidates the snapshot unless it positively matched
+    /// this open prompt's own `prompt_id` without poisoning or marking state unknown.
+    transcript_input_seq: u64,
+}
+
 pub(super) struct ClaudeActivity {
     model_switch: SwitchControl,
     model_switch_worker: bool,
@@ -258,6 +270,8 @@ pub(super) struct ClaudeActivity {
     /// Root native input time never moves backward within the captured source lifetime. This
     /// survives per-prompt ancestry resets so an old copied root cannot reanchor a newer input.
     transcript_input_at_ms: Option<u64>,
+    /// Monotonic count of accepted native root inputs within the captured source lifetime.
+    transcript_input_seq: u64,
     fast_observation_until: Option<tokio::time::Instant>,
     adopted_idle: Option<AdoptedIdleProof>,
     model_reporting_attached: bool,
@@ -648,6 +662,7 @@ impl ClaudeTurnCompletion {
                 manual_compact_pending: None,
                 transcript_turn: ClaudeTurnAncestry::default(),
                 transcript_input_at_ms: None,
+                transcript_input_seq: 0,
                 fast_observation_until: None,
                 adopted_idle: None,
                 model_reporting_attached: false,
@@ -1363,6 +1378,7 @@ impl ClaudeTurnCompletion {
         }
         state.transcript_turn = ClaudeTurnAncestry::default();
         state.transcript_input_at_ms = None;
+        state.transcript_input_seq = 0;
         state.model_reporting_attached = true;
         state.model_source_generation = state.model_source_generation.wrapping_add(1);
         state.model_source_state = ModelSourceState::Pending;
@@ -1678,6 +1694,97 @@ impl ClaudeTurnCompletion {
     pub fn has_open_turn(&self) -> bool {
         let state = self.activity.lock().unwrap();
         state.valid_owner && state.open.is_some()
+    }
+    pub(crate) fn open_turn_snapshot_for_stop(&self) -> Option<ClaudeOpenTurnStopSnapshot> {
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner
+            || state.ambiguous
+            || state.resume_seed_unconfirmed
+            || state.unknown
+            || state.transcript_turn.exhausted
+        {
+            return None;
+        }
+        let open = state.open.as_ref()?;
+        Some(ClaudeOpenTurnStopSnapshot {
+            end_offset: open.end_offset,
+            session_id: open.session_id.clone(),
+            prompt_id: open.prompt_id.clone(),
+            prompt: open.prompt.clone(),
+            transcript_input_seq: state.transcript_input_seq,
+        })
+    }
+    pub(crate) fn has_open_turn_at(&self, end_offset: u64) -> bool {
+        let state = self.activity.lock().unwrap();
+        state.valid_owner
+            && !state.ambiguous
+            && !state.resume_seed_unconfirmed
+            && !state.unknown
+            && !state.transcript_turn.exhausted
+            && state
+                .open
+                .as_ref()
+                .is_some_and(|open| open.end_offset == end_offset)
+    }
+    /// Close an exact open foreground turn after an explicit Stop (`Esc`) aborted a pre-assistant
+    /// Claude turn (where Claude emits neither a `Stop` hook nor an `Interrupted` transcript row,
+    /// clears `esc to interrupt`, and returns the open turn's own prompt into the composer under
+    /// unchanged human keystrokes).
+    pub(crate) fn close_interrupted_open_turn_returned_to_composer(
+        &self,
+        snapshot: &ClaudeOpenTurnStopSnapshot,
+    ) -> bool {
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner
+            || state.ambiguous
+            || state.resume_seed_unconfirmed
+            || state.unknown
+            || state.transcript_turn.exhausted
+        {
+            return false;
+        }
+        let matches_open = state.open.as_ref().is_some_and(|open| {
+            open.end_offset == snapshot.end_offset
+                && open.session_id == snapshot.session_id
+                && open.prompt_id == snapshot.prompt_id
+        });
+        if !matches_open {
+            return false;
+        }
+        // If a native input reached the transcript after the Stop snapshot was taken, it is
+        // compatible with closing this turn only when it positively matched the captured open
+        // prompt's own `prompt_id` (a delayed first native root for the same prompt). Any other
+        // or unidentifiable native input fails closed.
+        if state.transcript_input_seq != snapshot.transcript_input_seq {
+            let matched_open_root = snapshot.prompt_id.is_some()
+                && state.transcript_turn.prompt_id == snapshot.prompt_id
+                && !state.transcript_turn.nodes.is_empty();
+            if !matched_open_root {
+                return false;
+            }
+        }
+        let Some(open) = state.open.take() else {
+            return false;
+        };
+        state.unknown = false;
+        state.ambiguous = false;
+        state.transcript_turn = ClaudeTurnAncestry::default();
+        state.revision = state.revision.saturating_add(1);
+        let inputs = self.accepted_inputs.lock().unwrap();
+        for pending in inputs.iter() {
+            if pending.receipt.as_ref().is_some_and(|receipt| {
+                receipt.session_id == open.session_id
+                    && receipt.prompt_id == open.prompt_id
+                    && receipt.end_offset <= open.end_offset
+            }) {
+                pending.terminal.store(true, Ordering::SeqCst);
+            }
+        }
+        drop(inputs);
+        drop(state);
+        self.signal();
+        self.submission_notify.notify_waiters();
+        true
     }
     pub fn is_unknown(&self) -> bool {
         self.activity.lock().unwrap().unknown
@@ -2585,6 +2692,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     revision: &mut state.revision,
                     transcript_turn: &mut state.transcript_turn,
                     transcript_input_at_ms: &mut state.transcript_input_at_ms,
+                    transcript_input_seq: &mut state.transcript_input_seq,
                 },
                 &turn_records,
                 terminal_tail_complete,
@@ -2678,6 +2786,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                 if state.native_session != record.session_id {
                     state.native_session = record.session_id.clone();
                     state.transcript_input_at_ms = None;
+                    state.transcript_input_seq = 0;
                     state.transcript_turn = ClaudeTurnAncestry::default();
                     state.resume_seed_unconfirmed = false;
                     state.statusline_active = None;

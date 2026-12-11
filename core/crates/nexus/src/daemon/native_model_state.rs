@@ -106,6 +106,7 @@ pub(super) struct TurnAncestryView<'a> {
     pub(super) revision: &'a mut u64,
     pub(super) transcript_turn: &'a mut ClaudeTurnAncestry,
     pub(super) transcript_input_at_ms: &'a mut Option<u64>,
+    pub(super) transcript_input_seq: &'a mut u64,
 }
 
 /// Called only after exact-source continuity has been checked. Native text never creates a
@@ -132,6 +133,7 @@ pub(super) fn observe_native_turn_records(
                 continue;
             }
             *view.transcript_input_at_ms = Some(record.at_ms);
+            *view.transcript_input_seq = view.transcript_input_seq.saturating_add(1);
         }
         let Some(open) = view.open.as_ref() else {
             if matches!(record.kind, ClaudeNativeTurnRecordKind::Input { .. }) {
@@ -189,14 +191,12 @@ pub(super) fn observe_native_turn_records(
                 else {
                     continue;
                 };
-                if record.at_ms < parent.at_ms {
-                    continue;
-                }
                 match &record.kind {
                     ClaudeNativeTurnRecordKind::Interrupted {
                         prompt_id: interrupted_prompt,
                         message_id,
                     } if terminal_tail_complete
+                        && record.at_ms >= parent.at_ms
                         && interrupted_prompt == prompt_id
                         && parent.message_id.as_ref() == Some(message_id)
                         && open.hook_at_ms.is_some_and(|at| record.at_ms >= at) =>
@@ -216,7 +216,14 @@ pub(super) fn observe_native_turn_records(
                     ClaudeNativeTurnRecordKind::Assistant { message_id } => {
                         ancestry.insert(record, Some(message_id))
                     }
-                    ClaudeNativeTurnRecordKind::Link => ancestry.insert(record, None),
+                    ClaudeNativeTurnRecordKind::Link => {
+                        // Preserve the nearest Assistant ancestor's message_id through intermediate
+                        // Link records (`attachment`, `tool_result`, `system`) so tool-use
+                        // interruptions parented to a `tool_result` still match their exact
+                        // assistant message without weakening wrong-message or pre-assistant checks.
+                        let inherited = parent.message_id.clone();
+                        ancestry.insert(record, inherited.as_deref())
+                    }
                     _ => {}
                 }
             }

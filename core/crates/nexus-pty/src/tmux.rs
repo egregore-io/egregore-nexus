@@ -78,6 +78,44 @@ impl TuiSubmitStrategy {
         }
     }
 
+    /// Inspect active footer rows strictly below a closed composer border for Claude's active-turn
+    /// interrupt hint (`esc to interrupt`). Returns `Some(true)` while busy and `Some(false)` only
+    /// when genuine Claude footer chrome is visibly painted without the hint. A missing, clipped
+    /// or partially redrawn footer (or no closed composer) is `None`: absence of evidence is not
+    /// idle evidence.
+    pub fn claude_footer_shows_interrupt_hint(self, pane: &str) -> Option<bool> {
+        if self != Self::Claude {
+            return None;
+        }
+        let located = self.locate_composer_region(pane)?;
+        if !located.closed {
+            return None;
+        }
+        let lines: Vec<&str> = pane.lines().collect();
+        let start = located.end_idx + 1;
+        if start >= lines.len() {
+            return None;
+        }
+        let limit = (start + 4).min(lines.len());
+        let mut footer_witnessed = false;
+        let mut clipped_busy_hint = false;
+        for &line in &lines[start..limit] {
+            if is_agy_pure_rule_border(line) {
+                break;
+            }
+            if line
+                .replace('\u{a0}', " ")
+                .to_ascii_lowercase()
+                .contains("esc to interrupt")
+            {
+                return Some(true);
+            }
+            clipped_busy_hint |= claude_footer_line_has_clipped_interrupt_hint(line);
+            footer_witnessed |= claude_footer_line_matches(line);
+        }
+        (!clipped_busy_hint && footer_witnessed).then_some(false)
+    }
+
     /// Inspect active UI chrome (composer placeholder / footer / top detail header, never
     /// scrollback/body text) to determine whether the terminal is showing the agent's main
     /// conversation or a subagent's transcript / details view.
@@ -1490,6 +1528,40 @@ fn is_empty_dim_or_queue_hint(
         }
         _ => is_agy_footer_witnessed_mode_hint(full_pane, full, &full_draft),
     }
+}
+
+/// Whether `raw_line` ends with a clipped prefix of Claude's `esc to interrupt` busy hint (or a
+/// trailing `·` separator whose right-hand hint was clipped off), making idle unproven.
+fn claude_footer_line_has_clipped_interrupt_hint(raw_line: &str) -> bool {
+    let normalized = raw_line.replace('\u{a0}', " ");
+    let trimmed = normalized
+        .trim_end()
+        .trim_end_matches('…')
+        .trim_end()
+        .to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    const HINT: &str = "esc to interrupt";
+    if let Some((_, tail)) = trimmed.rsplit_once('·') {
+        let tail = tail.trim();
+        if tail.is_empty() || (tail.len() < HINT.len() && HINT.starts_with(tail)) {
+            return true;
+        }
+    }
+    for len in (3..HINT.len()).rev() {
+        let prefix = &HINT[..len];
+        if let Some(before) = trimmed.strip_suffix(prefix) {
+            let boundary = before
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+            if boundary {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether `line` (below Claude's composer closing border) is genuine Claude Code footer chrome

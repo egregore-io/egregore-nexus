@@ -3324,6 +3324,73 @@ fn admission(delivered: headed_delivery::Delivered) -> nexus_contracts::Operator
 
 const STOP_QUEUE_CONTINUATION_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_QUEUE_CONTINUATION_POLL: Duration = Duration::from_millis(25);
+const PRE_ASSISTANT_STOP_RECONCILE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn claude_composer_matches_open_prompt(prompt: Option<&str>, draft: &str) -> bool {
+    prompt.is_some_and(|prompt| {
+        nexus_harness_claude::native::input_recovery::matches_interrupted_composer_text(
+            prompt, draft,
+        )
+    })
+}
+
+async fn reconcile_claude_pre_assistant_stop(
+    input: Arc<dyn HarnessInput>,
+    completion: Arc<ClaudeTurnCompletion>,
+    open: crate::daemon::claude_native_forwarder::ClaudeOpenTurnStopSnapshot,
+    pre_stop_human: nexus_pty::HumanInputSnapshot,
+    pre_stop_key_seq: u64,
+) {
+    let _ = tokio::time::timeout(PRE_ASSISTANT_STOP_RECONCILE_TIMEOUT, async {
+        loop {
+            let Some(terminal) = input.operator_prompt_screen() else {
+                return;
+            };
+            let current_human = terminal.human_input_snapshot();
+            if !input.is_alive()
+                || !completion.has_open_turn_at(open.end_offset)
+                || terminal.key_seq() != pre_stop_key_seq
+                || current_human.seq != pre_stop_human.seq
+                || current_human.mux_viewer_seq != pre_stop_human.mux_viewer_seq
+            {
+                return;
+            }
+            let (full_screen, non_dim) =
+                terminal.draft_panes_for(ClaudeRawPtyInput::COMPOSER_PROFILE.strategy);
+            if ClaudeRawPtyInput::COMPOSER_PROFILE
+                .strategy
+                .claude_footer_shows_interrupt_hint(&full_screen)
+                == Some(false)
+            {
+                // Only the captured open prompt's own text returning to the composer is evidence
+                // that this Stop ended it. A different tracked input (for example a natively
+                // queued prompt Escape moved into the composer) or an opaque paste placeholder
+                // is not proof about the foreground prompt.
+                let returned = match ClaudeRawPtyInput::COMPOSER_PROFILE
+                    .strategy
+                    .inspect_composer_draft(&full_screen, &non_dim)
+                {
+                    nexus_pty::ComposerDraftState::Readable(draft) => {
+                        claude_composer_matches_open_prompt(open.prompt.as_deref(), &draft)
+                    }
+                    _ => false,
+                };
+                if returned {
+                    let after_human = terminal.human_input_snapshot();
+                    if terminal.key_seq() == pre_stop_key_seq
+                        && after_human.seq == pre_stop_human.seq
+                        && after_human.mux_viewer_seq == pre_stop_human.mux_viewer_seq
+                    {
+                        completion.close_interrupted_open_turn_returned_to_composer(&open);
+                    }
+                    return;
+                }
+            }
+            tokio::time::sleep(STOP_QUEUE_CONTINUATION_POLL).await;
+        }
+    })
+    .await;
+}
 
 /// A Stop may act only on one literal, positively owned native queue row. The same coherent
 /// view supplies the empty composer and queue snapshot; collapsed previews are insufficient.
@@ -4409,7 +4476,7 @@ impl ClaudeNativeHarness {
     }
 
     #[inline(never)]
-    async fn interrupt_active_turn_inner(&self) -> Result<(), String> {
+    async fn interrupt_active_turn_inner(&self, reconcile_pre_assistant: bool) -> Result<(), String> {
         // Lens Stop and the terminal's Ctrl+C go first and never wait out a held delivery: the
         // lane is tried without waiting; when a delivery keeps it, Escape is written without it. That is
         // safe: Escape is one key, written under the raw write lane and key fence, so it never
@@ -4435,11 +4502,44 @@ impl ClaudeNativeHarness {
                 INTERRUPT_LANE_BUSY,
             ));
         }
+        let pre_assistant_watch = if reconcile_pre_assistant {
+            self.input
+                .operator_prompt_screen()
+                .zip(self.completion.open_turn_snapshot_for_stop())
+                .and_then(|(terminal, open)| {
+                    let pre_human = terminal.human_input_snapshot();
+                    let pre_key_seq = terminal.key_seq();
+                    let (full_screen, non_dim) =
+                        terminal.draft_panes_for(ClaudeRawPtyInput::COMPOSER_PROFILE.strategy);
+                    let already_in_composer = match ClaudeRawPtyInput::COMPOSER_PROFILE
+                        .strategy
+                        .inspect_composer_draft(&full_screen, &non_dim)
+                    {
+                        nexus_pty::ComposerDraftState::Empty => false,
+                        nexus_pty::ComposerDraftState::Readable(draft) => {
+                            claude_composer_matches_open_prompt(open.prompt.as_deref(), &draft)
+                        }
+                        nexus_pty::ComposerDraftState::Uncertain(_) => true,
+                    };
+                    (!already_in_composer).then_some((open, pre_human, pre_key_seq))
+                })
+        } else {
+            None
+        };
         // Stop writes its Escape and nothing else: it never presses Enter. Queued input of ours
         // that Escape may move back into the composer stays there for the operator (their Stop
         // was deliberate); the orphan sweep never settles an input whose text shows there.
         self.input.interrupt_active_turn().await?;
         self.completion.mark_interrupted_on_stop(None);
+        if let Some((open, pre_human, pre_key_seq)) = pre_assistant_watch {
+            tokio::spawn(reconcile_claude_pre_assistant_stop(
+                self.input.clone(),
+                self.completion.clone(),
+                open,
+                pre_human,
+                pre_key_seq,
+            ));
+        }
         tokio::time::sleep(INTERRUPT_KEY_GAP).await;
         drop(lane);
         Ok(())
@@ -5056,7 +5156,7 @@ impl HarnessInput for ClaudeNativeHarness {
     }
 
     async fn interrupt_active_turn(&self) -> Result<(), String> {
-        Box::pin(self.interrupt_active_turn_inner()).await
+        Box::pin(self.interrupt_active_turn_inner(true)).await
     }
 
     async fn stop_active_turn(&self) -> Result<(), String> {
@@ -5064,7 +5164,7 @@ impl HarnessInput for ClaudeNativeHarness {
             .input
             .operator_prompt_screen()
             .and_then(|terminal| capture_claude_stop_queue(terminal, self.completion.as_ref()));
-        self.interrupt_active_turn().await?;
+        Box::pin(self.interrupt_active_turn_inner(captured.is_none())).await?;
         if let Some((captured, human)) = captured {
             self.completion.request_fast_observation_poll();
             tokio::spawn(continue_claude_stop_queue(

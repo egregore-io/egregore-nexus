@@ -282,6 +282,101 @@ fn t937_old_interruption_never_closes_newer_hook_or_native_input() {
 }
 
 #[test]
+fn t1254_stop_snapshot_cannot_settle_after_new_native_input_before_its_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = t937_owner(&path);
+    let stop = owner.open_turn_snapshot_for_stop().unwrap();
+    let rows = vec![
+        t937_native_rows()[0].clone(),
+        json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"root-user-new",
+            "parentUuid":"root-user-old","promptId":"prompt-new","timestamp":"2026-12-03T02:30:12.813Z",
+            "message":{"role":"user","content":"new native prompt"}}),
+    ];
+    t937_write_rows(&path, &rows);
+    t937_poll(&owner, &path);
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+    assert!(owner.has_open_turn(), "the predecessor's submit hook is still the latest hook");
+
+    assert!(
+        !owner.close_interrupted_open_turn_returned_to_composer(&stop),
+        "a prior Stop snapshot cannot publish idle across a newer native input"
+    );
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+}
+
+#[test]
+fn t1254_stop_snapshot_cannot_settle_after_distinct_input_in_the_same_millisecond() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = t937_owner(&path);
+    let old = t937_native_rows()[0].clone();
+    t937_write_rows(&path, std::slice::from_ref(&old));
+    t937_poll(&owner, &path);
+    let stop = owner.open_turn_snapshot_for_stop().unwrap();
+
+    t937_write_rows(&path, &[json!({
+        "type":"user", "isSidechain":false, "sessionId":"native", "uuid":"root-user-new",
+        "parentUuid":"root-user-old", "promptId":"prompt-new", "timestamp":old["timestamp"],
+        "message":{"role":"user", "content":"a distinct queued prompt"}
+    })]);
+    t937_poll(&owner, &path);
+    assert!(owner.has_open_turn(), "the new submit hook has not arrived yet");
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+
+    assert!(
+        !owner.close_interrupted_open_turn_returned_to_composer(&stop),
+        "a distinct native input invalidates the prior Stop even at the same timestamp"
+    );
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+}
+
+#[test]
+fn t1254_stop_cannot_settle_hook_when_native_input_was_already_ahead_at_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = t937_owner(&path);
+    t937_write_rows(&path, &[
+        t937_native_rows()[0].clone(),
+        json!({"type":"user", "isSidechain":false, "sessionId":"native", "uuid":"root-user-new",
+            "parentUuid":"root-user-old", "promptId":"prompt-new", "timestamp":"2026-12-03T02:30:12.813Z",
+            "message":{"role":"user", "content":"a distinct queued prompt"}}),
+    ]);
+    t937_poll(&owner, &path);
+    assert!(owner.has_open_turn(), "the new submit hook has not arrived yet");
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+
+    if let Some(stop) = owner.open_turn_snapshot_for_stop() {
+        assert!(
+            !owner.close_interrupted_open_turn_returned_to_composer(&stop),
+            "a new Stop snapshot cannot prove idle for a stale hook when native input is ahead"
+        );
+    }
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+}
+
+#[test]
+fn t1254_stop_can_settle_after_first_native_root_for_the_same_open_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = t937_owner(&path);
+    let stop = owner.open_turn_snapshot_for_stop().unwrap();
+
+    t937_write_rows(&path, &t937_native_rows()[..1]);
+    t937_poll(&owner, &path);
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::NativeOpen);
+    assert!(
+        owner.close_interrupted_open_turn_returned_to_composer(&stop),
+        "a delayed matching native root confirms the captured prompt, not a successor"
+    );
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::VerifiedIdle);
+}
+
+#[test]
 fn t937_native_interruption_respects_eof_history_and_exact_source_continuity() {
     for case in [
         "historical",
@@ -658,6 +753,189 @@ fn t1130_deferred_attach_fails_closed_on_conflicting_session_starts_before_onlin
         err.is_err(),
         "T-1130: conflicting fresh SessionStart IDs before deferred attach must still fail closed"
     );
+}
+
+#[test]
+fn t1254_claude_21334_attachment_chain_and_tool_use_interrupt_closes_open_turn() {
+    // Real Claude Code 2.1.334 transcript shape observed on live sessions:
+    // 1. `user` input row at T
+    // 2. `attachment` rows chained via parentUuid with timestamps slightly earlier than `user`
+    // 3. `assistant` row (tool_use) parented to the last `attachment`
+    // 4. `user` tool_result row (`Link`) parented to `assistant`
+    // 5. `user` harness interruption row (`interruptedMessageId` matching `assistant`) parented to `tool_result`
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = t937_owner(&path);
+    let rows = vec![
+        json!({
+            "type": "user",
+            "isSidechain": false,
+            "sessionId": "native",
+            "uuid": "u-root",
+            "parentUuid": null,
+            "promptId": "prompt-old",
+            "timestamp": "2026-12-03T02:30:08.500Z",
+            "message": {"role": "user", "content": "run a command"}
+        }),
+        json!({
+            "type": "attachment",
+            "isSidechain": false,
+            "sessionId": "native",
+            "uuid": "att-1",
+            "parentUuid": "u-root",
+            "timestamp": "2026-12-03T02:30:08.467Z"
+        }),
+        json!({
+            "type": "attachment",
+            "isSidechain": false,
+            "sessionId": "native",
+            "uuid": "att-2",
+            "parentUuid": "att-1",
+            "timestamp": "2026-12-03T02:30:08.520Z"
+        }),
+        json!({
+            "type": "assistant",
+            "isSidechain": false,
+            "sessionId": "native",
+            "uuid": "asst-1",
+            "parentUuid": "att-2",
+            "timestamp": "2026-12-03T02:30:09.100Z",
+            "message": {
+                "id": "msg-tool-1",
+                "role": "assistant",
+                "model": "claude-opus-5-5",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "sleep 10"}}]
+            }
+        }),
+        json!({
+            "type": "user",
+            "isSidechain": false,
+            "sessionId": "native",
+            "uuid": "tool-res-1",
+            "parentUuid": "asst-1",
+            "promptId": "prompt-old",
+            "timestamp": "2026-12-03T02:30:10.000Z",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "rejected"}]
+            }
+        }),
+        json!({
+            "type": "user",
+            "isSidechain": false,
+            "sessionId": "native",
+            "uuid": "int-1",
+            "parentUuid": "tool-res-1",
+            "promptId": "prompt-old",
+            "rowSource": "harness",
+            "interruptedMessageId": "msg-tool-1",
+            "timestamp": "2026-12-03T02:30:10.005Z",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]
+            }
+        }),
+    ];
+    t937_write_rows(&path, &rows);
+    t937_poll(&owner, &path);
+    assert!(
+        !owner.has_open_turn(),
+        "T-1254: attachment chain + tool_result + harness interruption must close the open turn"
+    );
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
+}
+
+#[test]
+fn t1254_attachment_chain_rejects_stale_assistant_message_id_and_sidechain_links() {
+    for case in ["stale-earlier-msg", "sidechain-attachment", "backdated-interrupt"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("native.jsonl");
+        std::fs::write(&path, "").unwrap();
+        let owner = t937_owner(&path);
+        let mut rows = vec![
+            json!({
+                "type": "user",
+                "isSidechain": false,
+                "sessionId": "native",
+                "uuid": "u-root",
+                "parentUuid": null,
+                "promptId": "prompt-old",
+                "timestamp": "2026-12-03T02:30:08.500Z",
+                "message": {"role": "user", "content": "step"}
+            }),
+            json!({
+                "type": "attachment",
+                "isSidechain": case == "sidechain-attachment",
+                "sessionId": "native",
+                "uuid": "att-1",
+                "parentUuid": "u-root",
+                "timestamp": "2026-12-03T02:30:08.480Z"
+            }),
+            json!({
+                "type": "assistant",
+                "isSidechain": false,
+                "sessionId": "native",
+                "uuid": "asst-1",
+                "parentUuid": "att-1",
+                "timestamp": "2026-12-03T02:30:09.000Z",
+                "message": {"id": "msg-1", "role": "assistant", "model": "claude-opus-5-5", "content": []}
+            }),
+            json!({
+                "type": "user",
+                "isSidechain": false,
+                "sessionId": "native",
+                "uuid": "tr-1",
+                "parentUuid": "asst-1",
+                "promptId": "prompt-old",
+                "timestamp": "2026-12-03T02:30:09.200Z",
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}
+            }),
+            json!({
+                "type": "assistant",
+                "isSidechain": false,
+                "sessionId": "native",
+                "uuid": "asst-2",
+                "parentUuid": "tr-1",
+                "timestamp": "2026-12-03T02:30:09.500Z",
+                "message": {"id": "msg-2", "role": "assistant", "model": "claude-opus-5-5", "content": []}
+            }),
+            json!({
+                "type": "user",
+                "isSidechain": false,
+                "sessionId": "native",
+                "uuid": "tr-2",
+                "parentUuid": "asst-2",
+                "promptId": "prompt-old",
+                "timestamp": "2026-12-03T02:30:09.700Z",
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "rejected"}]}
+            }),
+            json!({
+                "type": "user",
+                "isSidechain": false,
+                "sessionId": "native",
+                "uuid": "int-1",
+                "parentUuid": "tr-2",
+                "promptId": "prompt-old",
+                "rowSource": "harness",
+                "interruptedMessageId": if case == "stale-earlier-msg" { "msg-1" } else { "msg-2" },
+                "timestamp": if case == "backdated-interrupt" { "2026-12-03T02:30:09.600Z" } else { "2026-12-03T02:30:09.800Z" },
+                "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]}
+            }),
+        ];
+        if case == "sidechain-attachment" {
+            rows[6]["interruptedMessageId"] = json!("msg-2");
+        }
+        t937_write_rows(&path, &rows);
+        t937_poll(&owner, &path);
+        assert!(
+            owner.has_open_turn(),
+            "T-1254 negative control ({case}) must remain open"
+        );
+    }
 }
 
 #[test]
