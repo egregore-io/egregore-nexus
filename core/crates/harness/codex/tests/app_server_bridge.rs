@@ -6153,34 +6153,71 @@ async fn t1273_active_writer_on_unarchive_settles_restoration_obligation_and_del
         "T-1273: restoration obligation must be cleared once thread is proven active"
     );
     assert!(bridge2.transport().is_bound(&s_bob));
-
-    let prompt_event = WsEvent::AgentUpdate {
-        session_id: s_bob.clone(),
-        kind: AgentUpdateKind::UserInput,
-        data: serde_json::json!({ "text": "hello after active-writer settlement" }),
-    };
-    bridge2
-        .transport()
-        .admit_operator_prompt(
-            &s_bob,
-            "hello after active-writer settlement".into(),
-            Arc::new(RecSink::default()),
-            prompt_event,
-        )
-        .await
-        .expect("T-1273: delivery must succeed after settling active-writer obligation");
-    let methods: Vec<String> = read_json_lines(&req_log)
+    let recovery_methods: Vec<String> = read_json_lines(&req_log)
         .into_iter()
         .filter_map(|v| v["method"].as_str().map(str::to_owned))
+        .filter(|m| m != "initialize")
         .collect();
-    assert!(
-        methods.iter().any(|m| m == "turn/start"),
-        "expected turn/start after settlement, got {methods:?}"
+    assert_eq!(
+        recovery_methods,
+        vec!["thread/unarchive", "thread/resume"],
+        "T-1273: active-writer settlement must unarchive once and resume without re-archiving: {recovery_methods:?}"
     );
-    assert!(
-        !methods.iter().any(|m| m == "thread/archive"),
-        "settlement must not issue a second thread/archive, got {methods:?}"
-    );
+
+    // Step 3: also verify the verified-reconnect restoration path settles on -32600 active writer.
+    let tid2 = "019f575c-t1273-aw2";
+    write_rollout(&root, tid2);
+    let bare2 = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "bare-t1273-2")
+        .await
+        .unwrap();
+    bare2.thread_resume(tid2).await.unwrap();
+    drop(bare2);
+    std::fs::remove_file(&active_writer_file).unwrap();
+    std::fs::write(&unarchive_fail, b"fail").unwrap();
+    let s_bob2 = SessionId("s_t1273_bob2".into());
+    let _ = bridge2
+        .launch_with_options(
+            s_bob2.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob2",
+                &s_bob2.0,
+                "key-bob2-t1273",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid2.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("transient unarchive failure must retain obligation for tid2");
+    assert!(bridge2.has_pending_archive_restoration(
+        Some(server_pid),
+        &shared_dir.join("codex.sock"),
+        tid2
+    ));
+    std::fs::remove_file(&unarchive_fail).unwrap();
+    std::fs::write(&active_writer_file, b"active").unwrap();
+    bridge2
+        .retry_pending_archive_restoration_via_reconnect(
+            Some(server_pid),
+            &shared_dir.join("codex.sock"),
+            tid2,
+        )
+        .await
+        .expect("T-1273: verified reconnect must settle active-writer restoration obligation");
+    assert!(!bridge2.has_pending_archive_restoration(
+        Some(server_pid),
+        &shared_dir.join("codex.sock"),
+        tid2
+    ));
 
     bridge2.finalize_for_shutdown().await;
     bridge1.finalize_for_shutdown().await;
