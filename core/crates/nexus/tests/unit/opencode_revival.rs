@@ -27,43 +27,7 @@ const ROOT: &str = "ses_fixture_exact";
 // captures the ready owner, launches a real PTY, persists bindings, and attaches its transport.
 // This shim follows the generated serve wrapper's exact session/isolation selection rules and
 // stores native roots in SQLite, so an accidental fresh launch creates a detectably different ID.
-const NATIVE_VIEWER: &str = r#"#!/usr/bin/env python3
-import json, os, pathlib, sqlite3, sys, time
-home = pathlib.Path(os.environ['HOME'])
-args = sys.argv[2:]
-resume = None
-for i, arg in enumerate(args):
-    if arg in ('-s', '--session'): resume = args[i + 1]
-    elif arg.startswith('--session='): resume = arg.split('=', 1)[1]
-isolated = not resume or os.environ.get('NEXUS_OPENCODE_RESUME_ISOLATED') == '1'
-db_path = pathlib.Path(os.environ['NEXUS_OPENCODE_HOME']) / 'opencode.db' if isolated else home / 'operator-opencode.db'
-record = {'argv': sys.argv[1:], 'session': os.environ['NEXUS_SESSION_ID'], 'agent': os.environ['NEXUS_AGENT_ID'], 'pid': os.getpid(), 'resume': resume, 'isolated': isolated, 'db': str(db_path), 'root': None}
-log = home / 'native-launches.jsonl'
-if (home / 'fail-next').exists():
-    with log.open('a') as out: out.write(json.dumps(record) + '\n')
-    print('fixture native startup rejected', flush=True)
-    sys.exit(42)
-db = sqlite3.connect(db_path)
-db.execute('CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY)')
-if resume:
-    if not db.execute('SELECT id FROM session WHERE id = ?', (resume,)).fetchone():
-        with log.open('a') as out: out.write(json.dumps(record) + '\n')
-        print('fixture exact native root absent from selected database', flush=True)
-        sys.exit(43)
-    root = resume
-else:
-    count = db.execute('SELECT COUNT(*) FROM session').fetchone()[0]
-    root = 'ses_fixture_exact' if count == 0 else 'ses_accidental_fresh_' + str(count)
-    db.execute('INSERT INTO session VALUES (?)', (root,))
-    db.commit()
-db.close()
-record['root'] = root
-with log.open('a') as out: out.write(json.dumps(record) + '\n')
-pathlib.Path(os.environ['NEXUS_OPENCODE_READY_PATH']).write_text(json.dumps({'sessionId': root, 'pid': os.getpid(), 'readyOwner': os.environ['NEXUS_NATIVE_READY_OWNER']}))
-# Even a failed pre-bind launch cannot leave a permanent fixture process behind.
-deadline = time.monotonic() + 30
-while time.monotonic() < deadline: time.sleep(.05)
-"#;
+const NATIVE_VIEWER: &str = include_str!("../support/t636_native/opencode.py");
 
 struct Fixture<E = crate::cli::ambient::TestEnvGuard> {
     state: Option<AppState>,
@@ -88,6 +52,11 @@ impl Fixture {
 
     fn configure(dir: &tempfile::TempDir) -> crate::cli::ambient::TestEnvGuard {
         let native = dir.path().join("native-viewer");
+        std::fs::write(
+            dir.path().join("controls.py"),
+            include_str!("../support/t636_native/controls.py"),
+        )
+        .unwrap();
         std::fs::write(&native, NATIVE_VIEWER).unwrap();
         std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o755)).unwrap();
         crate::cli::ambient::TestEnvGuard::new(&[

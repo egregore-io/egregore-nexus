@@ -2,7 +2,8 @@
 //! Downtime and wall-clock jumps between boots must NEVER reset an uncertified `Adopted`
 //! candidate's failure budget (`attempts`). Only positive in-process observation while live
 //! (`certify_adopted_stability`) or a completed `Respawned` watch may reset the crash-loop
-//! budget.
+//! budget. This remains a boot-recovery regression after T-636 extracts continuous policy;
+//! optional recovery tooling cannot refill the retained boot attempt budget.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

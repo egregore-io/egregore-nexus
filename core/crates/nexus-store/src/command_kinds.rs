@@ -97,6 +97,8 @@ pub mod harness {
     pub const REMOVE: &str = "harness.remove";
     /// Revive or resume a harness runtime.
     pub const REVIVE: &str = "harness.revive";
+    /// Conditional native recovery; never clears operator stop or resets policy budgets.
+    pub const RECOVER: &str = "harness.recover";
     /// Switch a harness runtime between headed (`pty`) and headless (`acp`) modes in place.
     pub const SWITCH_MODE: &str = "harness.switch_mode";
     /// Operator restart: cycle a live harness runtime in its current mode under the same session.

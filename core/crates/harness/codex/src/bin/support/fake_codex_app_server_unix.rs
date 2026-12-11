@@ -322,6 +322,11 @@ where
             )?;
         }
 
+        if let Ok(control) = std::env::var("FAKE_CODEX_NATIVE_CONTROL_DIR") {
+            while std::path::Path::new(&control).join("unresponsive").exists() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
         match method {
             "thread/read" => {
                 let result = if let Ok(path) = std::env::var("FAKE_CODEX_SAVED_READ") {
@@ -427,10 +432,8 @@ where
                         ));
                     }
                     Some("malformed_cursor") => {
-                        let _ = out_tx.send(response_frame(
-                            &id,
-                            json!({ "data": [], "nextCursor": 99 }),
-                        ));
+                        let _ = out_tx
+                            .send(response_frame(&id, json!({ "data": [], "nextCursor": 99 })));
                     }
                     Some("repeated_cursor") => {
                         let _ = out_tx.send(response_frame(
@@ -478,7 +481,9 @@ where
                 if let Some(refuse_file) = refuse_path {
                     if let Ok(next_resume) = std::fs::read_to_string(&refuse_file) {
                         if next_resume.trim_start().starts_with('{') {
-                            if let Ok(resume_path) = std::env::var("FAKE_CODEX_RESUME_RESPONSE_FILE") {
+                            if let Ok(resume_path) =
+                                std::env::var("FAKE_CODEX_RESUME_RESPONSE_FILE")
+                            {
                                 let _ = std::fs::write(resume_path, next_resume);
                             }
                         }
@@ -577,10 +582,11 @@ where
                         tx: out_tx.clone(),
                     });
                 }
-                let resume_result = if let Some(raw) = std::env::var("FAKE_CODEX_RESUME_RESPONSE_FILE")
-                    .ok()
-                    .and_then(|path| std::fs::read_to_string(path).ok())
-                    .filter(|s| !s.trim().is_empty())
+                let resume_result = if let Some(raw) =
+                    std::env::var("FAKE_CODEX_RESUME_RESPONSE_FILE")
+                        .ok()
+                        .and_then(|path| std::fs::read_to_string(path).ok())
+                        .filter(|s| !s.trim().is_empty())
                 {
                     serde_json::from_str::<Value>(&raw)
                         .expect("FAKE_CODEX_RESUME_RESPONSE_FILE: invalid JSON")
@@ -633,6 +639,7 @@ where
                 }
             }
             "turn/start" => {
+                native_fixture_journal("input", req["params"]["threadId"].as_str().unwrap_or(""));
                 if let (Ok(entered), Ok(release)) = (
                     std::env::var("FAKE_CODEX_TURN_ENTERED"),
                     std::env::var("FAKE_CODEX_TURN_RELEASE"),
@@ -719,6 +726,30 @@ where
                         );
                     }
 
+                    // Opt-in native acceptance receipt for an ACTUAL turn/start request. Opening,
+                    // resuming or probing this fixture never emits a user item or writes a rollout.
+                    // Existing scripts retain their exact behavior unless explicitly enabled.
+                    if std::env::var("FAKE_CODEX_NATIVE_INPUT_RECEIPT").as_deref() == Ok("1") {
+                        let input = req["params"]["input"].clone();
+                        append_rollout_user_message(&thread_id, &input_parts_text(Some(&input)));
+                        let started = notification_frame(
+                            "turn/started",
+                            &json!({
+                                "threadId":thread_id, "turn":{"id":turn_id}
+                            }),
+                        );
+                        let receipt = notification_frame(
+                            "item/completed",
+                            &json!({
+                                "threadId":thread_id, "turnId":turn_id,
+                                "item":{"id":"t636-native-user", "type":"userMessage", "content":input}
+                            }),
+                        );
+                        for sub in &subs {
+                            let _ = sub.tx.send(started.clone());
+                            let _ = sub.tx.send(receipt.clone());
+                        }
+                    }
                     let script = thread_script_for(&thread_id).unwrap_or_else(|| (*script).clone());
                     for entry in script.iter() {
                         let m = entry
@@ -744,6 +775,9 @@ where
                                 input_parts_text(p.get("item").and_then(|i| i.get("content")));
                             append_rollout_user_message(&thread_id, &msg);
                         }
+                        if m == "turn/completed" {
+                            native_fixture_journal("completed", &thread_id);
+                        }
                         let frame = notification_frame(m, &p);
                         for sub in &subs {
                             let _ = sub.tx.send(frame.clone());
@@ -757,6 +791,7 @@ where
                 }
             }
             "turn/steer" => {
+                native_fixture_journal("input", req["params"]["threadId"].as_str().unwrap_or(""));
                 steer_calls += 1;
                 let expected_turn_id = req
                     .get("params")
@@ -924,8 +959,54 @@ where
     Ok(())
 }
 
+// Optional native-process controls for isolated T-636 qualification. These never issue a model
+// request: unavailable means a fixture process refuses to open, not provider allowance truth.
+fn native_fixture_journal(phase: &str, thread_id: &str) {
+    let Ok(path) = std::env::var("FAKE_CODEX_NATIVE_JOURNAL") else {
+        return;
+    };
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            file,
+            "{}",
+            json!({"harness":"codex", "phase":phase,
+            "nativeId":thread_id, "pid":std::process::id()})
+        );
+    }
+}
+
+fn install_native_fixture_controls() {
+    let Ok(raw) = std::env::var("FAKE_CODEX_NATIVE_CONTROL_DIR") else {
+        return;
+    };
+    let control = std::path::PathBuf::from(raw);
+    std::fs::create_dir_all(&control).unwrap();
+    if control.join("unavailable").exists() {
+        native_fixture_journal("unavailable-open", "");
+        std::process::exit(42);
+    }
+    std::thread::spawn(move || loop {
+        if let Ok(reason) = std::fs::read_to_string(control.join("self-exit")) {
+            let _ = std::fs::remove_file(control.join("self-exit"));
+            native_fixture_journal(reason.trim(), "");
+            std::process::exit(if reason.trim() == "simulated-quota" {
+                42
+            } else {
+                0
+            });
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    });
+}
+
 #[tokio::main]
 pub(super) async fn run() {
+    install_native_fixture_controls();
     if let (Ok(entered), Ok(release)) = (
         std::env::var("FAKE_CODEX_START_ENTERED"),
         std::env::var("FAKE_CODEX_START_RELEASE"),

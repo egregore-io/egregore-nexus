@@ -143,6 +143,14 @@ impl Adapter for SpawnSpecAdapter {
         self.engine.clear_live()
     }
 
+    fn is_alive(&self) -> bool {
+        self.engine.native_owner_alive().unwrap_or(true)
+    }
+
+    fn native_owner_alive(&self) -> Option<bool> {
+        self.engine.native_owner_alive()
+    }
+
     fn runtime_process_ids(&self) -> Option<nexus_common::RuntimeProcessIds> {
         self.engine.runtime_process_ids()
     }

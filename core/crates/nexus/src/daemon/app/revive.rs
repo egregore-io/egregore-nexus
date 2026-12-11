@@ -222,11 +222,9 @@ impl AppState {
             .runtime_revive_gate
             .acquire_spawn(&key, &self.startup_revive.shutdown)
             .await
-            .ok_or_else(|| {
-                ContractError {
-                    code: -32004,
-                    message: super::revive_headed::OPERATOR_STOPPED_REVIVE_MESSAGE.into(),
-                }
+            .ok_or_else(|| ContractError {
+                code: -32004,
+                message: super::revive_headed::OPERATOR_STOPPED_REVIVE_MESSAGE.into(),
             })?;
 
         #[allow(dead_code)]
@@ -644,34 +642,30 @@ impl AppState {
         // guard section so switching headless -> headed preserves live mode changes.
         let captured_acp_mode: Option<String> =
             if currently_headless && !req.headless && currently_live {
-                self.agent
-                    .acp_state(session)
-                    .await
-                    .ok()
-                    .and_then(|state| {
-                        state
-                            .pointer("/session/modes/currentModeId")
-                            .and_then(serde_json::Value::as_str)
-                            .or_else(|| {
-                                state
-                                    .pointer("/session/configOptions")
-                                    .and_then(serde_json::Value::as_array)
-                                    .and_then(|opts| {
-                                        opts.iter().find(|opt| {
-                                            opt.get("category").and_then(serde_json::Value::as_str)
+                self.agent.acp_state(session).await.ok().and_then(|state| {
+                    state
+                        .pointer("/session/modes/currentModeId")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| {
+                            state
+                                .pointer("/session/configOptions")
+                                .and_then(serde_json::Value::as_array)
+                                .and_then(|opts| {
+                                    opts.iter().find(|opt| {
+                                        opt.get("category").and_then(serde_json::Value::as_str)
+                                            == Some("mode")
+                                            || opt.get("id").and_then(serde_json::Value::as_str)
                                                 == Some("mode")
-                                                || opt.get("id").and_then(serde_json::Value::as_str)
-                                                    == Some("mode")
-                                        })
                                     })
-                                    .and_then(|opt| {
-                                        opt.get("currentValue").and_then(serde_json::Value::as_str)
-                                    })
-                            })
-                            .map(str::trim)
-                            .filter(|m| !m.is_empty())
-                            .map(ToOwned::to_owned)
-                    })
+                                })
+                                .and_then(|opt| {
+                                    opt.get("currentValue").and_then(serde_json::Value::as_str)
+                                })
+                        })
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .map(ToOwned::to_owned)
+                })
             } else {
                 None
             };
@@ -680,7 +674,8 @@ impl AppState {
         // hold exact turn/input exclusion, re-verify positive VerifiedIdle + empty composer +
         // no bus hold + no live subagents + no operator revocation, and retain the guard through
         // `teardown_harness_row`.
-        let teardown_guard = acquire_live_teardown_guard(harness, currently_headless, currently_live)?;
+        let teardown_guard =
+            acquire_live_teardown_guard(harness, currently_headless, currently_live)?;
         if self.agent.bus_delivery_held(session) {
             return Err(conflict(
                 "a bus delivery or operator prompt is held; wait until the agent is idle",
@@ -836,7 +831,8 @@ impl AppState {
                         nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths::new(
                             &state_dir, session,
                         );
-                    let brain_root = nexus_harness_antigravity::native::bridge::default_brain_root();
+                    let brain_root =
+                        nexus_harness_antigravity::native::bridge::default_brain_root();
                     let repo = nexus_harness_antigravity::storage::AntigravityRuntimeStateRepo::new(
                         &self.store,
                     );
@@ -870,11 +866,12 @@ impl AppState {
                         .is_none()
                     {
                         if let Some(cwd) = fresh_row.cwd.as_deref() {
-                            let acp_db = nexus_agent::adapter::opencode::resolve_acp_opencode_db_path(
-                                cwd,
-                                Some(&fresh_row.project),
-                                Some(&display_name),
-                            );
+                            let acp_db =
+                                nexus_agent::adapter::opencode::resolve_acp_opencode_db_path(
+                                    cwd,
+                                    Some(&fresh_row.project),
+                                    Some(&display_name),
+                                );
                             if acp_db.exists() {
                                 repo.upsert_launch(
                                     nexus_harness_opencode::storage::OpenCodeRuntimeLaunch {
@@ -971,9 +968,8 @@ impl AppState {
                                     && srow.harness_session_id.as_deref()
                                         == Some(native_key.as_str()) =>
                             {
-                                let _ = self
-                                    .sync_existing_supervision_transport_locked(&srow)
-                                    .await;
+                                let _ =
+                                    self.sync_existing_supervision_transport_locked(&srow).await;
                                 return Err(internal(&format!(
                                     "split-store mode switch aborted: compatibility session projection failed ({reason}); durable identity rolled back to {prev_mode} and matches compatibility session (rollback projection note: {rb_reason})"
                                 )));
@@ -1076,10 +1072,12 @@ impl AppState {
                                     .await;
                             }
                         }
-                        Ok(TransportModeSwitchOutcome::IdentityCommittedSessionProjectionFailed {
-                            reason: rb_reason,
-                            missing_session_row,
-                        }) => {
+                        Ok(
+                            TransportModeSwitchOutcome::IdentityCommittedSessionProjectionFailed {
+                                reason: rb_reason,
+                                missing_session_row,
+                            },
+                        ) => {
                             let mut reconciled = false;
                             if missing_session_row
                                 && self.restore_runtime_identity_sessions_once().await.is_ok()
@@ -1238,12 +1236,8 @@ impl AppState {
             )
             .await
         } else {
-            self.ensure_alive_row_with_native_request_for_authority(
-                row,
-                Some(thread_id),
-                authority,
-            )
-            .await
+            self.ensure_alive_row_with_native_request_for_authority(row, Some(thread_id), authority)
+                .await
         }
     }
 
@@ -1255,42 +1249,28 @@ impl AppState {
             .await
     }
 
-    /// Feed a confirmed unhealthy transport into the one durable supervisor. This callback
-    /// admits work only; it never launches, waits for stability, or creates a second retry budget.
-    pub(crate) async fn recover_unhealthy_session(&self, session: &SessionId) -> bool {
+    /// Health detection reports evidence under the exact lifecycle lease. It cannot kill a
+    /// native owner, detach its binding, reset a budget, or schedule a replacement. Returning
+    /// true keeps the detector out of its legacy teardown/retry fallback.
+    pub(crate) async fn report_unhealthy_session(&self, session: &SessionId) -> bool {
         if self.presence.is_background_offline_fenced() {
-            return false;
+            return true;
         }
         let Ok(Some(row)) = Sessions::new(&self.store).find_by_session_id(session).await else {
-            return false;
+            return true;
         };
-        match self.admit_health_detector_failure(&row).await {
-            Ok(admitted) => admitted,
-            Err(error) => {
-                tracing::warn!(target: "nexus::revive", session=%session, %error, "health detector supervision admission failed closed");
-                // Do not fall through to an independent recovery policy on storage uncertainty.
-                true
+        let _lease = self.acquire_revive_gate(&row).await;
+        if matches!(
+            self.agent.check_harness_input_health(session),
+            Some(
+                nexus_contracts::InputHealth::Dead | nexus_contracts::InputHealth::Unresponsive(_)
+            )
+        ) {
+            if let Err(error) = self.presence.materialize_not_responding(session).await {
+                tracing::warn!(target: "nexus::revive", session=%session, %error, "failed to report unhealthy native owner");
             }
         }
-    }
-
-    /// Tear down and unbind a wedged/unhealthy session backend so it cannot stay bound and block
-    /// a subsequent `ExplicitOperatorResume` with `RevivePlan::AlreadyLive`.
-    pub(crate) async fn teardown_unhealthy_session(&self, session: &SessionId) {
-        if let Ok(Some(row)) = Sessions::new(&self.store).find_by_session_id(session).await {
-            self.teardown_harness_row(&row).await;
-        } else {
-            self.revoke_mcp_hub_tokens_for_session(session).await;
-            if let Some(pty) = &self.pty {
-                pty.kill_and_wait(session).await;
-            }
-            if let Some(agent) = &self.agent_concrete {
-                let _ = agent.detach_session(session, true).await;
-            }
-        }
-        if let Some(w) = &self.loop_wiring {
-            w.teardown_session_transports(session);
-        }
+        true
     }
 
     pub(crate) async fn ensure_alive_row_with_authority(
@@ -1888,7 +1868,8 @@ impl AppState {
                 Err(PtyOnlineActivationError::ReplacedOrCancelled) => {
                     return Err(PtyOnlineActivationError::ReplacedOrCancelled);
                 }
-                Err(PtyOnlineActivationError::ChildExited | PtyOnlineActivationError::Store(_)) => {}
+                Err(PtyOnlineActivationError::ChildExited | PtyOnlineActivationError::Store(_)) => {
+                }
             }
         } else {
             {

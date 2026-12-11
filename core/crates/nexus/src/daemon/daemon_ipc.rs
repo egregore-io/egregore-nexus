@@ -1840,7 +1840,7 @@ async fn handle_local_lifecycle_status(
         Ok(row) => row.filter(|row| {
             matches!(
                 row.kind.as_str(),
-                harness::REVIVE | harness::RESTART | harness::STOP
+                harness::REVIVE | harness::RECOVER | harness::RESTART | harness::STOP
             )
         }),
         Err(error) => return store_failure(request_id, error.to_contract_error()),

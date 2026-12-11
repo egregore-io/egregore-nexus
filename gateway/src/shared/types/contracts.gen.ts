@@ -2461,6 +2461,45 @@ export interface ReadRequest {
 }
 
 /**
+ * Attempt one same-conversation native recovery against exact, unchanged running intent.
+ * Never clears operator stop or resets a restart budget. Returns [`SpawnResponse`].
+ */
+export interface RecoverRequest {
+	sessionId: SessionId;
+	expectedRevision: number;
+}
+
+/** Durable lifecycle intent, independent of process presence and optional operator policy. */
+export enum RecoveryDesired {
+	Running = "running",
+	OperatorStopped = "operator_stopped",
+	Unmanaged = "unmanaged",
+}
+
+/** Native owner observation. Uncertain ownership never permits conditional recovery. */
+export enum RecoveryStatus {
+	Running = "running",
+	Exited = "exited",
+	Unverified = "unverified",
+}
+
+/** Neutral lifecycle evidence; no restart schedule, policy budget, or synthetic input. */
+export interface RecoverySnapshot {
+	agentId: AgentId;
+	sessionId: SessionId;
+	/** Positive JavaScript-safe durable revision, or zero for unmanaged intent. */
+	revision: number;
+	desired: RecoveryDesired;
+	status: RecoveryStatus;
+	resumable: boolean;
+}
+
+/** Exact canonical runtime whose neutral lifecycle intent is requested. */
+export interface RecoverySnapshotRequest {
+	sessionId: SessionId;
+}
+
+/**
  * Compatibility request for older clients that still present a project label
  * creation flow.
  */

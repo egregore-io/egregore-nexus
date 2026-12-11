@@ -271,6 +271,8 @@ fn format_unverified_mux_owner(
 
 #[derive(Debug)]
 pub(super) enum SpawnRuntimeError {
+    /// Exact unpublished ACP owner was cleaned up and confirmed absent.
+    NativeAbsent(ContractError),
     HostConflict(ContractError),
     Other(ContractError),
 }
@@ -278,7 +280,7 @@ pub(super) enum SpawnRuntimeError {
 impl SpawnRuntimeError {
     pub(super) fn into_contract_error(self) -> ContractError {
         match self {
-            Self::HostConflict(err) | Self::Other(err) => err,
+            Self::NativeAbsent(err) | Self::HostConflict(err) | Self::Other(err) => err,
         }
     }
 }
@@ -431,6 +433,8 @@ pub(crate) const SUPERVISION_OWNED_REVIVE_MESSAGE: &str =
 pub(crate) enum EnsureAuthority {
     AutomaticWake,
     ExplicitOperatorResume,
+    /// Exact durable intent revision, consumed by one conditional recovery claim.
+    ConditionalRecovery(u64),
 }
 
 pub(super) enum PublicationFence {
@@ -516,6 +520,72 @@ pub(super) fn derive_codex_state_dir_from_socket<'a>(
 }
 
 impl AppState {
+    /// Inspect native ownership without creating a model turn, opening a native session, or
+    /// preparing a launch plan. Missing managers and uncertain external owners remain unverified.
+    pub(super) async fn recovery_native_status(
+        &self,
+        row: &SessionRow,
+        confirmed_absent: bool,
+    ) -> Result<nexus_contracts::RecoveryStatus, ContractError> {
+        let sid = &row.session_id;
+        if row.transport.as_deref() == Some("acp") {
+            return Ok(
+                match self
+                    .agent_concrete
+                    .as_ref()
+                    .map(|agent| agent.native_owner_alive(sid))
+                {
+                    Some(Some(true)) => nexus_contracts::RecoveryStatus::Running,
+                    Some(Some(false)) => nexus_contracts::RecoveryStatus::Exited,
+                    Some(None)
+                        if confirmed_absent
+                            && self.agent_concrete.as_ref().is_some_and(|agent| !agent.has_session(sid)) =>
+                    {
+                        nexus_contracts::RecoveryStatus::Exited
+                    }
+                    _ => nexus_contracts::RecoveryStatus::Unverified,
+                },
+            );
+        }
+        if !matches!(
+            revive_route(row.transport.as_deref()),
+            ReviveRoute::Pty | ReviveRoute::CodexAppServer | ReviveRoute::OpenCodePlugin
+        ) {
+            return Ok(nexus_contracts::RecoveryStatus::Unverified);
+        }
+        let Some(supervisor) = &self.pty else {
+            return Ok(nexus_contracts::RecoveryStatus::Unverified);
+        };
+        if supervisor.bound_harness_alive(sid) == Some(true) {
+            return Ok(nexus_contracts::RecoveryStatus::Running);
+        }
+        match supervisor.probe_mux_owner(sid).await {
+            nexus_mux::MuxOwnerProbe::LiveVerified { .. } => {
+                return Ok(nexus_contracts::RecoveryStatus::Running)
+            }
+            nexus_mux::MuxOwnerProbe::LiveUnresponsive { .. }
+            | nexus_mux::MuxOwnerProbe::LiveUnverified { .. } => {
+                return Ok(nexus_contracts::RecoveryStatus::Unverified)
+            }
+            nexus_mux::MuxOwnerProbe::NoOwner { .. } => {}
+        }
+        // An upstream owner may outlive its mux viewer. A failed probe is not native absence.
+        if revive_route(row.transport.as_deref()) == ReviveRoute::CodexAppServer {
+            let (socket, _) = self.codex_upstream_socket_and_pid(sid).await?;
+            match nexus_harness_codex::CodexAppServer::probe_socket_state_with_peer_pid(&socket)
+                .await
+                .0
+            {
+                nexus_harness_codex::SocketProbeState::Live => {
+                    return Ok(nexus_contracts::RecoveryStatus::Running)
+                }
+                nexus_harness_codex::SocketProbeState::AbsentOrRefused => {}
+                _ => return Ok(nexus_contracts::RecoveryStatus::Unverified),
+            }
+        }
+        Ok(nexus_contracts::RecoveryStatus::Exited)
+    }
+
     pub(super) async fn find_identity_capsule(
         &self,
         sid: &SessionId,
@@ -567,36 +637,6 @@ impl AppState {
                 presence = ?row.presence,
                 "preserving pending mail on degraded session until operator or supervision recovery"
             );
-            return true;
-        }
-        if self.startup_revive.enabled
-            && row.is_agent()
-            && matches!(
-                row.transport.as_deref(),
-                Some("acp" | "pty" | "codex-appserver" | "opencode-plugin")
-            )
-        {
-            match self.admit_supervision_failure(row).await {
-                Ok(true) => {
-                    if self.supervised_process_alive(row) {
-                        self.make_live_agent_wakeable(
-                            &row.session_id,
-                            &row.project,
-                            row.paused,
-                        )
-                        .await;
-                    }
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(
-                        target: "nexus::revive",
-                        session = %row.session_id,
-                        %error,
-                        "wake supervision admission failed closed"
-                    );
-                }
-            }
             return true;
         }
         false
@@ -678,6 +718,9 @@ impl AppState {
             .await
             {
                 Ok(RevivePlan::AlreadyLive) => {
+                    if matches!(authority, EnsureAuthority::ConditionalRecovery(_)) {
+                        return Err(pty_err("conditional recovery found a live native owner"));
+                    }
                     if authority == EnsureAuthority::ExplicitOperatorResume {
                         self.clear_operator_stop_under_lease(
                             &lease,
@@ -695,6 +738,13 @@ impl AppState {
                     return Ok((sid, EnsureOutcome::AlreadyLive));
                 }
                 Ok(plan) => {
+                    if matches!(authority, EnsureAuthority::ConditionalRecovery(_))
+                        && matches!(plan, RevivePlan::AdoptMux(_))
+                    {
+                        return Err(pty_err(
+                            "conditional recovery found an existing native owner",
+                        ));
+                    }
                     if authority == EnsureAuthority::ExplicitOperatorResume {
                         self.clear_operator_stop_under_lease(
                             &lease,
@@ -730,19 +780,29 @@ impl AppState {
             }
             lease = self.acquire_revive_gate(&row).await;
         };
+        let absence_binding_epoch = if matches!(authority, EnsureAuthority::ConditionalRecovery(_))
+        {
+            Some(
+                self.ds()
+                    .runtime_binding_epoch(&sid.0)
+                    .await
+                    .map_err(|e| e.to_contract_error())?,
+            )
+        } else {
+            None
+        };
         let cancel = lease.arm_attempt_cancel();
         drop(lease);
         let pre_issued_token = self.prepare_revive_mcp_hub(&mut plan).await?;
         // ACP cancellation is handled inside Agent, where the exact opening
         // adapter is still owned and can be disposed before this ensure returns.
         // An outer select here would drop that cleanup along with the open future.
-        let opened = if matches!(&plan, RevivePlan::Acp(..)) {
+        let opened_result = if matches!(&plan, RevivePlan::Acp(..)) {
             self.spawn_unpublished_runtime_with_cancellation(
                 plan,
                 Some((self.startup_revive.shutdown.clone(), cancel.clone())),
             )
             .await
-            .map_err(SpawnRuntimeError::into_contract_error)?
         } else {
             tokio::select! { biased;
                 _ = self.startup_revive.shutdown.cancelled() => {
@@ -754,14 +814,37 @@ impl AppState {
                     return Err(pty_err(OPERATOR_STOPPED_REVIVE_MESSAGE));
                 }
                 result = Box::pin(self.spawn_unpublished_runtime(plan)) => {
-                    result.map_err(SpawnRuntimeError::into_contract_error)?
+                    result
                 }
             }
+        };
+        let opened = match opened_result {
+            Ok(opened) => opened,
+            Err(SpawnRuntimeError::NativeAbsent(error)) => {
+                if let (EnsureAuthority::ConditionalRecovery(revision), Some(binding_epoch)) =
+                    (authority, absence_binding_epoch.as_deref())
+                {
+                    self.attest_native_absence_after_cleanup(
+                        &row,
+                        revision,
+                        binding_epoch,
+                        revocation_epoch,
+                    )
+                    .await;
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error.into_contract_error()),
         };
         let Some(u) = opened else {
             let lease = self.acquire_revive_gate(&row).await;
             self.check_revive_wait(&lease, &row, revocation_epoch, authority)
                 .await?;
+            if matches!(authority, EnsureAuthority::ConditionalRecovery(_)) {
+                return Err(pty_err(
+                    "conditional recovery lost native ownership admission",
+                ));
+            }
             self.complete_supervision_resume_locked(&row)
                 .await
                 .map_err(|e| e.to_contract_error())?;
@@ -790,7 +873,8 @@ impl AppState {
                 Ok((sid, outcome))
             }
             Err(BindFailure::Loser(loser, loss)) => {
-                let enrollment = if matches!(loss, BindLoss::AlreadyLive) {
+                let conditional = matches!(authority, EnsureAuthority::ConditionalRecovery(_));
+                let enrollment = if matches!(loss, BindLoss::AlreadyLive) && !conditional {
                     self.complete_supervision_resume_locked(&row).await
                 } else {
                     Ok(())
@@ -799,6 +883,9 @@ impl AppState {
                 loser.dispose_loser().await;
                 enrollment.map_err(|e| e.to_contract_error())?;
                 match loss {
+                    BindLoss::AlreadyLive if conditional => Err(pty_err(
+                        "conditional recovery lost native ownership admission",
+                    )),
                     BindLoss::AlreadyLive => Ok((sid, EnsureOutcome::AlreadyLive)),
                     BindLoss::Ineligible(msg) | BindLoss::LostRace(msg) => Err(pty_err(msg)),
                 }
@@ -821,9 +908,13 @@ impl AppState {
         authority: EnsureAuthority,
     ) -> Result<(), ContractError> {
         let aid = row.agent_id.as_deref().unwrap_or_default();
+        if let EnsureAuthority::ConditionalRecovery(revision) = authority {
+            self.check_conditional_recovery_intent(row, revision)
+                .await?;
+        }
         if self.startup_revive.shutdown.is_cancelled()
             || lease.revocation_epoch() != epoch
-            || (authority == EnsureAuthority::AutomaticWake
+            || (authority != EnsureAuthority::ExplicitOperatorResume
                 && self
                     .is_stopped_checked(&row.session_id.0, aid)
                     .await
@@ -999,9 +1090,7 @@ impl AppState {
                         .and_then(|c| c.native_resume_key.as_deref()),
                 )
                 .map_err(PlanRejection::Ineligible)?;
-                let expected_key = requested_key
-                    .filter(|k| !k.is_empty())
-                    .map(str::to_owned);
+                let expected_key = requested_key.filter(|k| !k.is_empty()).map(str::to_owned);
                 if let Some(expected) = expected_key.as_deref() {
                     if native_root.as_deref() != Some(expected) {
                         return Err(PlanRejection::Ineligible(ContractError {
@@ -1032,7 +1121,7 @@ impl AppState {
                 let prep = agent
                     .prepare_adapter(&fresh_kind)
                     .map_err(PlanRejection::Ineligible)?;
-                if authority == EnsureAuthority::ExplicitOperatorResume && native_root.is_none() {
+                if authority != EnsureAuthority::AutomaticWake && native_root.is_none() {
                     return Err(PlanRejection::MissingNativeSessionId(pty_err(
                         "explicit ACP resume requires a stored native conversation; refusing session/new",
                     )));
@@ -1148,7 +1237,8 @@ impl AppState {
                     expected_key,
                 });
                 let fallback = match authority {
-                    EnsureAuthority::ExplicitOperatorResume => {
+                    EnsureAuthority::ExplicitOperatorResume
+                    | EnsureAuthority::ConditionalRecovery(_) => {
                         AcpResumeFallback::RefuseFreshSession
                     }
                     EnsureAuthority::AutomaticWake => AcpResumeFallback::AllowFreshSession,
@@ -1180,7 +1270,8 @@ impl AppState {
                 {
                     return Ok(RevivePlan::AlreadyLive);
                 }
-                let (verified_upstream_sock, stale_v2_viewer) = match sup.probe_mux_owner(sid).await {
+                let (verified_upstream_sock, stale_v2_viewer) = match sup.probe_mux_owner(sid).await
+                {
                     nexus_mux::MuxOwnerProbe::LiveVerified { manifest, .. } => {
                         let (codex_sock, recorded_pid) = self
                             .codex_upstream_socket_and_pid(sid)
@@ -1247,7 +1338,8 @@ impl AppState {
                                 )));
                             }
                             nexus_harness_codex::SocketProbeState::AbsentOrRefused => {
-                                let is_v2 = manifest.protocol_version == nexus_mux::PROTOCOL_VERSION;
+                                let is_v2 =
+                                    manifest.protocol_version == nexus_mux::PROTOCOL_VERSION;
                                 if !is_v2 {
                                     return Err(PlanRejection::LiveMuxOwnerMissingUpstream(format!(
                                         "live mux-host viewer holds session {} (pid={}, scope_unit={}, socket_path={}, protocol_version={}) while upstream codex app-server socket {} is absent or unreachable; stop the stale viewer or restore the app-server before resuming",
@@ -1336,7 +1428,7 @@ impl AppState {
                 };
                 // An already-owned server/viewer is inspected before cold-revive evidence.
                 // Only a cold explicit resume forbids the historical latest-rollout fallback.
-                let explicit_key = if authority == EnsureAuthority::ExplicitOperatorResume
+                let explicit_key = if authority != EnsureAuthority::AutomaticWake
                     && verified_upstream_sock.is_none()
                 {
                     Some(
@@ -1401,8 +1493,7 @@ impl AppState {
                     .as_ref()
                     .and_then(|sock| sock.parent().map(std::path::Path::to_path_buf));
                 if let Some(codex_sock) = verified_upstream_sock {
-                    if let Some(derived_sdir) =
-                        derive_codex_state_dir_from_socket(&codex_sock, sid)
+                    if let Some(derived_sdir) = derive_codex_state_dir_from_socket(&codex_sock, sid)
                     {
                         sdir = derived_sdir.to_string_lossy().into_owned();
                     }
@@ -1602,7 +1693,7 @@ impl AppState {
                 }
                 // Live-owner adoption and unsupported headed programs retain their existing
                 // decisions. A cold explicit spawn alone requires exact stored native evidence.
-                let explicit_key = if authority == EnsureAuthority::ExplicitOperatorResume {
+                let explicit_key = if authority != EnsureAuthority::AutomaticWake {
                     Some(
                         self.explicit_headed_resume_key(row, &kind, cap.as_ref(), requested_key)
                             .await
@@ -1807,50 +1898,33 @@ impl AppState {
                     .as_ref()
                     .ok_or_else(|| SpawnRuntimeError::Other(pty_err("missing concrete agent")))?;
                 let mcp_hub = m.mcp_hub.clone();
-                let res = if let Some((shutdown, attempt)) = cancellation {
-                    agent
-                        .spawn_unpublished_session_with_resume_policy_cancellable_and_workspace_dirs(
-                            m.row.session_id.clone(),
-                            m.name(),
-                            &m.row.project,
-                            prep,
-                            cwd,
-                            env,
-                            m.row.harness_session_id.as_deref(),
-                            obs.as_ref().map(|o| o.sink()),
-                            resume_model,
-                            fallback,
-                            shutdown,
-                            attempt,
-                            mcp_hub,
-                            extra_workspace_dirs,
-                            initial_session_mode,
-                        )
-                        .await
-                } else {
-                    agent
-                        .spawn_unpublished_session_with_resume_policy_and_workspace_dirs(
-                            m.row.session_id.clone(),
-                            m.name(),
-                            &m.row.project,
-                            prep,
-                            cwd,
-                            env,
-                            m.row.harness_session_id.as_deref(),
-                            obs.as_ref().map(|o| o.sink()),
-                            resume_model,
-                            fallback,
-                            mcp_hub,
-                            extra_workspace_dirs,
-                            initial_session_mode,
-                        )
-                        .await
-                };
+                let res = agent
+                    .spawn_unpublished_session_with_cleanup_evidence(
+                        m.row.session_id.clone(),
+                        m.name(),
+                        &m.row.project,
+                        prep,
+                        cwd,
+                        env,
+                        m.row.harness_session_id.as_deref(),
+                        obs.as_ref().map(|o| o.sink()),
+                        resume_model,
+                        fallback,
+                        cancellation,
+                        mcp_hub,
+                        extra_workspace_dirs,
+                        initial_session_mode,
+                    )
+                    .await;
                 match res {
                     Ok(u) => Ok(Some(UnpublishedRuntime::Acp(m, u, obs))),
-                    Err(err) => {
+                    Err(failure) => {
                         m.revoke_mcp_hub_now().await;
-                        Err(SpawnRuntimeError::Other(err))
+                        if failure.native_owner_absent {
+                            Err(SpawnRuntimeError::NativeAbsent(failure.error))
+                        } else {
+                            Err(SpawnRuntimeError::Other(failure.error))
+                        }
                     }
                 }
             }
@@ -2137,7 +2211,15 @@ impl AppState {
                         ),
                     ));
                 }
-                if authority == EnsureAuthority::AutomaticWake {
+                if let EnsureAuthority::ConditionalRecovery(revision) = authority {
+                    if let Err(error) = self
+                        .check_conditional_recovery_intent(&unpublished.meta().row, revision)
+                        .await
+                    {
+                        return Err(BindFailure::Error(Some(unpublished), error));
+                    }
+                }
+                if authority != EnsureAuthority::ExplicitOperatorResume {
                     match self.is_stopped_checked(&sid.0, aid).await {
                         Ok(true) => {
                             return Err(BindFailure::Loser(

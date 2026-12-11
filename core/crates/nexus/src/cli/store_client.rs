@@ -413,6 +413,7 @@ impl StoreClient {
         let timeout = if matches!(
             kind,
             command_kinds::harness::LAUNCH
+                | command_kinds::harness::RECOVER
                 | command_kinds::harness::REVIVE
                 | command_kinds::harness::SWITCH_MODE
                 | command_kinds::harness::RESTART
@@ -570,6 +571,7 @@ impl StoreClient {
         let timeout = if matches!(
             kind,
             command_kinds::harness::LAUNCH
+                | command_kinds::harness::RECOVER
                 | command_kinds::harness::REVIVE
                 | command_kinds::harness::SWITCH_MODE
                 | command_kinds::harness::RESTART

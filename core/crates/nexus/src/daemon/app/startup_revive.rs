@@ -524,7 +524,8 @@ impl AppState {
         for id in ids {
             eligible.insert(id.clone(), self.is_agent_revive_eligible(&id).await?);
         }
-        self.ds()
+        let frozen = self
+            .ds()
             .mutate_startup_revive_checked_tx(label, now(), |plan, stopped| {
                 let boot_epoch = if is_boot {
                     epoch
@@ -624,7 +625,24 @@ impl AppState {
                 *plan = Some(frozen.clone());
                 Ok(frozen)
             })
-            .await
+            .await?;
+        for candidate in &frozen.candidates {
+            if !matches!(
+                candidate.reason_code.as_deref(),
+                Some("operator_stopped" | "replaced")
+            ) {
+                // Optional neutral metadata never gates boot recovery or resets its budget.
+                let _ = self
+                    .ds()
+                    .enroll_runtime_recovery_intent(
+                        &candidate.runtime_id,
+                        &candidate.agent_id,
+                        now(),
+                    )
+                    .await;
+            }
+        }
+        Ok(frozen)
     }
 
     pub(crate) async fn record_operator_stop_under_lease(
@@ -697,24 +715,9 @@ impl AppState {
                 }
             }
         }
-        let st = self.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                if st.startup_revive.shutdown.is_cancelled() {
-                    break;
-                }
-                if let Err(error) = st.enroll_live_supervision().await {
-                    tracing::warn!(target: "nexus::revive", %error, "supervision inventory failed closed");
-                } else {
-                    st.schedule_supervision_workers().await;
-                }
-                tokio::select! { biased;
-                    _ = st.startup_revive.shutdown.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                }
-            }
-        });
-        self.startup_revive.inner.lock().unwrap().tasks.push(task);
+        // One boot plan, one bounded recovery episode. Native readiness closes each worker;
+        // steady-state enrollment, exit watching and paced retry policy live outside Nexus.
+        self.schedule_supervision_workers().await;
     }
 
     fn schedule_supervision_workers(
@@ -729,13 +732,19 @@ impl AppState {
             for c in plan.candidates.into_iter().filter(|c| {
                 matches!(
                     c.state,
-                    CState::Pending | CState::InProgress | CState::Respawned | CState::Adopted
-                ) || (c.state == CState::Failed
-                    && c.supervision.as_ref().is_some_and(|s| {
-                        s.report.state == Health::Backoff && s.report.next_retry_at_ms.is_some()
-                    }))
+                    CState::Pending | CState::InProgress | CState::Failed
+                )
             }) {
-                if revive_route(Some(c.transport.as_str())) == ReviveRoute::CodexAppServer {
+                // Capped/permanently failed rows get an adoption-only boot probe, bypassing
+                // shared-server preparation that could create a new process outside their cap.
+                let cold_allowed = c.state != CState::Failed
+                    || (c.attempts < self.startup_revive.max_attempts
+                        && c.supervision
+                            .as_ref()
+                            .is_some_and(|s| s.report.state == Health::Backoff));
+                if revive_route(Some(c.transport.as_str())) == ReviveRoute::CodexAppServer
+                    && cold_allowed
+                {
                     due_app_server.push(c);
                 } else {
                     due_other.push(c);
@@ -955,6 +964,39 @@ impl AppState {
         let sd = self.startup_revive.shutdown.clone();
         let mut last_hold_reason: Option<&'static str> = None;
         while !sd.is_cancelled() {
+            // A capped row may already have an exact live binding (e.g. adoption racing boot
+            // capture). Observe it under the existing lease without charging or resetting a cap.
+            if let Some(lease) = self.lock_cand(&aid, &rid).await {
+                if let Some(c) = self
+                    .load_cand(&epoch, &rid)
+                    .await
+                    .filter(|c| c.agent_id == aid && c.state == CState::Failed)
+                {
+                    if let Ok(Some(row)) = Sessions::new(&self.store)
+                        .find_by_session_id(&SessionId(rid.clone()))
+                        .await
+                    {
+                        if row.agent_id.as_deref() == Some(aid.as_str())
+                            && self.is_agent_revive_eligible(&aid).await.unwrap_or(false)
+                            && !self.is_stopped_checked(&rid, &aid).await.unwrap_or(true)
+                            && !self.is_runtime_replaced(&aid, &rid).await.unwrap_or(true)
+                            && self.is_runtime_alive_for_revive(&row)
+                        {
+                            self.mark_surviving_adopted_locked(
+                                &lease,
+                                &epoch,
+                                &rid,
+                                &aid,
+                                c.state,
+                                c.attempts,
+                                c.supervision.as_ref().map(|s| s.generation),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+            }
             // A surviving exact host needs an attachment, not another launch attempt. Probe it
             // before a persisted cooldown/cap can strand it after graceful runtime-row retirement.
             self.adopt_surviving_host_before_retry(&epoch, &rid, &aid)
@@ -1376,6 +1418,24 @@ impl AppState {
                 },
             )
             .await;
+        // Consume any prior cleanup witness before a new boot native-open attempt. This
+        // optional evidence must never gate boot; only conditional recovery requires it.
+        let absence_admission = if matches!(&claim, Ok(Some(_))) {
+            if let (Ok(Some(intent)), Ok(binding_epoch)) = (
+                self.ds().runtime_recovery_intent(rid).await,
+                self.ds().runtime_binding_epoch(rid).await,
+            ) {
+                self.ds()
+                    .claim_runtime_recovery(rid, aid, intent.revision, now())
+                    .await
+                    .ok()
+                    .map(|revision| (revision, binding_epoch, lease.revocation_epoch()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         drop(lease);
         let (attempts, report) = match claim {
             Ok(Some(claim)) => claim,
@@ -1455,6 +1515,21 @@ impl AppState {
                         &cancel,
                     )
                     .await;
+            }
+            Ok(Err(super::revive_headed::SpawnRuntimeError::NativeAbsent(err))) => {
+                self.startup_revive.mark_failed(rid, attempt_id);
+                if let Some((revision, binding_epoch, revocation_epoch)) = absence_admission {
+                    self.attest_native_absence_after_cleanup(
+                        &row,
+                        revision,
+                        &binding_epoch,
+                        revocation_epoch,
+                    )
+                    .await;
+                }
+                tracing::warn!(target: "nexus::revive", runtime_id=rid, %err,
+                    "boot native open failed after confirmed cleanup");
+                return AttemptStep::Retry(attempts, "spawn_failed", cancel);
             }
             Ok(Err(super::revive_headed::SpawnRuntimeError::Other(err))) => {
                 self.startup_revive.mark_failed(rid, attempt_id);
@@ -1996,6 +2071,7 @@ impl AppState {
         {
             return;
         }
+        let absence = self.confirmed_native_absence_revision(&row).await;
         if let Err(error) = self.presence.mark_transport_offline(&sid).await {
             tracing::warn!(
                 target: "nexus::revive",
@@ -2014,6 +2090,10 @@ impl AppState {
                 error = %error,
                 "failed to materialize not_responding presence for terminal failed revive candidate"
             );
+        }
+        if let Some(revision) = absence {
+            self.carry_native_absence_after_retirement(&row, revision)
+                .await;
         }
     }
 
@@ -3216,7 +3296,8 @@ mod tests {
                 alive.store(false, Ordering::SeqCst);
                 *health.lock().unwrap() = InputHealth::Dead;
             } else {
-                *health.lock().unwrap() = InputHealth::Unresponsive("screen lost during read".into());
+                *health.lock().unwrap() =
+                    InputHealth::Unresponsive("screen lost during read".into());
                 // Wait past original 200ms readiness budget while held inside presence read.
                 tokio::time::sleep(Duration::from_millis(220)).await;
             }
@@ -3229,7 +3310,10 @@ mod tests {
             if mode == "exit" {
                 assert!(matches!(step, AttemptStep::Retry(1, "crash_loop", _)));
             } else {
-                assert!(matches!(step, AttemptStep::Retry(1, "readiness_timeout", _)));
+                assert!(matches!(
+                    step,
+                    AttemptStep::Retry(1, "readiness_timeout", _)
+                ));
             }
             assert_eq!(
                 drain_online_status_events(&mut ws_rx, &sid),
@@ -3262,7 +3346,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn internal_presence_after_session_write_held_exit_and_unresponsive_compensate_without_emitting_online() {
+    async fn internal_presence_after_session_write_held_exit_and_unresponsive_compensate_without_emitting_online(
+    ) {
         use crate::daemon::services::presence::CheckedRecoveryTestHook;
 
         for mode in ["exit", "unresponsive"] {
@@ -3341,7 +3426,10 @@ mod tests {
             if mode == "exit" {
                 assert!(matches!(step, AttemptStep::Retry(1, "crash_loop", _)));
             } else {
-                assert!(matches!(step, AttemptStep::Retry(1, "readiness_timeout", _)));
+                assert!(matches!(
+                    step,
+                    AttemptStep::Retry(1, "readiness_timeout", _)
+                ));
             }
             assert_eq!(
                 drain_online_status_events(&mut ws_rx, &sid),
@@ -3830,11 +3918,7 @@ mod tests {
             .reserve_native(nexus_contracts::AgentId(aid.clone()), sid.clone(), &profile)
             .expect("reserve observer A");
         assert!(
-            state
-                .model_reporting
-                .commit_claim(&handle_a)
-                .await
-                .unwrap(),
+            state.model_reporting.commit_claim(&handle_a).await.unwrap(),
             "observer A must commit durable claim"
         );
         assert!(handle_a.bind_native_root("root-a"));
@@ -3927,7 +4011,10 @@ mod tests {
             .await
             .expect("managed compensation must complete")
             .unwrap();
-        assert!(matches!(step_a, AttemptStep::Retry(1, "readiness_timeout", _)));
+        assert!(matches!(
+            step_a,
+            AttemptStep::Retry(1, "readiness_timeout", _)
+        ));
         assert_eq!(drain_online_status_events(&mut ws_rx, &sid), 0);
         assert!(!state
             .loop_wiring
@@ -3954,7 +4041,10 @@ mod tests {
             "managed compensation must publish canonical stopped runtime projection"
         );
         assert!(
-            !handle_a.observe(configured_model_update("root-a", "gpt-5.4-stale-after-comp")),
+            !handle_a.observe(configured_model_update(
+                "root-a",
+                "gpt-5.4-stale-after-comp"
+            )),
             "managed compensation must close old observer A"
         );
 
@@ -3978,18 +4068,13 @@ mod tests {
 
         let alive_b = Arc::new(AtomicBool::new(true));
         let health_b = Arc::new(Mutex::new(InputHealth::Healthy));
-        state
-            .pty
-            .as_ref()
-            .unwrap()
-            .transport()
-            .bind(
-                sid.clone(),
-                Arc::new(ControllablePtyInput {
-                    alive: alive_b,
-                    health: health_b,
-                }),
-            );
+        state.pty.as_ref().unwrap().transport().bind(
+            sid.clone(),
+            Arc::new(ControllablePtyInput {
+                alive: alive_b,
+                health: health_b,
+            }),
+        );
         let witness_b = state
             .pty
             .as_ref()
@@ -4083,11 +4168,7 @@ mod tests {
             .model_reporting
             .reserve_native(nexus_contracts::AgentId(aid.clone()), sid.clone(), &profile)
             .expect("reserve observer A");
-        assert!(state
-            .model_reporting
-            .commit_claim(&handle_a)
-            .await
-            .unwrap());
+        assert!(state.model_reporting.commit_claim(&handle_a).await.unwrap());
         assert!(handle_a.bind_native_root("root-order-a"));
         assert!(state.model_reporting.activate(&handle_a, "root-order-a"));
 
@@ -4210,7 +4291,10 @@ mod tests {
             .await
             .expect("managed compensation must complete once lane releases")
             .unwrap();
-        assert!(matches!(step_a, AttemptStep::Retry(1, "readiness_timeout", _)));
+        assert!(matches!(
+            step_a,
+            AttemptStep::Retry(1, "readiness_timeout", _)
+        ));
         assert_eq!(drain_online_status_events(&mut ws_rx, &sid), 0);
         assert!(drain_stopped_runtime_projections(&mut frames, &sid) >= 1);
 
@@ -4231,26 +4315,17 @@ mod tests {
             .model_reporting
             .reserve_native(nexus_contracts::AgentId(aid.clone()), sid.clone(), &profile)
             .expect("reserve observer B after serialized stop");
-        assert!(state
-            .model_reporting
-            .commit_claim(&handle_b)
-            .await
-            .unwrap());
+        assert!(state.model_reporting.commit_claim(&handle_b).await.unwrap());
 
         let alive_b = Arc::new(AtomicBool::new(true));
         let health_b = Arc::new(Mutex::new(InputHealth::Healthy));
-        state
-            .pty
-            .as_ref()
-            .unwrap()
-            .transport()
-            .bind(
-                sid.clone(),
-                Arc::new(ControllablePtyInput {
-                    alive: alive_b,
-                    health: health_b,
-                }),
-            );
+        state.pty.as_ref().unwrap().transport().bind(
+            sid.clone(),
+            Arc::new(ControllablePtyInput {
+                alive: alive_b,
+                health: health_b,
+            }),
+        );
         let witness_b = state
             .pty
             .as_ref()
@@ -4281,7 +4356,10 @@ mod tests {
         assert!(matches!(step_b, AttemptStep::Done));
         assert!(handle_b.bind_native_root("root-order-b"));
         assert!(state.model_reporting.activate(&handle_b, "root-order-b"));
-        assert!(handle_b.observe(configured_model_update("root-order-b", "gpt-5.4-after-lane")));
+        assert!(handle_b.observe(configured_model_update(
+            "root-order-b",
+            "gpt-5.4-after-lane"
+        )));
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let rt = AgentRuntimes::new(&store)
@@ -4365,7 +4443,10 @@ mod tests {
             })
             .await
             .unwrap();
-        Sessions::new(&store).set_agent_id(&sid, &aid).await.unwrap();
+        Sessions::new(&store)
+            .set_agent_id(&sid, &aid)
+            .await
+            .unwrap();
         Sessions::new(&store)
             .set_presence(&sid, Presence::Offline)
             .await
@@ -4473,8 +4554,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn t1130_deferred_claude_cold_revive_attaches_model_observer_and_accepts_prompt_on_online()
-    {
+    async fn t1130_deferred_claude_cold_revive_attaches_model_observer_and_accepts_prompt_on_online(
+    ) {
         let (dir, state, store, mut row, _alive, health) =
             setup_headed_pty_state("s_t1130_claude_cold", 80, 2_000).await;
         let sid = row.session_id.clone();
@@ -4533,11 +4614,7 @@ mod tests {
             .await
             .unwrap();
 
-        let rev_before = owner
-            .observe_turn()
-            .stamp
-            .map(|s| s.revision)
-            .unwrap_or(0);
+        let rev_before = owner.observe_turn().stamp.map(|s| s.revision).unwrap_or(0);
         // Step 2: During the deferred readiness window, Claude emits its only cold-resume
         // SessionStart and the forwarder advances past it while runtime is still offline/inactive.
         {
@@ -4934,6 +5011,60 @@ mod t1096_tests {
             "adoption must not spawn any additional process"
         );
 
+        wait_for(Duration::from_secs(2), || async {
+            !state
+                .startup_revive
+                .inner
+                .lock()
+                .unwrap()
+                .workers
+                .contains(sid)
+        })
+        .await;
+        DaemonState::new(&store)
+            .mutate_startup_revive_checked_tx("capped_live_adoption", now(), |plan, _| {
+                let c = plan
+                    .as_mut()
+                    .unwrap()
+                    .candidates
+                    .iter_mut()
+                    .find(|c| c.runtime_id == sid)
+                    .unwrap();
+                c.state = CState::Failed;
+                c.supervision_transition(
+                    Health::Backoff,
+                    Some(nexus_contracts::RuntimeSupervisionReason::RetryLimit),
+                    3,
+                    now(),
+                    Some(now() + 60_000),
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        state
+            .startup_revive
+            .supervision_started
+            .store(false, Ordering::SeqCst);
+        state.start_startup_revive_coordinator().await;
+        wait_for(Duration::from_secs(2), || async {
+            state
+                .load_cand("boot_t1096_live", sid)
+                .await
+                .is_some_and(|c| c.state == CState::Adopted)
+        })
+        .await;
+        let adopted = state.load_cand("boot_t1096_live", sid).await.unwrap();
+        assert_eq!(
+            adopted.attempts, 4,
+            "a capped live-owner adoption cannot refill the budget"
+        );
+        assert_eq!(
+            probe.spawns.load(Ordering::SeqCst),
+            1,
+            "adoption-only boot must not spawn a process"
+        );
+
         state.shutdown_startup_revive_coordinator().await;
         drop(state);
         drop(store);
@@ -5152,13 +5283,10 @@ mod t1096_tests {
         cleanup_db(&path);
     }
 
-    /// R1 positive control:
-    /// When an already-live runtime carrying stale `attempts = 4` is adopted (`AlreadyLive`,
-    /// zero new spawns) AND this daemon actively observes it stay continuously alive across the
-    /// monotonic `crash_loop_window_ms`, `certify_adopted_stability` resets `attempts = 0` so a
-    /// subsequent reboot respawns immediately with zero backoff.
+    /// T-636 verdict: observed adoption is native liveness, never authority to refill an
+    /// optional policy budget. Prior real failures remain charged across a later reboot.
     #[tokio::test]
-    async fn t1096_observed_stable_adoption_certifies_zero_and_respawns_immediately_on_reboot() {
+    async fn t1096_observed_stable_adoption_preserves_budget_and_reboot_cap() {
         let path = unique_split_path("observed-stable-adopt-reboot");
         let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
         let store = Arc::new(daemon.compatibility_store());
@@ -5232,33 +5360,37 @@ mod t1096_tests {
             .store(false, Ordering::SeqCst);
         state1.start_startup_revive_coordinator().await;
 
-        // Wait for active monotonic observation to certify stability (`attempts: 4 -> 0`).
-        wait_for(Duration::from_secs(4), || async {
-            DaemonState::new(&store)
-                .startup_revive_state()
-                .await
-                .ok()
-                .flatten()
-                .and_then(|p| p.candidates.into_iter().find(|c| c.runtime_id == sid))
-                .is_some_and(|c| {
-                    c.state == CState::Adopted
-                        && c.attempts == 0
-                        && c.supervision
-                            .as_ref()
-                            .is_some_and(|s| s.report.restart_attempts == 0)
-                })
-        })
-        .await;
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        let retained = DaemonState::new(&store)
+            .startup_revive_state()
+            .await
+            .unwrap()
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|c| c.runtime_id == sid)
+            .unwrap();
+        assert_eq!(retained.state, CState::Adopted);
+        assert_eq!(retained.attempts, 4);
+        assert_eq!(
+            retained
+                .supervision
+                .as_ref()
+                .unwrap()
+                .report
+                .restart_attempts,
+            4
+        );
         assert_eq!(
             probe1.spawns.load(Ordering::SeqCst),
             1,
-            "observed adoption stability certification must not spawn any process"
+            "observed adoption must not spawn any process or refill a budget"
         );
 
         state1.shutdown_startup_revive_coordinator().await;
         drop(state1);
 
-        // Simulate full machine reboot (new boot epoch, no live process): must respawn immediately!
+        // A new boot has no live process; the retained four failures still exceed its cap.
         DaemonState::new(&store)
             .set_boot_epoch("boot_t1096_obs_2", now())
             .await
@@ -5274,7 +5406,7 @@ mod t1096_tests {
                 .ok()
                 .flatten()
                 .and_then(|p| p.candidates.into_iter().find(|c| c.runtime_id == sid))
-                .is_some_and(|c| c.state == CState::Respawned)
+                .is_some_and(|c| c.state == CState::Failed)
         })
         .await;
 
@@ -5287,9 +5419,9 @@ mod t1096_tests {
             .into_iter()
             .find(|c| c.runtime_id == sid)
             .unwrap();
-        assert_eq!(after_reboot.state, CState::Respawned);
-        assert_eq!(after_reboot.attempts, 1);
-        assert_eq!(probe2.spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(after_reboot.state, CState::Failed);
+        assert_eq!(after_reboot.attempts, 4);
+        assert_eq!(probe2.spawns.load(Ordering::SeqCst), 0);
 
         state2.shutdown_startup_revive_coordinator().await;
         drop(state2);

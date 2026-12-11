@@ -35,12 +35,12 @@ use nexus_contracts::{
     InboxSubscriptionStatusResponse, InboxUnsubscribeRequest, InterruptRequest, InterruptResponse,
     JoinThreadRequest, LeaveThreadRequest, McpGrantAuditRequest, McpGrantEffect,
     McpGrantEffectiveRequest, McpGrantListRequest, McpGrantResetRequest, McpGrantSetRequest,
-    MemberListRequest, MessageMetadataMergeRequest,
-    MetadataGetRequest, MetadataSetRequest, MonitorRequest, NexusBatch, NotifyRequest,
-    NotifySendRequest, NotifyTarget, PushRequest, ReadRequest, RegisterRequest, RemoveRequest,
-    RemoveResponse, RenameThreadRequest, Request, Response, RouteForwardRequest, RpcError,
-    SearchRequest, SendRequest, SourceRef, SourceRegisterRequest, SpawnRequest, StatusRequest,
-    SteerRequest, SubscribeRequest, ThreadMembersRequest, Tier, UnsubscribeRequest, WsEvent,
+    MemberListRequest, MessageMetadataMergeRequest, MetadataGetRequest, MetadataSetRequest,
+    MonitorRequest, NexusBatch, NotifyRequest, NotifySendRequest, NotifyTarget, PushRequest,
+    ReadRequest, RegisterRequest, RemoveRequest, RemoveResponse, RenameThreadRequest, Request,
+    Response, RouteForwardRequest, RpcError, SearchRequest, SendRequest, SourceRef,
+    SourceRegisterRequest, SpawnRequest, StatusRequest, SteerRequest, SubscribeRequest,
+    ThreadMembersRequest, Tier, UnsubscribeRequest, WsEvent,
 };
 use nexus_store::repos::{
     caller_subscription_id, subscription_now, Agents, DeadLetterFilter, DeadLetterMutation,
@@ -732,6 +732,7 @@ pub(crate) async fn route_request_with_sender_kind(
     let result = match req.method.as_str() {
         "launch" | "admin.spawn" => Box::pin(route_launch(state, &caller, &req)).await,
         "revive" => Box::pin(route_revive(state, &caller, &req)).await,
+        "recoverySnapshot" | "recover" => Box::pin(route_recovery(state, &caller, &req)).await,
         "switchMode" => Box::pin(route_switch_mode(state, &caller, &req)).await,
         "restart" => Box::pin(route_restart(state, &caller, &req)).await,
         "stop" => Box::pin(route_stop(state, &caller, &req)).await,
@@ -864,6 +865,30 @@ async fn route_revive(
         .await
         .map_err(|error| contract_to_rpc(&error))?;
     Ok(serde_json::to_value(response).unwrap())
+}
+
+/// Operator-controlled mechanism for optional, external recovery policy. Authorize before parse.
+async fn route_recovery(
+    state: &AppState,
+    caller: &Option<Caller>,
+    req: &Request,
+) -> Result<Value, RpcError> {
+    require_human_operator(state, caller, "recovery").await?;
+    if req.method == "recoverySnapshot" {
+        let request: nexus_contracts::RecoverySnapshotRequest = parse(&req.params)?;
+        let snapshot = state
+            .recovery_snapshot(&request.session_id)
+            .await
+            .map_err(|error| contract_to_rpc(&error))?;
+        Ok(serde_json::to_value(snapshot).unwrap())
+    } else {
+        let request: nexus_contracts::RecoverRequest = parse(&req.params)?;
+        let response = state
+            .recover_registered_session(request)
+            .await
+            .map_err(|error| contract_to_rpc(&error))?;
+        Ok(serde_json::to_value(response).unwrap())
+    }
 }
 
 /// Exact-session headed<->headless mode switch is operator-only before payload parsing or target
@@ -1092,35 +1117,35 @@ async fn route_prompt(
             message: format!("{}; prompt deferred", nexus_pty::WAITING_ON_A_QUESTION),
         }));
     }
-    let tracked = attempt.and_then(|attempt| attempt.command_claim()).map(
-        |(command_id, attempts)| {
-            std::sync::Arc::new(PromptDeliveryEvents {
-                store: state.store.clone(),
-                events: state.ws.clone(),
-                pending: nexus_store::repos::daemon_state::PendingPromptReceipt {
-                    command_id: command_id.clone(),
-                    attempt: *attempts,
-                    session: session.0.clone(),
-                    harness: row.agent.clone().unwrap_or_else(|| "unknown".into()),
-                    message_id: r.client_message_id.clone().unwrap_or_default(),
-                },
-                arm_pending: tracked_command.is_some(),
-                delivered: std::sync::atomic::AtomicBool::new(false),
-                interrupted: std::sync::atomic::AtomicBool::new(false),
-                settlement_lock: tokio::sync::Mutex::new(()),
-                timing: timing.clone(),
-            })
-        },
-    );
-    let delivery: std::sync::Arc<dyn nexus_contracts::EventSink> =
-        if let Some(tracked) = &tracked {
-            if let Some(attempt) = attempt {
-                attempt.track_tagged_input(tracked.clone());
-            }
-            tracked.clone()
-        } else {
-            std::sync::Arc::new(state.ws.clone())
-        };
+    let tracked =
+        attempt
+            .and_then(|attempt| attempt.command_claim())
+            .map(|(command_id, attempts)| {
+                std::sync::Arc::new(PromptDeliveryEvents {
+                    store: state.store.clone(),
+                    events: state.ws.clone(),
+                    pending: nexus_store::repos::daemon_state::PendingPromptReceipt {
+                        command_id: command_id.clone(),
+                        attempt: *attempts,
+                        session: session.0.clone(),
+                        harness: row.agent.clone().unwrap_or_else(|| "unknown".into()),
+                        message_id: r.client_message_id.clone().unwrap_or_default(),
+                    },
+                    arm_pending: tracked_command.is_some(),
+                    delivered: std::sync::atomic::AtomicBool::new(false),
+                    interrupted: std::sync::atomic::AtomicBool::new(false),
+                    settlement_lock: tokio::sync::Mutex::new(()),
+                    timing: timing.clone(),
+                })
+            });
+    let delivery: std::sync::Arc<dyn nexus_contracts::EventSink> = if let Some(tracked) = &tracked {
+        if let Some(attempt) = attempt {
+            attempt.track_tagged_input(tracked.clone());
+        }
+        tracked.clone()
+    } else {
+        std::sync::Arc::new(state.ws.clone())
+    };
     let daemon_state = nexus_store::repos::DaemonState::new(&state.store);
     let captured_boot_epoch = daemon_state
         .boot_epoch()
@@ -1202,12 +1227,7 @@ async fn route_prompt(
             }
             state
                 .agent
-                .admit_operator_prompt(
-                    &session,
-                    native_text,
-                    delivery.clone(),
-                    accepted_event,
-                )
+                .admit_operator_prompt(&session, native_text, delivery.clone(), accepted_event)
                 .await
         })
         .await;
@@ -1435,9 +1455,7 @@ async fn route_interrupt(
     let request_fallback = serde_json::to_string(&req.id).unwrap_or_default();
     let diagnostic = super::app::stop_observation::StopDiagnostic::new(
         &session,
-        r.client_message_id
-            .as_deref()
-            .unwrap_or(&request_fallback),
+        r.client_message_id.as_deref().unwrap_or(&request_fallback),
     );
     diagnostic.record("stop.dispatch");
     let cancelled_now = nexus_common::now();
@@ -1472,7 +1490,8 @@ async fn route_interrupt(
         .unwrap());
     }
     let observation_watch = state.begin_fast_stop_observation(&session, &obs, &diagnostic);
-    let span = tracing::info_span!("explicit_stop", stop_id=%diagnostic.stop_id, session_id=%session.0);
+    let span =
+        tracing::info_span!("explicit_stop", stop_id=%diagnostic.stop_id, session_id=%session.0);
     use tracing::Instrument;
     if let Err(error) = super::app::stop_observation::with_stop_diagnostic(
         diagnostic.clone(),

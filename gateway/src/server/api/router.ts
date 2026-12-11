@@ -171,6 +171,7 @@ const ROUTES: Route[] = [
   { method: "POST", pattern: "/system-identities/:name/revoke", projection: { command: "local.system.revoke" }, handler: h.revokeSystemIdentity },
   { method: "POST", pattern: "/system-identities/:name/restore", projection: { command: "local.system.restore" }, handler: h.restoreSystemIdentity },
   { method: "POST", pattern: "/system-identities/:name/ensure", projection: { command: "local.system.ensure", status: 201 }, handler: h.ensureSystemIdentity },
+  { method: "GET", pattern: "/agents/:id/recovery", projection: { read: "recoverySnapshot" }, handler: h.getAgentRecoverySnapshot },
   { method: "GET", pattern: "/agents/:id/runtimes", projection: { read: "agent.runtimes" }, handler: h.getAgentRuntimes },
   { method: "GET", pattern: "/runtimes", projection: { read: "agent.runtimes" }, handler: h.getRuntimes },
   { method: "GET", pattern: "/hooks", projection: { read: "hooks.list" }, handler: h.getHooks },
@@ -187,7 +188,7 @@ const ROUTES: Route[] = [
   { method: "PATCH", pattern: "/agents/:id/metadata", projection: { command: COMMAND_KINDS.metadataSet }, handler: h.patchAgentMetadata },
 
   { method: "POST", pattern: "/agents", projection: { command: COMMAND_KINDS.adminSpawn, status: 201 }, handler: h.postAgent },
-  { method: "POST", pattern: "/agents/:id/lifecycle", projection: { commands: [COMMAND_KINDS.harnessStop, COMMAND_KINDS.harnessRestart, COMMAND_KINDS.harnessRevive], status: 202 }, handler: h.postAgentLifecycle },
+  { method: "POST", pattern: "/agents/:id/lifecycle", projection: { commands: [COMMAND_KINDS.harnessStop, COMMAND_KINDS.harnessRestart, COMMAND_KINDS.harnessRevive, COMMAND_KINDS.harnessRecover], status: 202 }, handler: h.postAgentLifecycle },
   { method: "POST", pattern: "/agents/:id/credentials", projection: { command: COMMAND_KINDS.agentCredentialCreate, status: 201 }, handler: h.postAgentCredential },
   { method: "DELETE", pattern: "/agents/:id/credentials/:credentialId", projection: { command: COMMAND_KINDS.agentCredentialRevoke }, handler: h.deleteAgentCredential },
   { method: "DELETE", pattern: "/agents/:id", projection: { commands: [COMMAND_KINDS.adminRemove, COMMAND_KINDS.adminEvict, COMMAND_KINDS.adminDelete] }, handler: h.deleteAgent },

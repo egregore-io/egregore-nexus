@@ -13,6 +13,7 @@
 // DTO the daemon expects, this file fails to compile instead of silently
 // drifting from the wire contract.
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import type { RecoverRequest, RecoverySnapshot } from "@shared/types";
 import { gatewayPushEvents } from "@server/agui/pushEventsBus.mjs";
 import type { Client } from "@libsql/client";
 import { boundAcpGrants } from "@server/acp/authority";
@@ -120,6 +121,7 @@ import {
   mcpAclResourceKind,
   agentLifecycleSchema,
   agentLifecycleStatusQuerySchema,
+  recoverySnapshotSchema,
   lifecycleExactIdSchema,
   systemIdentityEnsureSchema,
 } from "./schemas";
@@ -1688,6 +1690,7 @@ const LIFECYCLE_KIND_BY_ACTION = {
   stop: COMMAND_KINDS.harnessStop,
   restart: COMMAND_KINDS.harnessRestart,
   resume: COMMAND_KINDS.harnessRevive,
+  recover: COMMAND_KINDS.harnessRecover,
 } as const;
 type LifecycleAction = keyof typeof LIFECYCLE_KIND_BY_ACTION;
 const LIFECYCLE_ACTION_BY_KIND: Record<string, LifecycleAction> = Object.fromEntries(
@@ -1725,7 +1728,9 @@ export const postAgentLifecycle: Handler = async (ctx) => {
   }
   const commands = requireCommands(ctx.deps);
   if (!commands.enqueue) return fail(503, "durable lifecycle command ingress unavailable");
-  const request: StopRequest | RestartRequest | ReviveRequest = { sessionId: body.sessionId };
+  const request: StopRequest | RestartRequest | ReviveRequest | RecoverRequest = body.action === "recover"
+    ? { sessionId: body.sessionId, expectedRevision: body.expectedRevision }
+    : { sessionId: body.sessionId };
   const receipt = await commands.enqueue(
     LIFECYCLE_KIND_BY_ACTION[body.action],
     request,
@@ -1737,7 +1742,7 @@ export const postAgentLifecycle: Handler = async (ctx) => {
 };
 
 /** Push action names for the operator lifecycle actions (resume has no push action of its own). */
-const LIFECYCLE_PUSH_ACTION = { stop: "stop", restart: "restart", resume: "start" } as const;
+const LIFECYCLE_PUSH_ACTION = { stop: "stop", restart: "restart", resume: "start", recover: "start" } as const;
 const LIFECYCLE_SETTLE_WATCH_MS = 10 * 60_000;
 const LIFECYCLE_SETTLE_MAX_INTERVAL_MS = 2_000;
 const watchedLifecycleCommands = new Set<string>();
@@ -1817,7 +1822,7 @@ type LifecycleCommandRow = {
 function lifecyclePhase(action: LifecycleAction, status: string): string {
   switch (status) {
     case "pending": return "queued";
-    case "claimed": return action === "resume" ? "resuming" : "stopping";
+    case "claimed": return action === "resume" || action === "recover" ? "resuming" : "stopping";
     case "done": return action === "stop" ? "stopped" : "resumed";
     case "error": return "failed";
     default: return status.startsWith("cancel") ? "cancelled" : "unknown";
@@ -2021,6 +2026,31 @@ export const getAgentLifecycleStatus: Handler = async ({ deps, params, req }) =>
     ...(reason ? { reason } : {}),
     revision: Number(row.revision ?? 1),
   });
+};
+
+/** One exact, node-local observation for an explicitly authenticated operator policy. */
+export const getAgentRecoverySnapshot: Handler = async ({ deps, params, req }) => {
+  assertLifecycleOperator(req.caller);
+  const query = agentLifecycleStatusQuerySchema.safeParse(req.query);
+  if (!query.success) return fail(400, "recovery snapshot requires one exact sessionId query");
+  const agentId = params.id!;
+  const { sessionId } = query.data;
+  if (!(await lifecycleTargetOwned(deps, agentId, sessionId))) {
+    return fail(404, "recovery runtime not found", "not_found");
+  }
+  if (!deps.daemonQuery) throw new GatewayError(503, "daemon IPC query is unavailable");
+  let raw: unknown;
+  try {
+    raw = await deps.daemonQuery("recoverySnapshot", { sessionId }, req.caller);
+  } catch (error) {
+    throw mapDaemonQueryError(error);
+  }
+  const parsed = recoverySnapshotSchema.safeParse(raw);
+  if (!parsed.success || parsed.data.agentId !== agentId || parsed.data.sessionId !== sessionId) {
+    return fail(502, "daemon returned invalid recovery evidence", "bad_gateway");
+  }
+  const snapshot: RecoverySnapshot = parsed.data;
+  return ok(snapshot);
 };
 
 export const deleteAgent: Handler = async ({ deps, params, req }) => {

@@ -387,7 +387,11 @@ fn route_request_for_prompt_attempt_boxed<'a>(
     sender_kind: Option<nexus_contracts::Kind>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = nexus_contracts::Response> + Send + 'a>> {
     Box::pin(routing::route_request_with_sender_kind(
-        state, caller, request, attempt, sender_kind,
+        state,
+        caller,
+        request,
+        attempt,
+        sender_kind,
     ))
 }
 
@@ -880,6 +884,7 @@ async fn claim_next_for_lane_with_fence(
                     command_kinds::harness::COMPACT,
                     command_kinds::harness::LAUNCH,
                     command_kinds::harness::REVIVE,
+                    command_kinds::harness::RECOVER,
                     command_kinds::harness::SWITCH_MODE,
                     command_kinds::harness::RESTART,
                 ],
@@ -948,6 +953,7 @@ async fn claim_next_for_lane_with_fence(
                 &[
                     command_kinds::harness::LAUNCH,
                     command_kinds::harness::REVIVE,
+                    command_kinds::harness::RECOVER,
                     command_kinds::harness::SWITCH_MODE,
                     command_kinds::harness::RESTART,
                 ],
@@ -1385,6 +1391,7 @@ impl WorkerLane {
             Self::HarnessLaunch => matches!(
                 kind,
                 command_kinds::harness::LAUNCH
+                    | command_kinds::harness::RECOVER
                     | command_kinds::harness::REVIVE
                     | command_kinds::harness::SWITCH_MODE
                     | command_kinds::harness::RESTART
@@ -2171,6 +2178,7 @@ fn command_method(kind: &str) -> Option<&'static str> {
         command_kinds::thread::REMOVE_MEMBER => Some("thread.removeMember"),
         command_kinds::harness::LAUNCH => Some("launch"),
         command_kinds::harness::REVIVE => Some("revive"),
+        command_kinds::harness::RECOVER => Some("recover"),
         command_kinds::harness::SWITCH_MODE => Some("switchMode"),
         command_kinds::harness::RESTART => Some("restart"),
         command_kinds::harness::STOP => Some("stop"),
@@ -2245,7 +2253,11 @@ async fn resolve_command_caller_with_kind(
         return Ok((
             Caller {
                 agent_id: None,
-                session: SessionId(row.caller_session_id.clone().expect("validated peer notification")),
+                session: SessionId(
+                    row.caller_session_id
+                        .clone()
+                        .expect("validated peer notification"),
+                ),
                 name: row.caller_name.clone(),
                 project: row.project.clone(),
                 tier: Tier::Agent,

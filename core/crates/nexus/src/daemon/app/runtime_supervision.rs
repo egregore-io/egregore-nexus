@@ -1,4 +1,5 @@
-//! Continuous, silent harness supervision through the existing revive coordinator.
+//! Boot recovery compatibility and durable lifecycle evidence.
+//! Continuous restart policy belongs to optional operator tooling.
 //! Durable desired intent is independent of process presence; input is never a recovery signal.
 
 use super::*;
@@ -12,33 +13,7 @@ use nexus_store::repos::{
 };
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SupervisionAdmissionMode {
-    /// Automatic wake / pending-mail / supervision-worker admission: hold caps without tearing
-    /// down or mutating presence when a candidate is already capped/disabled.
-    WakeHold,
-    /// Periodic input-health detector admission: if a candidate is already capped/disabled while
-    /// a wedged/dead backend is still bound, tear it down and surface `not_responding` while the
-    /// admission lifecycle lease is still held (closing any race with concurrent explicit resume).
-    HealthDetector,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SupervisionAdmissionOutcome {
-    NotSupervised,
-    RestartActive,
-    HeldWithoutRestart,
-}
-
 impl AppState {
-    fn has_resumable_supervisor_for_row(&self, row: &SessionRow) -> bool {
-        match revive_route(row.transport.as_deref()) {
-            ReviveRoute::Acp => self.agent_concrete.is_some(),
-            ReviveRoute::Pty | ReviveRoute::CodexAppServer | ReviveRoute::OpenCodePlugin => {
-                self.pty.is_some()
-            }
-        }
-    }
     /// Enroll only a concrete, exact daemon-owned runtime. Caller holds its lifecycle lease.
     /// Preserve never clears a stop, retries a cap, or renews a failure budget.
     pub(super) async fn enroll_supervision_locked(
@@ -46,13 +21,6 @@ impl AppState {
         row: &SessionRow,
         explicit_reset: bool,
     ) -> Result<(), NexusError> {
-        if !self.startup_revive.enabled
-            || self.startup_revive.shutdown.is_cancelled()
-            || self.presence.is_background_offline_fenced()
-            || self.is_startup_revive_degraded()
-        {
-            return Ok(());
-        }
         let Some(aid) = row.agent_id.as_deref().filter(|a| !a.is_empty()) else {
             return Ok(());
         };
@@ -73,6 +41,22 @@ impl AppState {
         if runtime.agent_id != aid
             || self.is_runtime_replaced(aid, &runtime.runtime_id).await?
             || !self.is_agent_revive_eligible(aid).await?
+        {
+            return Ok(());
+        }
+        // Universal neutral intent is independent of the boot-recovery configuration. Invalid
+        // optional counters never veto native readiness, boot, or an explicit lifecycle action.
+        if let Err(error) = self
+            .ds()
+            .enroll_runtime_recovery_intent(&row.session_id.0, aid, now())
+            .await
+        {
+            tracing::warn!(target: "nexus::revive", session=%row.session_id, %error, "could not enroll neutral recovery intent");
+        }
+        if !self.startup_revive.enabled
+            || self.startup_revive.shutdown.is_cancelled()
+            || self.presence.is_background_offline_fenced()
+            || self.is_startup_revive_degraded()
         {
             return Ok(());
         }
@@ -210,25 +194,21 @@ impl AppState {
         let ts = now();
         let _ = self
             .ds()
-            .mutate_startup_revive_checked_tx(
-                "supervision_transport_sync",
-                ts,
-                |plan, stopped| {
-                    if self.startup_revive.shutdown.is_cancelled()
-                        || stopped.contains(&row.session_id.0, aid)
-                    {
-                        return Ok(());
-                    }
-                    if let Some(c) = plan.as_mut().and_then(|p| {
-                        p.candidates
-                            .iter_mut()
-                            .find(|c| c.runtime_id == row.session_id.0 && c.agent_id == aid)
-                    }) {
-                        c.transport = transport.to_string();
-                    }
-                    Ok(())
-                },
-            )
+            .mutate_startup_revive_checked_tx("supervision_transport_sync", ts, |plan, stopped| {
+                if self.startup_revive.shutdown.is_cancelled()
+                    || stopped.contains(&row.session_id.0, aid)
+                {
+                    return Ok(());
+                }
+                if let Some(c) = plan.as_mut().and_then(|p| {
+                    p.candidates
+                        .iter_mut()
+                        .find(|c| c.runtime_id == row.session_id.0 && c.agent_id == aid)
+                }) {
+                    c.transport = transport.to_string();
+                }
+                Ok(())
+            })
             .await?;
         Ok(())
     }
@@ -308,9 +288,7 @@ impl AppState {
                 message: "runtime was stopped by operator during revive".into(),
             });
         }
-        self.admit_supervision_failure(row)
-            .await
-            .map_err(|e| e.to_contract_error())
+        Ok(false)
     }
 
     pub(super) async fn project_supervision(
@@ -329,95 +307,14 @@ impl AppState {
         }).await;
     }
 
-    /// One inventory sweep discovers fresh successful launches. All retries remain owned by the
-    /// same per-runtime coordinator worker, including when no delivery loop or inbox exists.
-    pub(super) async fn enroll_live_supervision(&self) -> Result<(), NexusError> {
-        for runtime in AgentRuntimes::new(&self.store)
-            .list_live_daemon_owned()
-            .await?
-        {
-            if self.startup_revive.shutdown.is_cancelled() {
-                break;
-            }
-            let Some(row) = Sessions::new(&self.store)
-                .find_by_session_id(&SessionId(runtime.runtime_id))
-                .await?
-            else {
-                continue;
-            };
-            let Some(_lease) = self
-                .runtime_revive_gate
-                .try_acquire_for_runtime(row.agent_id.as_deref(), &row.session_id)
-            else {
-                continue;
-            };
-            // Registration precedes native readiness on deferred ACP launches. A store
-            // active bit cannot authorize enrollment or teardown of that pending launch.
-            if !self.supervised_process_alive(&row) {
-                continue;
-            }
-            self.enroll_supervision_locked(&row, false).await?;
-        }
-        // Legacy rows acquire a typed report once without resetting their counters/deadline.
-        let ts = now();
-        let reports = self
-            .ds()
-            .mutate_startup_revive_checked_tx(
-                "supervision_legacy_inventory",
-                ts,
-                |plan, stopped| {
-                    let mut reports = Vec::new();
-                    if let Some(plan) = plan {
-                        for c in &mut plan.candidates {
-                            if c.supervision.is_some() {
-                                continue;
-                            }
-                            let (state, reason) = if stopped.contains(&c.runtime_id, &c.agent_id) {
-                                (Health::Disabled, Some(Reason::OperatorStop))
-                            } else {
-                                match c.state {
-                                    State::Failed => (Health::Capped, Some(Reason::RetryLimit)),
-                                    State::Skipped => {
-                                        (Health::Disabled, Some(Reason::AgentDisabled))
-                                    }
-                                    State::Pending | State::InProgress => {
-                                        (Health::Restarting, Some(Reason::DaemonRestart))
-                                    }
-                                    _ => (Health::Watching, None),
-                                }
-                            };
-                            let report = c.supervision_transition(
-                                state,
-                                reason,
-                                self.startup_revive.max_attempts,
-                                ts,
-                                None,
-                            )?;
-                            reports.push((c.runtime_id.clone(), c.agent_id.clone(), report));
-                        }
-                    }
-                    Ok(reports)
-                },
-            )
-            .await?;
-        for (rid, aid, report) in reports {
-            self.project_supervision(&rid, &aid, report).await;
-        }
-        Ok(())
-    }
-
-    /// Returns a due candidate. A healthy enrolled candidate remains watched after boot succeeds.
-    /// Transient caps retain a paced deadline; permanent rejections and stops stay blocked.
+    /// Await one unfinished boot candidate within its retained immediate attempt budget.
+    /// Successful readiness closes the worker; no post-healthy restart timer remains in core.
     pub(super) async fn await_supervision_attempt(
         &self,
         epoch: &str,
         rid: &str,
         aid: &str,
     ) -> bool {
-        // Monotonic in-process observation window for `Adopted` runtimes carrying prior
-        // `attempts > 0`: tracks `(generation, attempts, started_at)`. Immune to daemon
-        // downtime and wall-clock jumps; resets on exit, generation change, or attempt change.
-        let mut adopted_watch: Option<(u64, u32, tokio::time::Instant)> = None;
         loop {
             if self.startup_revive.shutdown.is_cancelled()
                 || self.presence.is_background_offline_fenced()
@@ -452,7 +349,11 @@ impl AppState {
                     return false
                 }
                 State::Pending | State::Failed => {
-                    adopted_watch = None;
+                    // Boot recovery retains the existing durable attempt budget. Steady-state
+                    // paced retries are an external policy, never a daemon scheduler.
+                    if c.state == State::Failed && c.attempts >= self.startup_revive.max_attempts {
+                        return false;
+                    }
                     let delay = c
                         .supervision
                         .as_ref()
@@ -474,7 +375,6 @@ impl AppState {
                     continue;
                 }
                 State::InProgress => {
-                    adopted_watch = None;
                     // A committed claim may outlive its checkpoint write (or a worker).
                     // Reconcile the existing attempt; never charge another launch just
                     // because storage recovered or this worker was rescheduled.
@@ -487,114 +387,13 @@ impl AppState {
                         }
                     }
                 }
-                State::Respawned | State::Adopted => {
-                    let Ok(Some(row)) = Sessions::new(&self.store)
-                        .find_by_session_id(&SessionId(rid.into()))
-                        .await
-                    else {
-                        return false;
-                    };
-                    if !self.supervised_process_alive(&row) {
-                        adopted_watch = None;
-                        if let Err(error) = self.admit_supervision_failure(&row).await {
-                            tracing::warn!(target: "nexus::revive", runtime_id=rid, %error, "supervision exit admission failed closed");
-                        }
-                    } else if c.state == State::Adopted && c.attempts > 0 {
-                        let gen = c.supervision.as_ref().map(|s| s.generation).unwrap_or(1);
-                        let started = match adopted_watch {
-                            Some((g, a, t)) if g == gen && a == c.attempts => t,
-                            _ => {
-                                let t = tokio::time::Instant::now();
-                                adopted_watch = Some((gen, c.attempts, t));
-                                t
-                            }
-                        };
-                        if started.elapsed()
-                            >= Duration::from_millis(self.startup_revive.crash_loop_window_ms)
-                        {
-                            if let Err(error) = self
-                                .certify_adopted_stability(epoch, rid, aid, gen, c.attempts)
-                                .await
-                            {
-                                tracing::warn!(target: "nexus::revive", runtime_id=rid, %error, "adopted stability certification failed closed");
-                            } else {
-                                adopted_watch = None;
-                            }
-                        }
-                    } else {
-                        adopted_watch = None;
-                    }
-                }
+                State::Respawned | State::Adopted => return false,
             }
             tokio::select! { biased;
                 _ = self.startup_revive.shutdown.cancelled() => return false,
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
         }
-    }
-
-    /// Certify an `Adopted` runtime's crash-loop budget back to 0 ONLY after this daemon has
-    /// continuously observed the exact same live runtime stay healthy across the monotonic
-    /// `crash_loop_window_ms` watch interval.
-    async fn certify_adopted_stability(
-        &self,
-        epoch: &str,
-        rid: &str,
-        aid: &str,
-        expected_generation: u64,
-        expected_attempts: u32,
-    ) -> Result<(), NexusError> {
-        let Some(_lease) = self.lock_cand(aid, rid).await else {
-            return Ok(());
-        };
-        if self.startup_revive.shutdown.is_cancelled()
-            || self.presence.is_background_offline_fenced()
-            || self.is_stopped_checked(rid, aid).await?
-            || self.is_runtime_replaced(aid, rid).await?
-        {
-            return Ok(());
-        }
-        let Some(row) = Sessions::new(&self.store)
-            .find_by_session_id(&SessionId(rid.into()))
-            .await?
-        else {
-            return Ok(());
-        };
-        if row.agent_id.as_deref().unwrap_or_default() != aid
-            || !self.supervised_process_alive(&row)
-        {
-            return Ok(());
-        }
-        let ts = now();
-        let result = self
-            .ds()
-            .mutate_startup_revive_checked_tx("supervision_adopted_stable", ts, |plan, stopped| {
-                if self.startup_revive.shutdown.is_cancelled() || stopped.contains(rid, aid) {
-                    return Ok(None);
-                }
-                let Some(c) = super::startup_revive::find_cand(plan, epoch, rid).filter(|c| {
-                    c.agent_id == aid
-                        && c.state == State::Adopted
-                        && c.attempts == expected_attempts
-                        && c.supervision.as_ref().map(|s| s.generation) == Some(expected_generation)
-                }) else {
-                    return Ok(None);
-                };
-                c.attempts = 0;
-                c.supervision_transition(
-                    Health::Watching,
-                    None,
-                    self.startup_revive.max_attempts,
-                    ts,
-                    None,
-                )
-                .map(Some)
-            })
-            .await?;
-        if let Some(report) = result {
-            self.project_supervision(rid, aid, report).await;
-        }
-        Ok(())
     }
 
     async fn reconcile_supervision_claim(
@@ -706,195 +505,6 @@ impl AppState {
                 .pty
                 .as_ref()
                 .is_some_and(|p| p.bound_harness_alive(&row.session_id) == Some(true)),
-        }
-    }
-
-    /// Shared wake/worker detector admission. It performs no spawn and never injects input;
-    /// capped/disabled candidates stay held without performing teardown.
-    pub(super) async fn admit_supervision_failure(
-        &self,
-        row: &SessionRow,
-    ) -> Result<bool, NexusError> {
-        self.admit_supervision_failure_with_mode(row, SupervisionAdmissionMode::WakeHold)
-            .await
-    }
-
-    /// Periodic input-health detector admission. When supervision is already capped/disabled
-    /// (`State::Failed | State::Skipped | desired != Running`) for a confirmed unhealthy backend,
-    /// performs exact-owner teardown and `not_responding` materialization while still holding the
-    /// admission lifecycle lease so a concurrent explicit resume cannot interleave and get killed.
-    pub(super) async fn admit_health_detector_failure(
-        &self,
-        row: &SessionRow,
-    ) -> Result<bool, NexusError> {
-        self.admit_supervision_failure_with_mode(row, SupervisionAdmissionMode::HealthDetector)
-            .await
-    }
-
-    async fn admit_supervision_failure_with_mode(
-        &self,
-        row: &SessionRow,
-        mode: SupervisionAdmissionMode,
-    ) -> Result<bool, NexusError> {
-        if !self.startup_revive.enabled
-            || self.startup_revive.shutdown.is_cancelled()
-            || self.presence.is_background_offline_fenced()
-            || self.is_startup_revive_degraded()
-            || !self.has_resumable_supervisor_for_row(row)
-        {
-            return Ok(false);
-        }
-        let aid = row.agent_id.as_deref().unwrap_or_default();
-        let Some(_lease) = self.lock_cand(aid, &row.session_id.0).await else {
-            return Ok(false);
-        };
-        if self.is_stopped_checked(&row.session_id.0, aid).await?
-            || self.is_runtime_replaced(aid, &row.session_id.0).await?
-        {
-            return Ok(false);
-        }
-        let Some(current) = Sessions::new(&self.store)
-            .find_by_session_id(&row.session_id)
-            .await?
-        else {
-            return Ok(false);
-        };
-        if current.agent_id != row.agent_id
-            || current.transport != row.transport
-            || current.agent != row.agent
-        {
-            return Ok(true);
-        }
-        // The detector's observation predates this lease. A newer successful resume or
-        // publication wins; never tear it down on an old dead/unresponsive snapshot.
-        if self.supervised_process_alive(&current) {
-            if !matches!(
-                self.agent.check_harness_input_health(&row.session_id),
-                Some(nexus_contracts::InputHealth::Unresponsive(_))
-            ) || current.presence.as_deref() == Some("needs_setup")
-                || self.agent.bus_delivery_held(&row.session_id)
-            {
-                return Ok(true);
-            }
-        }
-        self.enroll_supervision_locked(&current, false).await?;
-        let ts = now();
-        let report = self
-            .ds()
-            .mutate_startup_revive_checked_tx("supervision_exit", ts, |plan, stopped| {
-                if self.startup_revive.shutdown.is_cancelled()
-                    || stopped.contains(&current.session_id.0, aid)
-                {
-                    return Ok((SupervisionAdmissionOutcome::NotSupervised, None));
-                }
-                let Some(c) = plan.as_mut().and_then(|p| {
-                    p.candidates
-                        .iter_mut()
-                        .find(|c| c.runtime_id == current.session_id.0 && c.agent_id == aid)
-                }) else {
-                    return Ok((SupervisionAdmissionOutcome::NotSupervised, None));
-                };
-                if c.supervision
-                    .as_ref()
-                    .is_some_and(|s| s.desired != HarnessDesiredState::Running)
-                {
-                    return Ok((SupervisionAdmissionOutcome::HeldWithoutRestart, None));
-                }
-                if matches!(c.state, State::Failed | State::Skipped) {
-                    return Ok((SupervisionAdmissionOutcome::HeldWithoutRestart, None));
-                }
-                if matches!(c.state, State::Pending | State::InProgress) {
-                    return Ok((SupervisionAdmissionOutcome::RestartActive, None));
-                }
-                // Respawned is published only after the coordinator's stability interval.
-                // An adopted/fresh process must survive the same interval before a later
-                // failure may start a new budget. Repeated short-lived adoption cannot reset it.
-                let stable = c.state == State::Respawned
-                    || c.supervision.as_ref().is_some_and(|s| {
-                        s.report.state == Health::Watching
-                            && ts.saturating_sub(s.report.updated_at_ms)
-                                >= self.startup_revive.crash_loop_window_ms as i64
-                    });
-                if stable {
-                    c.explicit_supervision_reset(self.startup_revive.max_attempts, ts)?;
-                } else if let Some(s) = &mut c.supervision {
-                    s.generation = s
-                        .generation
-                        .checked_add(1)
-                        .filter(|v| *v <= nexus_contracts::MAX_RUNTIME_SUPERVISION_REVISION)
-                        .ok_or_else(|| {
-                            NexusError::Invalid("supervision generation exhausted".into())
-                        })?;
-                }
-                c.state = State::Pending;
-                c.reason_code = Some("unexpected_exit".into());
-                c.supervision_transition(
-                    Health::Restarting,
-                    Some(Reason::UnexpectedExit),
-                    self.startup_revive.max_attempts,
-                    ts,
-                    None,
-                )
-                .map(|r| (SupervisionAdmissionOutcome::RestartActive, Some(r)))
-            })
-            .await?;
-        let (outcome, report) = report;
-        match outcome {
-            SupervisionAdmissionOutcome::NotSupervised => Ok(false),
-            SupervisionAdmissionOutcome::RestartActive => {
-                if let Some(report) = report {
-                    if !self.startup_revive.shutdown.is_cancelled() {
-                        self.teardown_harness_row(&current).await;
-                        if let Some(w) = &self.loop_wiring {
-                            w.teardown_session_transports(&current.session_id);
-                        }
-                        self.presence
-                            .mark_dead_harness_offline(&current.session_id)
-                            .await?;
-                        self.project_supervision(&current.session_id.0, aid, report)
-                            .await;
-                    }
-                }
-                Ok(true)
-            }
-            SupervisionAdmissionOutcome::HeldWithoutRestart => {
-                if mode == SupervisionAdmissionMode::HealthDetector
-                    && !self.startup_revive.shutdown.is_cancelled()
-                    && !self.presence.is_background_offline_fenced()
-                {
-                    // Tear down the confirmed-unhealthy backend and materialize `not_responding`
-                    // while `_lease` is still held so a concurrent explicit resume cannot publish
-                    // a fresh healthy backend in between and be clobbered.
-                    self.teardown_harness_row(&current).await;
-                    if let Some(w) = &self.loop_wiring {
-                        w.teardown_session_transports(&current.session_id);
-                    }
-                    if !self.startup_revive.shutdown.is_cancelled()
-                        && !self.presence.is_background_offline_fenced()
-                    {
-                        if let Ok(changed) = nexus_store::repos::Inbox::new(&self.store)
-                            .mark_recipient_injecting_outcome_unknown(
-                                &current.session_id,
-                                "delivery outcome unknown because the harness became unresponsive or exited",
-                            )
-                            .await
-                        {
-                            if changed > 0 {
-                                self.project_delivery_settlements_for_recipient(&current.session_id)
-                                    .await;
-                            }
-                        }
-                    }
-                    if !self.startup_revive.shutdown.is_cancelled()
-                        && !self.presence.is_background_offline_fenced()
-                    {
-                        self.presence
-                            .materialize_not_responding(&current.session_id)
-                            .await?;
-                    }
-                }
-                Ok(true)
-            }
         }
     }
 }

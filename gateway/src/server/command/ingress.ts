@@ -63,6 +63,7 @@ export const COMMAND_KINDS = {
   harnessWarm: "harness.warm",
   harnessSwitchMode: "harness.switch_mode",
   harnessRevive: "harness.revive",
+  harnessRecover: "harness.recover",
   harnessRemove: "harness.remove",
   harnessRestart: "harness.restart",
   harnessStop: "harness.stop",
@@ -192,6 +193,7 @@ export function createCommandIngressSubmitter(
 /** Operator runtime lifecycle kinds (POST /agents/:id/lifecycle); one shared idempotency domain. */
 export const LIFECYCLE_COMMAND_KINDS: ReadonlySet<string> = new Set([
   COMMAND_KINDS.harnessStop, COMMAND_KINDS.harnessRestart, COMMAND_KINDS.harnessRevive,
+  COMMAND_KINDS.harnessRecover,
 ]);
 
 /** Operator lifecycle needs an explicit human admin; an absent kind is never human authority. */

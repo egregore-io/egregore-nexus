@@ -49,6 +49,7 @@ mod presence_lifecycle;
 mod revive;
 mod revive_headed;
 mod routing_recovery;
+mod runtime_recovery;
 mod runtime_registration;
 mod runtime_supervision;
 mod startup_revive;
@@ -1484,23 +1485,16 @@ impl AppState {
             .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(config.agent_memory.clone())));
         state.agent_concrete = agent_concrete;
         state.pty = pty;
-        // Keep launched agents present in `members` and verify input-taking health periodically.
-        // `state.pty` and `state.acp_sessions` are already mounted above so periodic auto-resume
-        // holds the live `PtySupervisor` and routed ACP session port.
+        // Native health is reported with the actual transport handles mounted. The detector
+        // owns no restart policy and cannot tear down a live or uncertain native owner.
         let recovery_state = state.clone();
         let recovery: crate::daemon::services::loop_wiring::UnhealthySessionRecovery =
             Arc::new(move |session| {
                 let st = recovery_state.clone();
-                Box::pin(async move { st.recover_unhealthy_session(&session).await })
-            });
-        let teardown_state = state.clone();
-        let teardown: crate::daemon::services::loop_wiring::UnhealthySessionTeardown =
-            Arc::new(move |session| {
-                let st = teardown_state.clone();
-                Box::pin(async move { st.teardown_unhealthy_session(&session).await })
+                Box::pin(async move { st.report_unhealthy_session(&session).await })
             });
         if let Some(wiring) = &state.loop_wiring {
-            wiring.spawn_heartbeat_keeper(config.heartbeat_ttl_ms, Some(recovery), Some(teardown));
+            wiring.spawn_heartbeat_keeper(config.heartbeat_ttl_ms, Some(recovery), None);
         }
         state
     }
@@ -1954,11 +1948,8 @@ impl AppState {
             next.agents.insert(agent_id.to_string(), ov);
             next.validate().map_err(AgentMemoryOverrideError::Invalid)?;
         }
-        nexus_common::persist_agent_memory_settings(
-            std::path::Path::new(&self.nexus_home),
-            &next,
-        )
-        .map_err(AgentMemoryOverrideError::Persist)?;
+        nexus_common::persist_agent_memory_settings(std::path::Path::new(&self.nexus_home), &next)
+            .map_err(AgentMemoryOverrideError::Persist)?;
         let response = next.agent_response(agent_id, harness.as_deref());
         *guard = next;
         Ok(response)
@@ -1978,11 +1969,8 @@ impl AppState {
         }
         let mut next = guard.clone();
         next.agents.remove(agent_id);
-        nexus_common::persist_agent_memory_settings(
-            std::path::Path::new(&self.nexus_home),
-            &next,
-        )
-        .map_err(AgentMemoryOverrideError::Persist)?;
+        nexus_common::persist_agent_memory_settings(std::path::Path::new(&self.nexus_home), &next)
+            .map_err(AgentMemoryOverrideError::Persist)?;
         let response = next.agent_response(agent_id, harness.as_deref());
         *guard = next;
         Ok(response)

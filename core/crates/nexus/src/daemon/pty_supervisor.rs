@@ -9891,6 +9891,11 @@ impl PtySupervisor {
         n
     }
 
+    /// Native owned-child resource cleanup, independent of session recovery policy.
+    pub(crate) fn reap_exited_owned_children(&self) {
+        self.codex_bridge.reap_exited_owned_children();
+    }
+
     pub(crate) fn session_liveness(&self) -> Vec<(SessionId, bool)> {
         let mut sessions: std::collections::HashSet<_> =
             self.pty_backends.lock().unwrap().keys().cloned().collect();

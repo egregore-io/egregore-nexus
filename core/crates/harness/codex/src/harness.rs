@@ -839,6 +839,14 @@ impl Adapter for CodexAdapter {
         self.engine.kill().await
     }
 
+    fn is_alive(&self) -> bool {
+        self.engine.native_owner_alive().unwrap_or(true)
+    }
+
+    fn native_owner_alive(&self) -> Option<bool> {
+        self.engine.native_owner_alive()
+    }
+
     fn install_live(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>> {
         Some(self.engine.install_live())
     }

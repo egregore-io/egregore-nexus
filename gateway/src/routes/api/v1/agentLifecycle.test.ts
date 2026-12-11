@@ -16,7 +16,12 @@ const operator: GatewayCallerIdentity = {
   scopes: ["agent:lifecycle"], sessionId: "local-operator", runtimeId: "local-operator",
 };
 
-async function fixture() {
+const recoverySnapshot = {
+  agentId: "a_ben", sessionId: "s_ben_old", revision: 7,
+  desired: "running", status: "exited", resumable: true,
+};
+
+async function fixture(recoveryReply: unknown = recoverySnapshot) {
   const db: ReadDb = await seedDb();
   const enqueue = vi.fn(async (..._args: unknown[]) => ({
     commandId: "cmd_lc", status: "pending", createdAt: 100, revision: 1, seq: 0,
@@ -25,10 +30,11 @@ async function fixture() {
   // Emulates the daemon's `local.lifecycle.status` query over the seeded command_intents rows:
   // only the three lifecycle kinds are visible; anything else reads as no command.
   const daemonQuery = vi.fn(async (method: string, params?: unknown) => {
+    if (method === "recoverySnapshot") return recoveryReply;
     if (method !== "local.lifecycle.status") throw new Error(`unexpected daemon query ${method}`);
     const { commandId } = params as { commandId: string };
     const res = await db.$client.execute({
-      sql: "SELECT * FROM command_intents WHERE command_id = ? AND kind IN ('harness.revive', 'harness.restart', 'harness.stop')",
+      sql: "SELECT * FROM command_intents WHERE command_id = ? AND kind IN ('harness.revive', 'harness.restart', 'harness.stop', 'harness.recover')",
       args: [commandId],
     });
     const row = res.rows[0] as Record<string, unknown> | undefined;
@@ -55,7 +61,7 @@ async function fixture() {
         "VALUES (?, ?, ?, 'default', 'operator', ?, ?, 1)",
       args: [commandId, kind, status, JSON.stringify(req), error === undefined ? null : JSON.stringify(error)],
     });
-  return { db, enqueue, submit, dispatch, insertIntent };
+  return { db, enqueue, submit, dispatch, insertIntent, daemonQuery };
 }
 
 const post = (agentId: string, body: unknown, headers: Record<string, string> = {}) =>
@@ -245,5 +251,90 @@ describe("lifecycle completion push", () => {
     } finally {
       stop();
     }
+  });
+});
+
+// T-636: an external readiness policy uses exact, conditional recovery, never explicit Resume.
+describe("T-636 neutral recovery", () => {
+  const recovery = (agentId = "a_ben", sessionId = "s_ben_old", extra = "") =>
+    new Request(`http://localhost/api/v1/agents/${agentId}/recovery?sessionId=${sessionId}${extra}`);
+
+  it("reads an authoritative exact-runtime intent snapshot without submitting work", async () => {
+    const f = await fixture();
+    const res = await f.dispatch(recovery());
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual(recoverySnapshot);
+    expect(f.daemonQuery).toHaveBeenCalledWith("recoverySnapshot", { sessionId: "s_ben_old" });
+    expect(f.enqueue).not.toHaveBeenCalled();
+    expect(f.submit).not.toHaveBeenCalled();
+  });
+
+  it("enqueues conditional recovery preserving the observed intent revision and idempotency", async () => {
+    const f = await fixture();
+    const res = await f.dispatch(post("a_ben", {
+      sessionId: "s_ben_old", action: "recover", expectedRevision: 7,
+    }, { "Idempotency-Key": "recovery-7" }));
+    expect(res.status).toBe(202);
+    expect(f.enqueue).toHaveBeenCalledWith("harness.recover", {
+      sessionId: "s_ben_old", expectedRevision: 7,
+    }, operator, { idempotencyKey: "recovery-7" });
+    expect(f.submit).not.toHaveBeenCalled();
+  });
+
+  it.each(["pending", "claimed", "done", "error", "cancelled"])("reports recover %s through the existing lifecycle status", async (rowStatus) => {
+    const f = await fixture();
+    await f.insertIntent("cmd_recover", "harness.recover", rowStatus, {
+      sessionId: "s_ben_old", expectedRevision: 7,
+    });
+    const res = await f.dispatch(status("a_ben", "cmd_recover", "s_ben_old"));
+    expect(res.status).toBe(200);
+    const phases: Record<string, string> = { pending: "queued", claimed: "resuming", done: "resumed", error: "failed", cancelled: "cancelled" };
+    expect(await res.json()).toMatchObject({ action: "recover", phase: phases[rowStatus], sessionId: "s_ben_old" });
+  });
+
+  it.each([
+    { ...operator, kind: Kind.Agent },
+    { ...operator, agentId: "a_claimed" },
+    { ...operator, tier: Tier.Agent },
+    { ...operator, scopes: ["agent:read"] },
+  ])("requires lifecycle operator authority before daemon/target reads (%#)", async (caller) => {
+    const f = await fixture();
+    vi.mocked(resolveGatewayCaller).mockResolvedValueOnce({ caller });
+    expect((await f.dispatch(recovery())).status).toBe(403);
+    expect(f.daemonQuery).not.toHaveBeenCalled();
+    expect(f.enqueue).not.toHaveBeenCalled();
+  });
+
+  it("refuses a missing or foreign local runtime before reading its private intent", async () => {
+    const f = await fixture();
+    expect((await f.dispatch(recovery("a_erin", "s_ben_old"))).status).toBe(404);
+    expect(f.daemonQuery).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { ...recoverySnapshot, agentId: "a_erin" },
+    { ...recoverySnapshot, sessionId: "s_erin" },
+    { ...recoverySnapshot, revision: Number.MAX_SAFE_INTEGER + 1 },
+    { ...recoverySnapshot, revision: 1.5 },
+    { ...recoverySnapshot, desired: "guess" },
+    { ...recoverySnapshot, status: "maybe" },
+    { ...recoverySnapshot, privateGeneration: "not-public" },
+  ])("fails closed on a foreign or invalid daemon snapshot (%#)", async (reply) => {
+    const f = await fixture(reply);
+    expect((await f.dispatch(recovery())).status).toBe(502);
+    expect(f.enqueue).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { sessionId: "s_ben_old", action: "recover" },
+    { sessionId: "s_ben_old", action: "recover", expectedRevision: 0 },
+    { sessionId: "s_ben_old", action: "recover", expectedRevision: 1.5 },
+    { sessionId: "s_ben_old", action: "recover", expectedRevision: Number.MAX_SAFE_INTEGER + 1 },
+    { sessionId: "s_ben_old", action: "recover", expectedRevision: 7, initialPrompt: "smuggled" },
+    { sessionId: "s_ben_old", action: "resume", expectedRevision: 7 },
+  ])("refuses invalid/ambiguous conditional recovery without work (%#)", async (body) => {
+    const f = await fixture();
+    expect((await f.dispatch(post("a_ben", body))).status).toBe(400);
+    expect(f.enqueue).not.toHaveBeenCalled();
   });
 });
