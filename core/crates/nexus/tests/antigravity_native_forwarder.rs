@@ -2931,6 +2931,17 @@ async fn t1269_root_session_start_rotates_conversation_transcript_and_completion
         "rotation emitted {old_page_events} old-root records in one poll; budget is {limit}"
     );
 
+    let draining = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored1.active_turn_id.is_some(), "fixture must start an old turn");
+    assert_eq!(
+        draining.active_turn_id, stored1.active_turn_id,
+        "old Stop must not close the turn while its durable reply still has unread pages"
+    );
+
     // A bounded drain may defer rotation. Give subsequent polls a chance to
     // recover the final record before testing that it was permanently skipped.
     for _ in 0..3 {
