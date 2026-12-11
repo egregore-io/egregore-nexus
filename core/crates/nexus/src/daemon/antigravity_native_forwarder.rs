@@ -187,6 +187,7 @@ struct AntigravityActivity {
     revision: u64,
     valid_owner: bool,
     native_session: Option<String>,
+    retired_roots: Vec<String>,
     offset: u64,
     unknown: bool,
     ambiguous: bool,
@@ -555,6 +556,7 @@ impl AntigravityTurnCompletion {
                 revision: 0,
                 valid_owner: true,
                 native_session,
+                retired_roots: Vec::new(),
                 offset,
                 unknown: true,
                 ambiguous: false,
@@ -2497,17 +2499,35 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                 state.ambiguous = true;
                 continue;
             }
+            // Late hooks from a root already rotated away (or its subagents) must never rotate the
+            // active root back, clear the new root's open turn, or poison it into Unknown.
+            let from_retired_root = record
+                .conversation_id
+                .as_deref()
+                .is_some_and(|cid| state.retired_roots.iter().any(|retired| retired == cid))
+                || record
+                    .root_conversation_id
+                    .as_deref()
+                    .is_some_and(|rid| state.retired_roots.iter().any(|retired| retired == rid));
+            if from_retired_root {
+                continue;
+            }
             // Pin the first observed conversation id once. A foreign or missing conversation id
             // must never overwrite the bound session, clear open work, or settle receipts.
             // Any verified root hook (`rootConversationId == conversationId`) rotates the runtime
-            // to the new root conversation (e.g. account switch, `/new`, fresh conversation after
-            // a 429, or recovering past a `SessionStart` already skipped by an older daemon)
-            // without letting subagents hijack the root.
+            // forward to the new root conversation (e.g. account switch, `/new`, fresh conversation
+            // after a 429, or recovering past a `SessionStart` already skipped by an older daemon)
+            // without letting subagents hijack the root or letting a retired root rotate back.
             if let Some(conv_id) = record.conversation_id.as_ref() {
                 let is_verified_root =
                     record.root_conversation_id.as_deref() == Some(conv_id.as_str());
                 if is_verified_root && state.native_session.as_deref() != Some(conv_id.as_str()) {
-                    state.native_session = Some(conv_id.clone());
+                    if let Some(prev) = state.native_session.replace(conv_id.clone()) {
+                        nexus_harness_antigravity::storage::record_retired_root(
+                            &mut state.retired_roots,
+                            &prev,
+                        );
+                    }
                     state.open = None;
                     state.ambiguous = false;
                     state.unknown = false;
@@ -2802,6 +2822,25 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
 
     fn observe_transcript_user_input_entries(&self, rows: &[AntigravityTranscriptUserInputRow]) {
         self.credit_transcript_user_input_entries(rows);
+    }
+
+    fn seed_retired_roots(&self, retired_roots: &[String]) {
+        if retired_roots.is_empty() {
+            return;
+        }
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return;
+        }
+        let current = state.native_session.clone();
+        for retired in retired_roots {
+            if current.as_deref() != Some(retired.as_str()) {
+                nexus_harness_antigravity::storage::record_retired_root(
+                    &mut state.retired_roots,
+                    retired,
+                );
+            }
+        }
     }
 
     async fn resolve_pending_model_source(&self, brain_root: Option<&Path>) {
