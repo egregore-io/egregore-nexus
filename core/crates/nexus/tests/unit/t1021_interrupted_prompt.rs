@@ -6287,6 +6287,55 @@ fn t1254_closed_composer_without_footer_is_not_idle_evidence() {
 }
 
 #[tokio::test]
+async fn t1254_wrapped_draft_present_before_stop_is_not_a_return_witness() {
+    let rig = make_t1021_rig(T1021OnEnter::Accept, true).await;
+    let prompt = "cut here report back";
+    rig.fake.emit_user_prompt_submit_hook(prompt);
+    rig.fake.show(|s| s.composer = "cut here\nreport back".into());
+    let strategy = TuiSubmitStrategy::Claude;
+    let ready = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let (full, non_dim) = rig.screen.draft_panes_for(strategy);
+        if let nexus_pty::ComposerDraftState::Readable(draft) =
+            strategy.inspect_composer_draft(&full, &non_dim)
+        {
+            if nexus_harness_claude::native::input_recovery::matches_interrupted_composer_text(
+                prompt, &draft,
+            ) {
+                assert!(!nexus_harness_claude::native::receipt::matches_submitted_prompt(
+                    prompt, &draft,
+                ));
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < ready, "wrapped draft never painted");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(rig.completion.has_open_turn());
+    rig.harness.stop_active_turn().await.unwrap();
+    assert_eq!(rig.fake.snapshot(|s| s.escapes), 1);
+    assert_eq!(rig.fake.snapshot(|s| s.composer.clone()), "cut here\nreport back");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        rig.completion.has_open_turn(),
+        "the unchanged wrapped composer is not evidence that Escape returned the open prompt"
+    );
+}
+
+#[test]
+fn t1254_clipped_busy_hint_is_not_idle_evidence() {
+    let pane = format!(
+        "{RULE}\n❯ active prompt\n{RULE}\n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interru"
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Claude.claude_footer_shows_interrupt_hint(&pane),
+        None,
+        "the visible prefix of the busy hint makes idle unproven"
+    );
+}
+
+#[tokio::test]
 async fn t1254_other_queued_draft_in_composer_does_not_close_the_open_prompt() {
     let rig = make_t1021_rig(T1021OnEnter::Accept, true).await;
     let queued = "the separate native queued prompt";

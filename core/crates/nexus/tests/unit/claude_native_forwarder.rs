@@ -359,6 +359,24 @@ fn t1254_stop_cannot_settle_hook_when_native_input_was_already_ahead_at_snapshot
 }
 
 #[test]
+fn t1254_stop_can_settle_after_first_native_root_for_the_same_open_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = t937_owner(&path);
+    let stop = owner.open_turn_snapshot_for_stop().unwrap();
+
+    t937_write_rows(&path, &t937_native_rows()[..1]);
+    t937_poll(&owner, &path);
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::NativeOpen);
+    assert!(
+        owner.close_interrupted_open_turn_returned_to_composer(&stop),
+        "a delayed matching native root confirms the captured prompt, not a successor"
+    );
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::VerifiedIdle);
+}
+
+#[test]
 fn t937_native_interruption_respects_eof_history_and_exact_source_continuity() {
     for case in [
         "historical",
