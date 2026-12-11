@@ -342,6 +342,56 @@ describe("Gateway projection service", () => {
     expect((await db.execute("SELECT through_seq FROM projection_cursors")).rows[0]?.through_seq).toBe(4);
   });
 
+  // T-1004 (pop-os, 25,705 gap rows): the daemon's backlog overflowed, so it declares the loss and
+  // replays that same gap plus later events on every resync until the Gateway ACKs past the gap.
+  it("recovers from a daemon-declared loss gap instead of resyncing forever", async () => {
+    const db = await testDb();
+    let receive!: (frame: ProjectionFrame) => void;
+    const acks: number[] = [];
+    let resyncs = 0;
+    const lossGap: ProjectionFrame = {
+      t: "projection.gap",
+      gap: { daemonEpoch: "boot-1", afterSeq: 2, throughSeq: 5, reason: "backlog_overflow" },
+    };
+    const replay = () => { receive(lossGap); receive(messageFrame(6)); receive(messageFrame(7)); };
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(), close() {},
+      subscribeProjections(handlers) { receive = handlers.onFrame; return () => {}; },
+      ackProjection({ throughSeq }) { acks.push(throughSeq); },
+      resyncProjections() {
+        resyncs += 1;
+        if (resyncs < 50) queueMicrotask(replay);
+      },
+    }));
+    await service.start();
+    receive(messageFrame(1));
+    receive(messageFrame(2));
+    await waitFor(() => acks.includes(2));
+    replay();
+    await waitFor(() => acks.includes(7));
+    expect(resyncs).toBe(0);
+    expect(acks).toContain(5);
+    expect(service.status()).toMatchObject({ status: "ok", throughSeq: 7 });
+    expect((await db.execute("SELECT count(*) AS n FROM projection_gaps")).rows[0]?.n).toBe(1);
+  });
+
+  it("reports a stalled projection plainly while a sequence gap is unresolved", async () => {
+    const db = await testDb();
+    let receive!: (frame: ProjectionFrame) => void;
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(), close() {},
+      subscribeProjections(handlers) { receive = handlers.onFrame; return () => {}; },
+      ackProjection() {},
+      resyncProjections() {},
+    }));
+    await service.start();
+    receive(messageFrame(1));
+    await waitFor(() => service.status().throughSeq === 1);
+    receive(messageFrame(3));
+    await waitFor(() => service.status().status === "degraded");
+    expect(service.status()).toMatchObject({ lastError: "projection_stalled", throughSeq: 1 });
+  });
+
   it("reports degraded while a sequence gap is unresolved", async () => {
     const db = await testDb();
     let receive!: (frame: ProjectionFrame) => void;
@@ -454,7 +504,7 @@ describe("Gateway projection service", () => {
 
     expect(service.status()).toMatchObject({
       status: "degraded",
-      lastError: "projection_error",
+      lastError: "projection_stalled",
       throughSeq: 1,
     });
     expect((await db.execute("SELECT event_id FROM projection_quarantine")).rows)

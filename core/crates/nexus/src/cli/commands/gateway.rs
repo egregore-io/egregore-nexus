@@ -11,8 +11,8 @@ use nexus_common::{
 use nexus_contracts::{DaemonIpcCall, DaemonIpcRequest, DAEMON_IPC_PROTOCOL_VERSION};
 
 use crate::gateway_lifecycle::{
-    gateway_logs, gateway_status, restart_gateway, start_gateway, stop_gateway,
-    GatewayLifecycleError, GatewayRuntimeStatus, GatewayStatusReport,
+    format_projection_line, gateway_logs, gateway_status, restart_gateway, start_gateway,
+    stop_gateway, GatewayLifecycleError, GatewayRuntimeStatus, GatewayStatusReport,
 };
 use crate::gateway_service::{
     install_gateway_service, uninstall_gateway_service, GatewayServiceReport,
@@ -474,6 +474,9 @@ fn render_report(report: &GatewayStatusReport, json: bool, status_exit: bool) ->
                 retention.reclaimed_pages_total,
                 retention.last_prune_error.as_deref().unwrap_or("none"),
             );
+        }
+        if let Some(projection) = &report.projection {
+            println!("{}", format_projection_line(projection));
         }
     }
     if status_exit {

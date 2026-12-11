@@ -821,8 +821,9 @@ export class GatewayProjectionService {
       this.state.since = this.persistentAfterCommitSince;
       this.state.consecutiveFailures = Math.max(1, this.state.consecutiveFailures);
     } else if (this.sequenceGapSince !== null) {
+      // Frames past the cursor are waiting for a daemon replay; nothing new is projected.
       this.state.status = "degraded";
-      this.state.lastError = "projection_error";
+      this.state.lastError = "projection_stalled";
       this.state.since = this.sequenceGapSince;
       this.state.consecutiveFailures = Math.max(1, this.state.consecutiveFailures);
     } else if (this.unackedTailError !== null) {
@@ -947,7 +948,7 @@ export class GatewayProjectionService {
         }
         if (
           this.sequenceGapSince !== null
-          && (result.outcome === "applied" || result.outcome === "duplicate")
+          && (result.outcome === "applied" || result.outcome === "duplicate" || result.lossAccepted)
         ) {
           this.sequenceGapSince = null;
         }
