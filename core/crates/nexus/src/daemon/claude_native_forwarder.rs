@@ -200,6 +200,9 @@ pub(crate) struct ClaudeOpenTurnStopSnapshot {
     pub(crate) session_id: Option<String>,
     pub(crate) prompt_id: Option<String>,
     pub(crate) prompt: Option<String>,
+    /// Native-input fence: the newest native root input time seen at Stop. Newer native input
+    /// (even before its submit hook) invalidates the snapshot.
+    transcript_input_at_ms: Option<u64>,
 }
 
 pub(super) struct ClaudeActivity {
@@ -1652,6 +1655,7 @@ impl ClaudeTurnCompletion {
             session_id: open.session_id.clone(),
             prompt_id: open.prompt_id.clone(),
             prompt: open.prompt.clone(),
+            transcript_input_at_ms: state.transcript_input_at_ms,
         })
     }
     pub(crate) fn has_open_turn_at(&self, end_offset: u64) -> bool {
@@ -1673,6 +1677,11 @@ impl ClaudeTurnCompletion {
     ) -> bool {
         let mut state = self.activity.lock().unwrap();
         if !state.valid_owner || state.ambiguous {
+            return false;
+        }
+        // A newer native input that reached the transcript after Stop (possibly before its
+        // submit hook) means the screen witness may be about a different prompt: fail closed.
+        if state.transcript_input_at_ms != snapshot.transcript_input_at_ms {
             return false;
         }
         let matches_open = state.open.as_ref().is_some_and(|open| {

@@ -3354,27 +3354,20 @@ async fn reconcile_claude_pre_assistant_stop(
                 .claude_footer_shows_interrupt_hint(&full_screen)
                 == Some(false)
             {
+                // Only the captured open prompt's own text returning to the composer is evidence
+                // that this Stop ended it. A different tracked input (for example a natively
+                // queued prompt Escape moved into the composer) or an opaque paste placeholder
+                // is not proof about the foreground prompt.
                 let returned = match ClaudeRawPtyInput::COMPOSER_PROFILE
                     .strategy
                     .inspect_composer_draft(&full_screen, &non_dim)
                 {
                     nexus_pty::ComposerDraftState::Readable(draft) => {
                         open.prompt.as_deref().is_some_and(|prompt| {
-                            nexus_harness_claude::native::receipt::matches_submitted_prompt(
+                            nexus_harness_claude::native::input_recovery::matches_interrupted_composer_text(
                                 prompt, &draft,
                             )
-                        }) || completion
-                            .match_interrupted_readable(&draft, pre_stop_key_seq, None)
-                            .is_some()
-                    }
-                    nexus_pty::ComposerDraftState::Uncertain(_)
-                        if ClaudeRawPtyInput::COMPOSER_PROFILE
-                            .strategy
-                            .is_sole_paste_placeholder(&full_screen, &non_dim) =>
-                    {
-                        completion
-                            .match_interrupted_placeholder(pre_stop_key_seq, None)
-                            .is_some()
+                        })
                     }
                     _ => false,
                 };

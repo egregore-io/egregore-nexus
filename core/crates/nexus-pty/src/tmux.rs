@@ -79,8 +79,10 @@ impl TuiSubmitStrategy {
     }
 
     /// Inspect active footer rows strictly below a closed composer border for Claude's active-turn
-    /// interrupt hint (`esc to interrupt`). Returns `None` when no closed composer is visible
-    /// (mid-redraw or scrolled away), `Some(true)` while busy, and `Some(false)` when idle.
+    /// interrupt hint (`esc to interrupt`). Returns `Some(true)` while busy and `Some(false)` only
+    /// when genuine Claude footer chrome is visibly painted without the hint. A missing, clipped
+    /// or partially redrawn footer (or no closed composer) is `None`: absence of evidence is not
+    /// idle evidence.
     pub fn claude_footer_shows_interrupt_hint(self, pane: &str) -> Option<bool> {
         if self != Self::Claude {
             return None;
@@ -92,9 +94,10 @@ impl TuiSubmitStrategy {
         let lines: Vec<&str> = pane.lines().collect();
         let start = located.end_idx + 1;
         if start >= lines.len() {
-            return Some(false);
+            return None;
         }
         let limit = (start + 4).min(lines.len());
+        let mut footer_witnessed = false;
         for &line in &lines[start..limit] {
             if is_agy_pure_rule_border(line) {
                 break;
@@ -106,8 +109,9 @@ impl TuiSubmitStrategy {
             {
                 return Some(true);
             }
+            footer_witnessed |= claude_footer_line_matches(line);
         }
-        Some(false)
+        footer_witnessed.then_some(false)
     }
 
     /// Inspect active UI chrome (composer placeholder / footer / top detail header, never
