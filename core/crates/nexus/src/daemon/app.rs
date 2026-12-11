@@ -51,6 +51,7 @@ mod revive_headed;
 mod routing_recovery;
 mod runtime_registration;
 mod runtime_supervision;
+mod runtime_recovery;
 mod startup_revive;
 mod startup_revive_notices;
 pub(crate) mod stop_observation;

@@ -846,8 +846,15 @@ async fn handle_request_inner(
             .await
         }
         DaemonIpcCall::Query { method, params } => {
-            handle_query_boxed(state, request_id, request.caller, method, params, boot_secrets)
-                .await
+            handle_query_boxed(
+                state,
+                request_id,
+                request.caller,
+                method,
+                params,
+                boot_secrets,
+            )
+            .await
         }
     }
 }
@@ -1124,13 +1131,15 @@ async fn handle_query(
     }
     if matches!(
         method.as_str(),
-        "local.terminal.describe"
-            | "local.terminal.revivePlan"
-            | "local.terminal.switchSession"
+        "local.terminal.describe" | "local.terminal.revivePlan" | "local.terminal.switchSession"
     ) {
         return handle_local_terminal_query(state, request_id, caller, &method, &params).await;
     }
-    if method == "whoami" && caller.as_ref().is_some_and(is_local_operator_or_gateway_owner) {
+    if method == "whoami"
+        && caller
+            .as_ref()
+            .is_some_and(is_local_operator_or_gateway_owner)
+    {
         let caller = caller.expect("checked above");
         let (session_id, name) =
             if let Some(owner) = super::device_authority::gateway_owner_caller_from_ipc(&caller) {
@@ -1715,7 +1724,7 @@ async fn handle_local_lifecycle_status(
         Ok(row) => row.filter(|row| {
             matches!(
                 row.kind.as_str(),
-                harness::REVIVE | harness::RESTART | harness::STOP
+                harness::REVIVE | harness::RECOVER | harness::RESTART | harness::STOP
             )
         }),
         Err(error) => return store_failure(request_id, error.to_contract_error()),
@@ -3032,7 +3041,12 @@ async fn handle_local_device_authority_query(
                 Ok(policy) => policy,
                 Err(error) => return store_failure(request_id, error.to_contract_error()),
             };
-            let device = match req.device_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let device = match req
+                .device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(device_id) => match state.store.get_remote_device(device_id).await {
                     Ok(device) => device,
                     Err(error) => return store_failure(request_id, error.to_contract_error()),
@@ -3047,7 +3061,11 @@ async fn handle_local_device_authority_query(
                 }),
             )
         }
-        _ => failure(request_id, codes::METHOD_NOT_FOUND, "unknown deviceAuthority method"),
+        _ => failure(
+            request_id,
+            codes::METHOD_NOT_FOUND,
+            "unknown deviceAuthority method",
+        ),
     }
 }
 
@@ -3260,12 +3278,11 @@ async fn command_row_for_acceptance(
             now(),
         )
         .await?;
-        let device_authority_json = serde_json::to_string(&verified.authority).map_err(|error| {
-            ContractError {
+        let device_authority_json =
+            serde_json::to_string(&verified.authority).map_err(|error| ContractError {
                 code: codes::INTERNAL_ERROR,
                 message: format!("serialize device authority: {error}"),
-            }
-        })?;
+            })?;
         let canonical = DaemonIpcCaller {
             name: Some(verified.caller.name),
             project: verified.caller.project,
@@ -3293,7 +3310,12 @@ async fn command_row_for_acceptance(
         || is_gateway_transport_external_principal(&kind, &evidence)
         || is_gateway_local_bus_bridge_principal(&kind, &evidence)
         || is_gateway_delegated_peer_principal(&kind, &evidence)
-        || super::peer_delivery_failure::valid_request(&kind, &evidence, &params, idempotency_key.as_deref())
+        || super::peer_delivery_failure::valid_request(
+            &kind,
+            &evidence,
+            &params,
+            idempotency_key.as_deref(),
+        )
     {
         return Ok((
             command_row(Some(evidence), command_id, kind, params, idempotency_key),

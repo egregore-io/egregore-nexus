@@ -524,7 +524,8 @@ impl AppState {
         for id in ids {
             eligible.insert(id.clone(), self.is_agent_revive_eligible(&id).await?);
         }
-        self.ds()
+        let frozen = self
+            .ds()
             .mutate_startup_revive_checked_tx(label, now(), |plan, stopped| {
                 let boot_epoch = if is_boot {
                     epoch
@@ -624,7 +625,21 @@ impl AppState {
                 *plan = Some(frozen.clone());
                 Ok(frozen)
             })
-            .await
+            .await?;
+        for candidate in &frozen.candidates {
+            if candidate.reason_code.as_deref() != Some("operator_stopped") {
+                // Optional neutral metadata never gates boot recovery or resets its budget.
+                let _ = self
+                    .ds()
+                    .enroll_runtime_recovery_intent(
+                        &candidate.runtime_id,
+                        &candidate.agent_id,
+                        now(),
+                    )
+                    .await;
+            }
+        }
+        Ok(frozen)
     }
 
     pub(crate) async fn record_operator_stop_under_lease(
@@ -697,24 +712,9 @@ impl AppState {
                 }
             }
         }
-        let st = self.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                if st.startup_revive.shutdown.is_cancelled() {
-                    break;
-                }
-                if let Err(error) = st.enroll_live_supervision().await {
-                    tracing::warn!(target: "nexus::revive", %error, "supervision inventory failed closed");
-                } else {
-                    st.schedule_supervision_workers().await;
-                }
-                tokio::select! { biased;
-                    _ = st.startup_revive.shutdown.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                }
-            }
-        });
-        self.startup_revive.inner.lock().unwrap().tasks.push(task);
+        // One boot plan, one bounded recovery episode. Native readiness closes each worker;
+        // steady-state enrollment, exit watching and paced retry policy live outside Nexus.
+        self.schedule_supervision_workers().await;
     }
 
     fn schedule_supervision_workers(
@@ -727,13 +727,12 @@ impl AppState {
             let mut due_other = Vec::new();
             let mut due_app_server = Vec::new();
             for c in plan.candidates.into_iter().filter(|c| {
-                matches!(
-                    c.state,
-                    CState::Pending | CState::InProgress | CState::Respawned | CState::Adopted
-                ) || (c.state == CState::Failed
-                    && c.supervision.as_ref().is_some_and(|s| {
-                        s.report.state == Health::Backoff && s.report.next_retry_at_ms.is_some()
-                    }))
+                matches!(c.state, CState::Pending | CState::InProgress)
+                    || (c.state == CState::Failed
+                        && c.attempts < self.startup_revive.max_attempts
+                        && c.supervision
+                            .as_ref()
+                            .is_some_and(|s| s.report.state == Health::Backoff))
             }) {
                 if revive_route(Some(c.transport.as_str())) == ReviveRoute::CodexAppServer {
                     due_app_server.push(c);
@@ -3216,7 +3215,8 @@ mod tests {
                 alive.store(false, Ordering::SeqCst);
                 *health.lock().unwrap() = InputHealth::Dead;
             } else {
-                *health.lock().unwrap() = InputHealth::Unresponsive("screen lost during read".into());
+                *health.lock().unwrap() =
+                    InputHealth::Unresponsive("screen lost during read".into());
                 // Wait past original 200ms readiness budget while held inside presence read.
                 tokio::time::sleep(Duration::from_millis(220)).await;
             }
@@ -3229,7 +3229,10 @@ mod tests {
             if mode == "exit" {
                 assert!(matches!(step, AttemptStep::Retry(1, "crash_loop", _)));
             } else {
-                assert!(matches!(step, AttemptStep::Retry(1, "readiness_timeout", _)));
+                assert!(matches!(
+                    step,
+                    AttemptStep::Retry(1, "readiness_timeout", _)
+                ));
             }
             assert_eq!(
                 drain_online_status_events(&mut ws_rx, &sid),
@@ -3262,7 +3265,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn internal_presence_after_session_write_held_exit_and_unresponsive_compensate_without_emitting_online() {
+    async fn internal_presence_after_session_write_held_exit_and_unresponsive_compensate_without_emitting_online(
+    ) {
         use crate::daemon::services::presence::CheckedRecoveryTestHook;
 
         for mode in ["exit", "unresponsive"] {
@@ -3341,7 +3345,10 @@ mod tests {
             if mode == "exit" {
                 assert!(matches!(step, AttemptStep::Retry(1, "crash_loop", _)));
             } else {
-                assert!(matches!(step, AttemptStep::Retry(1, "readiness_timeout", _)));
+                assert!(matches!(
+                    step,
+                    AttemptStep::Retry(1, "readiness_timeout", _)
+                ));
             }
             assert_eq!(
                 drain_online_status_events(&mut ws_rx, &sid),
@@ -3830,11 +3837,7 @@ mod tests {
             .reserve_native(nexus_contracts::AgentId(aid.clone()), sid.clone(), &profile)
             .expect("reserve observer A");
         assert!(
-            state
-                .model_reporting
-                .commit_claim(&handle_a)
-                .await
-                .unwrap(),
+            state.model_reporting.commit_claim(&handle_a).await.unwrap(),
             "observer A must commit durable claim"
         );
         assert!(handle_a.bind_native_root("root-a"));
@@ -3927,7 +3930,10 @@ mod tests {
             .await
             .expect("managed compensation must complete")
             .unwrap();
-        assert!(matches!(step_a, AttemptStep::Retry(1, "readiness_timeout", _)));
+        assert!(matches!(
+            step_a,
+            AttemptStep::Retry(1, "readiness_timeout", _)
+        ));
         assert_eq!(drain_online_status_events(&mut ws_rx, &sid), 0);
         assert!(!state
             .loop_wiring
@@ -3954,7 +3960,10 @@ mod tests {
             "managed compensation must publish canonical stopped runtime projection"
         );
         assert!(
-            !handle_a.observe(configured_model_update("root-a", "gpt-5.4-stale-after-comp")),
+            !handle_a.observe(configured_model_update(
+                "root-a",
+                "gpt-5.4-stale-after-comp"
+            )),
             "managed compensation must close old observer A"
         );
 
@@ -3978,18 +3987,13 @@ mod tests {
 
         let alive_b = Arc::new(AtomicBool::new(true));
         let health_b = Arc::new(Mutex::new(InputHealth::Healthy));
-        state
-            .pty
-            .as_ref()
-            .unwrap()
-            .transport()
-            .bind(
-                sid.clone(),
-                Arc::new(ControllablePtyInput {
-                    alive: alive_b,
-                    health: health_b,
-                }),
-            );
+        state.pty.as_ref().unwrap().transport().bind(
+            sid.clone(),
+            Arc::new(ControllablePtyInput {
+                alive: alive_b,
+                health: health_b,
+            }),
+        );
         let witness_b = state
             .pty
             .as_ref()
@@ -4083,11 +4087,7 @@ mod tests {
             .model_reporting
             .reserve_native(nexus_contracts::AgentId(aid.clone()), sid.clone(), &profile)
             .expect("reserve observer A");
-        assert!(state
-            .model_reporting
-            .commit_claim(&handle_a)
-            .await
-            .unwrap());
+        assert!(state.model_reporting.commit_claim(&handle_a).await.unwrap());
         assert!(handle_a.bind_native_root("root-order-a"));
         assert!(state.model_reporting.activate(&handle_a, "root-order-a"));
 
@@ -4210,7 +4210,10 @@ mod tests {
             .await
             .expect("managed compensation must complete once lane releases")
             .unwrap();
-        assert!(matches!(step_a, AttemptStep::Retry(1, "readiness_timeout", _)));
+        assert!(matches!(
+            step_a,
+            AttemptStep::Retry(1, "readiness_timeout", _)
+        ));
         assert_eq!(drain_online_status_events(&mut ws_rx, &sid), 0);
         assert!(drain_stopped_runtime_projections(&mut frames, &sid) >= 1);
 
@@ -4231,26 +4234,17 @@ mod tests {
             .model_reporting
             .reserve_native(nexus_contracts::AgentId(aid.clone()), sid.clone(), &profile)
             .expect("reserve observer B after serialized stop");
-        assert!(state
-            .model_reporting
-            .commit_claim(&handle_b)
-            .await
-            .unwrap());
+        assert!(state.model_reporting.commit_claim(&handle_b).await.unwrap());
 
         let alive_b = Arc::new(AtomicBool::new(true));
         let health_b = Arc::new(Mutex::new(InputHealth::Healthy));
-        state
-            .pty
-            .as_ref()
-            .unwrap()
-            .transport()
-            .bind(
-                sid.clone(),
-                Arc::new(ControllablePtyInput {
-                    alive: alive_b,
-                    health: health_b,
-                }),
-            );
+        state.pty.as_ref().unwrap().transport().bind(
+            sid.clone(),
+            Arc::new(ControllablePtyInput {
+                alive: alive_b,
+                health: health_b,
+            }),
+        );
         let witness_b = state
             .pty
             .as_ref()
@@ -4281,7 +4275,10 @@ mod tests {
         assert!(matches!(step_b, AttemptStep::Done));
         assert!(handle_b.bind_native_root("root-order-b"));
         assert!(state.model_reporting.activate(&handle_b, "root-order-b"));
-        assert!(handle_b.observe(configured_model_update("root-order-b", "gpt-5.4-after-lane")));
+        assert!(handle_b.observe(configured_model_update(
+            "root-order-b",
+            "gpt-5.4-after-lane"
+        )));
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let rt = AgentRuntimes::new(&store)
@@ -4365,7 +4362,10 @@ mod tests {
             })
             .await
             .unwrap();
-        Sessions::new(&store).set_agent_id(&sid, &aid).await.unwrap();
+        Sessions::new(&store)
+            .set_agent_id(&sid, &aid)
+            .await
+            .unwrap();
         Sessions::new(&store)
             .set_presence(&sid, Presence::Offline)
             .await
@@ -4473,8 +4473,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn t1130_deferred_claude_cold_revive_attaches_model_observer_and_accepts_prompt_on_online()
-    {
+    async fn t1130_deferred_claude_cold_revive_attaches_model_observer_and_accepts_prompt_on_online(
+    ) {
         let (dir, state, store, mut row, _alive, health) =
             setup_headed_pty_state("s_t1130_claude_cold", 80, 2_000).await;
         let sid = row.session_id.clone();
@@ -4533,11 +4533,7 @@ mod tests {
             .await
             .unwrap();
 
-        let rev_before = owner
-            .observe_turn()
-            .stamp
-            .map(|s| s.revision)
-            .unwrap_or(0);
+        let rev_before = owner.observe_turn().stamp.map(|s| s.revision).unwrap_or(0);
         // Step 2: During the deferred readiness window, Claude emits its only cold-resume
         // SessionStart and the forwarder advances past it while runtime is still offline/inactive.
         {
