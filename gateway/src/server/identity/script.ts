@@ -117,7 +117,7 @@ function rowToPrincipal(row: CredentialRow): GatewayCallerIdentity | null {
     id: `script:${row.credentialId}`,
     name: str(m.actor_name) ?? "",
     project: str(m.actor_project) ?? "",
-    kind: Kind.Agent,
+    kind: Kind.App,
     locality: Locality.Local,
     tier: Tier.System,
     credentialFacet: "machine",

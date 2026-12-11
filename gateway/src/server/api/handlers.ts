@@ -1916,7 +1916,9 @@ export const ensureSystemIdentity: Handler = async (ctx) => {
         clientKey,
         runtimeCredential: ensured.credential,
         tier: Tier.System,
-        kind: Kind.Agent,
+        // The daemon grants tier system only to an app registration that proves the identity's
+        // runtime credential (nexus-identity register); kind agent is refused.
+        kind: Kind.App,
       },
       req.caller,
     ) as { sessionId?: unknown };
