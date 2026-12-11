@@ -2028,20 +2028,7 @@ impl AppState {
         {
             return;
         }
-        let before_epoch = self.ds().runtime_binding_epoch(rid).await.ok();
-        let absence = self
-            .ds()
-            .runtime_recovery_intent(rid)
-            .await
-            .ok()
-            .flatten()
-            .filter(|i| {
-                i.agent_id == aid
-                    && i.native_absence.as_ref().is_some_and(|proof| {
-                        proof.intent_revision == i.revision
-                            && Some(&proof.binding_epoch) == before_epoch.as_ref()
-                    })
-            });
+        let absence = self.confirmed_native_absence_revision(&row).await;
         if let Err(error) = self.presence.mark_transport_offline(&sid).await {
             tracing::warn!(
                 target: "nexus::revive",
@@ -2061,12 +2048,8 @@ impl AppState {
                 "failed to materialize not_responding presence for terminal failed revive candidate"
             );
         }
-        if let (Some(intent), Ok(binding_epoch)) =
-            (absence, self.ds().runtime_binding_epoch(rid).await)
-        {
-            let _ = self
-                .ds()
-                .attest_runtime_native_absence(rid, aid, intent.revision, &binding_epoch, now())
+        if let Some(revision) = absence {
+            self.carry_native_absence_after_retirement(&row, revision)
                 .await;
         }
     }

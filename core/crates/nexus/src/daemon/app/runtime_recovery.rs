@@ -178,6 +178,51 @@ impl AppState {
         Ok(RecoveryStatus::Exited)
     }
 
+    /// Caller holds the lifecycle lease. Only a matching prior positive cleanup receipt can
+    /// cross the daemon's own metadata-only retirement; absence is never inferred here.
+    pub(super) async fn confirmed_native_absence_revision(&self, row: &SessionRow) -> Option<u64> {
+        let intent = self
+            .ds()
+            .runtime_recovery_intent(&row.session_id.0)
+            .await
+            .ok()
+            .flatten()?;
+        let epoch = self
+            .ds()
+            .runtime_binding_epoch(&row.session_id.0)
+            .await
+            .ok()?;
+        (row.agent_id.as_deref() == Some(intent.agent_id.as_str())
+            && intent.desired == HarnessDesiredState::Running
+            && intent.native_absence.as_ref().is_some_and(|proof| {
+                proof.intent_revision == intent.revision && proof.binding_epoch == epoch
+            }))
+        .then_some(intent.revision)
+    }
+
+    /// Caller retains the same lifecycle lease across this exact no-spawn retirement. Stop,
+    /// replacement, intent revision and the new binding epoch still fence the store write.
+    pub(super) async fn carry_native_absence_after_retirement(
+        &self,
+        row: &SessionRow,
+        revision: u64,
+    ) {
+        let aid = row.agent_id.as_deref().unwrap_or_default();
+        if self
+            .is_runtime_replaced(aid, &row.session_id.0)
+            .await
+            .unwrap_or(true)
+        {
+            return;
+        }
+        if let Ok(epoch) = self.ds().runtime_binding_epoch(&row.session_id.0).await {
+            let _ = self
+                .ds()
+                .attest_runtime_native_absence(&row.session_id.0, aid, revision, &epoch, now())
+                .await;
+        }
+    }
+
     /// Exact failed native-open cleanup, observed outside the lease, may establish durable
     /// absence only after all existing intent, Stop, replacement and binding fences still match.
     pub(super) async fn attest_native_absence_after_cleanup(

@@ -174,7 +174,8 @@ impl AppState {
             }
         };
         if outcome != Unconfirmed {
-            self.revoke_mcp_hub_tokens_for_session(&row.session_id).await;
+            self.revoke_mcp_hub_tokens_for_session(&row.session_id)
+                .await;
             self.subagents.clear_runtime(&row.session_id.0);
             if let Some(gw) = self.ws.gateway_stream_publisher() {
                 gw.remove_session(&row.session_id);
@@ -294,6 +295,11 @@ impl AppState {
 
         let mut torn_down = 0;
         for row in agent_rows {
+            let _lease = self.acquire_revive_gate(&row).await;
+            // Shutdown's repeated metadata retirement advances binding epochs even for an
+            // already-absent owner. Carry only its existing exact cleanup receipt; do not
+            // manufacture absence for an untracked or uncertain native owner.
+            let absence = self.confirmed_native_absence_revision(&row).await;
             if let Some(w) = &self.loop_wiring {
                 w.teardown_session_transports(&row.session_id);
             }
@@ -327,6 +333,10 @@ impl AppState {
                         "daemon shutdown transport sweep could not stop runtime row"
                     );
                 }
+            }
+            if let Some(revision) = absence {
+                self.carry_native_absence_after_retirement(&row, revision)
+                    .await;
             }
             torn_down += 1;
         }
