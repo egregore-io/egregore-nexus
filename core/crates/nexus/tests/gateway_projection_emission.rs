@@ -875,6 +875,96 @@ mod gap_recovery_review {
             "resync alone evicted a committed message that was never sent: {:?}", next.gap,
         );
     }
+
+    #[tokio::test]
+    async fn t1004_r3_incremental_acks_finish_a_snapshot_that_fits_the_backlog() {
+        let store = Store::open(":memory:").await.unwrap();
+        store.migrate().await.unwrap();
+        seed_agent(&store, "a_one", Some("one"), "s_one").await;
+        seed_agent(&store, "a_two", Some("two"), "s_two").await;
+        let config = GatewayProjectionBacklogConfig {
+            delivery_mode: GatewayProjectionDeliveryMode::Buffered,
+            max_events: 4,
+            max_bytes: 1_000_000,
+            batch_events: 1,
+        };
+        let empty = BufferedSink(GatewayProjectionBacklog::with_epoch(config.clone(), EPOCH));
+        republish_projection_state(&store, &empty).await;
+        assert_eq!(empty.0.stats().events, 2, "both snapshot rows fit");
+        assert_eq!(empty.0.stats().deferred, 0, "fixture is not an oversized snapshot");
+
+        let sink = BufferedSink(GatewayProjectionBacklog::with_epoch(config, EPOCH));
+        let backlog = &sink.0;
+        for i in 1..=5 {
+            let id = format!("message:{i}");
+            backlog.append(&id, GatewayProjectionKind::MessageAccepted, 1,
+                serde_json::json!({"messageId": id}));
+        }
+        let gap = backlog.replay_batch().gap.unwrap();
+        assert_eq!(gap.through_seq, 1);
+        backlog.ack(&GatewayProjectionAck { daemon_epoch: EPOCH.into(), through_seq: 1 }).unwrap();
+        assert!(backlog.take_resync_required());
+        republish_projection_state(&store, &sink).await;
+
+        // No further messages arrive. Let the resync worker run after every ordinary ACK before
+        // the next ACK arrives, which leaves a one-slot window as long as the worker refills it.
+        let mut identities = Vec::new();
+        let mut event_seqs = Vec::new();
+        for _ in 0..20 {
+            let replay = backlog.replay_batch();
+            assert!(replay.gap.is_none(), "resync must not introduce more loss");
+            let Some(event) = replay.events.first() else { break };
+            event_seqs.push(event.seq);
+            if event.kind == GatewayProjectionKind::IdentityUpserted {
+                identities.push(event.payload["agentId"].as_str().unwrap().to_owned());
+            }
+            backlog.ack(&GatewayProjectionAck {
+                daemon_epoch: EPOCH.into(), through_seq: event.seq,
+            }).unwrap();
+            if backlog.take_resync_required() {
+                republish_projection_state(&store, &sink).await;
+            }
+        }
+        assert!(event_seqs.starts_with(&[2, 3, 4, 5]), "all retained messages drain");
+        assert!(
+            identities.iter().any(|id| id == "a_one") && identities.iter().any(|id| id == "a_two"),
+            "ordinary advancing ACKs must deliver both rows; got {identities:?}, seqs {event_seqs:?}",
+        );
+    }
+
+    #[test]
+    fn t1004_r3_extended_gap_preserves_resync_for_previously_delivered_loss() {
+        let backlog = GatewayProjectionBacklog::with_epoch(
+            GatewayProjectionBacklogConfig {
+                delivery_mode: GatewayProjectionDeliveryMode::Buffered,
+                max_events: 2,
+                max_bytes: 1_000_000,
+                batch_events: 2,
+            },
+            EPOCH,
+        );
+        let append = |i| {
+            let id = format!("message:{i}");
+            backlog.append(&id, GatewayProjectionKind::MessageAccepted, 1,
+                serde_json::json!({"messageId": id}));
+        };
+        for i in 1..=3 { append(i); }
+        let replay = backlog.replay_batch();
+        assert_eq!(replay.gap.unwrap().through_seq, 1);
+        assert_eq!(replay.events.iter().map(|e| e.seq).collect::<Vec<_>>(), [2, 3]);
+
+        // Seq 1 was delivered only as a loss boundary. Seq 2 was delivered as a fact, but is
+        // evicted before the ordered ACKs for that boundary and fact are processed.
+        append(4);
+        backlog.ack(&GatewayProjectionAck { daemon_epoch: EPOCH.into(), through_seq: 1 }).unwrap();
+        let wake_for_gap = backlog.take_resync_required();
+        backlog.ack(&GatewayProjectionAck { daemon_epoch: EPOCH.into(), through_seq: 2 }).unwrap();
+        let wake_after_delivered_fact = backlog.take_resync_required();
+        assert!(
+            wake_for_gap || wake_after_delivered_fact,
+            "ACKing a real loss boundary must schedule recovery even if overflow extended it",
+        );
+    }
 }
 
 #[tokio::test]
