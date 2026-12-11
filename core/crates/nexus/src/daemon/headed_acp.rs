@@ -275,13 +275,21 @@ pub fn attach_with_requests(
         .as_ref()
         .map(|broker| broker.subscribe(&target.session_id.0));
     let HeadedUpdateSource { feed, watermark } = updates;
+    let initial_projection_watermark = if port.uses_native_result() {
+        watermark()
+    } else {
+        0
+    };
     let scope = Arc::new(Scope {
         port,
         requests,
         watermark,
         session_id: target.session_id.0.clone(),
         runtime_id: target.runtime_id.0.clone(),
-        state: Mutex::default(),
+        state: Mutex::new(State {
+            last_projected_event_id: initial_projection_watermark,
+            ..State::default()
+        }),
         changed: Notify::new(),
         retired: CancellationToken::new(),
     });
@@ -371,6 +379,8 @@ struct State {
     next_prompt: u64,
     /// Highest `stream_event_id` processed for this session on this attachment.
     last_seen_event_id: i64,
+    /// Highest event whose frame (if any) has already been enqueued for ACP.
+    last_projected_event_id: i64,
     /// Bridged broker requests awaiting a client JSON-RPC response on this attachment.
     pending_requests: HashSet<String>,
     /// Request ids forwarded on this attachment and not yet observed settled.
@@ -461,6 +471,7 @@ struct Pending {
     /// Authoritative publication `stream_event_id` watermark captured at native acceptance.
     /// Only a `TurnEnd` with `stream_event_id > accepted_after_event_id` completes this prompt.
     accepted_after_event_id: Option<i64>,
+    native_result: Option<(i64, NativeTurnResult)>,
     cancel_requested: bool,
 }
 
@@ -622,6 +633,42 @@ impl Scope {
         if let Some(update) = update {
             self.update(update);
         }
+        if self.port.uses_native_result() {
+            let mut state = self.state.lock().unwrap();
+            state.last_projected_event_id = state.last_projected_event_id.max(stream_event_id);
+            if let Some(prompt) = state.prompt.take() {
+                state.prompt = self.settle_native_result_locked(&mut state, prompt);
+            }
+        }
+    }
+
+    fn settle_native_result_locked(&self, state: &mut State, prompt: Pending) -> Option<Pending> {
+        if self.check(state).is_err() {
+            return None;
+        }
+        let Some((project_through, result)) = prompt.native_result else {
+            return Some(prompt);
+        };
+        if project_through > state.last_projected_event_id {
+            return Some(prompt);
+        }
+        match (prompt.accepted_after_event_id.is_some(), result) {
+            (true, NativeTurnResult::Completed | NativeTurnResult::Cancelled) => {
+                let stop = if result == NativeTurnResult::Completed {
+                    "end_turn"
+                } else {
+                    "cancelled"
+                };
+                self.result_locked(state, &prompt.id, json!({"stopReason": stop}));
+            }
+            (true, NativeTurnResult::Failed) => {
+                self.error_locked(state, &prompt.id, "native processing failed", json!({}));
+            }
+            _ => {
+                self.error_locked(state, &prompt.id, "native processing outcome unknown", json!({}));
+            }
+        }
+        None
     }
 
     fn on_turn_end(&self, stream_event_id: i64) {
@@ -948,33 +995,15 @@ impl TurnAcceptanceObserver for Observer {
     }
 
     async fn native_result(&self, result: NativeTurnResult) {
-        self.with_prompt(|scope, state, prompt| {
+        self.with_prompt(|scope, state, mut prompt| {
             if !scope.port.uses_native_result() {
                 return Some(prompt);
             }
-            match (prompt.accepted_after_event_id.is_some(), result) {
-                (true, NativeTurnResult::Completed | NativeTurnResult::Cancelled) => {
-                    let stop = if result == NativeTurnResult::Completed {
-                        "end_turn"
-                    } else {
-                        "cancelled"
-                    };
-                    scope.result_locked(state, &prompt.id, json!({"stopReason": stop}));
-                }
-                (true, NativeTurnResult::Failed) => scope.error_locked(
-                    state,
-                    &prompt.id,
-                    "native processing failed",
-                    json!({}),
-                ),
-                _ => scope.error_locked(
-                    state,
-                    &prompt.id,
-                    "native processing outcome unknown",
-                    json!({}),
-                ),
-            }
-            None
+            // The native adapter has published its output before this signal,
+            // but the ACP subscription may not yet have consumed that output.
+            // Use publication only as a delivery barrier, not terminal evidence.
+            prompt.native_result.get_or_insert(((scope.watermark)(), result));
+            scope.settle_native_result_locked(state, prompt)
         });
     }
 
@@ -1066,6 +1095,7 @@ impl Sender {
             id: id.clone(),
             serial,
             accepted_after_event_id: None,
+            native_result: None,
             cancel_requested: false,
         });
         drop(state);
