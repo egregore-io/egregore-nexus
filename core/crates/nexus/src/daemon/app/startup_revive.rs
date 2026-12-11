@@ -727,14 +727,21 @@ impl AppState {
             let mut due_other = Vec::new();
             let mut due_app_server = Vec::new();
             for c in plan.candidates.into_iter().filter(|c| {
-                matches!(c.state, CState::Pending | CState::InProgress)
-                    || (c.state == CState::Failed
-                        && c.attempts < self.startup_revive.max_attempts
+                matches!(
+                    c.state,
+                    CState::Pending | CState::InProgress | CState::Failed
+                )
+            }) {
+                // Capped/permanently failed rows get an adoption-only boot probe, bypassing
+                // shared-server preparation that could create a new process outside their cap.
+                let cold_allowed = c.state != CState::Failed
+                    || (c.attempts < self.startup_revive.max_attempts
                         && c.supervision
                             .as_ref()
-                            .is_some_and(|s| s.report.state == Health::Backoff))
-            }) {
-                if revive_route(Some(c.transport.as_str())) == ReviveRoute::CodexAppServer {
+                            .is_some_and(|s| s.report.state == Health::Backoff));
+                if revive_route(Some(c.transport.as_str())) == ReviveRoute::CodexAppServer
+                    && cold_allowed
+                {
                     due_app_server.push(c);
                 } else {
                     due_other.push(c);
@@ -954,6 +961,39 @@ impl AppState {
         let sd = self.startup_revive.shutdown.clone();
         let mut last_hold_reason: Option<&'static str> = None;
         while !sd.is_cancelled() {
+            // A capped row may already have an exact live binding (e.g. adoption racing boot
+            // capture). Observe it under the existing lease without charging or resetting a cap.
+            if let Some(lease) = self.lock_cand(&aid, &rid).await {
+                if let Some(c) = self
+                    .load_cand(&epoch, &rid)
+                    .await
+                    .filter(|c| c.agent_id == aid && c.state == CState::Failed)
+                {
+                    if let Ok(Some(row)) = Sessions::new(&self.store)
+                        .find_by_session_id(&SessionId(rid.clone()))
+                        .await
+                    {
+                        if row.agent_id.as_deref() == Some(aid.as_str())
+                            && self.is_agent_revive_eligible(&aid).await.unwrap_or(false)
+                            && !self.is_stopped_checked(&rid, &aid).await.unwrap_or(true)
+                            && !self.is_runtime_replaced(&aid, &rid).await.unwrap_or(true)
+                            && self.is_runtime_alive_for_revive(&row)
+                        {
+                            self.mark_surviving_adopted_locked(
+                                &lease,
+                                &epoch,
+                                &rid,
+                                &aid,
+                                c.state,
+                                c.attempts,
+                                c.supervision.as_ref().map(|s| s.generation),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+            }
             // A surviving exact host needs an attachment, not another launch attempt. Probe it
             // before a persisted cooldown/cap can strand it after graceful runtime-row retirement.
             self.adopt_surviving_host_before_retry(&epoch, &rid, &aid)
@@ -4966,6 +5006,60 @@ mod t1096_tests {
             probe.spawns.load(Ordering::SeqCst),
             1,
             "adoption must not spawn any additional process"
+        );
+
+        wait_for(Duration::from_secs(2), || async {
+            !state
+                .startup_revive
+                .inner
+                .lock()
+                .unwrap()
+                .workers
+                .contains(sid)
+        })
+        .await;
+        DaemonState::new(&store)
+            .mutate_startup_revive_checked_tx("capped_live_adoption", now(), |plan, _| {
+                let c = plan
+                    .as_mut()
+                    .unwrap()
+                    .candidates
+                    .iter_mut()
+                    .find(|c| c.runtime_id == sid)
+                    .unwrap();
+                c.state = CState::Failed;
+                c.supervision_transition(
+                    Health::Backoff,
+                    Some(nexus_contracts::RuntimeSupervisionReason::RetryLimit),
+                    3,
+                    now(),
+                    Some(now() + 60_000),
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        state
+            .startup_revive
+            .supervision_started
+            .store(false, Ordering::SeqCst);
+        state.start_startup_revive_coordinator().await;
+        wait_for(Duration::from_secs(2), || async {
+            state
+                .load_cand("boot_t1096_live", sid)
+                .await
+                .is_some_and(|c| c.state == CState::Adopted)
+        })
+        .await;
+        let adopted = state.load_cand("boot_t1096_live", sid).await.unwrap();
+        assert_eq!(
+            adopted.attempts, 4,
+            "a capped live-owner adoption cannot refill the budget"
+        );
+        assert_eq!(
+            probe.spawns.load(Ordering::SeqCst),
+            1,
+            "adoption-only boot must not spawn a process"
         );
 
         state.shutdown_startup_revive_coordinator().await;
