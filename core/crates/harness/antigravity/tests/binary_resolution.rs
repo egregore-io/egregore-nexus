@@ -5,8 +5,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use nexus_agent::adapter::engine::build_new_session_request;
 use nexus_agent::{Adapter, LaunchCtx};
 use nexus_harness_antigravity::{antigravity_command_in_context, AntigravityAdapter};
+use nexus_harness_antigravity::native::bridge::SKILL_MD;
 
 async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -53,6 +55,36 @@ fn write_executable(path: &Path, body: &str) {
     }
     std::fs::write(path, body).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
+async fn t771_headless_agy_uses_the_builtin_bus_skill_and_existing_acp_mcp() {
+    let _lock = env_lock().await;
+    let root = temp_dir("t771");
+    let binary = root.join("agy-fixture");
+    write_executable(&binary, "#!/bin/sh\nexit 0\n");
+    let ctx = LaunchCtx {
+        cwd: Some(root.to_string_lossy().into_owned()),
+        env: vec![
+            ("NEXUS_ANTIGRAVITY_ACP_CMD".into(), binary.to_string_lossy().into_owned()),
+            ("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL".into(), "0".into()),
+            ("NEXUS_SKIP_AGENT_SKILL_INSTALL".into(), "0".into()),
+        ],
+        bus_name: Some("agy-fixture".into()),
+        bus_project: Some("fixture-project".into()),
+        ..Default::default()
+    };
+    let request = serde_json::to_value(build_new_session_request(ctx.cwd.as_deref(), &ctx)).unwrap();
+    let adapter = AntigravityAdapter::new(ctx);
+    let skill = std::fs::read_to_string(root.join(".agents/skills/nexus-bus/SKILL.md"));
+    let has_headed_plugin = root.join(".agents/plugins").exists();
+    std::fs::remove_dir_all(&root).unwrap();
+
+    assert_eq!(request["mcpServers"].as_array().unwrap().len(), 1);
+    assert_eq!(request["mcpServers"][0]["name"], "nexus-bus");
+    assert_eq!(skill.expect("the headless workspace includes Nexus bus instructions"), SKILL_MD);
+    assert!(!has_headed_plugin, "ACP must not install the headed plugin");
+    assert!(!adapter.command().args.iter().any(|arg| arg == "--settings"));
 }
 
 #[cfg(unix)]
