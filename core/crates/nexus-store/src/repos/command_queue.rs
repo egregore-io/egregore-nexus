@@ -742,6 +742,36 @@ async fn correlation_owned(
     else {
         return Ok(false);
     };
+    let is_owner_peer = requester.tier == Tier::Agent
+        && requester.access.as_deref() == Some("peer:owner")
+        && requester.locality == nexus_contracts::Locality::Trusted
+        && requester.agent_id.is_none()
+        && requester.client_key.is_none()
+        && requester
+            .name
+            .as_deref()
+            .is_some_and(|n| crate::peer_caller::parse_qualified_peer_name(n).is_some())
+        && matches!(
+            (
+                requester
+                    .session_id
+                    .as_deref()
+                    .and_then(crate::peer_caller::parse_peer_identity),
+                requester
+                    .principal_id
+                    .as_deref()
+                    .and_then(crate::peer_caller::parse_peer_identity),
+            ),
+            (Some((session_ns, _)), Some((principal_ns, _))) if session_ns == principal_ns
+        );
+    let expected_tier = if is_owner_peer {
+        "peer_owner"
+    } else {
+        match requester.tier {
+            Tier::Admin => "admin",
+            Tier::Agent => "agent",
+        }
+    };
     if caller.project != requester.project
         || requester.kind != Kind::Human
         || caller
@@ -749,11 +779,7 @@ async fn correlation_owned(
             .as_deref()
             .and_then(nexus_contracts::entity_kind::parse)
             != Some((requester.locality, requester.kind))
-        || caller.caller_tier.as_deref()
-            != Some(match requester.tier {
-                Tier::Admin => "admin",
-                Tier::Agent => "agent",
-            })
+        || caller.caller_tier.as_deref() != Some(expected_tier)
     {
         return Ok(false);
     }
@@ -783,6 +809,13 @@ async fn correlation_owned(
             .is_some_and(|p| p.starts_with("owner:") && p.len() > 6)
     {
         return Ok(caller.caller_session_id == requester.session_id
+            && caller.caller_runtime_id == requester.runtime_id
+            && caller.caller_principal_id == requester.principal_id
+            && caller.caller_client_key.is_none());
+    }
+    if is_owner_peer {
+        return Ok(Some(caller.caller_name.as_str()) == requester.name.as_deref()
+            && caller.caller_session_id == requester.session_id
             && caller.caller_runtime_id == requester.runtime_id
             && caller.caller_principal_id == requester.principal_id
             && caller.caller_client_key.is_none());
