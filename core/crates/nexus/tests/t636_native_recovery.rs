@@ -450,10 +450,18 @@ fn qualify(harness: &str) {
         journal.iter().filter(|r| r["phase"] == "input").count() == 1
             && journal.iter().filter(|r| r["phase"] == "completed").count() == 1
     });
+    let mut last_delivery_facts = String::new();
     wait_for(
         "daemon settles the actual native receipt as delivered",
         || {
             let rows = controller.deliveries();
+            let facts = serde_json::to_string(&rows.iter().map(|row| json!({
+                "recipient":row["recipient_session"],"state":row["state"],"errorCode":row["error_code"]
+            })).collect::<Vec<_>>()).unwrap();
+            if facts != last_delivery_facts {
+                eprintln!("T636_NATIVE_DELIVERY harness={harness} facts={facts}");
+                last_delivery_facts = facts;
+            }
             rows.iter().any(|row| {
                 row["recipient_session"] == controller.sid
                     && matches!(row["state"].as_str(), Some("delivered" | "acked"))
