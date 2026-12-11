@@ -2041,6 +2041,7 @@ export function makeDispatch(deps: DispatchDeps) {
       messagePost,
       commands,
       daemonQuery: deps.daemonQuery,
+      credentialDb: deps.db,
       sourceRegistry: deps.sourceRegistry,
       hooks: deps.hookDiagnostics?.(),
       hookDecisions: deps.hookDecisions ?? getSharedHookDecisionsClient(),

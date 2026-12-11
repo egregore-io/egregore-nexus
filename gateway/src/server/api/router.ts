@@ -170,6 +170,7 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: "/system-identities/:name", projection: { read: "local.system.show" }, handler: h.getSystemIdentity },
   { method: "POST", pattern: "/system-identities/:name/revoke", projection: { command: "local.system.revoke" }, handler: h.revokeSystemIdentity },
   { method: "POST", pattern: "/system-identities/:name/restore", projection: { command: "local.system.restore" }, handler: h.restoreSystemIdentity },
+  { method: "POST", pattern: "/system-identities/:name/ensure", projection: { command: "local.system.ensure", status: 201 }, handler: h.ensureSystemIdentity },
   { method: "GET", pattern: "/agents/:id/runtimes", projection: { read: "agent.runtimes" }, handler: h.getAgentRuntimes },
   { method: "GET", pattern: "/runtimes", projection: { read: "agent.runtimes" }, handler: h.getRuntimes },
   { method: "GET", pattern: "/hooks", projection: { read: "hooks.list" }, handler: h.getHooks },

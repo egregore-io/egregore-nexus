@@ -12,7 +12,7 @@
 // Command-ingress params are contract-shaped: if a Zod schema stops matching the
 // DTO the daemon expects, this file fails to compile instead of silently
 // drifting from the wire contract.
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { gatewayPushEvents } from "@server/agui/pushEventsBus.mjs";
 import type { Client } from "@libsql/client";
 import { boundAcpGrants } from "@server/acp/authority";
@@ -121,7 +121,13 @@ import {
   agentLifecycleSchema,
   agentLifecycleStatusQuerySchema,
   lifecycleExactIdSchema,
+  systemIdentityEnsureSchema,
 } from "./schemas";
+import {
+  issueScriptCredential,
+  latestScriptBinding,
+  revokeScriptCredentials,
+} from "@server/identity/script";
 import {
   listThreads,
   threadHistory,
@@ -1856,8 +1862,93 @@ export const listSystemIdentities: Handler = (ctx) =>
 export const getSystemIdentity: Handler = (ctx) =>
   systemIdentityQuery(ctx, "local.system.show", { name: ctx.params.name ?? "" }, ctx.params.name);
 
-export const revokeSystemIdentity: Handler = (ctx) =>
-  systemIdentityQuery(ctx, "local.system.revoke", { name: ctx.params.name ?? "" }, ctx.params.name);
+export const revokeSystemIdentity: Handler = async (ctx) => {
+  // The daemon revokes its own credentials; the Gateway revokes the script credentials it issued.
+  // Check the credentials store first so a revoke never half-applies.
+  assertSystemIdentityOperator(ctx.req.caller);
+  const credentialDb = requireCredentialDb(ctx.deps);
+  const res = await systemIdentityQuery(
+    ctx, "local.system.revoke", { name: ctx.params.name ?? "" }, ctx.params.name,
+  );
+  const agentId = (res.body as { agentId?: unknown } | undefined)?.agentId;
+  if (typeof agentId !== "string" || !agentId) {
+    throw new GatewayError(502, "daemon revoke returned no agentId");
+  }
+  await revokeScriptCredentials(await credentialDb(), agentId, nowMs(ctx.deps));
+  return res;
+};
+
+/**
+ * Create or refresh a system identity and hand its script one Gateway `script` credential. The
+ * daemon runtime credential that `local.system.ensure` returns is spent here to register the
+ * identity's daemon session and is never returned.
+ */
+export const ensureSystemIdentity: Handler = async (ctx) => {
+  const { deps, req } = ctx;
+  assertSystemIdentityOperator(req.caller);
+  const name = parseSystemIdentityName(ctx.params.name);
+  const body = parseBody(ctx, systemIdentityEnsureSchema);
+  const credentialDb = requireCredentialDb(deps);
+  if (!deps.daemonQuery) throw new GatewayError(503, "daemon IPC query is unavailable");
+  let ensured: { agentId?: unknown; name?: unknown; credential?: unknown };
+  try {
+    ensured = await deps.daemonQuery("local.system.ensure", { name, fingerprint: body.fingerprint }, req.caller);
+  } catch (err) {
+    const mapped = mapDaemonQueryError(err);
+    throw mapped.code === -32003 ? new GatewayError(404, mapped.message) : mapped;
+  }
+  const agentId = typeof ensured?.agentId === "string" ? ensured.agentId : "";
+  const displayName = typeof ensured?.name === "string" ? ensured.name : name;
+  if (!agentId) throw new GatewayError(502, "daemon ensure returned no agentId");
+  const db = await credentialDb();
+  const now = nowMs(deps);
+  let binding: { sessionId: string; clientKey: string } | null;
+  if (typeof ensured.credential === "string" && ensured.credential) {
+    const clientKey = `ck_${randomBytes(24).toString("base64url")}`;
+    const registered = await requireCommands(deps).submit(
+      COMMAND_KINDS.identityRegister,
+      {
+        agentId,
+        name: displayName,
+        harness: "other",
+        harnessSessionId: `hs_${clientKey}`,
+        project: req.caller.project,
+        clientKey,
+        runtimeCredential: ensured.credential,
+        tier: Tier.System,
+        kind: Kind.Agent,
+      },
+      req.caller,
+    ) as { sessionId?: unknown };
+    if (typeof registered?.sessionId !== "string" || !registered.sessionId) {
+      throw new GatewayError(502, "daemon registration returned no sessionId");
+    }
+    binding = { sessionId: registered.sessionId, clientKey };
+  } else {
+    binding = await latestScriptBinding(db, agentId, now);
+  }
+  if (!binding) {
+    throw new GatewayError(
+      409,
+      "system identity already has a daemon credential the Gateway did not issue; revoke and restore it, then ensure again",
+    );
+  }
+  const issued = await issueScriptCredential(
+    db,
+    { agentId, name: displayName, project: req.caller.project, ...binding },
+    { now },
+  );
+  return ok({ agentId, name: displayName, token: issued.token }, 201);
+};
+
+function requireCredentialDb(deps: ApiDeps): NonNullable<ApiDeps["credentialDb"]> {
+  if (!deps.credentialDb) throw new GatewayError(503, "the Gateway credential store is unavailable");
+  return deps.credentialDb;
+}
+
+function nowMs(deps: ApiDeps): number {
+  return (deps.now ?? Date.now)();
+}
 
 export const restoreSystemIdentity: Handler = (ctx) =>
   systemIdentityQuery(ctx, "local.system.restore", { name: ctx.params.name ?? "" }, ctx.params.name);

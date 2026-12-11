@@ -224,6 +224,8 @@ export interface ApiDeps {
   messagePost?: MessagePostSender;
   /** Optional generic command sender for migrated writes. */
   commands?: CommandIntentSender;
+  /** The writable Gateway store that holds the one `credentials` table (script credentials). */
+  credentialDb?: () => Promise<Pick<Client, "execute">>;
   /** Typed daemon identity seam for source metadata and HMAC credentials. */
   sourceRegistry?: SourceRegistryReader;
   /** Read-only diagnostics for the Gateway-owned message-hook service. */

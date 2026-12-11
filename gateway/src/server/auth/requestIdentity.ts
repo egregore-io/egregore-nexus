@@ -10,6 +10,7 @@ import {
 import { verifyGatewayLocalBusToken } from "../gateway/discovery";
 import { currentHuman } from "../identity/human";
 import { currentBearer } from "../identity/bearer";
+import { currentScript } from "../identity/script";
 import { parseCookies } from "../http/cookies";
 import { tierFromToken } from "./principal";
 import {
@@ -443,6 +444,9 @@ export async function identityFromBearer(token: string, deps: GatewayIdentityDep
     } catch {
       return null;
     }
+  }
+  if (token.startsWith("nx_script_")) {
+    try { return await currentScript(token, { db: await deps.db(), now: deps.now ?? Date.now }); } catch { return null; }
   }
   try { return await currentBearer(token, { db: await deps.db(), now: deps.now ?? Date.now }); } catch { return null; }
 }
