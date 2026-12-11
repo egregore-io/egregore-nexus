@@ -855,8 +855,39 @@ async fn r7_pending_production_model_observer_discovers_off_mutex_and_respects_s
 
 #[tokio::test]
 async fn t158_daemon_resume_preserves_headless_acp_agy_session_id_mode_backend_and_cwd() {
+    tokio::time::timeout(Duration::from_secs(30), async {
     use crate::cli::read_client::ReadClient;
     use nexus_contracts::Tier;
+
+    struct ResumingMockAdapter {
+        inner: nexus_agent::MockAdapter,
+        resumed_id: Mutex<Option<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl nexus_agent::Adapter for ResumingMockAdapter {
+        async fn open_session(&self) -> Result<(), nexus_common::NexusError> {
+            self.inner.open_session().await
+        }
+        async fn resume(&self, native_session_id: &str) -> Result<(), nexus_common::NexusError> {
+            *self.resumed_id.lock().unwrap() = Some(native_session_id.to_string());
+            self.inner.resume(native_session_id).await
+        }
+        async fn inject(
+            &self,
+            prompt: String,
+        ) -> Result<(), nexus_agent::adapter::AdapterInjectError> {
+            self.inner.inject(prompt).await
+        }
+        async fn stream_updates(
+            &self,
+        ) -> Result<Vec<nexus_agent::adapter::StreamEvent>, nexus_common::NexusError> {
+            self.inner.stream_updates().await
+        }
+        async fn acp_session_id(&self) -> Option<String> {
+            self.resumed_id.lock().unwrap().clone()
+        }
+    }
 
     let root = tempfile::tempdir().unwrap();
     let project_cwd = root.path().join("original-project");
@@ -869,7 +900,8 @@ async fn t158_daemon_resume_preserves_headless_acp_agy_session_id_mode_backend_a
             .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
-    // Register a hermetic fake ACP adapter for `agy` that records the exact launch cwd.
+    // Register a hermetic fake ACP adapter for `agy` that records the exact launch cwd
+    // and confirms the resumed native session root.
     let captured_cwds: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let captured_for_factory = captured_cwds.clone();
     let mut registry = nexus_agent::AdapterRegistry::new();
@@ -877,11 +909,16 @@ async fn t158_daemon_resume_preserves_headless_acp_agy_session_id_mode_backend_a
         &hid("agy"),
         Arc::new(move |ctx| {
             captured_for_factory.lock().unwrap().push(ctx.cwd.clone());
-            Arc::new(nexus_agent::MockAdapter::new())
+            Arc::new(ResumingMockAdapter {
+                inner: nexus_agent::MockAdapter::new(),
+                resumed_id: Mutex::new(None),
+            })
         }),
     );
 
-    let state = AppState::wire_pty_with_registry(store.clone(), &Config::default(), registry);
+    let mut config = Config::default();
+    config.revive_on_startup = false;
+    let state = AppState::wire_pty_with_registry(store.clone(), &config, registry);
     state.wait_for_runtime_identity_ready().await.unwrap();
 
     let session = SessionId("s_agy_acp_158".into());
@@ -986,4 +1023,7 @@ async fn t158_daemon_resume_preserves_headless_acp_agy_session_id_mode_backend_a
         attach_plan.spawn.harness_args,
         vec!["--conversation".to_string(), "conv-agy-acp-158".to_string()]
     );
+    })
+    .await
+    .expect("T-158 daemon resume test must finish within 30s");
 }

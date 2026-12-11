@@ -11396,9 +11396,15 @@ async fn wait_for_opencode_plugin_ready_raw(
         }
         if !mux.is_alive() {
             tokio::time::sleep(OPENCODE_PLUGIN_READY_POLL).await;
+            let last = screen.last_contents();
+            let output = if last.trim().is_empty() {
+                mux.last_screen_text()
+            } else {
+                last
+            };
             return Err(with_last_screen_output(
                 "mux PTY exited before OpenCode plugin reported ready",
-                &screen.contents(),
+                &output,
             ));
         }
         if Instant::now() >= deadline {

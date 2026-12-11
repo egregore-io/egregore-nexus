@@ -444,7 +444,11 @@ pub fn reap_with_pinned_handle<H>(
     code
 }
 
-fn reap_child_loop(shared_reaper: &Arc<HostShared>, child: Box<dyn portable_pty::Child + Send + Sync>) {
+fn reap_child_loop(
+    shared_reaper: &Arc<HostShared>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    reader_done: Arc<(Mutex<bool>, std::sync::Condvar)>,
+) {
     #[cfg(unix)]
     let code = {
         let mut child = child;
@@ -488,6 +492,23 @@ fn reap_child_loop(shared_reaper: &Arc<HostShared>, child: Box<dyn portable_pty:
         &shared_reaper.reap_guard,
         child,
     );
+    // Allow the PTY reader thread to finish draining final child output before emitting Exit.
+    let (done_lock, done_cv) = &*reader_done;
+    let mut done = done_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let drain_deadline = Instant::now() + Duration::from_millis(150);
+    while !*done {
+        let Some(remaining) = drain_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let (guard, timeout) = done_cv
+            .wait_timeout(done, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        done = guard;
+        if timeout.timed_out() {
+            break;
+        }
+    }
+    drop(done);
     shared_reaper.mark_child_exited(code);
 }
 
@@ -611,6 +632,8 @@ where
     });
 
     // Dedicated blocking PTY output reader thread.
+    let reader_done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let reader_done_tx = reader_done.clone();
     let shared_reader = shared.clone();
     std::thread::Builder::new()
         .name("mux-pty-reader".into())
@@ -649,6 +672,9 @@ where
             }
             // PTY EOF/error ends output streaming only; child process exit authority belongs
             // strictly to `mux-child-reaper` (`child.wait()`).
+            let (done_lock, done_cv) = &*reader_done_tx;
+            *done_lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            done_cv.notify_all();
         })
         .map_err(|e| MuxError::Spawn(format!("spawn mux-pty-reader: {e}")))?;
 
@@ -660,7 +686,7 @@ where
             .0
             .take()
             .expect("child still owned by setup guard");
-        reap_child_loop(&shared_reaper, child);
+        reap_child_loop(&shared_reaper, child, reader_done);
     }))
     .map_err(|e| MuxError::Spawn(format!("spawn mux-child-reaper: {e}")))?;
 
@@ -692,6 +718,27 @@ where
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;
+                }
+            }
+        }
+    }
+
+    // If the child exited before the spawning client could connect and observe its final
+    // screen/exit state, keep accepting briefly so initial attach succeeds instead of timing out.
+    if shared.next_client_id.load(Ordering::Relaxed) == 1 {
+        let initial_attach_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(initial_attach_deadline) => break,
+                accept_res = listener.accept() => {
+                    if let Ok(stream) = accept_res {
+                        let shared_client = shared.clone();
+                        tokio::spawn(async move {
+                            let _ = handle_client(shared_client, stream).await;
+                        });
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        break;
+                    }
                 }
             }
         }
