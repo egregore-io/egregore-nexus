@@ -47,12 +47,13 @@ pub use native_bootstrap::{
 };
 
 use agent_client_protocol::schema::v1::{
-    CancelNotification, ContentBlock, EnvVariable, HttpHeader, InitializeRequest, LoadSessionRequest,
-    McpServer as SchemaMcpServer, McpServerHttp, McpServerStdio, NewSessionRequest, PermissionOptionKind,
-    PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome, SessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest,
-    StopReason, TextContent, ToolCallStatus, ToolKind,
+    CancelNotification, ContentBlock, EnvVariable, HttpHeader, InitializeRequest,
+    LoadSessionRequest, McpServer as SchemaMcpServer, McpServerHttp, McpServerStdio,
+    NewSessionRequest, PermissionOptionKind, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    ResumeSessionRequest, SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, TextContent, ToolCallStatus,
+    ToolKind,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{Agent, Client, ConnectionTo, Dispatch, Handled};
@@ -2255,9 +2256,7 @@ impl AcpEngine {
         let evidence = self.evidence.lock().unwrap();
         match evidence.state {
             TurnState::VerifiedIdle => true,
-            TurnState::Unknown => {
-                evidence.current_request.is_none() && !evidence.older_unresolved
-            }
+            TurnState::Unknown => evidence.current_request.is_none() && !evidence.older_unresolved,
             TurnState::NativeOpen | TurnState::Unavailable => false,
         }
     }
@@ -2442,8 +2441,8 @@ impl AcpEngine {
         &self,
         prompt: String,
     ) -> Result<super::NativeSteerOutcome, super::NativeSteerError> {
-        use nexus_contracts::{codes, ContractError};
         use super::{NativeSteerError, NativeSteerOutcome};
+        use nexus_contracts::{codes, ContractError};
 
         if !self.supports_native_steer() {
             return Err(NativeSteerError::Unsupported);
@@ -2541,8 +2540,8 @@ impl AcpEngine {
         &self,
         prompt: String,
     ) -> Result<super::NativeSteerOutcome, super::NativeSteerError> {
-        use nexus_contracts::{codes, ContractError};
         use super::{NativeSteerError, NativeSteerOutcome};
+        use nexus_contracts::{codes, ContractError};
 
         if self.active_turn_steers.lock().unwrap().is_none() {
             return Ok(NativeSteerOutcome::PromptRequired);
@@ -3144,10 +3143,7 @@ impl AcpEngine {
             .as_ref()
             .map(|h| h.as_str().to_owned())
             .unwrap_or_else(|| "unknown".to_string());
-        let authorized_hook_context = self
-            .hook_context
-            .as_ref()
-            .filter(|ctx| ctx.has_authority());
+        let authorized_hook_context = self.hook_context.as_ref().filter(|ctx| ctx.has_authority());
         let has_hook_context_authority = authorized_hook_context.is_some();
         let effective_hook_record_port = authorized_hook_context
             .map(|ctx| ctx.record_port.clone())
@@ -3346,6 +3342,7 @@ impl AcpEngine {
             Ok(None) => tracing::warn!(
                 target: "nexus::approval_mode",
                 candidates = spec,
+                advertised = %self.advertised_session_mode_ids().join("|"),
                 "the ACP session advertises none of the requested approval modes; left unchanged"
             ),
             Err(error) => tracing::warn!(
@@ -3358,6 +3355,33 @@ impl AcpEngine {
     }
 
     /// Try each `|`-separated mode id in order; returns the id that took effect.
+    /// The mode ids the live ACP session advertises (`modes.availableModes` and the mode
+    /// config option's values), for diagnostics when no requested approval mode matches.
+    pub fn advertised_session_mode_ids(&self) -> Vec<String> {
+        let state = self.native_state.lock().unwrap();
+        let Some(session) = state.session.as_ref() else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = session["modes"]["availableModes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["id"].as_str().map(str::to_owned))
+            .collect();
+        for opt in session["configOptions"].as_array().into_iter().flatten() {
+            if opt["category"].as_str() == Some("mode") || opt["id"].as_str() == Some("mode") {
+                for value in opt["options"].as_array().into_iter().flatten() {
+                    if let Some(id) = value["value"].as_str() {
+                        if !ids.iter().any(|known| known == id) {
+                            ids.push(id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        ids
+    }
+
     pub async fn apply_session_mode_candidates(
         &self,
         spec: &str,
@@ -3370,7 +3394,11 @@ impl AcpEngine {
         Ok(None)
     }
 
-    async fn new_session_unmoded(&self, cwd: Option<&str>, ctx: &LaunchCtx) -> Result<(), NexusError> {
+    async fn new_session_unmoded(
+        &self,
+        cwd: Option<&str>,
+        ctx: &LaunchCtx,
+    ) -> Result<(), NexusError> {
         let _config = self.config_lock.lock().await;
         validate_launch_config_for_ctx(ctx).map_err(NexusError::Invalid)?;
         let req = build_new_session_request_for_capabilities(cwd, ctx, self.supports_mcp_http());
@@ -3453,8 +3481,12 @@ impl AcpEngine {
         let _config = self.config_lock.lock().await;
         validate_launch_config_for_ctx(ctx).map_err(NexusError::Invalid)?;
         let session_id = SessionId::new(resume_key);
-        let request =
-            build_load_session_request_for_capabilities(resume_key, cwd, ctx, self.supports_mcp_http());
+        let request = build_load_session_request_for_capabilities(
+            resume_key,
+            cwd,
+            ctx,
+            self.supports_mcp_http(),
+        );
         {
             let mut guard = self.conn.lock().await;
             let live = guard
@@ -4039,9 +4071,7 @@ impl AcpEngine {
                     )
                 } else if strict && response.stop_reason == StopReason::Cancelled {
                     (
-                        Err(
-                            NexusError::Adapter("strict ACP prompt was cancelled".into()).into(),
-                        ),
+                        Err(NexusError::Adapter("strict ACP prompt was cancelled".into()).into()),
                         "turn/error",
                         serde_json::json!({
                             "nativeSessionId": acp_session.as_ref(),
@@ -4183,9 +4213,7 @@ impl AcpEngine {
             Ok(TurnEnd::Cancelled) => {
                 if strict {
                     (
-                        Err(
-                            NexusError::Adapter("strict ACP prompt was interrupted".into()).into(),
-                        ),
+                        Err(NexusError::Adapter("strict ACP prompt was interrupted".into()).into()),
                         "turn/error",
                         serde_json::json!({
                             "nativeSessionId": acp_session.as_ref(),
@@ -4950,12 +4978,10 @@ pub fn bus_mcp_servers_for_capabilities(
                             .iter()
                             .map(|(k, v)| EnvVariable::new(k.clone(), v.clone()))
                             .collect();
-                        let stdio = McpServerStdio::new(
-                            name.clone(),
-                            std::path::PathBuf::from(command),
-                        )
-                            .args(args.clone())
-                            .env(env_vars);
+                        let stdio =
+                            McpServerStdio::new(name.clone(), std::path::PathBuf::from(command))
+                                .args(args.clone())
+                                .env(env_vars);
                         servers.push(SchemaMcpServer::Stdio(stdio));
                     }
                     nexus_contracts::LaunchMcpServerSpec::Http { url, headers } => {
@@ -5353,7 +5379,10 @@ fn acp_session_update_hook_metadata(
                 "status".into(),
                 serde_json::json!(tool_status_token(tc.status)),
             );
-            Some(("session/update.tool_call", serde_json::Value::Object(payload)))
+            Some((
+                "session/update.tool_call",
+                serde_json::Value::Object(payload),
+            ))
         }
         SessionUpdate::ToolCallUpdate(tcu) => {
             // Only emit coarse status transitions; skip content-only streaming tool chunks.
@@ -5380,7 +5409,10 @@ fn acp_session_update_hook_metadata(
             Some(("session/update.plan", serde_json::Value::Object(payload)))
         }
         SessionUpdate::CurrentModeUpdate(mode_update) => {
-            payload.insert("updateKind".into(), serde_json::json!("current_mode_update"));
+            payload.insert(
+                "updateKind".into(),
+                serde_json::json!("current_mode_update"),
+            );
             if let Some(mode_id) = bounded_lifecycle_token(mode_update.current_mode_id.0.as_ref()) {
                 payload.insert("modeId".into(), serde_json::Value::String(mode_id));
             }
@@ -5418,7 +5450,10 @@ fn acp_session_update_hook_metadata(
             ))
         }
         SessionUpdate::SessionInfoUpdate(_) => {
-            payload.insert("updateKind".into(), serde_json::json!("session_info_update"));
+            payload.insert(
+                "updateKind".into(),
+                serde_json::json!("session_info_update"),
+            );
             Some((
                 "session/update.session_info",
                 serde_json::Value::Object(payload),
@@ -5436,13 +5471,9 @@ fn acp_session_update_hook_metadata(
 
 const MAX_PERMISSION_RAW_INPUT_BYTES: usize = 8 * 1024;
 
-fn bound_permission_raw_input(
-    raw_input: Option<serde_json::Value>,
-) -> Option<serde_json::Value> {
+fn bound_permission_raw_input(raw_input: Option<serde_json::Value>) -> Option<serde_json::Value> {
     let value = raw_input?;
-    if serde_json::to_vec(&value)
-        .is_ok_and(|bytes| bytes.len() <= MAX_PERMISSION_RAW_INPUT_BYTES)
-    {
+    if serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() <= MAX_PERMISSION_RAW_INPUT_BYTES) {
         return Some(value);
     }
     match value {
