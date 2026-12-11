@@ -356,3 +356,152 @@ fn new_backlog_represents_a_restart_with_a_new_empty_epoch_and_no_persistence() 
         );
     }
 }
+
+#[test]
+fn undersized_cap_does_not_strand_small_resync_rows() {
+    let backlog = GatewayProjectionBacklog::with_epoch(
+        GatewayProjectionBacklogConfig {
+            delivery_mode: GatewayProjectionDeliveryMode::Buffered,
+            max_events: 4,
+            max_bytes: 512,
+            batch_events: 1,
+        },
+        "boot-test",
+    );
+    assert!(matches!(
+        backlog.append(
+            "resync:oversized",
+            GatewayProjectionKind::IdentityUpserted,
+            1,
+            serde_json::json!({"agentId": "a_large", "blob": "x".repeat(1024)}),
+        ),
+        AppendProjection::Deferred
+    ));
+    assert_eq!(backlog.stats().events, 0);
+    assert!(matches!(
+        backlog.append(
+            "resync:small",
+            GatewayProjectionKind::IdentityUpserted,
+            1,
+            serde_json::json!({"agentId": "a_small"}),
+        ),
+        AppendProjection::Buffered(_)
+    ));
+}
+
+// T-1004: events evicted behind an overflow gap (for example identity.upserted and thread.declared
+// while the Gateway was down) are never replayed. Once the Gateway ACKs past that loss boundary,
+// the daemon must republish current state, so the backlog requests a resync exactly then.
+#[test]
+fn acking_past_an_overflow_gap_requests_a_state_resync() {
+    let backlog = GatewayProjectionBacklog::with_epoch(config(2, 100_000, 10), "boot-a");
+    for id in ["m1", "m2", "m3", "m4"] {
+        append(&backlog, id, GatewayProjectionKind::MessageAccepted, "x");
+    }
+    assert!(
+        !backlog.take_resync_required(),
+        "no resync while the loss is still unacknowledged (the Gateway may be down)"
+    );
+
+    let replay = backlog.replay_batch();
+    let gap = replay.gap.expect("overflow declares a loss gap");
+    assert_eq!((gap.after_seq, gap.through_seq), (0, 2));
+    assert_eq!(
+        backlog.ack(&GatewayProjectionAck {
+            daemon_epoch: "boot-a".into(),
+            through_seq: 2,
+        }),
+        Ok(0)
+    );
+    assert!(backlog.take_resync_required());
+    assert!(
+        !backlog.take_resync_required(),
+        "resync scheduling is edge-triggered"
+    );
+
+    // An ordinary ACK with no gap involved never requests a resync.
+    assert_eq!(
+        backlog.ack(&GatewayProjectionAck {
+            daemon_epoch: "boot-a".into(),
+            through_seq: 4,
+        }),
+        Ok(2)
+    );
+    assert!(!backlog.take_resync_required());
+}
+
+#[test]
+fn ack_of_delivered_then_evicted_events_shrinks_the_unsent_gap() {
+    let backlog = GatewayProjectionBacklog::with_epoch(config(2, 100_000, 2), "boot-a");
+    for id in ["m1", "m2"] {
+        append(&backlog, id, GatewayProjectionKind::MessageAccepted, id);
+    }
+    assert_eq!(
+        backlog
+            .replay_batch()
+            .events
+            .iter()
+            .map(|e| e.seq)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    for id in ["m3", "m4"] {
+        append(&backlog, id, GatewayProjectionKind::MessageAccepted, id);
+    }
+    // seq 1 and 2 were delivered, then evicted behind a not-yet-sent gap.
+    backlog
+        .ack(&GatewayProjectionAck {
+            daemon_epoch: "boot-a".into(),
+            through_seq: 1,
+        })
+        .unwrap();
+    let replay = backlog.replay_batch();
+    let gap = replay
+        .gap
+        .expect("seq 2 is still unacknowledged and evicted");
+    assert_eq!((gap.after_seq, gap.through_seq), (1, 2));
+    assert_eq!(
+        replay.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        [3, 4]
+    );
+    assert!(!backlog.take_resync_required());
+}
+
+#[test]
+fn republished_state_is_deferred_instead_of_evicting_retained_events() {
+    let backlog = GatewayProjectionBacklog::with_epoch(config(2, 100_000, 2), "boot-a");
+    for id in ["m1", "m2"] {
+        append(&backlog, id, GatewayProjectionKind::MessageAccepted, id);
+    }
+    assert!(matches!(
+        append(
+            &backlog,
+            "resync:identity:a1:x",
+            GatewayProjectionKind::IdentityUpserted,
+            "a1"
+        ),
+        AppendProjection::Deferred
+    ));
+    let stats = backlog.stats();
+    assert_eq!(
+        (stats.events, stats.gaps, stats.deferred, stats.next_seq),
+        (2, 0, 1, 2)
+    );
+    assert!(backlog.take_resync_required());
+    backlog.replay_batch();
+    backlog
+        .ack(&GatewayProjectionAck {
+            daemon_epoch: "boot-a".into(),
+            through_seq: 2,
+        })
+        .unwrap();
+    assert!(matches!(
+        append(
+            &backlog,
+            "resync:identity:a1:y",
+            GatewayProjectionKind::IdentityUpserted,
+            "a1"
+        ),
+        AppendProjection::Buffered(_)
+    ));
+}

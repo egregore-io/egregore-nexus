@@ -268,6 +268,8 @@ pub struct GatewayStreamPublisher {
     projection_backlog: GatewayProjectionBacklog,
     hook_bridge: crate::daemon::gateway_hook_bridge::GatewayHookBridge,
     agent_hook: GatewayAgentHook,
+    /// Wakes the durable state republisher after the Gateway accepts a loss boundary (T-1004).
+    state_resync: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,6 +342,7 @@ impl GatewayStreamPublisher {
             projection_backlog,
             hook_bridge: crate::daemon::gateway_hook_bridge::GatewayHookBridge::default(),
             agent_hook: GatewayAgentHook::default(),
+            state_resync: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -391,7 +394,8 @@ impl GatewayStreamPublisher {
                     self.projection_backlog.note_live_drop();
                 }
             }
-            AppendProjection::Duplicate => {}
+            // A deferred republish is retried after the next ACK frees capacity.
+            AppendProjection::Duplicate | AppendProjection::Deferred => {}
         }
         outcome
     }
@@ -423,7 +427,24 @@ impl GatewayStreamPublisher {
         &self,
         mode: GatewayProjectionDeliveryMode,
     ) -> GatewayProjectionModeTransition {
-        self.projection_backlog.set_delivery_mode(mode)
+        let transition = self.projection_backlog.set_delivery_mode(mode);
+        self.request_state_resync_if_required();
+        transition
+    }
+
+    /// The notifier [`crate::daemon::projection_state_resync`] waits on.
+    pub fn state_resync_notifier(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.state_resync)
+    }
+
+    /// Wake the state republisher once if the backlog lost events the Gateway can no longer
+    /// receive (an ACKed overflow gap, or a switch into buffered mode with a fresh epoch).
+    pub fn request_state_resync_if_required(&self) -> bool {
+        let required = self.projection_backlog.take_resync_required();
+        if required {
+            self.state_resync.notify_one();
+        }
+        required
     }
 
     fn projection_replay_batch(
@@ -859,6 +880,7 @@ where
                         Ok(GatewayStreamClientFrame::ProjectionAck { ack }) => {
                             match publisher.ack_projection(&ack) {
                                 Ok(_) => {
+                                    publisher.request_state_resync_if_required();
                                     // One replay window may contain many events. An ACK inside that
                                     // window only trims its settled prefix; replaying immediately would
                                     // resend the unacknowledged tail after every event and grow the

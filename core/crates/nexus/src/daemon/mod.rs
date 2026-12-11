@@ -22,6 +22,7 @@ pub mod gateway_agent_hook;
 pub mod gateway_hook_bridge;
 pub mod gateway_projection_backlog;
 pub mod gateway_stream_socket;
+pub mod projection_state_resync;
 pub mod harness_launch;
 pub mod headed_acp;
 pub mod hermes_gateway;
