@@ -223,6 +223,10 @@ impl ControlClient {
         Ok(response)
     }
 
+    pub fn core_epoch(&self) -> u64 {
+        self.core_epoch
+    }
+
     pub async fn launch(
         &self,
         instance_id: &str,
@@ -244,6 +248,20 @@ impl ControlClient {
     ) -> Result<Value, ControlClientError> {
         self.execute_json_op(
             ProxyControlOperation::Renew,
+            instance_id,
+            payload,
+            self.request_timeout_ms,
+        )
+        .await
+    }
+
+    pub async fn rebind(
+        &self,
+        instance_id: &str,
+        payload: &Value,
+    ) -> Result<Value, ControlClientError> {
+        self.execute_json_op(
+            ProxyControlOperation::Rebind,
             instance_id,
             payload,
             self.request_timeout_ms,

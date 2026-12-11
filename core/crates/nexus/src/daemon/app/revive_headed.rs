@@ -2064,11 +2064,40 @@ impl AppState {
                 }
             }
             RevivePlan::AdoptMux(m) => {
-                let u = sup()?
+                let supervisor = sup()?;
+                let mut claude_proxy_attached = false;
+                if m.kind.as_str() == "claude"
+                    && crate::daemon::proxy_control::claude_route::proxy_claude_enabled()
+                {
+                    match crate::daemon::proxy_control::claude_route::restore_proxy_route(
+                        self,
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        &m.row.session_id.0,
+                    )
+                    .await
+                    {
+                        Ok(route) => {
+                            supervisor.attach_claude_proxy_route(m.row.session_id.clone(), route);
+                            claude_proxy_attached = true;
+                        }
+                        Err(error) => {
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                }
+                match supervisor
                     .prepare_adopted_mux(&m.row.session_id, headed_runtime_kind(&m.kind))
                     .await
-                    .map_err(map_pty_spawn_error)?;
-                Ok(Some(UnpublishedRuntime::AdoptedMux(m, u)))
+                {
+                    Ok(u) => Ok(Some(UnpublishedRuntime::AdoptedMux(m, u))),
+                    Err(err) => {
+                        if claude_proxy_attached {
+                            let _ = supervisor.detach_claude_proxy_route(&m.row.session_id);
+                        }
+                        Err(map_pty_spawn_error(err))
+                    }
+                }
             }
         }
     }

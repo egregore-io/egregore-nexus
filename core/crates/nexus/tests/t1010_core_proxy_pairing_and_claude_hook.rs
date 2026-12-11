@@ -9,7 +9,9 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nexus::daemon::proxy_control::claude_route::prepare_claude_proxy_route;
+use nexus::daemon::proxy_control::claude_route::{
+    prepare_claude_proxy_route, restore_proxy_route,
+};
 use nexus::daemon::{command_worker, daemon_ipc, AppState};
 use nexus_common::{new_proxy_opaque_id, sha256_hex, Config};
 use nexus_contracts::{
@@ -579,6 +581,107 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
     assert_eq!(
         retired_status2, 503,
         "sync-killed supervisor route must refuse subsequent requests: {retired_body2}"
+    );
+
+    // 11. Graceful daemon restart preserving a surviving mux child (T-1010 r3):
+    //     prepare a route under core_epoch=1, serve a real Claude request (acking the first
+    //     witness), simulate graceful shutdown (drop without retire), bump core_epoch=2, restore
+    //     the lease via Control v1 rebind, and prove the inherited ANTHROPIC_BASE_URL still serves
+    //     requests until explicit retire (after which restore fails closed).
+    let route3 = prepare_claude_proxy_route(
+        &state,
+        "a_headed_claude_3",
+        "s_headed_claude_3",
+        "r_headed_claude_3",
+    )
+    .await
+    .expect("prepare third headed Claude proxy route for warm-restart adoption");
+    let url_path3 = route3
+        .base_url
+        .strip_prefix(&format!("http://127.0.0.1:{model_port}"))
+        .unwrap()
+        .to_string();
+    let messages_path3 = format!("{url_path3}/v1/messages");
+    let (pre_restart_status, pre_restart_body) = http1_post_json(
+        model_port,
+        &messages_path3,
+        &[
+            ("x-api-key", "sk-ant-native-live"),
+            ("anthropic-version", "2023-06-01"),
+        ],
+        &claude_req_body,
+    )
+    .await;
+    assert_eq!(
+        pre_restart_status, 200,
+        "pre-restart request must succeed: {pre_restart_body}"
+    );
+    // Give the background witness_ack a moment to persist firstRequestWitnessId before shutdown.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Graceful daemon shutdown with surviving mux child: drop route without retiring.
+    drop(route3);
+
+    // Warm daemon restart bumps core_epoch from 1 -> 2.
+    DaemonState::new(&state.store)
+        .set_boot_epoch("boot_t1010_e2e_warm_restart", 2)
+        .await
+        .expect("bump boot epoch for warm restart");
+
+    let restored_route = restore_proxy_route(
+        &state,
+        "a_headed_claude_3",
+        "s_headed_claude_3",
+        "r_headed_claude_3",
+    )
+    .await
+    .expect("restore_proxy_route must rebind surviving Claude route across warm restart");
+    assert_eq!(
+        restored_route.base_url,
+        format!("http://127.0.0.1:{model_port}{url_path3}")
+    );
+
+    // Adopted child's inherited ANTHROPIC_BASE_URL continues working under the restored lease.
+    let (post_restart_status, post_restart_body) = http1_post_json(
+        model_port,
+        &messages_path3,
+        &[
+            ("x-api-key", "sk-ant-native-live"),
+            ("anthropic-version", "2023-06-01"),
+        ],
+        &claude_req_body,
+    )
+    .await;
+    assert_eq!(
+        post_restart_status, 200,
+        "post-restart adopted route must serve requests: {post_restart_body}"
+    );
+
+    // Explicit retire cleans up the restored route (using bumped ownershipRevision=2) and its
+    // persisted record; subsequent requests fail 503 and re-adoption fails closed.
+    restored_route
+        .retire()
+        .await
+        .expect("retire restored route cleanly");
+    let (retired_status3, retired_body3) =
+        http1_post_json(model_port, &messages_path3, &[], &claude_req_body).await;
+    assert_eq!(
+        retired_status3, 503,
+        "retired restored route must refuse subsequent requests: {retired_body3}"
+    );
+    let err = restore_proxy_route(
+        &state,
+        "a_headed_claude_3",
+        "s_headed_claude_3",
+        "r_headed_claude_3",
+    )
+    .await
+    .err()
+    .expect("restore_proxy_route must fail closed once route record is retired/missing");
+    assert!(
+        err.message.contains("proxy_unavailable"),
+        "expected proxy_unavailable on missing/retired route record, got: {}",
+        err.message
     );
 
     let _ = proxy_child.kill().await;
