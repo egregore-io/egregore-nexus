@@ -223,4 +223,21 @@ describe("T-1250: explicit fromSelf on DM/thread history and aguiConversation pa
       })),
     ).toEqual(expected);
   });
+
+  it("uses the same legacy name fallback in both history mappers", () => {
+    const rows = [
+      { messageId: "legacy-case", from: "earl", fromKind: "human", body: "legacy row", when: 1 },
+      { messageId: "explicit-false", from: "earl", fromKind: "human", fromSelf: false, body: "not self", when: 2 },
+      { messageId: "agent-same-name", from: "earl", fromKind: "agent", body: "agent row", when: 3 },
+    ];
+    const you = { who: "Earl", glyph: "E" };
+    const agui = aguiHistoryToPane(rows, you);
+    const rest = messageHistoryToPane(rows, you);
+    expect(Boolean(agui[0]?.isYou)).toBe(Boolean(rest[0]?.isYou));
+    expect(Boolean(agui[0]?.isYou)).toBe(true);
+    expect(Boolean(agui[1]?.isYou)).toBe(false);
+    expect(Boolean(rest[1]?.isYou)).toBe(false);
+    expect(Boolean(agui[2]?.isYou)).toBe(false);
+    expect(Boolean(rest[2]?.isYou)).toBe(false);
+  });
 });
