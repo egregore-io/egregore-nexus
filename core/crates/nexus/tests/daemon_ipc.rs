@@ -3356,7 +3356,7 @@ async fn t1261_tier_change_applies_immediately_with_stale_client_tier_env() {
 }
 
 #[tokio::test]
-async fn t1084_owner_peer_prompt_lookup_and_restart_recovery_correlation() {
+async fn t1084_owner_peer_prompt_lookup_and_reconnect_recovery_correlation() {
     let state = state().await;
     DaemonState::new(&state.store)
         .set_boot_epoch("boot_t1084_r3", 1)
@@ -3458,7 +3458,8 @@ async fn t1084_owner_peer_prompt_lookup_and_restart_recovery_correlation() {
         enqueue_resp.error
     );
 
-    // 2. Same-client clientMessageId lookup succeeds and marks correlationOwned=true.
+    // 2. Same-client clientMessageId lookup via verified Gateway envelope + nested peer:owner
+    //    requester succeeds and marks correlationOwned=true.
     let lookup_resp = daemon_ipc::handle_request(
         &state,
         "boot-token",
@@ -3466,7 +3467,7 @@ async fn t1084_owner_peer_prompt_lookup_and_restart_recovery_correlation() {
             version: DAEMON_IPC_PROTOCOL_VERSION,
             token: "boot-token".into(),
             request_id: "t1084-peer-lookup".into(),
-            caller: Some(owner_peer_caller.clone()),
+            caller: Some(queue_operator()),
             call: DaemonIpcCall::Query {
                 method: "local.sessionQueue.read".into(),
                 params: serde_json::json!({
@@ -3491,8 +3492,8 @@ async fn t1084_owner_peer_prompt_lookup_and_restart_recovery_correlation() {
     assert_eq!(lookup_cmds[0]["commandId"], "cmd_t1084_peer_1");
     assert_eq!(lookup_cmds[0]["correlationOwned"], serde_json::json!(true));
 
-    // 3. Restart/reconnect recovery: fresh snapshot + eventsAfter under same peer:owner caller
-    //    report correlationOwned=true for the peer's own intent.
+    // 3. Reconnect/read recovery: fresh snapshot + eventsAfter via Gateway envelope with nested
+    //    peer:owner requester report correlationOwned=true for the peer's own intent.
     let snapshot_resp = daemon_ipc::handle_request(
         &state,
         "boot-token",
@@ -3500,7 +3501,7 @@ async fn t1084_owner_peer_prompt_lookup_and_restart_recovery_correlation() {
             version: DAEMON_IPC_PROTOCOL_VERSION,
             token: "boot-token".into(),
             request_id: "t1084-peer-snapshot".into(),
-            caller: Some(owner_peer_caller.clone()),
+            caller: Some(queue_operator()),
             call: DaemonIpcCall::Query {
                 method: "local.sessionQueue.read".into(),
                 params: serde_json::json!({
@@ -3526,7 +3527,7 @@ async fn t1084_owner_peer_prompt_lookup_and_restart_recovery_correlation() {
             version: DAEMON_IPC_PROTOCOL_VERSION,
             token: "boot-token".into(),
             request_id: "t1084-peer-events".into(),
-            caller: Some(owner_peer_caller.clone()),
+            caller: Some(queue_operator()),
             call: DaemonIpcCall::Query {
                 method: "local.sessionQueue.read".into(),
                 params: serde_json::json!({
@@ -3548,7 +3549,8 @@ async fn t1084_owner_peer_prompt_lookup_and_restart_recovery_correlation() {
     assert_eq!(peer_ev["correlationOwned"], serde_json::json!(true));
 
     // 4. Negative controls:
-    //    (a) Different peer:owner does NOT own correlation and gets empty clientMessageId lookup.
+    //    (a) Different peer:owner nested under Gateway envelope does NOT own correlation and gets
+    //        empty clientMessageId lookup.
     let foreign_lookup = daemon_ipc::handle_request(
         &state,
         "boot-token",
@@ -3556,7 +3558,7 @@ async fn t1084_owner_peer_prompt_lookup_and_restart_recovery_correlation() {
             version: DAEMON_IPC_PROTOCOL_VERSION,
             token: "boot-token".into(),
             request_id: "t1084-foreign-lookup".into(),
-            caller: Some(other_peer_caller.clone()),
+            caller: Some(queue_operator()),
             call: DaemonIpcCall::Query {
                 method: "local.sessionQueue.read".into(),
                 params: serde_json::json!({
@@ -3577,7 +3579,8 @@ async fn t1084_owner_peer_prompt_lookup_and_restart_recovery_correlation() {
         "different peer:owner must not recover another peer's clientMessageId"
     );
 
-    //    (b) Talk peer (access="peer", not "peer:owner") is strictly denied UNAUTHORIZED.
+    //    (b) Talk peer (access="peer", not "peer:owner") nested under Gateway envelope does not
+    //        resolve as a queue requester, so clientMessageId lookup is denied UNAUTHORIZED.
     let talk_resp = daemon_ipc::handle_request(
         &state,
         "boot-token",
@@ -3585,13 +3588,14 @@ async fn t1084_owner_peer_prompt_lookup_and_restart_recovery_correlation() {
             version: DAEMON_IPC_PROTOCOL_VERSION,
             token: "boot-token".into(),
             request_id: "t1084-talk-read".into(),
-            caller: Some(talk_peer_caller.clone()),
+            caller: Some(queue_operator()),
             call: DaemonIpcCall::Query {
                 method: "local.sessionQueue.read".into(),
                 params: serde_json::json!({
                     "project": "default",
                     "agentId": agent_id,
                     "expectedSessionId": session_id,
+                    "clientMessageId": "cm_t1084_peer_1",
                     "requester": talk_peer_caller,
                 }),
             },
@@ -3603,7 +3607,63 @@ async fn t1084_owner_peer_prompt_lookup_and_restart_recovery_correlation() {
         nexus_contracts::codes::UNAUTHORIZED
     );
 
-    //    (c) peer:owner is still denied local.sessionQueue.mutate (no local-admin escalation).
+    //    (c) Direct unverified outer peer:owner caller on local.sessionQueue.read (both exact-lane
+    //        and global eventsAfter) MUST be denied UNAUTHORIZED — peer:owner is nested requester
+    //        evidence only under the verified Gateway outer envelope.
+    let direct_read_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1084-direct-peer-read".into(),
+            caller: Some(owner_peer_caller.clone()),
+            call: DaemonIpcCall::Query {
+                method: "local.sessionQueue.read".into(),
+                params: serde_json::json!({
+                    "project": "default",
+                    "agentId": agent_id,
+                    "expectedSessionId": session_id,
+                }),
+            },
+        },
+    )
+    .await;
+    assert_eq!(
+        direct_read_resp
+            .error
+            .expect("direct outer peer:owner must be denied exact queue read")
+            .code,
+        nexus_contracts::codes::UNAUTHORIZED
+    );
+
+    let direct_events_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1084-direct-peer-events".into(),
+            caller: Some(owner_peer_caller.clone()),
+            call: DaemonIpcCall::Query {
+                method: "local.sessionQueue.read".into(),
+                params: serde_json::json!({
+                    "project": "default",
+                    "eventsAfter": 0,
+                }),
+            },
+        },
+    )
+    .await;
+    assert_eq!(
+        direct_events_resp
+            .error
+            .expect("direct outer peer:owner must be denied global eventsAfter")
+            .code,
+        nexus_contracts::codes::UNAUTHORIZED
+    );
+
+    //    (d) peer:owner is still denied local.sessionQueue.mutate (no local-admin escalation).
     let mutate_resp = daemon_ipc::handle_request(
         &state,
         "boot-token",
