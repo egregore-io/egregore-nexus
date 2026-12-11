@@ -20,7 +20,7 @@ import {
 } from "../../test/localOperator";
 import { observeScoped } from "@server/httpApi/agui.observe";
 import { handleConversationQueueGet } from "@server/command/sessionQueue";
-import { attachAguiWsUpgrade } from "@server/agui/ws.mjs";
+import { attachAguiWsUpgrade, CommandQueueHub } from "@server/agui/ws.mjs";
 import { createGatewayPushEvents, type GatewayPushEvents } from "@server/agui/pushEventsBus.mjs";
 import { PeerLinkManager } from "./manager";
 import { PEER_WS_PATH } from "./protocol";
@@ -136,6 +136,7 @@ describe("T-1084 Owner-peer remote session parity: push (model/transcript) + que
 
     await seedRemoteAgent(box.db, "a_vox", "Vox", "s_vox");
 
+    const boxQueueEvents: Array<Record<string, unknown>> = [];
     const boxQueueSnapshot = {
       target: "Vox",
       sessionId: "s_vox",
@@ -148,29 +149,7 @@ describe("T-1084 Owner-peer remote session parity: push (model/transcript) + que
         turnActive: false,
       },
     };
-    let boxQueueCallbacks:
-      | {
-          onSnapshot?: (snapshot: Record<string, unknown>) => void;
-          onTransition?: (transition: Record<string, unknown>) => void;
-        }
-      | undefined;
-
-    const boxCommandQueueHub = {
-      subscribe: (
-        _req: Request,
-        _target: Record<string, unknown>,
-        callbacks: {
-          onSnapshot?: (snapshot: Record<string, unknown>) => void;
-          onTransition?: (transition: Record<string, unknown>) => void;
-        },
-      ) => {
-        boxQueueCallbacks = callbacks;
-        callbacks.onSnapshot?.(boxQueueSnapshot);
-        return () => {
-          if (boxQueueCallbacks === callbacks) boxQueueCallbacks = undefined;
-        };
-      },
-    };
+    const seenQueuePeerAuths: Array<PeerHomeAuthorizedContext | undefined> = [];
 
     const boxDispatch = asLocalOperator(
       makeDispatch({
@@ -198,15 +177,39 @@ describe("T-1084 Owner-peer remote session parity: push (model/transcript) + que
       }),
     );
 
-    const boxQueueGet = asLocalOperatorHandler((req: Request, peerAuth?: unknown) =>
-      handleConversationQueueGet(req, {
+    // Real home queue handler: rejects unauthenticated requests (401), serves
+    // authenticated peerAuth snapshots & session-scoped eventsAfter transitions.
+    const boxQueueGet = (req: Request, peerAuth?: PeerHomeAuthorizedContext) => {
+      seenQueuePeerAuths.push(peerAuth);
+      return handleConversationQueueGet(req, {
         ...testLocalOperatorDeps,
         canonicalDb: () => box.db,
-        env: { NEXUS_WEB_AUTH_MODE: "local-operator" },
-        ...(peerAuth ? { peerAuth: peerAuth as never } : {}),
-        daemonQueueRead: async () => boxQueueSnapshot as never,
-      } as never),
-    );
+        env: { NEXUS_WEB_AUTH_MODE: "remote" },
+        ...(peerAuth ? { peerAuth } : {}),
+        daemonQueueRead: async (input: { eventsAfter?: number }) => {
+          if (typeof input.eventsAfter === "number") {
+            const after = input.eventsAfter;
+            const matching = boxQueueEvents.filter((e) => Number(e.seq) > after);
+            const latestSeq = boxQueueEvents.reduce((m, e) => Math.max(m, Number(e.seq)), 7);
+            return {
+              events: matching,
+              nextSeq: latestSeq,
+              latestSeq,
+              gap: false,
+            } as never;
+          }
+          return boxQueueSnapshot as never;
+        },
+      } as never);
+    };
+
+    // Real CommandQueueHub on box (NOT a stub): rebuilds hydration & eventsAfter GETs internally.
+    const boxCommandQueueHub = new CommandQueueHub({
+      fetchHandler: async (req: Request) => boxQueueGet(req, undefined),
+      commandQueueEventPollMs: 25,
+      commandQueueObservationPollMs: 60_000,
+      changeBus: null,
+    });
 
     registerPeerSessionHandlers(box.manager, {
       db: () => box.db,
@@ -353,24 +356,45 @@ describe("T-1084 Owner-peer remote session parity: push (model/transcript) + que
     expect(closeInfo).toBeUndefined();
     expect(frames.some((f) => f.t === "session.bound")).toBe(true);
 
-    // Remote queue.snapshot arrives automatically on Owner WS connect.
-    await waitFor(() => frames.some((f) => f.t === "queue.snapshot" && f.sessionId === "s_vox"));
+    // Remote queue.snapshot arrives automatically on Owner WS connect via real CommandQueueHub.
+    await waitFor(
+      () =>
+        frames.some((f) => f.t === "queue.snapshot" && f.sessionId === "s_vox") ||
+        frames.some((f) => f.t === "queue.err"),
+    );
+    expect(frames.find((f) => f.t === "queue.err")).toBeUndefined();
+    expect(frames.some((f) => f.t === "queue.snapshot" && f.sessionId === "s_vox")).toBe(true);
 
-    // Remote command.transition (completed) arrives and emits command.receipt too.
-    expect(boxQueueCallbacks).toBeDefined();
-    boxQueueCallbacks?.onTransition?.({
-      seq: 8,
-      commandKind: "harness.prompt",
-      commandId: "cmd_hello_1",
-      clientMessageId: "cm_hello_1",
-      sessionId: "s_vox",
-      callerName: "earl@pop-os",
-      callerSessionId: "peer:link:local-operator",
-      callerKind: "human",
-      state: "completed",
-      revision: 2,
-      updatedAt: Date.now(),
-    });
+    // Subsequent command.transition (completed) for s_vox arrives via real hub eventsAfter poll
+    // and emits command.receipt; an unrelated session event (s_other_secret) MUST NOT leak.
+    boxQueueEvents.push(
+      {
+        seq: 8,
+        commandKind: "harness.prompt",
+        commandId: "cmd_secret_other",
+        clientMessageId: "cm_secret_other",
+        sessionId: "s_other_secret",
+        callerName: "earl@pop-os",
+        callerSessionId: "peer:link:local-operator",
+        callerKind: "human",
+        state: "completed",
+        revision: 2,
+        updatedAt: Date.now(),
+      },
+      {
+        seq: 9,
+        commandKind: "harness.prompt",
+        commandId: "cmd_hello_1",
+        clientMessageId: "cm_hello_1",
+        sessionId: "s_vox",
+        callerName: "earl@pop-os",
+        callerSessionId: "peer:link:local-operator",
+        callerKind: "human",
+        state: "completed",
+        revision: 2,
+        updatedAt: Date.now(),
+      },
+    );
     await waitFor(() =>
       frames.some(
         (f) => f.t === "command.transition" && f.commandId === "cmd_hello_1" && f.state === "completed",
@@ -379,6 +403,10 @@ describe("T-1084 Owner-peer remote session parity: push (model/transcript) + que
     await waitFor(() =>
       frames.some((f) => f.t === "command.receipt" && f.commandId === "cmd_hello_1"),
     );
+    expect(frames.some((f) => f.commandId === "cmd_secret_other")).toBe(false);
+    // Every home queue read used the verified delegated peerAuth (never unauthenticated/admin).
+    expect(seenQueuePeerAuths.length).toBeGreaterThanOrEqual(2);
+    expect(seenQueuePeerAuths.every((auth) => auth?.peerNode === "pop-os" && auth?.linkMode === "owner")).toBe(true);
 
     // Remote session.model and transcript.updated push frames arrive over Owner WS.
     box.pushEvents.publishSessionModel({
