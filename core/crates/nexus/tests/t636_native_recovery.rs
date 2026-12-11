@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::{
     cell::Cell,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -47,6 +47,7 @@ struct Controller<'a> {
     sid: String,
     aid: String,
     attempts: Cell<u32>,
+    headless_pid_log: Option<PathBuf>,
 }
 
 impl<'a> Controller<'a> {
@@ -95,7 +96,9 @@ impl<'a> Controller<'a> {
     }
 
     fn native_pids(&self) -> Vec<i32> {
-        let mut pids = if self.harness == "codex" {
+        let mut pids = if let Some(path) = &self.headless_pid_log {
+            ScratchEnv::recorded_pids(path)
+        } else if self.harness == "codex" {
             ScratchEnv::recorded_pids(&self.env.codex_pid_log)
         } else {
             records(&self.env.nexus_home.join("native-launches.jsonl"))
@@ -386,6 +389,7 @@ fn qualify(harness: &str) {
         sid: launch["sessionId"].as_str().unwrap().into(),
         aid: String::new(),
         attempts: Cell::new(0),
+        headless_pid_log: None,
     };
     controller.aid = controller.snapshot()["agentId"].as_str().unwrap().into();
     controller.running();
@@ -540,4 +544,121 @@ fn t636_codex_native_conditional_recovery() {
 #[test]
 fn t636_opencode_native_conditional_recovery() {
     qualify("opencode");
+}
+
+// One real headless ACP executable control complements the four headed/native paths above.
+// This does not claim a four-harness-by-two-mode matrix, and never sends a model prompt.
+#[test]
+fn t636_actual_headless_acp_failed_open_resumes_exact_root_and_newer_stop_wins() {
+    use std::os::unix::fs::PermissionsExt;
+    const ACP_BIN: &str = env!("CARGO_BIN_EXE_nexus_model_fixture_acp");
+    let mut env = ScratchEnv::new();
+    let control = env.nexus_home.join("fixture-controls/agy");
+    fs::create_dir_all(&control).unwrap();
+    let wire = env.root.path().join("headless-acp-wire.jsonl");
+    // Substitute only the provider executable; the daemon's actual ACP engine opens a real
+    // subprocess and performs initialize/session-new/session-load over its normal stdio transport.
+    let wrapper = format!(
+        "#!/bin/sh\necho $$ >> '{}'\nif [ -f '{}' ]; then exit 42; fi\nexport FAKE_ACP_SESSION_PROTOCOL=1\nexport FAKE_ACP_PROTOCOL_WIRE_WITNESS='{}'\nexport FAKE_ACP_PROMPT_JOURNAL='{}'\nexec '{}' \"$@\"\n",
+        env.pid_log.display(), control.join("unavailable").display(), wire.display(),
+        env.root.path().join("acp-prompts.jsonl").display(), ACP_BIN,
+    );
+    fs::write(env.bin_dir.join("agy"), wrapper).unwrap();
+    fs::set_permissions(env.bin_dir.join("agy"), fs::Permissions::from_mode(0o755)).unwrap();
+    env.start_daemon("t636-headless-acp.log");
+    let name = "t636-headless-acp";
+    let launch: Value = serde_json::from_str(&env.cli_ok(&[
+        "launch",
+        "--headless",
+        "--json",
+        "--name",
+        name,
+        "--project",
+        "default",
+        "--cwd",
+        env.work_dir.to_str().unwrap(),
+        "agy",
+    ]))
+    .unwrap();
+    let mut controller = Controller {
+        env: &env,
+        rt: tokio::runtime::Runtime::new().unwrap(),
+        harness: "agy",
+        sid: launch["sessionId"].as_str().unwrap().into(),
+        aid: String::new(),
+        attempts: Cell::new(0),
+        headless_pid_log: Some(env.pid_log.clone()),
+    };
+    controller.aid = controller.snapshot()["agentId"].as_str().unwrap().into();
+    controller.running();
+    controller.native_identity_ready();
+    controller.silent();
+    let requests = records(&wire);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["method"] == "session/new")
+            .count(),
+        1
+    );
+    assert!(!requests.iter().any(|r| r["method"] == "session/prompt"));
+
+    controller.control("unavailable", "confirmed fixture native-open refusal");
+    let first = controller.alive();
+    assert_eq!(first.len(), 1);
+    assert_eq!(unsafe { libc::kill(first[0], libc::SIGTERM) }, 0);
+    wait_for("real ACP native process exits", || {
+        controller.alive().is_empty()
+    });
+    wait_for("headless native exit is affirmative", || {
+        controller.snapshot()["status"] == "exited"
+    });
+    controller.unavailable_attempt();
+    controller.silent();
+    controller.clear("unavailable");
+    controller.resume();
+    controller.silent();
+    let requests = records(&wire);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["method"] == "session/new")
+            .count(),
+        1,
+        "headless recovery must not silently create another native conversation"
+    );
+    let native_roots: Vec<_> = requests
+        .iter()
+        .filter(|r| r["method"] == "session/load" || r["method"] == "session/resume")
+        .map(|r| r["params"]["sessionId"].clone())
+        .collect();
+    assert_eq!(
+        native_roots,
+        vec![json!("fake-session-1")],
+        "exact native root must be loaded once"
+    );
+    assert!(
+        !requests.iter().any(|r| r["method"] == "session/prompt"),
+        "no ACP user/system/model input"
+    );
+    assert_eq!(controller.alive().len(), 1);
+    let before_stop = controller.snapshot();
+    env.cli_ok(&["admin", "remove", name, "--kill"]);
+    let stopped = controller.snapshot();
+    assert_eq!(stopped["desired"], "operator_stopped");
+    assert!(stopped["revision"].as_u64().unwrap() > before_stop["revision"].as_u64().unwrap());
+    assert!(controller.recover(&before_stop["revision"]).error.is_some());
+    assert!(controller.recover(&stopped["revision"]).error.is_some());
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(controller.alive().is_empty());
+    controller.silent();
+    assert_eq!(
+        controller.attempts.get(),
+        4,
+        "bounded headless test-controller calls"
+    );
+    assert!(!records(&wire)
+        .iter()
+        .any(|r| r["method"] == "session/prompt"));
+    eprintln!("T636_HEADLESS_ACP_QUALIFIED aid={} sid={} native=fake-session-1 input=0 owner=1-before-stop; one actual executable control only", controller.aid, controller.sid);
 }

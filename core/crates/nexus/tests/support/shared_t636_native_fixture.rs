@@ -549,6 +549,10 @@ impl Drop for ScratchEnv {
         if std::thread::panicking() {
             let mut pids = Self::recorded_pids(&self.pid_log);
             pids.extend(Self::recorded_pids(&self.codex_pid_log));
+            for daemon in &self.daemons {
+                eprintln!("private fixture daemon-owned pid={}", daemon.id());
+                pids.push(daemon.id() as libc::pid_t);
+            }
             pids.push(1); // Docker --init must reap intentionally detached native owners.
             for pid in pids {
                 let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
