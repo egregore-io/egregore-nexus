@@ -486,10 +486,13 @@ impl ScratchEnv {
         //    for `PING_CODEX` in request log and sends `PONG_FROM_CODEX` back on the bus!
         let codex_req_log = self.root.path().join("codex-requests.jsonl");
         let codex_saved = self.root.path().join("codex-saved.json");
+        // The untouched native thread is idle. Both read and resume must report this:
+        // an empty resume object supplies no idle proof for graceful viewer retirement.
         fs::write(
             &codex_saved,
             serde_json::json!({"thread": {
                 "id": "codex-thread-e2e", "ephemeral": false, "turns": [],
+                "status": {"type": "idle"},
                 "path": self.codex_home.join("sessions/2026/11/rollout-codex-e2e.jsonl")
             }})
             .to_string(),
@@ -505,6 +508,7 @@ if [ "$1" = "app-server" ]; then
   echo "$$" >> '{codex_pid_log}'
   export FAKE_CODEX_REQUEST_LOG='{req_log}'
   export FAKE_CODEX_SAVED_READ='{saved}'
+  export FAKE_CODEX_RESUME_RESPONSE_FILE='{saved}'
   export FAKE_CODEX_SCRIPT='{script}'
   export FAKE_CODEX_NATIVE_CONTROL_DIR='{control_dir}'
   export FAKE_CODEX_NATIVE_JOURNAL='{journal}'
