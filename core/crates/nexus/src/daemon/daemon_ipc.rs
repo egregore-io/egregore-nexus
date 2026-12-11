@@ -2862,13 +2862,9 @@ fn validate_query_caller(
             "daemon IPC caller agent does not match registered client key",
         ));
     }
-    if session.kind != entity_kind::dotted(evidence.locality, evidence.kind)
-        || session.tier != tier_token(evidence.tier)
-    {
-        return Err(unauthorized(
-            "daemon IPC caller kind or tier does not match registered client key",
-        ));
-    }
+    // T-1234: kind and tier are the registered session's, never the client's assertion. An
+    // over-claim gains nothing and an under-claim (an older SDK or CLI) is not refused; callers
+    // read them from the session row, not from `evidence`.
     Ok(())
 }
 
@@ -3306,9 +3302,11 @@ async fn command_row_for_acceptance(
         ));
     }
 
-    let evidence_kind = evidence.kind;
-    let evidence_tier = evidence.tier;
     let (caller, session) = resolve_registered_query_caller_with_session(state, &evidence).await?;
+    // The registered session's kind and tier, never the client's assertion (T-1234).
+    let (_, session_kind) = session
+        .entity_kind()
+        .map_err(|error| error.to_contract_error())?;
     let boot_epoch = DaemonState::new(&state.store)
         .boot_epoch()
         .await
@@ -3325,11 +3323,11 @@ async fn command_row_for_acceptance(
         agent_id: caller.agent_id.map(|agent_id| agent_id.0),
         runtime_id: Some(caller.session.0),
         client_key: session.client_key,
-        kind: evidence_kind,
+        kind: session_kind,
         locality: caller.locality,
         access: caller.access,
         principal_id: caller.principal_id,
-        tier: evidence_tier,
+        tier: caller.tier,
         device_authority: None,
     };
     Ok((

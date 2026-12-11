@@ -2790,13 +2790,9 @@ fn validate_command_caller_row(
             ));
         }
     }
-    if let Some(caller_tier) = row.caller_tier.as_deref() {
-        if session.tier != caller_tier {
-            return Err(unauthorized_command_caller(
-                "command intent caller tier does not match registered client key",
-            ));
-        }
-    }
+    // T-1261: a registered caller's tier always comes from `session.tier` (`tier_from_session`),
+    // never from `row.caller_tier`. A tier change between enqueue and execution (or a stale
+    // client env) must not break the caller, and an over-claim in `row.caller_tier` gains nothing.
     Ok(())
 }
 

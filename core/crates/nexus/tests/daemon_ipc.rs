@@ -3117,6 +3117,244 @@ async fn local_session_queue_read_reports_structured_session_not_retained_error(
     }
 }
 
+#[tokio::test]
+async fn t1261_tier_change_applies_immediately_with_stale_client_tier_env() {
+    let state = state().await;
+    DaemonState::new(&state.store)
+        .set_boot_epoch("boot_t1261", 1)
+        .await
+        .unwrap();
+
+    // Register an agent at default `agent` tier with a stable client key.
+    let registered = state
+        .identity
+        .register(RegisterRequest {
+            agent_id: None,
+            name: Some("trisha-t1261".into()),
+            harness: hid("claude"),
+            harness_session_id: "hs_trisha_t1261".into(),
+            project: "default".into(),
+            client_key: "ck_trisha_t1261".into(),
+            runtime_credential: None,
+            tier: Tier::Agent,
+            kind: Some(Kind::Agent),
+            locality: Locality::Local,
+            access: None,
+            role: None,
+            cwd: None,
+        })
+        .await
+        .unwrap();
+
+    let trisha_caller = |env_tier: Tier| DaemonIpcCaller {
+        name: Some("trisha-t1261".into()),
+        project: "default".into(),
+        session_id: Some(registered.session_id.0.clone()),
+        agent_id: registered.agent_id.as_ref().map(|id| id.0.clone()),
+        runtime_id: Some(registered.session_id.0.clone()),
+        client_key: Some("ck_trisha_t1261".into()),
+        kind: Kind::Agent,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+        tier: env_tier,
+        device_authority: None,
+    };
+
+    // 1. Operator grants `admin` tier to trisha-t1261.
+    let grant_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1261-grant-admin".into(),
+            caller: Some(queue_operator()),
+            call: DaemonIpcCall::Enqueue {
+                command_id: "cmd_t1261_grant_admin".into(),
+                kind: nexus_store::command_kinds::admin::GRANT_TIER.into(),
+                params: serde_json::json!({
+                    "name": "trisha-t1261",
+                    "tier": "admin",
+                }),
+                idempotency_key: None,
+            },
+        },
+    )
+    .await;
+    assert!(
+        grant_resp.error.is_none(),
+        "grant-tier admin must be accepted: {:?}",
+        grant_resp.error
+    );
+    assert!(command_worker::process_next(&state).await.unwrap());
+    let grant_row = CommandIntents::new(&state.store)
+        .get("cmd_t1261_grant_admin")
+        .await
+        .unwrap()
+        .expect("grant-tier command row");
+    assert_eq!(
+        grant_row.status, "done",
+        "grant-tier admin must succeed: {:?}",
+        grant_row.error_json
+    );
+
+    // 2. With stale `NEXUS_TIER=""` (parsed as Tier::Agent), trisha's next query must succeed
+    //    and report her new `admin` tier without restart or manual export.
+    let whoami_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1261-whoami-stale-env".into(),
+            caller: Some(trisha_caller(Tier::Agent)),
+            call: DaemonIpcCall::Query {
+                method: "whoami".into(),
+                params: serde_json::Value::Null,
+            },
+        },
+    )
+    .await;
+    assert!(
+        whoami_resp.error.is_none(),
+        "T-1261: stale env tier must not break query after grant-tier: {:?}",
+        whoami_resp.error
+    );
+    let whoami: Whoami = serde_json::from_value(whoami_resp.result.unwrap()).unwrap();
+    assert_eq!(
+        whoami.tier,
+        Tier::Admin,
+        "whoami must project the registered session's new admin tier"
+    );
+
+    // 3. With the same stale Tier::Agent env, trisha's next admin-guarded command must be
+    //    accepted and execute under her new `admin` tier.
+    let create_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1261-admin-cmd-stale-env".into(),
+            caller: Some(trisha_caller(Tier::Agent)),
+            call: DaemonIpcCall::Enqueue {
+                command_id: "cmd_t1261_admin_create".into(),
+                kind: nexus_store::command_kinds::agent::CREATE.into(),
+                params: serde_json::json!({
+                    "name": "t1261-created-by-admin",
+                }),
+                idempotency_key: None,
+            },
+        },
+    )
+    .await;
+    assert!(
+        create_resp.error.is_none(),
+        "T-1261: stale env tier must not reject command acceptance after grant-tier: {:?}",
+        create_resp.error
+    );
+    assert!(command_worker::process_next(&state).await.unwrap());
+    let create_row = CommandIntents::new(&state.store)
+        .get("cmd_t1261_admin_create")
+        .await
+        .unwrap()
+        .expect("agent.create command row");
+    assert_eq!(
+        create_row.status, "done",
+        "T-1261: admin command with stale env tier must execute under registered admin tier: {:?}",
+        create_row.error_json
+    );
+
+    // 4. Negative control: operator revokes back to `agent` tier; a client still claiming stale
+    //    `Tier::Admin` must NOT gain admin privileges (whoami reports Agent; admin command fails).
+    let revoke_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1261-revoke-admin".into(),
+            caller: Some(queue_operator()),
+            call: DaemonIpcCall::Enqueue {
+                command_id: "cmd_t1261_revoke_admin".into(),
+                kind: nexus_store::command_kinds::admin::GRANT_TIER.into(),
+                params: serde_json::json!({
+                    "name": "trisha-t1261",
+                    "tier": "agent",
+                }),
+                idempotency_key: None,
+            },
+        },
+    )
+    .await;
+    assert!(revoke_resp.error.is_none(), "{:?}", revoke_resp.error);
+    assert!(command_worker::process_next(&state).await.unwrap());
+
+    let revoked_whoami_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1261-whoami-overclaim".into(),
+            caller: Some(trisha_caller(Tier::Admin)),
+            call: DaemonIpcCall::Query {
+                method: "whoami".into(),
+                params: serde_json::Value::Null,
+            },
+        },
+    )
+    .await;
+    assert!(
+        revoked_whoami_resp.error.is_none(),
+        "stale admin env after revoke must still resolve cleanly as agent: {:?}",
+        revoked_whoami_resp.error
+    );
+    let revoked_whoami: Whoami =
+        serde_json::from_value(revoked_whoami_resp.result.unwrap()).unwrap();
+    assert_eq!(
+        revoked_whoami.tier,
+        Tier::Agent,
+        "over-claiming Tier::Admin must never escalate above registered session tier"
+    );
+
+    let revoked_create_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1261-admin-cmd-overclaim".into(),
+            caller: Some(trisha_caller(Tier::Admin)),
+            call: DaemonIpcCall::Enqueue {
+                command_id: "cmd_t1261_revoked_create".into(),
+                kind: nexus_store::command_kinds::agent::CREATE.into(),
+                params: serde_json::json!({
+                    "name": "t1261-must-not-create",
+                }),
+                idempotency_key: None,
+            },
+        },
+    )
+    .await;
+    assert!(
+        revoked_create_resp.error.is_none(),
+        "command acceptance projects session tier: {:?}",
+        revoked_create_resp.error
+    );
+    assert!(command_worker::process_next(&state).await.unwrap());
+    let revoked_create_row = CommandIntents::new(&state.store)
+        .get("cmd_t1261_revoked_create")
+        .await
+        .unwrap()
+        .expect("revoked agent.create command row");
+    assert_eq!(
+        revoked_create_row.status, "error",
+        "revoked agent over-claiming Tier::Admin must be rejected by tier_guard"
+    );
+}
+
 /// A validated [`nexus_contracts::HarnessId`] from a literal (panics on invalid — test-only).
 fn hid(s: &str) -> nexus_contracts::HarnessId {
     nexus_contracts::HarnessId::new(s).expect("valid harness id literal")
