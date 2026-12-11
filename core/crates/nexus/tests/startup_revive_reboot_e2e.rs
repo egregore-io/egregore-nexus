@@ -438,7 +438,7 @@ fn scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stoppe
 
 #[cfg(target_os = "linux")]
 #[test]
-fn owned_root_exit_is_reaped_and_auto_recovered() {
+fn owned_root_exit_is_reaped_and_conditionally_recovered() {
     let mut env = ScratchEnv::new();
     let config = env.nexus_home.join("nexus.toml");
     fs::write(&config, "heartbeat_ttl_ms = 2000\n").unwrap();
@@ -455,7 +455,38 @@ fn owned_root_exit_is_reaped_and_auto_recovered() {
     });
     wait_until(
         Duration::from_secs(20),
-        "owned child reaped and heartbeat_keeper auto-recovered runtime",
+        "owned exited child reaped without implicit recovery",
+        || !Path::new(&format!("/proc/{pid}")).exists(),
+    );
+    assert_eq!(
+        ScratchEnv::recorded_pids(&env.codex_pid_log).len(),
+        1,
+        "steady-state exit must await the external controller"
+    );
+    let snapshot = env.operator_ipc(
+        &rt,
+        nexus_contracts::DaemonIpcCall::Query {
+            method: "recoverySnapshot".into(),
+            params: serde_json::json!({"sessionId":sid}),
+        },
+    );
+    assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+    let snapshot = snapshot.result.unwrap();
+    assert_eq!(snapshot["status"], "exited");
+    let recover = env.operator_ipc(
+        &rt,
+        nexus_contracts::DaemonIpcCall::Command {
+            command_id: "owned-root-explicit-recovery".into(),
+            kind: "harness.recover".into(),
+            params: serde_json::json!({"sessionId":sid,"expectedRevision":snapshot["revision"]}),
+            idempotency_key: None,
+        },
+    );
+    assert!(recover.error.is_none(), "{:?}", recover.error);
+    assert_eq!(recover.result.unwrap()["sessionId"], sid);
+    wait_until(
+        Duration::from_secs(20),
+        "owned child reaped and conditional recover restored exact runtime",
         || {
             let pids = ScratchEnv::recorded_pids(&env.codex_pid_log);
             !Path::new(&format!("/proc/{pid}")).exists()

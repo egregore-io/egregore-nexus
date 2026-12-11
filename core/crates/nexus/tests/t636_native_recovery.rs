@@ -1,0 +1,436 @@
+//! T-636 native-mechanism qualification through a real isolated daemon.
+//!
+//! This test-side controller exercises conditional recovery, not production SDK scheduling.
+//! Native quota gates simulate process refusal; no provider allowance or model probe is claimed.
+//! Run only in a disposable validator (private homes/PID/network; no host auth or user manager).
+#![cfg(unix)]
+
+use nexus_contracts::{DaemonIpcCall, DaemonIpcResponse};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+
+#[path = "support/shared_t636_native_fixture.rs"]
+mod native_fixture;
+use native_fixture::ScratchEnv;
+
+static REQUEST: AtomicU64 = AtomicU64::new(0);
+
+fn records(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("complete native journal record"))
+        .collect()
+}
+
+fn wait_for(description: &str, mut predicate: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        if predicate() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("bounded native qualification timed out: {description}");
+}
+
+struct Controller<'a> {
+    env: &'a ScratchEnv,
+    rt: tokio::runtime::Runtime,
+    harness: &'a str,
+    sid: String,
+    aid: String,
+}
+
+impl<'a> Controller<'a> {
+    fn ipc(&self, call: DaemonIpcCall) -> DaemonIpcResponse {
+        self.env.operator_ipc(&self.rt, call)
+    }
+
+    fn snapshot(&self) -> Value {
+        let response = self.ipc(DaemonIpcCall::Query {
+            method: "recoverySnapshot".into(),
+            params: json!({"sessionId": self.sid}),
+        });
+        assert!(
+            response.error.is_none(),
+            "native recovery snapshot: {:?}",
+            response.error
+        );
+        let result = response.result.expect("snapshot result");
+        assert_eq!(result["sessionId"], self.sid);
+        if !self.aid.is_empty() {
+            assert_eq!(result["agentId"], self.aid);
+        }
+        assert!(result["revision"]
+            .as_u64()
+            .is_some_and(|r| r > 0 && r <= 9_007_199_254_740_991));
+        result
+    }
+
+    fn recover(&self, revision: &Value) -> DaemonIpcResponse {
+        self.ipc(DaemonIpcCall::Command {
+            command_id: format!("t636-recover-{}", REQUEST.fetch_add(1, Ordering::Relaxed)),
+            kind: "harness.recover".into(),
+            idempotency_key: None,
+            params: json!({"sessionId": self.sid, "expectedRevision": revision}),
+        })
+    }
+
+    fn native_pids(&self) -> Vec<i32> {
+        let mut pids = if self.harness == "codex" {
+            ScratchEnv::recorded_pids(&self.env.codex_pid_log)
+        } else {
+            records(&self.env.nexus_home.join("native-launches.jsonl"))
+                .iter()
+                .filter(|row| row["harness"] == self.harness && row["sessionId"] == self.sid)
+                .filter_map(|row| row["pid"].as_i64().and_then(|pid| i32::try_from(pid).ok()))
+                .collect()
+        };
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
+    fn alive(&self) -> Vec<i32> {
+        self.native_pids()
+            .into_iter()
+            .filter(|pid| ScratchEnv::pid_is_alive(*pid))
+            .collect()
+    }
+
+    fn running(&self) {
+        wait_for("same session has one running native owner", || {
+            let snapshot = self.snapshot();
+            snapshot["status"] == "running"
+                && snapshot["desired"] == "running"
+                && snapshot["resumable"] == true
+                && self.alive().len() == 1
+        });
+    }
+
+    fn silent(&self) {
+        let journal = records(&self.env.nexus_home.join("native-inputs.jsonl"));
+        assert!(
+            !journal
+                .iter()
+                .any(|r| r["phase"] == "input" || r["phase"] == "completed"),
+            "recovery must not create any native user/system input or completion: {journal:?}"
+        );
+        let codex = records(&self.env.root.path().join("codex-requests.jsonl"));
+        assert!(
+            !codex
+                .iter()
+                .any(|r| r["method"] == "turn/start" || r["method"] == "turn/steer"),
+            "recovery must not start or steer a Codex model turn: {codex:?}"
+        );
+        assert!(
+            records(&self.env.root.path().join("acp-prompts.jsonl")).is_empty(),
+            "readiness must not issue an ACP model prompt"
+        );
+        // Read-only test assertions on scratch durable artifacts; the daemon remains the writer.
+        self.rt.block_on(async {
+            let db = libsql::Builder::new_local(self.env.nexus_home.join("nexus.db")).build().await.unwrap();
+            let conn = db.connect().unwrap();
+            for sql in [
+                "SELECT COUNT(*) FROM command_intents WHERE kind IN ('harness.prompt','harness.steer')",
+                "SELECT COUNT(*) FROM in_flight",
+                "SELECT COUNT(*) FROM delivery_obligations",
+            ] {
+                let mut rows = conn.query(sql, ()).await.unwrap();
+                assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 0,
+                    "recovery manufactured delivery work: {sql}");
+            }
+        });
+    }
+
+    fn control(&self, file: &str, body: &str) {
+        let dir = self
+            .env
+            .nexus_home
+            .join("fixture-controls")
+            .join(self.harness);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(file), body).unwrap();
+    }
+
+    fn clear(&self, file: &str) {
+        fs::remove_file(
+            self.env
+                .nexus_home
+                .join("fixture-controls")
+                .join(self.harness)
+                .join(file),
+        )
+        .unwrap();
+    }
+
+    fn exit(&self, mode: &str) {
+        let pid = self.alive();
+        assert_eq!(pid.len(), 1);
+        if mode == "crash" {
+            // Only a PID journaled by this private fixture is signalled.
+            assert_eq!(unsafe { libc::kill(pid[0], libc::SIGKILL) }, 0);
+        } else {
+            self.control("self-exit", mode);
+        }
+        wait_for(
+            "native fixture exits without a daemon recovery call",
+            || self.alive().is_empty(),
+        );
+        wait_for("snapshot observes native exit", || {
+            self.snapshot()["status"] == "exited"
+        });
+    }
+
+    fn resume(&self) {
+        let snapshot = self.snapshot();
+        assert_eq!(snapshot["desired"], "running");
+        assert_eq!(snapshot["resumable"], true);
+        let reply = self.recover(&snapshot["revision"]);
+        assert!(
+            reply.error.is_none(),
+            "conditional native recovery failed: {:?}",
+            reply.error
+        );
+        assert_eq!(
+            reply.result.unwrap()["sessionId"],
+            self.sid,
+            "recovery must return exact SID"
+        );
+        self.running();
+    }
+
+    fn exact_native_root(&self) {
+        if self.harness == "codex" {
+            let viewers = ScratchEnv::recorded_pids(&self.env.pid_log)
+                .into_iter()
+                .filter(|pid| ScratchEnv::pid_is_alive(*pid))
+                .count();
+            assert_eq!(
+                viewers, 1,
+                "one native Codex viewer must own the conversation"
+            );
+            let requests = records(&self.env.root.path().join("codex-requests.jsonl"));
+            let resumes: Vec<_> = requests
+                .iter()
+                .filter(|r| r["method"] == "thread/resume")
+                .collect();
+            assert!(!resumes.is_empty());
+            assert!(resumes
+                .iter()
+                .all(|r| r["params"]["threadId"] == "codex-thread-e2e"));
+            assert!(
+                !requests.iter().any(|r| r["method"] == "thread/start"),
+                "native recovery created a new conversation"
+            );
+        } else {
+            let launches = records(&self.env.nexus_home.join("native-launches.jsonl"));
+            let ours: Vec<_> = launches
+                .iter()
+                .filter(|r| r["harness"] == self.harness)
+                .collect();
+            assert!(!ours.is_empty());
+            let first = ours[0];
+            assert!(
+                ours.iter().all(|r| r["nativeId"] == first["nativeId"]
+                    && r["sessionId"] == self.sid
+                    && r["agentId"] == self.aid),
+                "recovery changed native/SID/AID ownership: {ours:?}"
+            );
+            if self.harness == "opencode" {
+                let roots = records(&self.env.home.join("native-launches.jsonl"));
+                let ready: Vec<_> = roots.iter().filter(|r| !r["root"].is_null()).collect();
+                assert!(ready
+                    .iter()
+                    .all(|r| r["root"] == "ses_fixture_exact" && r["db"] == ready[0]["db"]));
+            }
+        }
+        assert_eq!(self.alive().len(), 1, "exactly one current native owner");
+    }
+}
+
+fn qualify(harness: &str) {
+    let mut env = ScratchEnv::new();
+    fs::write(
+        env.nexus_home.join("nexus.toml"),
+        "revive_on_startup = false\nheartbeat_ttl_ms = 2000\n",
+    )
+    .unwrap();
+    env.start_daemon("t636-native.log");
+    let name = format!("t636-{harness}");
+    let mut args = vec![
+        "launch",
+        "--tui",
+        "--detach",
+        "--json",
+        "--name",
+        &name,
+        "--project",
+        "default",
+        "--cwd",
+        env.work_dir.to_str().unwrap(),
+        harness,
+    ];
+    if harness == "codex" {
+        args.extend(["resume", "codex-thread-e2e"]);
+    }
+    let launch: Value = serde_json::from_str(&env.cli_ok(&args)).unwrap();
+    let mut controller = Controller {
+        env: &env,
+        rt: tokio::runtime::Runtime::new().unwrap(),
+        harness,
+        sid: launch["sessionId"].as_str().unwrap().into(),
+        aid: String::new(),
+    };
+    controller.aid = controller.snapshot()["agentId"].as_str().unwrap().into();
+    controller.running();
+    controller.silent();
+
+    for mode in ["crash", "ordinary", "simulated-quota"] {
+        if mode == "simulated-quota" {
+            controller.control(
+                "unavailable",
+                "native fixture unavailable; no provider request",
+            );
+        }
+        controller.exit(mode);
+        // No daemon built-in continuous controller may silently replace the owner.
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(controller.alive().is_empty());
+        controller.silent();
+        if mode == "simulated-quota" {
+            let failed = controller.recover(&controller.snapshot()["revision"]);
+            assert!(
+                failed.error.is_some(),
+                "unavailable native open must fail honestly"
+            );
+            assert!(controller.alive().is_empty());
+            controller.silent();
+            std::thread::sleep(Duration::from_millis(250)); // external test-controller backoff
+            controller.clear("unavailable");
+        }
+        controller.resume();
+        controller.exact_native_root();
+        controller.silent();
+    }
+
+    // A living but unresponsive owner is not affirmative exit evidence and grants no kill license.
+    controller.control("unresponsive", "1");
+    let owner = controller.alive();
+    let launches = controller.native_pids();
+    let live = controller.snapshot();
+    assert!(matches!(
+        live["status"].as_str(),
+        Some("running" | "unverified")
+    ));
+    assert!(controller.recover(&live["revision"]).error.is_some());
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(controller.alive(), owner);
+    assert_eq!(controller.native_pids(), launches);
+    controller.silent();
+    controller.clear("unresponsive");
+
+    // One actual user message after recovery yields exactly one native input and completion.
+    let reg = env.cli_as_operator(&[
+        "register",
+        "--name",
+        "operator",
+        "--kind",
+        "app",
+        "--project",
+        "default",
+    ]);
+    assert!(
+        reg.status.success(),
+        "operator registration: {}",
+        String::from_utf8_lossy(&reg.stderr)
+    );
+    let message = format!("T636_ACTUAL_FIXTURE_MESSAGE_{harness}");
+    let sent = env.cli_as_operator(&["dm", &name, "-m", &message]);
+    assert!(
+        sent.status.success(),
+        "actual fixture message: {}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    wait_for("one actual native input and one completion", || {
+        let journal = records(&env.nexus_home.join("native-inputs.jsonl"));
+        journal.iter().filter(|r| r["phase"] == "input").count() == 1
+            && journal.iter().filter(|r| r["phase"] == "completed").count() == 1
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let journal = records(&env.nexus_home.join("native-inputs.jsonl"));
+    assert_eq!(
+        journal.iter().filter(|r| r["phase"] == "input").count(),
+        1,
+        "actual input delivered more than once: {journal:?}"
+    );
+    assert_eq!(
+        journal.iter().filter(|r| r["phase"] == "completed").count(),
+        1
+    );
+    if harness == "codex" {
+        let requests = records(&env.root.path().join("codex-requests.jsonl"));
+        let turns: Vec<_> = requests
+            .iter()
+            .filter(|r| r["method"] == "turn/start" || r["method"] == "turn/steer")
+            .collect();
+        assert_eq!(turns.len(), 1);
+        assert!(turns[0].to_string().contains(&message));
+    } else {
+        assert!(journal
+            .iter()
+            .any(|r| r["phase"] == "input"
+                && r["text"].as_str().is_some_and(|s| s.contains(&message))));
+    }
+
+    // Stop linearizes during test-controller failed-open backoff; an old or fresh recover loses.
+    controller.control("unavailable", "1");
+    controller.exit("simulated-quota");
+    assert!(controller
+        .recover(&controller.snapshot()["revision"])
+        .error
+        .is_some());
+    let before_stop = controller.snapshot();
+    let launched = controller.native_pids();
+    env.cli_ok(&["admin", "remove", &name, "--kill"]);
+    let stopped = controller.snapshot();
+    assert_eq!(stopped["desired"], "operator_stopped");
+    assert!(stopped["revision"].as_u64().unwrap() > before_stop["revision"].as_u64().unwrap());
+    controller.clear("unavailable");
+    assert!(controller.recover(&before_stop["revision"]).error.is_some());
+    assert!(controller.recover(&stopped["revision"]).error.is_some());
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(controller.alive().is_empty());
+    assert_eq!(controller.native_pids(), launched);
+    assert_eq!(
+        records(&env.nexus_home.join("native-inputs.jsonl"))
+            .iter()
+            .filter(|r| r["phase"] == "input")
+            .count(),
+        1
+    );
+    eprintln!("T636_NATIVE_QUALIFIED harness={harness} aid={} sid={} modes=crash,self-exit,simulated-quota,operator-stop,alive-unresponsive; test-side-controller only", controller.aid, controller.sid);
+}
+
+#[test]
+fn t636_claude_native_conditional_recovery() {
+    qualify("claude");
+}
+#[test]
+fn t636_antigravity_native_conditional_recovery() {
+    qualify("agy");
+}
+#[test]
+fn t636_codex_native_conditional_recovery() {
+    qualify("codex");
+}
+#[test]
+fn t636_opencode_native_conditional_recovery() {
+    qualify("opencode");
+}

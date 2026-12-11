@@ -351,6 +351,48 @@ impl ScratchEnv {
         }
     }
 
+    pub(crate) fn operator_ipc(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        call: nexus_contracts::DaemonIpcCall,
+    ) -> nexus_contracts::DaemonIpcResponse {
+        use nexus_contracts::{
+            DaemonIpcCaller, DaemonIpcRequest, Kind, Tier, DAEMON_IPC_PROTOCOL_VERSION,
+        };
+        let request_id = format!(
+            "fixture-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        rt.block_on(nexus::daemon::daemon_ipc::call_daemon_ipc(
+            &self.nexus_home,
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: String::new(),
+                request_id,
+                caller: Some(DaemonIpcCaller {
+                    name: Some("Local Operator".into()),
+                    project: "default".into(),
+                    session_id: Some("local-operator".into()),
+                    runtime_id: Some("local-operator".into()),
+                    agent_id: None,
+                    client_key: None,
+                    kind: Kind::Human,
+                    tier: Tier::Admin,
+                    locality: Default::default(),
+                    access: None,
+                    principal_id: None,
+                    device_authority: None,
+                }),
+                call,
+            },
+            Duration::from_secs(25),
+        ))
+        .expect("real isolated daemon IPC")
+    }
+
     pub(crate) fn recorded_pids(path: &Path) -> Vec<libc::pid_t> {
         fs::read_to_string(path)
             .unwrap_or_default()
@@ -379,6 +421,24 @@ impl ScratchEnv {
     pub(crate) fn kill_recorded_fake_children(&self) {
         let mut pids = Self::recorded_pids(&self.codex_pid_log);
         pids.extend(Self::recorded_pids(&self.pid_log));
+        for path in [
+            self.nexus_home.join("native-launches.jsonl"),
+            self.home.join("native-launches.jsonl"),
+        ] {
+            for line in fs::read_to_string(path).unwrap_or_default().lines() {
+                if let Ok(row) = serde_json::from_str::<serde_json::Value>(line) {
+                    if let Some(pid) = row["pid"]
+                        .as_i64()
+                        .and_then(|pid| i32::try_from(pid).ok())
+                        .filter(|pid| *pid > 1)
+                    {
+                        pids.push(pid);
+                    }
+                }
+            }
+        }
+        pids.sort_unstable();
+        pids.dedup();
         for &pid in &pids {
             unsafe {
                 libc::kill(-pid, libc::SIGTERM);
@@ -425,7 +485,15 @@ impl ScratchEnv {
         //    for `PING_CODEX` in request log and sends `PONG_FROM_CODEX` back on the bus!
         let codex_req_log = self.root.path().join("codex-requests.jsonl");
         let codex_saved = self.root.path().join("codex-saved.json");
-        fs::write(&codex_saved, "saved").unwrap();
+        fs::write(
+            &codex_saved,
+            serde_json::json!({"thread": {
+                "id": "codex-thread-e2e", "ephemeral": false, "turns": [],
+                "path": self.codex_home.join("sessions/2026/11/rollout-codex-e2e.jsonl")
+            }})
+            .to_string(),
+        )
+        .unwrap();
         let script = serde_json::json!([
             {"method":"item/agentMessage/delta","params":{"threadId":"THREAD_ID","turnId":"t1","itemId":"a1","delta":"codex-ok"}},
             {"method":"turn/completed","params":{"threadId":"THREAD_ID","turnId":"t1"}}
@@ -477,6 +545,30 @@ while True:
 
 impl Drop for ScratchEnv {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            for entry in fs::read_dir(self.root.path()).unwrap().flatten() {
+                if entry.path().extension().is_some_and(|ext| ext == "log") {
+                    let data = fs::read_to_string(entry.path()).unwrap_or_default();
+                    let mut tail: Vec<_> = data.lines().rev().take(100).collect();
+                    tail.reverse();
+                    eprintln!(
+                        "private fixture {}:\n{}",
+                        entry.path().display(),
+                        tail.join("\n")
+                    );
+                }
+            }
+            for name in [
+                "native-launches.jsonl",
+                "native-inputs.jsonl",
+                "native-exits.jsonl",
+            ] {
+                eprintln!(
+                    "private fixture {name}: {}",
+                    fs::read_to_string(self.nexus_home.join(name)).unwrap_or_default()
+                );
+            }
+        }
         while !self.daemons.is_empty() {
             self.stop_latest_daemon();
         }
