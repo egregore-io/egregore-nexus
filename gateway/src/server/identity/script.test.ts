@@ -56,7 +56,7 @@ describe("script credentials", () => {
     expect(dump).not.toContain(issued.token);
   });
 
-  it("resolves to a local tier-system agent principal bound to its daemon session", async () => {
+  it("resolves to a local tier-system app principal bound to its daemon session", async () => {
     const db = await freshDb();
     const { token, credentialId } = await issueScriptCredential(db, SCRIPT, { now: NOW });
     const principal = await currentScript(token, { db, now: () => NOW + 1 });
@@ -64,7 +64,7 @@ describe("script credentials", () => {
       id: `script:${credentialId}`,
       name: "backup-job",
       project: "default",
-      kind: Kind.Agent,
+      kind: Kind.App,
       locality: Locality.Local,
       tier: Tier.System,
       credentialFacet: "machine",

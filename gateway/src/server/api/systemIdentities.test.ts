@@ -286,7 +286,8 @@ describe("POST /system-identities/:name/ensure issues the Gateway script credent
       name: "backup-job",
       runtimeCredential: DAEMON_SECRET,
       tier: Tier.System,
-      kind: Kind.Agent,
+      // The daemon grants tier system only to an app registration proving the identity's credential.
+      kind: Kind.App,
     });
     expect(String(body.clientKey)).not.toBe("");
     const out = res.body as { agentId: string; name: string; token: string };
