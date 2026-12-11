@@ -806,7 +806,14 @@ export function historyRowsToPaneMessages(
         blocks: [],
       } satisfies PaneMessage;
     }
-    const isYou = row.fromSelf === true || (!!you && row.from.toLowerCase() === you.who.toLowerCase());
+    // A supplied `fromSelf` decides; without it, the name fallback applies only to a human sender
+    // (an agent that shares the operator's display name is never "you").
+    const nameFallback =
+      row.fromSelf === undefined &&
+      (row.fromKind === undefined || row.fromKind === "human") &&
+      !!you &&
+      row.from.toLowerCase() === you.who.toLowerCase();
+    const isYou = row.fromSelf === true || nameFallback;
     const who = isYou && you ? you.who : row.from;
     return {
       id: row.messageId,

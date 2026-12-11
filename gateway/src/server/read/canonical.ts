@@ -964,7 +964,7 @@ export async function canonicalThreads(db: Client): Promise<Array<{
 export async function canonicalThreadHistory(
   db: Client,
   name: string,
-  options: MessagePageOptions,
+  options: MessagePageOptions & { callerAgentId?: string },
 ): Promise<CanonicalHistoryPage> {
   const thread = await db.execute({
     sql: "SELECT thread_id FROM threads WHERE name = ? LIMIT 1",
@@ -974,7 +974,10 @@ export async function canonicalThreadHistory(
   const target = threadId === undefined || threadId === null
     ? { threadName: name }
     : { threadId: String(threadId) };
-  return mapHistory(await pageCanonicalMessages(db, target, options));
+  return mapHistory(
+    await pageCanonicalMessages(db, target, options),
+    options.callerAgentId,
+  );
 }
 
 export async function canonicalDmChangeKeys(
@@ -1324,6 +1327,20 @@ export async function canonicalNotifications(
   return result.rows.map(mapNotification).reverse();
 }
 
+function resolveRowFromSelf(
+  message: CanonicalGatewayMessage,
+  callerAgentId?: string,
+): boolean | undefined {
+  const fromKind = optionalString(message.provenance.kind);
+  if (fromKind === "notification") return false;
+  if (!callerAgentId) return undefined;
+  if (message.fromAgentId) {
+    return message.fromAgentId === callerAgentId;
+  }
+  if (fromKind && fromKind !== "human") return false;
+  return undefined;
+}
+
 function mapHistory(
   page: {
     messages: CanonicalGatewayMessage[];
@@ -1334,24 +1351,27 @@ function mapHistory(
   callerAgentId?: string,
 ): CanonicalHistoryPage {
   return {
-    rows: page.messages.map((message) => ({
-      messageId: message.messageId,
-      from: message.fromName ?? message.fromAgentId ?? "unknown",
-      ...(message.fromAgentId ? { fromAgentId: message.fromAgentId } : {}),
-      ...(callerAgentId && message.fromAgentId === callerAgentId ? { fromSelf: true } : {}),
-      fromKind: optionalString(message.provenance.kind),
-      when: message.createdAt,
-      summary: message.summary,
-      body: message.body,
-      ...(message.autoReply ? { autoReply: true } : {}),
-      cursor: {
-        createdAt: message.createdAt,
-        rowid: 0,
-        opaque: page.messages.length === 1
-          ? (page.after ?? page.before ?? "")
-          : encodeRowCursor(message),
-      },
-    })),
+    rows: page.messages.map((message) => {
+      const fromSelf = resolveRowFromSelf(message, callerAgentId);
+      return {
+        messageId: message.messageId,
+        from: message.fromName ?? message.fromAgentId ?? "unknown",
+        ...(message.fromAgentId ? { fromAgentId: message.fromAgentId } : {}),
+        ...(fromSelf !== undefined ? { fromSelf } : {}),
+        fromKind: optionalString(message.provenance.kind),
+        when: message.createdAt,
+        summary: message.summary,
+        body: message.body,
+        ...(message.autoReply ? { autoReply: true } : {}),
+        cursor: {
+          createdAt: message.createdAt,
+          rowid: 0,
+          opaque: page.messages.length === 1
+            ? (page.after ?? page.before ?? "")
+            : encodeRowCursor(message),
+        },
+      };
+    }),
     before: page.before,
     after: page.after,
     rebased: page.rebased,

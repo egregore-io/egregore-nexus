@@ -305,6 +305,22 @@ export const getThreads: Handler = async ({ deps, req }) => {
   );
 };
 
+async function resolveHistoryCallerContext(
+  db: Client,
+  caller: GatewayCallerIdentity | undefined,
+): Promise<{ isHumanOwner: boolean; callerAgentId?: string }> {
+  if (!caller) return { isHumanOwner: false };
+  const isHumanOwner =
+    caller.kind === Kind.Human
+    && (caller.locality === Locality.Local || isOwnerPasskeyCaller(caller))
+    && !caller.agentId
+    && !caller.devicePrincipal
+    && !caller.clientKey;
+  const callerAgentId = caller.agentId
+    ?? (isHumanOwner ? (await canonicalOwnerIdentity(db))?.agentId : undefined);
+  return { isHumanOwner, callerAgentId };
+}
+
 export const getThreadHistory: Handler = async ({ deps, params, req }) => {
   const dp = req.caller?.devicePrincipal;
   if (dp) {
@@ -315,10 +331,12 @@ export const getThreadHistory: Handler = async ({ deps, params, req }) => {
   }
   if (deps.canonicalDb) {
     const db = await deps.canonicalDb();
+    const { callerAgentId } = await resolveHistoryCallerContext(db, req.caller);
     const read = () => canonicalThreadHistory(db, params.name!, {
       limit: intParam(req.query.limit) ?? 50,
       before: req.query.before,
       after: req.query.after,
+      ...(callerAgentId ? { callerAgentId } : {}),
     });
     const page = await longPollCanonicalPage({
       key: `thread-name:${params.name!}`,
@@ -363,14 +381,7 @@ export const getDmHistory: Handler = async ({ deps, params, req }) => {
   }
   if (deps.canonicalDb) {
     const db = await deps.canonicalDb();
-    const isHumanOwner =
-      caller.kind === Kind.Human
-      && (caller.locality === Locality.Local || isOwnerPasskeyCaller(caller))
-      && !caller.agentId
-      && !caller.devicePrincipal
-      && !caller.clientKey;
-    const callerAgentId = caller.agentId
-      ?? (isHumanOwner ? (await canonicalOwnerIdentity(db))?.agentId : undefined);
+    const { isHumanOwner, callerAgentId } = await resolveHistoryCallerContext(db, caller);
     const includeOperatorFailureNotices = isHumanOwner;
     const read = () => canonicalDmHistory(db, params.name!, caller.name, {
       limit: intParam(req.query.limit) ?? 50,

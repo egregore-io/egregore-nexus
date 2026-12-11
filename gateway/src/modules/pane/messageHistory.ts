@@ -140,7 +140,7 @@ export function historyRowsToPaneMessages(
       row.fromSelf === undefined &&
       (row.fromKind === undefined || row.fromKind === "human") &&
       !!you &&
-      row.from === you.who;
+      row.from.toLowerCase() === you.who.toLowerCase();
     const isYou = !system && (row.fromSelf === true || nameFallback);
     const node = isYou ? undefined : parseQualifiedName(row.from)?.node;
     return {
