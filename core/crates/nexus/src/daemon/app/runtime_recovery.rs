@@ -105,17 +105,13 @@ impl AppState {
             resumable: desired == RecoveryDesired::Running
                 && status == RecoveryStatus::Exited
                 && eligible
-                && native_key.is_some()
-                && matches!(
-                    row.agent.as_deref(),
-                    Some("claude" | "agy" | "codex" | "opencode")
-                ),
+                && native_key.is_some(),
         })
     }
 
     /// Inspect native ownership without creating a model turn, opening a native session, or
     /// preparing a launch plan. Missing managers and uncertain external owners remain unverified.
-    async fn recovery_native_status(
+    pub(super) async fn recovery_native_status(
         &self,
         row: &SessionRow,
     ) -> Result<RecoveryStatus, ContractError> {

@@ -817,3 +817,143 @@ fn invalid_supervision_construction_never_mutates_candidate_or_resets_budget() {
     assert!(entry.explicit_supervision_reset(5, -1).is_err());
     assert_eq!(entry, before);
 }
+
+#[tokio::test]
+async fn recovery_claim_is_single_use_and_does_not_reset_boot_budget() {
+    let store = Arc::new(migrated().await);
+    let repo = DaemonState::new(&store);
+    repo.update_startup_revive_state("seed_budget", 1, |plan| {
+        let mut retained = candidate("s_recovery", "a_recovery");
+        retained.attempts = 7;
+        *plan = Some(StartupReviveState {
+            boot_epoch: "boot_recovery".into(),
+            candidates: vec![retained],
+        });
+    })
+    .await
+    .unwrap();
+    repo.enroll_runtime_recovery_intent("s_recovery", "a_recovery", 2)
+        .await
+        .unwrap();
+    let revision = repo
+        .runtime_recovery_intent("s_recovery")
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let (left, right) = tokio::join!(
+        repo.claim_runtime_recovery("s_recovery", "a_recovery", revision, 3),
+        repo.claim_runtime_recovery("s_recovery", "a_recovery", revision, 3)
+    );
+    assert_eq!(usize::from(left.is_ok()) + usize::from(right.is_ok()), 1);
+    assert_eq!(
+        repo.runtime_recovery_intent("s_recovery")
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        revision + 1
+    );
+    assert_eq!(
+        repo.startup_revive_state()
+            .await
+            .unwrap()
+            .unwrap()
+            .candidates[0]
+            .attempts,
+        7
+    );
+}
+
+#[tokio::test]
+async fn recovery_stop_and_explicit_resume_never_reuse_an_earlier_revision() {
+    use nexus_store::repos::HarnessDesiredState;
+    let store = migrated().await;
+    let repo = DaemonState::new(&store);
+    repo.enroll_runtime_recovery_intent("s", "a", 1)
+        .await
+        .unwrap();
+    let running = repo.runtime_recovery_intent("s").await.unwrap().unwrap();
+    repo.record_startup_revive_operator_stop("s", Some("a"), 2)
+        .await
+        .unwrap();
+    let stopped = repo.runtime_recovery_intent("s").await.unwrap().unwrap();
+    assert!(stopped.revision > running.revision);
+    assert_eq!(stopped.desired, HarnessDesiredState::OperatorStopped);
+    assert!(repo
+        .claim_runtime_recovery("s", "a", running.revision, 3)
+        .await
+        .is_err());
+    assert!(repo
+        .startup_revive_operator_stopped()
+        .await
+        .unwrap()
+        .contains("s", "a"));
+    repo.clear_startup_revive_operator_stop("s", Some("a"), 4)
+        .await
+        .unwrap();
+    let resumed = repo.runtime_recovery_intent("s").await.unwrap().unwrap();
+    assert!(resumed.revision > stopped.revision);
+    assert_eq!(resumed.desired, HarnessDesiredState::Running);
+    assert!(repo
+        .claim_runtime_recovery("s", "a", running.revision, 5)
+        .await
+        .is_err());
+    assert!(repo
+        .claim_runtime_recovery("s", "foreign", resumed.revision, 5)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn recovery_corrupt_or_exhausted_counter_never_vetoes_stop_resume_or_boot() {
+    use nexus_store::repos::daemon_state::runtime_recovery_intent_key;
+    for raw in [
+        "{malformed".to_string(),
+        serde_json::json!({"agent_id":"a","revision":9007199254740991_u64,"desired":"running"})
+            .to_string(),
+    ] {
+        let store = migrated().await;
+        let repo = DaemonState::new(&store);
+        store
+            .identity_conn()
+            .execute(
+                "INSERT INTO daemon_state (key,value,updated_at) VALUES (?1,?2,1)",
+                libsql::params![runtime_recovery_intent_key("s"), raw],
+            )
+            .await
+            .unwrap();
+        assert!(repo.runtime_recovery_intent("s").await.is_err());
+        assert!(repo.claim_runtime_recovery("s", "a", 1, 2).await.is_err());
+        repo.record_startup_revive_operator_stop("s", Some("a"), 3)
+            .await
+            .unwrap();
+        assert!(repo
+            .startup_revive_operator_stopped()
+            .await
+            .unwrap()
+            .contains("s", "a"));
+        repo.clear_startup_revive_operator_stop("s", Some("a"), 4)
+            .await
+            .unwrap();
+        assert!(!repo
+            .startup_revive_operator_stopped()
+            .await
+            .unwrap()
+            .contains("s", "a"));
+        repo.set_boot_epoch("boot_after_bad_counter", 5)
+            .await
+            .unwrap();
+        repo.enroll_runtime_recovery_intent("s", "a", 5)
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.boot_epoch().await.unwrap().as_deref(),
+            Some("boot_after_bad_counter")
+        );
+        assert!(
+            repo.runtime_recovery_intent("s").await.is_err(),
+            "never wrap or recycle an invalid revision"
+        );
+    }
+}

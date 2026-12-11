@@ -650,6 +650,9 @@ impl AppState {
             .await
             {
                 Ok(RevivePlan::AlreadyLive) => {
+                    if matches!(authority, EnsureAuthority::ConditionalRecovery(_)) {
+                        return Err(pty_err("conditional recovery found a live native owner"));
+                    }
                     if authority == EnsureAuthority::ExplicitOperatorResume {
                         self.clear_operator_stop_under_lease(
                             &lease,
@@ -667,6 +670,13 @@ impl AppState {
                     return Ok((sid, EnsureOutcome::AlreadyLive));
                 }
                 Ok(plan) => {
+                    if matches!(authority, EnsureAuthority::ConditionalRecovery(_))
+                        && matches!(plan, RevivePlan::AdoptMux(_))
+                    {
+                        return Err(pty_err(
+                            "conditional recovery found an existing native owner",
+                        ));
+                    }
                     if authority == EnsureAuthority::ExplicitOperatorResume {
                         self.clear_operator_stop_under_lease(
                             &lease,
@@ -734,6 +744,11 @@ impl AppState {
             let lease = self.acquire_revive_gate(&row).await;
             self.check_revive_wait(&lease, &row, revocation_epoch, authority)
                 .await?;
+            if matches!(authority, EnsureAuthority::ConditionalRecovery(_)) {
+                return Err(pty_err(
+                    "conditional recovery lost native ownership admission",
+                ));
+            }
             self.complete_supervision_resume_locked(&row)
                 .await
                 .map_err(|e| e.to_contract_error())?;
@@ -762,7 +777,8 @@ impl AppState {
                 Ok((sid, outcome))
             }
             Err(BindFailure::Loser(loser, loss)) => {
-                let enrollment = if matches!(loss, BindLoss::AlreadyLive) {
+                let conditional = matches!(authority, EnsureAuthority::ConditionalRecovery(_));
+                let enrollment = if matches!(loss, BindLoss::AlreadyLive) && !conditional {
                     self.complete_supervision_resume_locked(&row).await
                 } else {
                     Ok(())
@@ -771,6 +787,9 @@ impl AppState {
                 loser.dispose_loser().await;
                 enrollment.map_err(|e| e.to_contract_error())?;
                 match loss {
+                    BindLoss::AlreadyLive if conditional => Err(pty_err(
+                        "conditional recovery lost native ownership admission",
+                    )),
                     BindLoss::AlreadyLive => Ok((sid, EnsureOutcome::AlreadyLive)),
                     BindLoss::Ineligible(msg) | BindLoss::LostRace(msg) => Err(pty_err(msg)),
                 }

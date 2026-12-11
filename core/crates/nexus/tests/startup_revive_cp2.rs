@@ -2895,10 +2895,32 @@ async fn t627_published_stability_watch_does_not_serialize_other_agents_launches
 
 fn t636_config() -> Config {
     let mut config = fast_config(true);
-    // These are coordinator controls: the older heartbeat keeper must not recover the
-    // process for us and conceal a missing continuous coordinator.
+    // Exercise native boot/recovery mechanisms independently from heartbeat reporting.
+    // T-636 moves steady-state restart scheduling to an optional operator tool.
     config.heartbeat_ttl_ms = 600_000;
     config
+}
+
+async fn t636_recovery_request(state: &AppState, method: &str, params: serde_json::Value) -> nexus_contracts::Response {
+    let mut caller = admin_caller("proj");
+    caller.session = SessionId("local-operator".into());
+    nexus::daemon::routing::route_request(state, Some(caller), serde_json::from_value(
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})).unwrap()).await
+}
+
+async fn t636_snapshot(state: &AppState, sid: &str) -> serde_json::Value {
+    let response = t636_recovery_request(state, "recoverySnapshot", serde_json::json!({"sessionId":sid})).await;
+    assert!(response.error.is_none(), "snapshot failed: {:?}", response.error);
+    response.result.unwrap()
+}
+
+async fn t636_recover_once(state: &AppState, sid: &str) -> nexus_contracts::Response {
+    let snapshot = t636_snapshot(state, sid).await;
+    assert_eq!(snapshot["desired"], "running");
+    assert_eq!(snapshot["status"], "exited");
+    assert_eq!(snapshot["resumable"], true);
+    t636_recovery_request(state, "recover", serde_json::json!({
+        "sessionId":sid,"expectedRevision":snapshot["revision"]})).await
 }
 
 async fn t636_assert_silent(store: &Store, state: &AppState, probe: &ProbeState, sid: &str) {
@@ -2915,7 +2937,7 @@ async fn t636_wait_ready(state: &AppState, probe: &ProbeState, sid: &str, opens:
         probe.spawns.load(Ordering::SeqCst) == opens
             && state.agent.is_harness_alive(&SessionId(sid.into())) == Some(true)
             && state.startup_revive_status().await.is_some_and(|report| {
-                report.candidates.iter().any(|candidate| candidate.runtime_id == sid && candidate.state == "respawned")
+                report.candidates.iter().any(|candidate| candidate.runtime_id == sid && matches!(candidate.state.as_str(), "respawned" | "adopted"))
             })
     }).await;
     let runtime = AgentRuntimes::new(&state.store).find_by_runtime_id(sid).await.unwrap().unwrap();
@@ -2923,7 +2945,7 @@ async fn t636_wait_ready(state: &AppState, probe: &ProbeState, sid: &str, opens:
 }
 
 #[tokio::test]
-async fn t636_empty_inbox_native_exit_after_stability_recovers_without_a_wake_or_prompt() {
+async fn t636_empty_inbox_exit_waits_for_opted_in_conditional_recovery_without_a_prompt() {
     let path = unique_split_path("t636-empty-inbox-exit");
     let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
     let store = Arc::new(daemon.compatibility_store());
@@ -2943,7 +2965,12 @@ async fn t636_empty_inbox_native_exit_after_stability_recovers_without_a_wake_or
         assert_eq!(probe.spawns.load(Ordering::SeqCst), 1);
         probe.exit_native_processes();
 
-        // No coordinator start, ensure/resume call, mail or manual reconcile follows the exit.
+        // Verdict: post-healthy restart is optional-tool policy. The published daemon does
+        // nothing until an operator tool submits one exact conditional recovery request.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert_eq!(probe.spawns.load(Ordering::SeqCst), 1);
+        let recovery = t636_recover_once(&state, sid).await;
+        assert!(recovery.error.is_none(), "{:?}", recovery.error);
         t636_wait_ready(&state, &probe, sid, 2).await;
         t636_assert_silent(&store, &state, &probe, sid).await;
 
@@ -2966,7 +2993,7 @@ async fn t636_empty_inbox_native_exit_after_stability_recovers_without_a_wake_or
 }
 
 #[tokio::test]
-async fn t636_transient_failed_recovery_retries_with_backoff_and_no_inbox_traffic() {
+async fn t636_transient_recovery_failure_waits_for_external_retry_without_input() {
     let path = unique_split_path("t636-transient-retry");
     let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
     let store = Arc::new(daemon.compatibility_store());
@@ -2984,6 +3011,12 @@ async fn t636_transient_failed_recovery_retries_with_backoff_and_no_inbox_traffi
         t636_assert_silent(&store, &state, &probe, sid).await;
         probe.fail_open_numbers.lock().unwrap().push(2);
         probe.exit_native_processes();
+        assert!(t636_recover_once(&state, sid).await.error.is_some());
+        // Verdict: retry pacing belongs to the opted-in external caller. Failed recover is
+        // one attempt; waiting or an inbox-free tick cannot create another native open.
+        tokio::time::sleep(Duration::from_millis(config.revive_base_backoff_ms + 250)).await;
+        assert_eq!(probe.spawns.load(Ordering::SeqCst), 2);
+        assert!(t636_recover_once(&state, sid).await.error.is_none());
         t636_wait_ready(&state, &probe, sid, 3).await;
         t636_assert_silent(&store, &state, &probe, sid).await;
         let times = probe.open_times.lock().unwrap();
@@ -3019,13 +3052,16 @@ async fn t636_operator_stop_during_failed_recovery_backoff_prevents_any_successo
         t636_assert_silent(&store, &state, &probe, sid).await;
         probe.fail_open_numbers.lock().unwrap().push(2);
         probe.exit_native_processes();
-        wait_for(Duration::from_secs(8), || async {
-            probe.spawns.load(Ordering::SeqCst) == 2
-                && state.startup_revive_status().await.is_some_and(|report| report.candidates.iter().any(|candidate| {
-                    candidate.runtime_id == sid && candidate.state == "pending" && candidate.reason_code.as_deref() == Some("spawn_failed")
-                }))
-        }).await;
+        let failed = t636_recover_once(&state, sid).await;
+        assert!(failed.error.is_some());
+        assert_eq!(probe.spawns.load(Ordering::SeqCst), 2);
+        let retry = t636_snapshot(&state, sid).await;
         state.remove_agent(&admin_caller("proj"), None, "t636-stop", true).await.unwrap();
+        // Verdict: Stop defeats an optional tool's previously read retry intent, as well as
+        // an old timer. The conditional request must never clear the stop tombstone.
+        let stale = t636_recovery_request(&state, "recover", serde_json::json!({
+            "sessionId":sid,"expectedRevision":retry["revision"]})).await;
+        assert_eq!(stale.error.unwrap().code, nexus_contracts::codes::CONFLICT);
         tokio::time::sleep(Duration::from_millis(1_300)).await;
         assert_eq!(probe.spawns.load(Ordering::SeqCst), 2, "an operator stop must cancel the owed retry");
         assert!(DaemonState::new(&store).startup_revive_operator_stopped().await.unwrap().contains(sid, "a_t636_stop"));
@@ -3053,6 +3089,9 @@ async fn t636_recovery_cap_and_failed_health_survive_a_new_coordinator_boot() {
     DaemonState::new(&store).set_boot_epoch("boot_t636_cap_1", now()).await.unwrap();
     let probe = ProbeState::default();
     let config = t636_config();
+    // Verdict: bounded boot recovery and its durable cap stay in core; steady-state retry
+    // policy does not. Exhaust boot attempts directly rather than inventing a new exit episode.
+    probe.fail_from_open.store(1, Ordering::SeqCst);
     let first = AppState::wire_with_registry(store.clone(), &config, registry_with_probe(probe.clone()));
     first.set_revive_readiness_timing_for_test(25);
     let mut rebooted: Option<AppState> = None;
@@ -3060,10 +3099,7 @@ async fn t636_recovery_cap_and_failed_health_survive_a_new_coordinator_boot() {
     let checks = async {
         first.wait_for_runtime_identity_ready().await.unwrap();
         first.start_startup_revive_coordinator().await;
-        t636_wait_ready(&first, &probe, sid, 1).await;
         t636_assert_silent(&store, &first, &probe, sid).await;
-        probe.fail_from_open.store(2, Ordering::SeqCst);
-        probe.exit_native_processes();
         wait_for(Duration::from_secs(8), || async {
             first.startup_revive_status().await.is_some_and(|report| report.failed == 1)
         }).await;
@@ -3214,25 +3250,21 @@ async fn t636_explicit_retry_open_is_fenced_by_shutdown_without_a_second_budget_
 }
 
 #[tokio::test]
-async fn t636_failed_attempt_checkpoint_recovers_the_committed_attempt_after_sql_fault_clears() {
+async fn t636_boot_failed_checkpoint_keeps_exact_charge_until_storage_recovers() {
     use nexus_contracts::RuntimeSupervisionState as Health;
 
-    let path = unique_split_path("t636-checkpoint-write-retry");
-    let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
-    let store = Arc::new(daemon.compatibility_store());
-    let (aid, sid) = ("a_t636_checkpoint", "s_t636_checkpoint");
-    seed_live_acp(&store, aid, "t636-checkpoint", sid).await;
-    DaemonState::new(&store).set_boot_epoch("boot_t636_checkpoint", now()).await.unwrap();
-    let probe = ProbeState::default();
-    let config = t636_config();
-    let state = AppState::wire_with_registry(store.clone(), &config, registry_with_probe(probe.clone()));
-    state.set_revive_readiness_timing_for_test(25);
-    let checks = async {
-        state.wait_for_runtime_identity_ready().await.unwrap();
-        state.start_startup_revive_coordinator().await;
-        t636_wait_ready(&state, &probe, sid, 1).await;
-        // The initial live process has passed the coordinator's stability window.
-        // Exit admission starts a new episode with attempts=0; its next claim may commit.
+    // Verdict: unfinished boot claims still require durable reconciliation. A successful native
+    // readiness closes that episode; testing another failure starts a separate boot fixture.
+    for release_checkpoint in [true, false] {
+        let path = unique_split_path("t636-boot-checkpoint");
+        let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
+        let store = Arc::new(daemon.compatibility_store());
+        let (aid, sid) = ("a_t636_checkpoint", "s_t636_checkpoint");
+        seed_live_acp(&store, aid, "t636-checkpoint", sid).await;
+        DaemonState::new(&store).set_boot_epoch("boot_t636_checkpoint", now()).await.unwrap();
+        let probe = ProbeState::default();
+        probe.fail_open_numbers.lock().unwrap().push(1);
+        // Install before the first boot recovery attempt; pending attempt zero is allowed.
         store.identity_conn().execute_batch(
             "CREATE TRIGGER t636_refuse_failed_attempt_checkpoint
              BEFORE UPDATE OF value ON daemon_state
@@ -3242,99 +3274,61 @@ async fn t636_failed_attempt_checkpoint_recovers_the_committed_attempt_after_sql
                  AND json_extract(candidate.value, '$.state') = 'pending'
                  AND CAST(json_extract(candidate.value, '$.attempts') AS INTEGER) > 0
              )
-             BEGIN
-               SELECT RAISE(ABORT, 'injected failed-attempt checkpoint refusal');
-             END;"
+             BEGIN SELECT RAISE(ABORT, 'injected failed-attempt checkpoint refusal'); END;"
         ).await.unwrap();
-        probe.fail_open_numbers.lock().unwrap().push(2);
-        probe.exit_native_processes();
-        wait_for(Duration::from_secs(8), || async {
-            if probe.spawns.load(Ordering::SeqCst) != 2 { return false; }
-            DaemonState::new(&store).startup_revive_state().await.unwrap()
-                .is_some_and(|plan| plan.candidates.iter().any(|candidate| {
-                    candidate.runtime_id == sid
-                        && candidate.state == StartupReviveCandidateState::InProgress
-                        && candidate.attempts == 1
-                }))
-        }).await;
-        let interrupted = DaemonState::new(&store).startup_revive_state().await.unwrap().unwrap()
-            .candidates.into_iter().find(|candidate| candidate.runtime_id == sid).unwrap();
-        let generation = interrupted.supervision.as_ref().unwrap().generation;
-        assert_eq!(interrupted.supervision.as_ref().unwrap().report.restart_attempts, 1);
-        assert_eq!(interrupted.supervision.as_ref().unwrap().report.state, Health::Restarting);
-        // Let at least one inventory tick try to reconcile the retained claim while SQL
-        // still refuses its checkpoint. It must not reserve or open another attempt.
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
-        assert_eq!(probe.spawns.load(Ordering::SeqCst), 2,
-            "failed checkpoint persistence must hold native admission");
-        let retained = DaemonState::new(&store).startup_revive_state().await.unwrap().unwrap()
-            .candidates.into_iter().find(|candidate| candidate.runtime_id == sid).unwrap();
-        assert_eq!(retained.state, StartupReviveCandidateState::InProgress);
-        assert_eq!(retained.attempts, 1, "storage retries must not consume another native attempt");
-        assert_eq!(retained.supervision.as_ref().unwrap().generation, generation);
-        t636_assert_silent(&store, &state, &probe, sid).await;
+        let state = AppState::wire_with_registry(store.clone(), &t636_config(), registry_with_probe(probe.clone()));
+        state.set_revive_readiness_timing_for_test(25);
+        let checks = async {
+            state.wait_for_runtime_identity_ready().await.unwrap();
+            state.start_startup_revive_coordinator().await;
+            wait_for(Duration::from_secs(8), || async {
+                probe.spawns.load(Ordering::SeqCst) == 1
+                    && t636_capped_candidate(&store, sid).await.state == StartupReviveCandidateState::InProgress
+            }).await;
+            let interrupted = t636_capped_candidate(&store, sid).await;
+            let generation = interrupted.supervision.as_ref().unwrap().generation;
+            assert_eq!(interrupted.attempts, 1);
+            assert_eq!(interrupted.supervision.as_ref().unwrap().report.restart_attempts, 1);
+            assert_eq!(interrupted.supervision.as_ref().unwrap().report.state, Health::Restarting);
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+            assert_eq!(probe.spawns.load(Ordering::SeqCst), 1,
+                "failed checkpoint persistence must hold native admission");
+            let retained = t636_capped_candidate(&store, sid).await;
+            assert_eq!(retained.state, StartupReviveCandidateState::InProgress);
+            assert_eq!(retained.attempts, 1, "storage retries cannot consume another native attempt");
+            assert_eq!(retained.supervision.as_ref().unwrap().generation, generation);
+            t636_assert_no_recovery_input(&store, &state, &probe, sid).await;
 
-        store.identity_conn().execute_batch("DROP TRIGGER t636_refuse_failed_attempt_checkpoint")
-            .await.unwrap();
-        // No mailbox event, ensure/resume call, coordinator restart, or manual retry follows.
-        // The same committed attempt must checkpoint to backoff/cap and then permit open #3.
-        t636_wait_ready(&state, &probe, sid, 3).await;
-        let recovered = DaemonState::new(&store).startup_revive_state().await.unwrap().unwrap()
-            .candidates.into_iter().find(|candidate| candidate.runtime_id == sid).unwrap();
-        assert_eq!(recovered.attempts, 2,
-            "one failed open and one successful retry must retain their exact attempt budget");
-        let report = recovered.supervision.as_ref().unwrap();
-        assert_eq!(report.generation, generation, "checkpoint reconciliation must not reset the episode");
-        assert_eq!(report.report.restart_attempts, 2);
-        assert_eq!(report.report.state, Health::Watching);
-        assert_eq!(probe.spawns.load(Ordering::SeqCst), 3);
-        t636_assert_silent(&store, &state, &probe, sid).await;
-
-        // A known native failure whose checkpoint still fails is charged, even at
-        // graceful shutdown. Refunding every retained InProgress row grants free retries.
-        store.identity_conn().execute_batch(
-            "CREATE TRIGGER t636_refuse_failed_attempt_checkpoint
-             BEFORE UPDATE OF value ON daemon_state
-             WHEN NEW.key = 'startup_revive_state' AND EXISTS (
-               SELECT 1 FROM json_each(NEW.value, '$.candidates') AS candidate
-               WHERE json_extract(candidate.value, '$.runtime_id') = 's_t636_checkpoint'
-                 AND json_extract(candidate.value, '$.state') = 'pending'
-                 AND CAST(json_extract(candidate.value, '$.attempts') AS INTEGER) > 0
-             )
-             BEGIN
-               SELECT RAISE(ABORT, 'injected failed-attempt checkpoint refusal');
-             END;"
-        ).await.unwrap();
-        probe.fail_open_numbers.lock().unwrap().push(4);
-        probe.exit_native_processes();
-        wait_for(Duration::from_secs(8), || async {
-            probe.spawns.load(Ordering::SeqCst) == 4
-                && t636_capped_candidate(&store, sid).await.state
-                    == StartupReviveCandidateState::InProgress
-        }).await;
-        // Ensure both the failure path and orphan reconciliation have observed the
-        // refused checkpoint before cancellation; neither observation may become free.
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
-        let failed = t636_capped_candidate(&store, sid).await;
-        assert_eq!(failed.attempts, 1);
+            if release_checkpoint {
+                store.identity_conn().execute_batch("DROP TRIGGER t636_refuse_failed_attempt_checkpoint").await.unwrap();
+                // The retained boot worker reconciles its existing charge; no new message, turn,
+                // operator resume, controller restart or budget reset is supplied.
+                t636_wait_ready(&state, &probe, sid, 2).await;
+                let recovered = t636_capped_candidate(&store, sid).await;
+                assert_eq!(recovered.attempts, 2);
+                assert_eq!(recovered.supervision.as_ref().unwrap().generation, generation);
+                assert_eq!(recovered.supervision.as_ref().unwrap().report.restart_attempts, 2);
+                assert_eq!(recovered.supervision.as_ref().unwrap().report.state, Health::Watching);
+                assert_eq!(probe.spawns.load(Ordering::SeqCst), 2);
+            } else {
+                // A known failed native open stays charged through shutdown, even when SQL
+                // refuses its checkpoint. A second drain after storage recovers cannot refund it.
+                state.shutdown_startup_revive_coordinator().await;
+                assert_eq!(t636_capped_candidate(&store, sid).await, retained);
+                store.identity_conn().execute_batch("DROP TRIGGER t636_refuse_failed_attempt_checkpoint").await.unwrap();
+                state.shutdown_startup_revive_coordinator().await;
+                assert_eq!(t636_capped_candidate(&store, sid).await, retained);
+                assert_eq!(probe.spawns.load(Ordering::SeqCst), 1);
+            }
+            t636_assert_no_recovery_input(&store, &state, &probe, sid).await;
+        };
+        let result = std::panic::AssertUnwindSafe(checks).catch_unwind().await;
+        let _ = store.identity_conn().execute_batch("DROP TRIGGER IF EXISTS t636_refuse_failed_attempt_checkpoint").await;
         state.shutdown_startup_revive_coordinator().await;
-        assert_eq!(t636_capped_candidate(&store, sid).await, failed,
-            "known failed native attempts remain charged when persistence is refused");
-        store.identity_conn().execute_batch("DROP TRIGGER t636_refuse_failed_attempt_checkpoint")
-            .await.unwrap();
-        state.shutdown_startup_revive_coordinator().await;
-        assert_eq!(t636_capped_candidate(&store, sid).await, failed,
-            "a later drain cannot refund a known failure after storage recovers");
-        assert_eq!(probe.spawns.load(Ordering::SeqCst), 4);
-        t636_assert_silent(&store, &state, &probe, sid).await;
-    };
-    let result = std::panic::AssertUnwindSafe(checks).catch_unwind().await;
-    // Always remove the injected identity-db fault before cleanup checkpoints.
-    let _ = store.identity_conn().execute_batch("DROP TRIGGER IF EXISTS t636_refuse_failed_attempt_checkpoint").await;
-    state.shutdown_startup_revive_coordinator().await;
-    state.teardown_owned_transports_for_shutdown().await;
-    drop(state); drop(store); drop(daemon); cleanup_db(&path);
-    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+        state.teardown_owned_transports_for_shutdown().await;
+        drop(state); drop(store); drop(daemon); cleanup_db(&path);
+        if let Err(panic) = result { std::panic::resume_unwind(panic); }
+    }
 }
 
 async fn t636_capped_candidate(store: &Store, sid: &str) -> StartupReviveCandidate {
@@ -3378,11 +3372,10 @@ async fn t636_assert_no_recovery_input(store: &Store, state: &AppState, probe: &
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t636_capped_native_open_recovers_after_conditions_change_unless_operator_stopped() {
+async fn t636_boot_cap_is_not_a_policy_timer_and_conditional_recovery_preserves_its_budget() {
     use nexus_contracts::RuntimeSupervisionState as Health;
 
-    // Check the fixture's connection contract before using its process counts.
-    // The default mock trait method would incorrectly retry open_session here.
+    // The mock obeys native process semantics: session/new cannot retry a failed native open.
     for connected in [false, true] {
         let state = ProbeState::default();
         state.fail_from_open.store(1, Ordering::SeqCst);
@@ -3390,20 +3383,20 @@ async fn t636_capped_native_open_recovers_after_conditions_change_unless_operato
         assert!(adapter.resume("retained-native-root").await.is_err());
         assert_eq!(state.spawns.load(Ordering::SeqCst), 1);
         assert_eq!(adapter.new_session_only().await.is_ok(), connected);
-        assert_eq!(state.spawns.load(Ordering::SeqCst), 1,
-            "session/new must not perform another native process open");
+        assert_eq!(state.spawns.load(Ordering::SeqCst), 1);
         assert_eq!(adapter.is_alive(), connected);
         assert!(state.injected.lock().unwrap().is_empty());
     }
 
     for operator_stopped in [false, true] {
-        let path = unique_split_path(if operator_stopped { "t636-slow-stop" } else { "t636-slow-recover" });
+        let path = unique_split_path("t636-cap-policy-boundary");
         let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
         let store = Arc::new(daemon.compatibility_store());
         let (aid, sid, name) = ("a_t636_slow", "s_t636_slow", "t636-slow");
         seed_live_acp(&store, aid, name, sid).await;
         DaemonState::new(&store).set_boot_epoch("boot_t636_slow_1", now()).await.unwrap();
         let probe = ProbeState::default();
+        probe.fail_from_open.store(1, Ordering::SeqCst);
         let mut config = t636_config();
         config.revive_max_attempts = 2;
         let first = AppState::wire_with_registry(store.clone(), &config, registry_with_probe(probe.clone()));
@@ -3413,28 +3406,20 @@ async fn t636_capped_native_open_recovers_after_conditions_change_unless_operato
         let checks = async {
             first.wait_for_runtime_identity_ready().await.unwrap();
             first.start_startup_revive_coordinator().await;
-            t636_wait_ready(&first, &probe, sid, 1).await;
-            t636_assert_no_recovery_input(&store, &first, &probe, sid).await;
-            probe.fail_from_open.store(2, Ordering::SeqCst);
-            probe.exit_native_processes();
             wait_for(Duration::from_secs(8), || async {
-                t636_capped_candidate(&store, sid).await.state == StartupReviveCandidateState::Failed
+                first.startup_revive_status().await.is_some_and(|report| report.failed == 1)
             }).await;
             let cap = t636_capped_candidate(&store, sid).await;
             assert_eq!(cap.attempts, config.revive_max_attempts);
-            // Exact baseline RED: frozen 5bb has Capped with no future retry.
-            let due = cap.supervision.as_ref().unwrap().report.next_retry_at_ms
-                .expect("an exhausted burst owes a future silent native-open retry");
-            assert!(due > now());
-            assert_eq!(cap.supervision.as_ref().unwrap().report.state, Health::Backoff);
+            let due = cap.supervision.as_ref().unwrap().report.next_retry_at_ms;
             let generation = cap.supervision.as_ref().unwrap().generation;
-            let ordinary_opens = 1 + config.revive_max_attempts as usize;
-            assert_eq!(probe.spawns.load(Ordering::SeqCst), ordinary_opens);
+            let boot_opens = config.revive_max_attempts as usize;
+            assert_eq!(probe.spawns.load(Ordering::SeqCst), boot_opens);
+            t636_assert_no_recovery_input(&store, &first, &probe, sid).await;
             first.shutdown_startup_revive_coordinator().await;
             first.teardown_owned_transports_for_shutdown().await;
             first_stopped = true;
 
-            // Fresh coordinator, same exact runtime and persisted not-before.
             DaemonState::new(&store).set_boot_epoch("boot_t636_slow_2", now()).await.unwrap();
             let reboot = AppState::wire_with_registry(store.clone(), &config, registry_with_probe(probe.clone()));
             reboot.set_revive_readiness_timing_for_test(25);
@@ -3447,50 +3432,34 @@ async fn t636_capped_native_open_recovers_after_conditions_change_unless_operato
             assert_eq!(retained.state, StartupReviveCandidateState::Failed);
             assert_eq!(retained.attempts, cap.attempts);
             assert_eq!(retained.supervision.as_ref().unwrap().generation, generation);
-            assert_eq!(retained.supervision.as_ref().unwrap().report.next_retry_at_ms, Some(due));
-            assert_eq!(probe.spawns.load(Ordering::SeqCst), ordinary_opens, "reboot cannot erase the owed cooldown");
-            t636_assert_no_recovery_input(&store, reboot, &probe, sid).await;
+            assert_eq!(retained.supervision.as_ref().unwrap().report.next_retry_at_ms, due);
+            assert_eq!(probe.spawns.load(Ordering::SeqCst), boot_opens, "reboot cannot refill a cap");
 
-            // Simulate time reaching the first slow deadline. Failure still
-            // applies, so only one additional native-open attempt may occur.
+            // Verdict: a retained legacy cooldown is evidence, never steady-state authority.
+            // Advancing it does not start a hidden retry. Optional callers own their schedule.
             t636_advance_capped_deadline(&store, aid, sid).await;
-            wait_for(Duration::from_secs(8), || async {
-                let c = t636_capped_candidate(&store, sid).await;
-                c.state == StartupReviveCandidateState::Failed && c.attempts == cap.attempts + 1
-                    && c.supervision.as_ref().unwrap().report.next_retry_at_ms.is_some_and(|at| at > now())
-            }).await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            assert_eq!(probe.spawns.load(Ordering::SeqCst), boot_opens);
+            assert_eq!(t636_capped_candidate(&store, sid).await.attempts, cap.attempts);
+            assert!(t636_recover_once(reboot, sid).await.error.is_some());
+            assert_eq!(probe.spawns.load(Ordering::SeqCst), boot_opens + 1);
             let failed = t636_capped_candidate(&store, sid).await;
-            assert_eq!(probe.spawns.load(Ordering::SeqCst), ordinary_opens + 1);
-            assert_eq!(failed.attempts, cap.attempts + 1, "slow attempts do not masquerade as a refilled burst");
-            let next_due = failed.supervision.as_ref().unwrap().report.next_retry_at_ms.unwrap();
-            assert!(next_due > due, "failed slow open schedules the later cooldown durably");
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            assert_eq!(probe.spawns.load(Ordering::SeqCst), ordinary_opens + 1);
+            assert_eq!(failed.attempts, cap.attempts, "conditional recovery does not mutate a policy budget");
+            assert_eq!(failed.supervision.as_ref().unwrap().generation, generation);
             t636_assert_no_recovery_input(&store, reboot, &probe, sid).await;
 
-            // Only the external fake launch condition changes. No quota prose,
-            // provider request, prompt, mail, ensure/resume call or manual requeue.
+            // The fake native condition improves. That fact alone cannot schedule another open.
             probe.fail_from_open.store(0, Ordering::SeqCst);
+            let retry = t636_snapshot(reboot, sid).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert_eq!(probe.spawns.load(Ordering::SeqCst), boot_opens + 1);
             if operator_stopped {
-                // Stop BEFORE the next owed deadline. Its public path cancels
-                // recovery intent; do not overwrite Disabled health with a fake
-                // due timer afterward just to force this branch to run.
-                let stop_deadline = now() + 500;
-                DaemonState::new(&store).mutate_startup_revive_checked_tx(
-                    "t636_advance_stop_boundary", now(), |plan, stopped| {
-                        assert!(!stopped.contains(sid, aid));
-                        let c = plan.as_mut().unwrap().candidates.iter_mut()
-                            .find(|c| c.runtime_id == sid && c.agent_id == aid).unwrap();
-                        assert_eq!(c.state, StartupReviveCandidateState::Failed);
-                        c.supervision_transition(Health::Backoff,
-                            Some(nexus_contracts::RuntimeSupervisionReason::RetryLimit),
-                            config.revive_max_attempts, now(), Some(stop_deadline))?;
-                        Ok(())
-                    }).await.unwrap();
                 reboot.remove_agent(&admin_caller("proj"), None, name, true).await.unwrap();
-                // Cross the previously scheduled due point after recording the stop.
+                let stale = t636_recovery_request(reboot, "recover", serde_json::json!({
+                    "sessionId":sid,"expectedRevision":retry["revision"]})).await;
+                assert_eq!(stale.error.unwrap().code, nexus_contracts::codes::CONFLICT);
                 tokio::time::sleep(Duration::from_millis(750)).await;
-                assert_eq!(probe.spawns.load(Ordering::SeqCst), ordinary_opens + 1);
+                assert_eq!(probe.spawns.load(Ordering::SeqCst), boot_opens + 1);
                 assert!(DaemonState::new(&store).startup_revive_operator_stopped().await.unwrap().contains(sid, aid));
                 assert_ne!(reboot.agent.is_harness_alive(&SessionId(sid.into())), Some(true));
                 let stopped = t636_capped_candidate(&store, sid).await;
@@ -3498,14 +3467,14 @@ async fn t636_capped_native_open_recovers_after_conditions_change_unless_operato
                 assert_eq!(stopped.reason_code.as_deref(), Some("operator_stopped"));
                 assert_eq!(stopped.supervision.as_ref().unwrap().report.state, Health::Disabled);
                 assert!(stopped.supervision.as_ref().unwrap().report.next_retry_at_ms.is_none());
+                assert_eq!(stopped.attempts, cap.attempts);
             } else {
-                t636_advance_capped_deadline(&store, aid, sid).await;
-                t636_wait_ready(reboot, &probe, sid, ordinary_opens + 2).await;
+                assert!(t636_recover_once(reboot, sid).await.error.is_none());
+                t636_wait_ready(reboot, &probe, sid, boot_opens + 2).await;
                 let ready = t636_capped_candidate(&store, sid).await;
-                assert_eq!(ready.attempts, cap.attempts + 2);
+                assert_eq!(ready.attempts, cap.attempts, "native recovery cannot implicitly reset a budget");
+                assert_eq!(ready.supervision.as_ref().unwrap().generation, generation);
                 assert_eq!(ready.supervision.as_ref().unwrap().report.state, Health::Watching);
-                // Native readiness/stability only; no synthetic model request
-                // is made to assert that provider allowance was replenished.
             }
             t636_assert_no_recovery_input(&store, reboot, &probe, sid).await;
         };
@@ -3519,6 +3488,41 @@ async fn t636_capped_native_open_recovers_after_conditions_change_unless_operato
             first.teardown_owned_transports_for_shutdown().await;
         }
         drop(next); drop(first); drop(store); drop(daemon); cleanup_db(&path);
+        if let Err(panic) = result { std::panic::resume_unwind(panic); }
+    }
+}
+
+#[tokio::test]
+async fn t636_bad_optional_counter_never_prevents_boot_or_operator_stop() {
+    use nexus_store::repos::daemon_state::runtime_recovery_intent_key;
+    for raw in ["{invalid".to_string(),
+        serde_json::json!({"agent_id":"a_t636_counter","revision":9007199254740991_u64,"desired":"running"}).to_string()] {
+        let path = unique_split_path("t636-invalid-intent");
+        let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
+        let store = Arc::new(daemon.compatibility_store());
+        let (aid, sid, name) = ("a_t636_counter", "s_t636_counter", "t636-counter");
+        seed_live_acp(&store, aid, name, sid).await;
+        store.identity_conn().execute("INSERT INTO daemon_state (key,value,updated_at) VALUES (?1,?2,1)",
+            libsql::params![runtime_recovery_intent_key(sid), raw]).await.unwrap();
+        let probe = ProbeState::default();
+        let state = AppState::wire_with_registry(store.clone(), &t636_config(), registry_with_probe(probe.clone()));
+        state.set_revive_readiness_timing_for_test(25);
+        let checks = async {
+            state.wait_for_runtime_identity_ready().await.unwrap();
+            state.start_startup_revive_coordinator().await;
+            t636_wait_ready(&state, &probe, sid, 1).await;
+            assert!(t636_recovery_request(&state, "recoverySnapshot", serde_json::json!({"sessionId":sid})).await.error.is_some());
+            state.remove_agent(&admin_caller("proj"), None, name, true).await.unwrap();
+            assert!(DaemonState::new(&store).startup_revive_operator_stopped().await.unwrap().contains(sid, aid));
+            assert_ne!(state.agent.is_harness_alive(&SessionId(sid.into())), Some(true));
+            assert!(probe.kills.load(Ordering::SeqCst) > 0, "Stop must tear down the native process despite optional metadata");
+            assert_eq!(probe.spawns.load(Ordering::SeqCst), 1);
+            t636_assert_no_recovery_input(&store, &state, &probe, sid).await;
+        };
+        let result = std::panic::AssertUnwindSafe(checks).catch_unwind().await;
+        state.shutdown_startup_revive_coordinator().await;
+        state.teardown_owned_transports_for_shutdown().await;
+        drop(state); drop(store); drop(daemon); cleanup_db(&path);
         if let Err(panic) = result { std::panic::resume_unwind(panic); }
     }
 }

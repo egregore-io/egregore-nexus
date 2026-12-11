@@ -457,7 +457,7 @@ impl AppState {
                 State::Pending | State::Failed => {
                     // Boot recovery retains the existing durable attempt budget. Steady-state
                     // paced retries are an external policy, never a daemon scheduler.
-                    if c.attempts >= self.startup_revive.max_attempts {
+                    if c.state == State::Failed && c.attempts >= self.startup_revive.max_attempts {
                         return false;
                     }
                     let delay = c
