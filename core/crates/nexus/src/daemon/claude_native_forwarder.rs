@@ -194,6 +194,38 @@ struct ClaudeSubagentTracker {
     sink: HarnessSubagentSink,
 }
 
+const MAX_CLOSED_PROMPT_IDS: usize = 64;
+
+fn record_closed_prompt_id(ids: &mut VecDeque<String>, prompt_id: Option<&str>) {
+    let Some(prompt_id) = prompt_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return;
+    };
+    if let Some(pos) = ids.iter().position(|existing| existing == prompt_id) {
+        ids.remove(pos);
+    }
+    ids.push_back(prompt_id.to_owned());
+    while ids.len() > MAX_CLOSED_PROMPT_IDS {
+        ids.pop_front();
+    }
+}
+
+fn is_verbatim_slash_compact(text: &str) -> bool {
+    text.trim().split_whitespace().next() == Some("/compact")
+}
+
+/// A manual `PreCompact` is a receipt only for the `/compact` it describes: its
+/// `custom_instructions` must equal that command's arguments exactly, ignoring only surrounding
+/// whitespace (both empty for a bare `/compact`).
+fn slash_compact_matches_instructions(text: &str, custom_instructions: Option<&str>) -> bool {
+    let Some(args) = text.trim().strip_prefix("/compact") else {
+        return false;
+    };
+    if !(args.is_empty() || args.starts_with(char::is_whitespace)) {
+        return false;
+    }
+    args.trim() == custom_instructions.unwrap_or("").trim()
+}
+
 pub(super) struct ClaudeActivity {
     model_switch: SwitchControl,
     model_switch_worker: bool,
@@ -211,6 +243,17 @@ pub(super) struct ClaudeActivity {
     unknown: bool,
     ambiguous: bool,
     pub(super) open: Option<ClaudeHookRecord>,
+    /// Bounded recent closed `prompt_id`s for the current native session so a queued
+    /// `UserPromptSubmit` reusing a prior turn's `prompt_id` closes cleanly on its fresh `Stop`,
+    /// while a stale/duplicate `Stop` for an already-closed `prompt_id` never closes a newer turn.
+    closed_prompt_ids: VecDeque<String>,
+    open_reused_closed_prompt_id: bool,
+    /// Set by a manual `PreCompact` (an operator `/compact`, which Claude only runs between
+    /// turns) and consumed by its `SessionStart(source=compact)`. Holds the newest native root
+    /// input time seen at `PreCompact`: if newer native input arrives before the completion, the
+    /// completion no longer proves the open turn is stale. An automatic compaction runs inside a
+    /// foreground turn and never ends it.
+    manual_compact_pending: Option<Option<u64>>,
     transcript_turn: ClaudeTurnAncestry,
     /// Root native input time never moves backward within the captured source lifetime. This
     /// survives per-prompt ancestry resets so an old copied root cannot reanchor a newer input.
@@ -600,6 +643,9 @@ impl ClaudeTurnCompletion {
                 unknown: true,
                 ambiguous: false,
                 open: None,
+                closed_prompt_ids: VecDeque::new(),
+                open_reused_closed_prompt_id: false,
+                manual_compact_pending: None,
                 transcript_turn: ClaudeTurnAncestry::default(),
                 transcript_input_at_ms: None,
                 fast_observation_until: None,
@@ -2605,6 +2651,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
         let mut saw_subagent_stop = false;
         let mut saw_stop_interrupt = false;
         let mut saw_compact_end = false;
+        let mut pre_compact_accepted: Vec<Arc<dyn TurnAcceptanceObserver>> = Vec::new();
         let mut subagent_actions: Vec<SubagentHookAction> = Vec::new();
         let mut inputs = self.accepted_inputs.lock().unwrap();
         for record in records {
@@ -2636,6 +2683,9 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     state.statusline_active = None;
                     state.last_persisted_switch_id = None;
                     state.open = None;
+                    state.closed_prompt_ids.clear();
+                    state.open_reused_closed_prompt_id = false;
+                    state.manual_compact_pending = None;
                     state.ambiguous = false;
                     let dropped_links = state
                         .interrupted
@@ -2683,8 +2733,14 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     {
                         state.transcript_turn = ClaudeTurnAncestry::default();
                     }
+                    let reused_closed_prompt_id = !state.ambiguous
+                        && state.open.is_none()
+                        && record.prompt_id.as_deref().is_some_and(|id| {
+                            state.closed_prompt_ids.iter().any(|old| old == id)
+                        });
                     state.ambiguous |= state.open.is_some();
                     state.open = Some(record.clone());
+                    state.open_reused_closed_prompt_id = reused_closed_prompt_id;
                     state.unknown = state.ambiguous;
                     self.signal_submission();
                     if let Some(prompt) = record.prompt.as_deref() {
@@ -2758,10 +2814,28 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     let singleton = (!state.ambiguous)
                         .then(|| state.open.as_ref().map(|open| open.end_offset))
                         .flatten();
+                    let reused_open = state.open_reused_closed_prompt_id;
+                    // A turn opened by a submit that reused an already-closed prompt id needs
+                    // current-turn evidence: its Stop must be recorded no earlier than that submit.
+                    // A delayed duplicate Stop of the retired turn is not proof this turn ended.
+                    let stop_after_submit = |submit: &ClaudeHookRecord| {
+                        matches!((submit.hook_at_ms, record.hook_at_ms),
+                            (Some(submit_at), Some(stop_at)) if stop_at >= submit_at)
+                    };
                     let matches = |submit: &ClaudeHookRecord| {
                         submit.end_offset < record.end_offset
                             && submit.session_id == record.session_id
                             && match (&submit.prompt_id, &record.prompt_id) {
+                                (Some(submit_id), Some(stop_id))
+                                    if reused_open && singleton == Some(submit.end_offset) =>
+                                {
+                                    stop_after_submit(submit)
+                                        && (submit_id == stop_id
+                                            || !state
+                                                .closed_prompt_ids
+                                                .iter()
+                                                .any(|old| old == stop_id))
+                                }
                                 (Some(submit_id), Some(stop_id)) => submit_id == stop_id,
                                 // Existing hooks may omit either id. Append order can match only
                                 // the sole observed, nonconflicting open submit; never an overlap.
@@ -2774,10 +2848,34 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         }
                     }
                     if state.open.as_ref().is_some_and(matches) {
-                        state.open = None;
+                        if let Some(closed) = state.open.take() {
+                            record_closed_prompt_id(
+                                &mut state.closed_prompt_ids,
+                                closed.prompt_id.as_deref(),
+                            );
+                        }
+                        record_closed_prompt_id(
+                            &mut state.closed_prompt_ids,
+                            record.prompt_id.as_deref(),
+                        );
+                        state.open_reused_closed_prompt_id = false;
                         state.unknown = false;
                         state.ambiguous = false;
                         self.signal();
+                    } else if state.open.as_ref().is_some_and(|open| {
+                        // A delayed duplicate Stop of an already-retired turn, recorded before the
+                        // current submit, is provably not about the current turn: ignore it rather
+                        // than poisoning the current turn as ambiguous.
+                        record.session_id == open.session_id
+                            && record.prompt_id.as_deref().is_some_and(|id| {
+                                state.closed_prompt_ids.iter().any(|old| old == id)
+                            })
+                            && matches!((open.hook_at_ms, record.hook_at_ms),
+                                (Some(submit_at), Some(stop_at)) if stop_at < submit_at)
+                    }) {
+                        // Skip the rest of Stop handling too: its prompt id equals the reused id,
+                        // so applying it would mark the current turn's prompt as stopped.
+                        continue;
                     } else {
                         state.unknown = true;
                         state.ambiguous |= state.open.is_some();
@@ -2826,6 +2924,38 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         subagent_actions.push(SubagentHookAction::Reconcile(summaries));
                     }
                 }
+                Some("SessionStart") if record.source.as_deref() == Some("compact") => {
+                    let manual = state.manual_compact_pending.take();
+                    // Only an operator `/compact` (manual trigger) proves Claude was between
+                    // turns, so any still-open turn is stale. An automatic compaction replaces
+                    // context inside the foreground turn, which stays owned until its own Stop.
+                    // Newer native input since that PreCompact belongs to a later prompt: the
+                    // completion must not erase it.
+                    if manual.is_some_and(|at| at == state.transcript_input_at_ms) {
+                        if let Some(open) = state.open.take() {
+                            record_closed_prompt_id(
+                                &mut state.closed_prompt_ids,
+                                open.prompt_id.as_deref(),
+                            );
+                            for pending in inputs.iter_mut() {
+                                if pending.receipt.as_ref().is_some_and(|receipt| {
+                                    receipt.session_id == open.session_id
+                                        && receipt.prompt_id == open.prompt_id
+                                        && receipt.end_offset <= open.end_offset
+                                }) {
+                                    pending.terminal.store(true, Ordering::SeqCst);
+                                }
+                            }
+                            self.signal();
+                        }
+                        state.open_reused_closed_prompt_id = false;
+                        state.unknown = false;
+                        state.ambiguous = false;
+                        state.transcript_turn = ClaudeTurnAncestry::default();
+                    }
+                    saw_compact_end = state.open.is_none();
+                    saw_session_start = true;
+                }
                 Some("SessionStart") if state.open.is_some() => {
                     state.unknown = true;
                     state.ambiguous = true;
@@ -2835,6 +2965,36 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     resumed = self.resume_root.as_ref() == state.native_session.as_ref()
                         && self.resume_root.is_some();
                     saw_session_start = true;
+                }
+                Some("PreCompact") => {
+                    let manual = record.trigger.as_deref() == Some("manual");
+                    state.manual_compact_pending = manual.then_some(state.transcript_input_at_ms);
+                    for pending in inputs.iter_mut().filter(|pending| {
+                        manual
+                            && pending.owner == self.owner
+                            && pending.native_session == record.session_id
+                            && pending.after_offset < record.end_offset
+                            && pending.receipt.is_none()
+                            && !pending.hook_absorbed
+                            && !pending.superseded_by_redelivery
+                            && !pending.awaits_our_enter()
+                            && matches!(pending.receipt_kind, InputReceiptKind::ExactPrompt)
+                            && is_verbatim_slash_compact(&pending.text)
+                            && slash_compact_matches_instructions(
+                                &pending.text,
+                                record.custom_instructions.as_deref(),
+                            )
+                    }) {
+                        pending.receipt = Some(record.clone());
+                        pending.receipt_bound.store(true, Ordering::SeqCst);
+                        pending.transcript_credited = true;
+                        pending.hook_absorbed = true;
+                        pending.accepted_at = Some(std::time::Instant::now());
+                        pending.accepted.store(true, Ordering::SeqCst);
+                        state.interrupted.mark_transcript_credited(pending.id);
+                        pre_compact_accepted.push(pending.observer.clone());
+                        break;
+                    }
                 }
                 Some("PostCompact") if state.open.is_none() => {
                     saw_compact_end = true;
@@ -2921,6 +3081,15 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
         let persist = Self::take_confirmed_for_persist(&mut state);
         drop(inputs);
         drop(state);
+        if !pre_compact_accepted.is_empty() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                for observer in pre_compact_accepted {
+                    handle.spawn(async move {
+                        observer.accepted().await;
+                    });
+                }
+            }
+        }
         if let Some((model, effort)) = persist {
             self.notify_model_effort_persisted(model, effort);
         }

@@ -972,6 +972,9 @@ async fn prompt_with_native_receipt(observed: String) -> (PortResult<()>, WsEven
     let accepted = WsEvent::AgentUpdate {
         session_id: session.clone(),
         kind: AgentUpdateKind::UserInput,
+        source: None,
+        trigger: None,
+        custom_instructions: None,
         data: serde_json::json!({
             "text": IMAGE_PROMPT,
             "clientMessageId": "cm_lens_image",

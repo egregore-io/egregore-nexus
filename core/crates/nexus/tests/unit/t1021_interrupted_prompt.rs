@@ -148,6 +148,9 @@ impl T1021FakeClaude {
             session_id: Some(sid),
             prompt_id: Some(format!("prompt_{offset}")),
             kind: Some("UserPromptSubmit".into()),
+            source: None,
+            trigger: None,
+            custom_instructions: None,
             valid: true,
             prompt: Some(prompt.to_string()),
             agent_id: None,
@@ -172,6 +175,9 @@ impl T1021FakeClaude {
             session_id: Some(sid),
             prompt_id: None,
             kind: Some("Stop".into()),
+            source: None,
+            trigger: None,
+            custom_instructions: None,
             valid: true,
             prompt: None,
             agent_id: None,
@@ -311,6 +317,9 @@ impl TerminalWriter for T1021FakeClaude {
                                 session_id: Some(sid.clone()),
                                 prompt_id: Some(pid),
                                 kind: Some("UserPromptSubmit".into()),
+                                source: None,
+                                trigger: None,
+                                custom_instructions: None,
                                 valid: true,
                                 prompt: Some(text.clone()),
                                 agent_id: None,
@@ -367,6 +376,9 @@ impl TerminalWriter for T1021FakeClaude {
                                 session_id: Some(sid.clone()),
                                 prompt_id: Some(pid),
                                 kind: Some("UserPromptSubmit".into()),
+                                source: None,
+                                trigger: None,
+                                custom_instructions: None,
                                 valid: true,
                                 prompt: Some(text.clone()),
                                 agent_id: None,
@@ -620,6 +632,9 @@ async fn submit_claude_transcript(
         session_id: Some(session_id.to_string()),
         prompt_id: Some(prompt_id.to_string()),
         kind: Some("UserPromptSubmit".into()),
+        source: None,
+        trigger: None,
+        custom_instructions: None,
         valid: true,
         prompt: Some(text.to_string()),
         agent_id: None,
@@ -789,6 +804,9 @@ async fn t1021_completed_reply_clears_interrupted_eligibility_for_identical_draf
         session_id: Some("native_t1021".into()),
         prompt_id: Some("p_done".into()),
         kind: Some("Stop".into()),
+        source: None,
+        trigger: None,
+        custom_instructions: None,
         valid: true,
         prompt: None,
         agent_id: None,
@@ -1566,6 +1584,9 @@ async fn t1021_genuine_human_draft_after_completed_reply_is_preserved_around_b()
             session_id: Some("native_t1021".into()),
             prompt_id: None,
             kind: Some("Stop".into()),
+            source: None,
+            trigger: None,
+            custom_instructions: None,
             valid: true,
             prompt: None,
             agent_id: None,
@@ -4054,6 +4075,9 @@ async fn t1029_r3_b_hook_jsonl_reply_before_delayed_a_paint_preserves_interrupte
             session_id: Some("native_t1021".into()),
             prompt_id: Some("p_t1029_r3_b".into()),
             kind: Some("UserPromptSubmit".into()),
+            source: None,
+            trigger: None,
+            custom_instructions: None,
             valid: true,
             prompt: Some(msg_b.to_string()),
             agent_id: None,
@@ -4079,6 +4103,9 @@ async fn t1029_r3_b_hook_jsonl_reply_before_delayed_a_paint_preserves_interrupte
             session_id: Some("native_t1021".into()),
             prompt_id: Some("p_t1029_r3_b".into()),
             kind: Some("Stop".into()),
+            source: None,
+            trigger: None,
+            custom_instructions: None,
             valid: true,
             prompt: None,
             agent_id: None,
@@ -4483,6 +4510,9 @@ async fn t1038_t963_red_busy_operator_held_out_of_native_queue_and_cancelled_on_
             session_id: Some("native_t1021".into()),
             prompt_id: Some("prompt_red_1".into()),
             kind: Some("UserPromptSubmit".into()),
+            source: None,
+            trigger: None,
+            custom_instructions: None,
             valid: true,
             prompt: Some("active turn 1".into()),
             agent_id: None,
@@ -6057,6 +6087,9 @@ async fn residual_human_enter_omitted_id_interruption_after_receipt_marks_the_pr
         session_id: Some("native_t1021".into()),
         prompt_id: None,
         kind: Some("UserPromptSubmit".into()),
+        source: None,
+        trigger: None,
+        custom_instructions: None,
         valid: true,
         prompt: Some(text.to_string()),
         agent_id: None,
@@ -6118,5 +6151,53 @@ async fn residual_human_enter_omitted_id_interruption_after_receipt_marks_the_pr
     assert!(
         tracked.interrupted,
         "an interruption Claude recorded after this prompt's own receipt must mark it"
+    );
+}
+
+#[tokio::test]
+async fn t1255_headed_claude_compact_succeeds_after_reused_prompt_id_stop() {
+    // Reproduces exact PA 8.2 live failure at 01:25:27:
+    // Turn 1: UserPromptSubmit(13d6773d) -> Stop(13d6773d)
+    // Turn 2 (queued): UserPromptSubmit(13d6773d reused) -> Stop(a17fa1b1 fresh)
+    // Then Operator runs Compact (`harness.compact`) -> previously failed immediately with
+    // "native turn is already open"; must now succeed and submit `/compact`.
+    let rig = make_t1021_rig(T1021OnEnter::Accept, true).await;
+    let sid = rig.fake.native_session.lock().unwrap().clone();
+    let submit = |pid: &str, offset: u64, at: u64, prompt: &str| {
+        parse_hook_record(
+            &serde_json::json!({
+                "event": "UserPromptSubmit",
+                "at": at,
+                "payload": {"session_id": sid, "prompt_id": pid, "prompt": prompt}
+            }),
+            offset,
+        )
+    };
+    let stop = |pid: &str, offset: u64, at: u64| {
+        parse_hook_record(
+            &serde_json::json!({
+                "event": "Stop",
+                "at": at,
+                "payload": {"session_id": sid, "prompt_id": pid, "stop_hook_active": false}
+            }),
+            offset,
+        )
+    };
+    rig.completion
+        .observe_hooks(&[submit("13d6773d", 100, 1_000, "first")], Some(100), true);
+    rig.completion
+        .observe_hooks(&[stop("13d6773d", 200, 2_000)], Some(200), true);
+    rig.completion
+        .observe_hooks(&[submit("13d6773d", 300, 2_014, "queued")], Some(300), true);
+    rig.completion
+        .observe_hooks(&[stop("a17fa1b1", 400, 10_000)], Some(400), true);
+
+    rig.harness
+        .compact()
+        .await
+        .expect("T-1255: headed Claude compact must succeed after reused-prompt_id queued turn finishes");
+    assert_eq!(
+        rig.fake.snapshot(|s| s.submitted_log.clone()),
+        vec!["/compact".to_string()]
     );
 }

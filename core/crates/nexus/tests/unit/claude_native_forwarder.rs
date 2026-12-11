@@ -659,3 +659,272 @@ fn t1130_deferred_attach_fails_closed_on_conflicting_session_starts_before_onlin
         "T-1130: conflicting fresh SessionStart IDs before deferred attach must still fail closed"
     );
 }
+
+#[test]
+fn t1255_reused_prompt_id_on_queued_submit_closes_on_fresh_stop_and_rejects_stale_stop() {
+    let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+    let submit = |pid: &str, offset: u64, at: u64| {
+        nexus_harness_claude::native::transcript::parse_hook_record(
+            &json!({
+                "event": "UserPromptSubmit",
+                "at": at,
+                "payload": {"session_id": "native", "prompt_id": pid, "prompt": "hello"}
+            }),
+            offset,
+        )
+    };
+    let stop = |pid: &str, offset: u64, at: u64| {
+        nexus_harness_claude::native::transcript::parse_hook_record(
+            &json!({
+                "event": "Stop",
+                "at": at,
+                "payload": {"session_id": "native", "prompt_id": pid, "stop_hook_active": false}
+            }),
+            offset,
+        )
+    };
+
+    // Exact PA 8.2 live hooks.jsonl sequence (00:00:34 -> 00:01:03):
+    // Turn 1 opens and closes with prompt_id `13d6773d`.
+    owner.observe_hooks(&[submit("13d6773d", 100, 1_000)], Some(100), true);
+    assert!(owner.has_open_turn());
+    owner.observe_hooks(&[stop("13d6773d", 200, 2_000)], Some(200), true);
+    assert!(!owner.has_open_turn());
+
+    // Turn 2 (queued mid-turn) fires UserPromptSubmit reusing prior closed prompt_id `13d6773d`,
+    // then finishes with Stop carrying a fresh prompt_id `a17fa1b1`.
+    owner.observe_hooks(&[submit("13d6773d", 300, 2_014)], Some(300), true);
+    assert!(owner.has_open_turn());
+    owner.observe_hooks(&[stop("13d6773d", 350, 2_000)], Some(350), true);
+    assert!(
+        owner.has_open_turn(),
+        "the previous turn's delayed Stop is not proof that its reused-ID successor ended"
+    );
+    owner.observe_hooks(&[stop("a17fa1b1", 400, 10_000)], Some(400), true);
+    assert!(
+        !owner.has_open_turn(),
+        "T-1255: Stop with fresh prompt_id must close sole open turn whose UserPromptSubmit reused a prior closed prompt_id"
+    );
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
+
+    // Negative control 1: a late/duplicate Stop carrying an ALREADY-CLOSED prompt_id (`13d6773d`)
+    // must NEVER close a newer turn opened with a fresh prompt_id (`fresh-3`).
+    owner.observe_hooks(&[submit("fresh-3", 500, 11_000)], Some(500), true);
+    assert!(owner.has_open_turn());
+    owner.observe_hooks(&[stop("13d6773d", 600, 11_500)], Some(600), true);
+    assert!(
+        owner.has_open_turn(),
+        "stale Stop for already-closed prompt_id must not close fresh open turn"
+    );
+    owner.observe_hooks(&[stop("fresh-3", 700, 12_000)], Some(700), true);
+    assert!(!owner.has_open_turn());
+
+    // Negative control 2: overlapping submits (ambiguous) with mismatched Stop must stay open.
+    owner.observe_hooks(&[submit("13d6773d", 800, 13_000)], Some(800), true);
+    owner.observe_hooks(&[submit("13d6773d", 900, 13_100)], Some(900), true);
+    owner.observe_hooks(&[stop("brand-new-overlap", 1000, 14_000)], Some(1000), true);
+    assert!(
+        owner.has_open_turn(),
+        "ambiguous overlapping turns must not close on mismatched Stop"
+    );
+}
+
+#[test]
+fn t1255_session_start_compact_clears_open_turn_while_startup_stays_fail_closed() {
+    let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+    let submit = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "UserPromptSubmit",
+            "at": 1_000,
+            "payload": {"session_id": "native", "prompt_id": "p1", "prompt": "hello"}
+        }),
+        100,
+    );
+    owner.observe_hooks(&[submit], Some(100), true);
+    assert!(owner.has_open_turn());
+
+    // SessionStart(source="startup") on same session while open stays fail-closed.
+    let startup = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "SessionStart",
+            "at": 1_500,
+            "payload": {"session_id": "native", "source": "startup"}
+        }),
+        150,
+    );
+    owner.observe_hooks(&[startup], Some(150), true);
+    assert!(
+        owner.has_open_turn(),
+        "SessionStart(startup) must not close an open turn"
+    );
+
+    // An operator `/compact` (manual PreCompact, which Claude only runs between turns) followed
+    // by SessionStart(source="compact") proves the still-open turn is stale and clears it.
+    let manual = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "PreCompact",
+            "at": 1_800,
+            "payload": {"session_id": "native", "prompt_id": "pc-manual", "trigger": "manual"}
+        }),
+        180,
+    );
+    owner.observe_hooks(&[manual], Some(180), true);
+    assert!(owner.has_open_turn(), "PreCompact alone does not end a turn");
+    let compact = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "SessionStart",
+            "at": 2_000,
+            "payload": {"session_id": "native", "source": "compact"}
+        }),
+        200,
+    );
+    owner.observe_hooks(&[compact], Some(200), true);
+    assert!(
+        !owner.has_open_turn(),
+        "T-1255: SessionStart(source=compact) must clear stuck open turn"
+    );
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
+}
+
+struct T1255NoopObserver;
+#[async_trait::async_trait]
+impl nexus_pty::TurnAcceptanceObserver for T1255NoopObserver {
+    async fn accepted(&self) {}
+}
+
+#[tokio::test]
+async fn t1255_manual_hook_for_other_instructions_cannot_credit_queued_compact() {
+    let owner = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let queued = owner.register_accepted_input(
+        "/compact keep the build output", Arc::new(T1255NoopObserver),
+    );
+    let hook = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "PreCompact", "at": 5_000,
+            "payload": {
+                "session_id": "native", "trigger": "manual",
+                "custom_instructions": "keep the device enrollment notes"
+            }
+        }),
+        200,
+    );
+    owner.observe_hooks(&[hook], Some(200), true);
+    assert!(
+        !queued.has_bound_receipt() && !queued.was_accepted(),
+        "a manual compaction with different custom instructions is not this queued /compact"
+    );
+}
+
+#[test]
+fn t1255_delayed_manual_compact_completion_cannot_clear_newer_native_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = t937_owner(&path);
+    let pre = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({"event":"PreCompact", "at":1796265011000_u64,
+               "payload":{"session_id":"native","trigger":"manual"}}),
+        200,
+    );
+    owner.observe_hooks(&[pre], Some(200), true);
+
+    // The transcript reader observes the successor first, before its submit hook.
+    t937_write_rows(&path, &[
+        t937_native_rows()[0].clone(),
+        json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"root-user-new",
+            "parentUuid":"root-user-old","promptId":"prompt-new","timestamp":"2026-12-03T02:30:12.813Z",
+            "message":{"role":"user","content":"new native prompt"}}),
+    ]);
+    t937_poll(&owner, &path);
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+
+    // The compact completion was written earlier than the successor input, but
+    // reaches the turn tracker later because hooks and transcript have separate readers.
+    let completed = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({"event":"SessionStart", "at":1796265012000_u64,
+               "payload":{"session_id":"native","source":"compact"}}),
+        300,
+    );
+    owner.observe_hooks(&[completed], Some(300), true);
+    assert_ne!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle,
+        "a manual compact completion cannot promote the lane to idle across newer native input"
+    );
+}
+
+#[tokio::test]
+async fn t1255_auto_compaction_does_not_credit_pending_manual_compact() {
+    let owner = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let reg = owner.register_accepted_input("/compact", Arc::new(T1255NoopObserver));
+    let auto = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "PreCompact",
+            "at": 5_000,
+            "payload": {"session_id": "native", "prompt_id": "other-turn", "trigger": "auto"}
+        }),
+        200,
+    );
+    owner.observe_hooks(&[auto], Some(200), true);
+    assert!(
+        !reg.has_bound_receipt() && !reg.was_accepted(),
+        "automatic compaction is not a receipt for a pending user /compact"
+    );
+}
+
+#[test]
+fn t1255_in_turn_auto_compaction_does_not_end_the_foreground_prompt() {
+    let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+    let records = [
+        json!({"event": "UserPromptSubmit", "at": 1_000,
+               "payload": {"session_id": "native", "prompt_id": "p1", "prompt": "hello"}}),
+        json!({"event": "PreCompact", "at": 2_000,
+               "payload": {"session_id": "native", "prompt_id": "p1", "trigger": "auto"}}),
+        json!({"event": "SessionStart", "at": 3_000,
+               "payload": {"session_id": "native", "source": "compact"}}),
+        json!({"event": "Stop", "at": 4_000,
+               "payload": {"session_id": "native", "prompt_id": "p1", "stop_hook_active": false}}),
+    ];
+    for (i, payload) in records.iter().enumerate() {
+        let offset = (i as u64 + 1) * 100;
+        let hook = nexus_harness_claude::native::transcript::parse_hook_record(payload, offset);
+        owner.observe_hooks(&[hook], Some(offset), true);
+        assert_eq!(
+            owner.has_open_turn(), i < 3,
+            "automatic compaction's context replacement is not the foreground Stop (step {})", i
+        );
+    }
+}
+
+#[tokio::test]
+async fn t1255_pre_compact_hook_credits_pending_slash_compact_prompt_only() {
+    let owner = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let compact_obs = Arc::new(T1255NoopObserver);
+    let normal_obs = Arc::new(T1255NoopObserver);
+    let reg_compact = owner.register_accepted_input("/compact", compact_obs);
+    let reg_normal = owner.register_accepted_input("hello world", normal_obs);
+
+    let pre_compact = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "PreCompact",
+            "at": 5_000,
+            "payload": {"session_id": "native", "prompt_id": "pc1", "trigger": "manual"}
+        }),
+        200,
+    );
+    owner.observe_hooks(&[pre_compact], Some(200), true);
+    assert!(
+        reg_compact.has_bound_receipt() && reg_compact.was_accepted(),
+        "T-1255: PreCompact hook must credit a pending verbatim /compact prompt immediately"
+    );
+    assert!(
+        !reg_normal.has_bound_receipt() && !reg_normal.was_accepted(),
+        "PreCompact must never credit an ordinary non-compact prompt"
+    );
+}
