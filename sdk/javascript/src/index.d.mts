@@ -201,7 +201,7 @@ export interface LifecycleReceipt extends JsonObject { commandId: string; status
 export type LifecyclePhase = 'queued' | 'stopping' | 'resuming' | 'stopped' | 'resumed' | 'failed' | 'cancelled' | 'unknown';
 export interface LifecycleStatus {
   [key: string]: Json | undefined;
-  commandId: string; agentId: string; sessionId: string; action: 'stop' | 'restart' | 'resume'; phase: LifecyclePhase;
+  commandId: string; agentId: string; sessionId: string; action: 'stop' | 'restart' | 'resume' | 'recover'; phase: LifecyclePhase;
   /** Typed failure reason: busy, draft_present, subagents, approval_pending, not_running, wait_timed_out. */
   reason?: string; revision: number;
 }
@@ -216,12 +216,28 @@ export class Agents {
   stop(agentId: string, sessionId: string, options?: LifecycleOptions): Promise<LifecycleReceipt>;
   restart(agentId: string, sessionId: string, options?: LifecycleOptions): Promise<LifecycleReceipt>;
   resume(agentId: string, sessionId: string, options?: LifecycleOptions): Promise<LifecycleReceipt>;
+  recoverySnapshot(agentId: string, sessionId: string, options?: RequestOptions): Promise<RecoverySnapshot>;
+  recover(agentId: string, sessionId: string, options: LifecycleOptions & { expectedRevision: number }): Promise<LifecycleReceipt>;
+  memorySettings(agentId: string, options?: RequestOptions): Promise<AgentMemorySettings>;
+  setMemorySettings(agentId: string, settings: AgentMemoryOverride, options?: RequestOptions): Promise<AgentMemorySettings>;
   lifecycleStatus(agentId: string, commandId: string, sessionId: string, options?: RequestOptions): Promise<LifecycleStatus>;
   /** Native ACP configuration of one exact session; sends nothing until called. */
   config(agentId: string, sessionId: string): SessionAcp;
   /** The owned ACP duplex channel to one exact running session; `client.close()` closes it. */
   acp(agentId: string, expectedSessionId: string, options?: AcpConnectOptions): Promise<AcpChannel>;
   bind(agentId: string, expectedSessionId: string): { readonly acp: { connect(options?: AcpConnectOptions): Promise<AcpChannel> } };
+}
+export interface RecoverySnapshot extends JsonObject {
+  agentId: string; sessionId: string; revision: number;
+  desired: 'running' | 'operator_stopped' | 'unmanaged'; status: 'running' | 'exited' | 'unverified'; resumable: boolean;
+}
+export interface AgentMemoryOverride {
+  mode?: 'inherit' | 'custom' | 'none'; memoryHigh?: string | null; memoryMax?: string | null;
+  tasksMax?: number | null; agyGoMemLimit?: string | null; env?: Record<string, string>;
+}
+export interface AgentMemorySettings {
+  agentId: string; override: AgentMemoryOverride | null; effective: JsonObject; global: JsonObject;
+  applyPolicy: 'next_natural_restart'; appliesToNewLaunchesOnly: true;
 }
 /** One tool as MCP tools/list describes it. */
 export interface McpTool {

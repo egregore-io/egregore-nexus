@@ -146,6 +146,47 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
         await self.controller().once()
         self.assertEqual(len(self.api.calls), 1)
 
+    async def test_accepted_unknown_command_stays_pending_even_while_running(self):
+        await self.controller().once()
+        self.api.phase = 'unknown'
+        self.api.snapshot.update(status='running', revision=2)
+        self.now += 100
+        await self.controller().once()
+        self.api.snapshot.update(status='exited', revision=3)
+        await self.controller().once()
+        self.assertEqual(len(self.api.calls), 1)
+
+    async def test_pending_uncertain_acceptance_is_invalidated_by_operator_stop(self):
+        self.api.result = TransportError('uncertain')
+        await self.controller().once()
+        self.api.snapshot.update(desired='operator_stopped', revision=2)
+        self.now += 20
+        await self.controller().once()
+        self.assertEqual(len(self.api.calls), 1)
+
+    async def test_resource_settings_failure_prevents_recovery_without_leaking_error(self):
+        async def refused(*args):
+            raise GatewayError(403, 'forbidden', 'SECRET PROVIDER CONTENT')
+        self.api.set_memory_settings = refused
+        await self.controller(config(memory_max_mib=3072)).once()
+        self.assertEqual(self.api.calls, [])
+        self.assertNotIn('SECRET', str(self.events))
+
+    async def test_config_toggle_does_not_refund_attempt(self):
+        self.api.result = TransportError('uncertain')
+        await self.controller(config(attempt_cap=1)).once()
+        await self.controller(Config.parse({'agents': []})).once()
+        self.now += 20
+        await self.controller(config(attempt_cap=1)).once()
+        self.assertEqual(len(self.api.calls), 1)
+
+    async def test_run_stops_without_an_extra_poll(self):
+        import asyncio
+        stop = asyncio.Event()
+        stop.set()
+        await self.controller().run(stop)
+        self.assertEqual(self.api.calls, [])
+
     async def test_notify_and_opt_out_never_recover(self):
         await self.controller(config(action='notify')).once()
         await self.controller(Config.parse({'agents': []})).once()

@@ -28,7 +28,7 @@ def _harness(value: Any) -> str:
     return value
 
 
-_LIFECYCLE_ACTIONS = ('stop', 'restart', 'resume')
+_LIFECYCLE_ACTIONS = ('stop', 'restart', 'resume', 'recover')
 _LIFECYCLE_PHASES = ('queued', 'stopping', 'resuming', 'stopped', 'resumed', 'failed', 'cancelled', 'unknown')
 
 
@@ -100,9 +100,13 @@ class Agents(_Rest):
 
     # --- lifecycle ------------------------------------------------------------------------
 
-    async def _lifecycle(self, action: str, agent_id, session_id, idempotency_key) -> dict:
+    async def _lifecycle(self, action: str, agent_id, session_id, idempotency_key, expected_revision=None) -> dict:
         path = '/agents/' + _segment(agent_id, 'agent_id') + '/lifecycle'
         body = {'sessionId': _exact_id(session_id, 'session_id'), 'action': action}
+        if action == 'recover':
+            if not _count(expected_revision) or expected_revision == 0:
+                raise ValueError('expected_revision must be a positive safe integer')
+            body['expectedRevision'] = expected_revision
         headers = None if idempotency_key is None else {'Idempotency-Key': _exact_id(idempotency_key, 'idempotency_key')}
         receipt = self._object(await self._request('POST', path, body=body, headers=headers), 'commandId', str)
         if not (_nonempty(receipt['commandId']) and _nonempty(receipt.get('status'))
@@ -124,6 +128,55 @@ class Agents(_Rest):
     async def resume(self, agent_id: str, session_id: str, *, idempotency_key: str | None = None) -> dict:
         """Queue a resume of one (stopped) runtime; returns the command receipt like ``stop``."""
         return await self._lifecycle('resume', agent_id, session_id, idempotency_key)
+
+    async def recovery_snapshot(self, agent_id: str, session_id: str) -> dict:
+        """Operator-only process/desired-state facts for one exact runtime; no probes or policy."""
+        session_id = _exact_id(session_id, 'session_id')
+        value = self._object(await self._request('GET', '/agents/' + _segment(agent_id, 'agent_id') + '/recovery',
+                                                params={'sessionId': session_id}), 'agentId', str)
+        if not (value['agentId'] == agent_id and value.get('sessionId') == session_id
+                and _count(value.get('revision')) and value.get('desired') in ('running', 'operator_stopped', 'unmanaged')
+                and value.get('status') in ('running', 'exited', 'unverified') and type(value.get('resumable')) is bool):
+            raise ProtocolError('unexpected Gateway response shape')
+        return value
+
+    async def recover(self, agent_id: str, session_id: str, *, expected_revision: int,
+                      idempotency_key: str | None = None) -> dict:
+        """Conditionally recover an exited, desired-running snapshot. Never clears operator Stop.
+
+        A stale revision is refused. No prompt is sent. Reuse an exact idempotency key after
+        an ambiguous transport failure; inspect ``lifecycle_status`` once a receipt is known.
+        """
+        return await self._lifecycle('recover', agent_id, session_id, idempotency_key, expected_revision)
+
+    async def memory_settings(self, agent_id: str) -> dict:
+        """Admin-only existing per-agent memory settings; limits apply on the next natural restart."""
+        return self._memory_response(await self._request('GET', self._memory_path(agent_id)), agent_id)
+
+    async def set_memory_settings(self, agent_id: str, settings: dict) -> dict:
+        """Replace the existing admin memory override. Read/merge first to preserve other fields.
+
+        This is a thin settings adapter, not a resource enforcer. Server validation and platform
+        enforcement remain authoritative; saving never restarts a process.
+        """
+        if (type(settings) is not dict or not settings or len(settings) > 7
+                or set(settings) - {'mode', 'memoryHigh', 'memoryMax', 'tasksMax', 'agyGoMemLimit', 'env'}):
+            raise ValueError('settings must be an existing per-agent memory override')
+        return self._memory_response(await self._request('PUT', self._memory_path(agent_id), body=settings), agent_id)
+
+    @staticmethod
+    def _memory_path(agent_id):
+        if type(agent_id) is not str or not re.fullmatch(r'[a-zA-Z0-9_-]{1,256}', agent_id):
+            raise ValueError('agent_id must be a canonical agent identifier')
+        return '/admin/settings/agent-memory/agents/' + agent_id
+
+    def _memory_response(self, value, agent_id):
+        value = self._object(value, 'agentId', str)
+        if not (value['agentId'] == agent_id and 'override' in value and (value['override'] is None or type(value['override']) is dict)
+                and type(value.get('effective')) is dict and type(value.get('global')) is dict
+                and value.get('applyPolicy') == 'next_natural_restart' and value.get('appliesToNewLaunchesOnly') is True):
+            raise ProtocolError('unexpected Gateway response shape')
+        return value
 
     async def lifecycle_status(self, agent_id: str, command_id: str, session_id: str) -> dict:
         """One lifecycle command: ``{'commandId', 'agentId', 'sessionId', 'action', 'phase',

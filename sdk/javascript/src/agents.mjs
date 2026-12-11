@@ -28,7 +28,7 @@ function bool(value, what) {
 }
 
 /** Agents and their runtimes for one Gateway caller. Obtain it as `client.agents`. */
-const LIFECYCLE_ACTIONS = ['stop', 'restart', 'resume'];
+const LIFECYCLE_ACTIONS = ['stop', 'restart', 'resume', 'recover'];
 const LIFECYCLE_PHASES = ['queued', 'stopping', 'resuming', 'stopped', 'resumed', 'failed', 'cancelled', 'unknown'];
 const nonEmpty = value => typeof value === 'string' && value !== '';
 const count = value => Number.isSafeInteger(value) && value >= 0;
@@ -95,7 +95,11 @@ export class Agents {
     const signal = signalOf(options);
     const path = '/agents/' + segment(agentId, 'agentId') + '/lifecycle';
     const body = { sessionId: exactId(sessionId, 'sessionId'), action };
-    const { idempotencyKey } = options;
+    const { idempotencyKey, expectedRevision } = options;
+    if (action === 'recover') {
+      if (!count(expectedRevision) || expectedRevision === 0) throw new TypeError('expectedRevision must be a positive safe integer');
+      body.expectedRevision = expectedRevision;
+    }
     const headers = idempotencyKey == null ? undefined : { 'Idempotency-Key': exactId(idempotencyKey, 'idempotencyKey') };
     return objectOf(await this.#request('POST', path, { body, headers, signal }), receipt =>
       nonEmpty(receipt.commandId) && nonEmpty(receipt.status) && count(receipt.createdAt) && count(receipt.revision)
@@ -108,6 +112,37 @@ export class Agents {
   async restart(agentId, sessionId, options) { return this.#lifecycle('restart', agentId, sessionId, options); }
   /** Queue a resume of one (stopped) runtime; returns the command receipt like `stop`. */
   async resume(agentId, sessionId, options) { return this.#lifecycle('resume', agentId, sessionId, options); }
+  /** Operator-only process facts for one exact runtime. No prompt, probe, or recovery policy. */
+  async recoverySnapshot(agentId, sessionId, options) {
+    const signal = signalOf(options);
+    const query = { sessionId: exactId(sessionId, 'sessionId') };
+    return objectOf(await this.#request('GET', '/agents/' + segment(agentId, 'agentId') + '/recovery', { query, signal }), v =>
+      v.agentId === agentId && v.sessionId === sessionId && count(v.revision)
+      && ['running', 'operator_stopped', 'unmanaged'].includes(v.desired)
+      && ['running', 'exited', 'unverified'].includes(v.status) && typeof v.resumable === 'boolean');
+  }
+  /** Conditionally recover a desired-running exited runtime at expectedRevision. Never clears operator Stop. */
+  async recover(agentId, sessionId, options) { return this.#lifecycle('recover', agentId, sessionId, options); }
+  #memoryPath(agentId) {
+    if (typeof agentId !== 'string' || !/^[a-zA-Z0-9_-]{1,256}$/u.test(agentId)) throw new TypeError('agentId must be a canonical agent identifier');
+    return '/admin/settings/agent-memory/agents/' + agentId;
+  }
+  #memoryResponse(value, agentId) {
+    return objectOf(value, v => v.agentId === agentId && (v.override === null || plain(v.override))
+      && plain(v.effective) && plain(v.global) && v.applyPolicy === 'next_natural_restart' && v.appliesToNewLaunchesOnly === true);
+  }
+  /** Admin-only existing per-agent memory settings. */
+  async memorySettings(agentId, options) {
+    const signal = signalOf(options);
+    return this.#memoryResponse(await this.#request('GET', this.#memoryPath(agentId), { signal }), agentId);
+  }
+  /** Replace the admin memory override. Read/merge first to preserve other fields. Does not restart anything. */
+  async setMemorySettings(agentId, settings, options) {
+    const signal = signalOf(options);
+    if (!plain(settings) || !Object.keys(settings).length || Object.keys(settings).some(k =>
+      !['mode', 'memoryHigh', 'memoryMax', 'tasksMax', 'agyGoMemLimit', 'env'].includes(k))) throw new TypeError('settings must be an existing per-agent memory override');
+    return this.#memoryResponse(await this.#request('PUT', this.#memoryPath(agentId), { body: settings, signal }), agentId);
+  }
   /** One lifecycle command: `{commandId, agentId, sessionId, action, phase, revision}` plus `reason` when a failure
    * has a typed one. `phase`: queued, stopping, resuming, stopped, resumed, failed, cancelled or unknown. */
   async lifecycleStatus(agentId, commandId, sessionId, options) {

@@ -36,3 +36,19 @@ Gateway tests do not require Python.
 There is no TypeScript client or native recording worker in this package. Child
 lanes, history APIs and recorder integration are not supported by this reader.
 No SDK publication or all-platform headed-session qualification is implied.
+# Conditional process recovery
+
+Operator clients can read `agents.recovery_snapshot(agent_id, session_id)` (JavaScript:
+`recoverySnapshot`) and submit `agents.recover(..., expected_revision=revision,
+idempotency_key=key)` (JavaScript options: `expectedRevision`, `idempotencyKey`). This is one
+conditional lifecycle command, with the existing receipt and `lifecycle_status` reconciliation.
+It refuses stale session/revision and operator Stop; it does not send an initial prompt, infer
+provider quota, or choose restart policy. Explicit `resume` retains its existing operator semantics.
+An ambiguous accepted request must retain the same key and request; SDK methods never retry.
+
+Admin clients can reuse existing per-agent settings through `memory_settings` /
+`set_memory_settings` (JavaScript: `memorySettings` / `setMemorySettings`). The latter replaces
+the override, so read/merge to preserve other fields. These methods use the same bearer and
+existing Gateway routes; platform enforcement and `next_natural_restart` remain Nexus-owned.
+The optional [`integrations/harness-readiness`](../integrations/harness-readiness/README.md)
+package supplies explicit external operator policy without changing the published SDK's role.
