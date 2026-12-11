@@ -238,6 +238,12 @@ pub(crate) struct ClaudeOpenTurnStopSnapshot {
     transcript_input_seq: u64,
 }
 
+struct ManualCompactFence {
+    open_end_offset: Option<u64>,
+    transcript_input_seq: u64,
+    transcript_input_at_ms: Option<u64>,
+}
+
 pub(super) struct ClaudeActivity {
     model_switch: SwitchControl,
     model_switch_worker: bool,
@@ -261,11 +267,11 @@ pub(super) struct ClaudeActivity {
     closed_prompt_ids: VecDeque<String>,
     open_reused_closed_prompt_id: bool,
     /// Set by a manual `PreCompact` (an operator `/compact`, which Claude only runs between
-    /// turns) and consumed by its `SessionStart(source=compact)`. Holds the newest native root
-    /// input time seen at `PreCompact`: if newer native input arrives before the completion, the
-    /// completion no longer proves the open turn is stale. An automatic compaction runs inside a
-    /// foreground turn and never ends it.
-    manual_compact_pending: Option<Option<u64>>,
+    /// turns) and consumed by its `SessionStart(source=compact)`. Fences both the open hook
+    /// submit offset and native root input state at `PreCompact`: if any newer hook submit or
+    /// native input arrives before the completion, the completion must not close it. An automatic
+    /// compaction runs inside a foreground turn and never ends it.
+    manual_compact_pending: Option<ManualCompactFence>,
     transcript_turn: ClaudeTurnAncestry,
     /// Root native input time never moves backward within the captured source lifetime. This
     /// survives per-prompt ancestry resets so an old copied root cannot reanchor a newer input.
@@ -2849,6 +2855,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         });
                     state.ambiguous |= state.open.is_some();
                     state.open = Some(record.clone());
+                    state.manual_compact_pending = None;
                     state.open_reused_closed_prompt_id = reused_closed_prompt_id;
                     state.unknown = state.ambiguous;
                     self.signal_submission();
@@ -3038,9 +3045,13 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     // Only an operator `/compact` (manual trigger) proves Claude was between
                     // turns, so any still-open turn is stale. An automatic compaction replaces
                     // context inside the foreground turn, which stays owned until its own Stop.
-                    // Newer native input since that PreCompact belongs to a later prompt: the
-                    // completion must not erase it.
-                    if manual.is_some_and(|at| at == state.transcript_input_at_ms) {
+                    // Any newer hook submit or native input since that PreCompact belongs to a
+                    // later prompt: the completion must not erase it.
+                    if manual.is_some_and(|fence| {
+                        state.open.as_ref().map(|o| o.end_offset) == fence.open_end_offset
+                            && state.transcript_input_seq == fence.transcript_input_seq
+                            && state.transcript_input_at_ms == fence.transcript_input_at_ms
+                    }) {
                         if let Some(open) = state.open.take() {
                             record_closed_prompt_id(
                                 &mut state.closed_prompt_ids,
@@ -3077,7 +3088,11 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                 }
                 Some("PreCompact") => {
                     let manual = record.trigger.as_deref() == Some("manual");
-                    state.manual_compact_pending = manual.then_some(state.transcript_input_at_ms);
+                    state.manual_compact_pending = manual.then_some(ManualCompactFence {
+                        open_end_offset: state.open.as_ref().map(|o| o.end_offset),
+                        transcript_input_seq: state.transcript_input_seq,
+                        transcript_input_at_ms: state.transcript_input_at_ms,
+                    });
                     for pending in inputs.iter_mut().filter(|pending| {
                         manual
                             && pending.owner == self.owner
