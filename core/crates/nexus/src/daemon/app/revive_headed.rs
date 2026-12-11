@@ -2013,7 +2013,30 @@ impl AppState {
                     self.loop_wiring.as_ref().map(|w| w.bell()),
                 );
                 let mcp_hub = m.mcp_hub.clone();
-                match sup()?
+                let supervisor = sup()?;
+                let mut claude_proxy_attached = false;
+                if m.kind.as_str() == "claude"
+                    && crate::daemon::proxy_control::claude_route::proxy_claude_enabled()
+                {
+                    match crate::daemon::proxy_control::claude_route::prepare_claude_proxy_route(
+                        self,
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        &m.row.session_id.0,
+                    )
+                    .await
+                    {
+                        Ok(route) => {
+                            supervisor.attach_claude_proxy_route(m.row.session_id.clone(), route);
+                            claude_proxy_attached = true;
+                        }
+                        Err(error) => {
+                            m.revoke_mcp_hub_now().await;
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                }
+                match supervisor
                     .spawn_unpublished_mux_with_mcp_hub(
                         m.target(m.agent_id(), size),
                         &m.kind,
@@ -2028,6 +2051,13 @@ impl AppState {
                 {
                     Ok(u) => Ok(Some(UnpublishedRuntime::HeadedPty(m, u, gw))),
                     Err(err) => {
+                        if claude_proxy_attached {
+                            if let Some(route) =
+                                supervisor.detach_claude_proxy_route(&m.row.session_id)
+                            {
+                                let _ = route.retire().await;
+                            }
+                        }
                         m.revoke_mcp_hub_now().await;
                         Err(map_pty_spawn_error(err))
                     }
@@ -2421,6 +2451,9 @@ impl AppState {
                 let sup = self.pty.as_ref().expect("checked");
                 let defer_online = matches!(fence, PublicationFence::Coordinator { .. });
                 if let Err(err) = sup.publish_mux(u).await {
+                    if let Some(route) = sup.detach_claude_proxy_route(&m.row.session_id) {
+                        let _ = route.retire().await;
+                    }
                     m.revoke_mcp_hub_now().await;
                     return Err(fail(pty_err(err)));
                 }

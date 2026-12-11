@@ -57,6 +57,29 @@ impl ClaudeProxyRoute {
             .await?;
         Ok(())
     }
+
+    /// Synchronously stop background renewal/witness polling and best-effort retire the route
+    /// via Control v1 `retire` on the active Tokio runtime (if any).
+    pub fn retire_in_background(self) {
+        self.bg_task.abort();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let client = Arc::clone(&self.client);
+            let instance_id = self.instance_id.clone();
+            let binding_id = self.binding_id.clone();
+            handle.spawn(async move {
+                let _ = client
+                    .retire(
+                        &instance_id,
+                        &json!({
+                            "bindingId": binding_id,
+                            "ownershipRevision": 1,
+                            "reason": "stopped",
+                        }),
+                    )
+                    .await;
+            });
+        }
+    }
 }
 
 impl Drop for ClaudeProxyRoute {

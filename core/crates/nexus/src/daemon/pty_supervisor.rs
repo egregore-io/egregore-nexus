@@ -7006,7 +7006,7 @@ impl PtySupervisor {
             .with_current_model_binding(reporting, callback)
     }
 
-    pub(crate) fn attach_claude_proxy_route(
+    pub fn attach_claude_proxy_route(
         &self,
         session: SessionId,
         route: crate::daemon::proxy_control::claude_route::ClaudeProxyRoute,
@@ -7017,7 +7017,7 @@ impl PtySupervisor {
             .insert(session, route);
     }
 
-    pub(crate) fn claude_proxy_base_url(&self, session: &SessionId) -> Option<String> {
+    pub fn claude_proxy_base_url(&self, session: &SessionId) -> Option<String> {
         self.claude_proxy_routes
             .lock()
             .unwrap()
@@ -7025,7 +7025,7 @@ impl PtySupervisor {
             .map(|r| r.base_url.clone())
     }
 
-    pub(crate) fn detach_claude_proxy_route(
+    pub fn detach_claude_proxy_route(
         &self,
         session: &SessionId,
     ) -> Option<crate::daemon::proxy_control::claude_route::ClaudeProxyRoute> {
@@ -7495,6 +7495,10 @@ impl PtySupervisor {
         if agent == "claude" {
             if let Some(base_url) = self.claude_proxy_base_url(t.session) {
                 env.push(("ANTHROPIC_BASE_URL".into(), base_url));
+            } else if crate::daemon::proxy_control::claude_route::proxy_claude_enabled() {
+                return Err(PtyError::Spawn(
+                    "proxy_unavailable: headed Claude requires an active proxy route when NEXUS_PROXY_CLAUDE_ENABLED=1".into(),
+                ));
             }
         }
         if agent == "codex" {
@@ -9394,6 +9398,9 @@ impl PtySupervisor {
         if let Some(owner) = self.claude_completions.lock().unwrap().remove(id) {
             owner.invalidate();
         }
+        if let Some(route) = self.detach_claude_proxy_route(id) {
+            route.retire_in_background();
+        }
         if let Some(owner) = self.antigravity_completions.lock().unwrap().remove(id) {
             owner.invalidate();
         }
@@ -9429,6 +9436,9 @@ impl PtySupervisor {
         }
         if let Some(owner) = self.claude_completions.lock().unwrap().remove(id) {
             owner.invalidate();
+        }
+        if let Some(route) = self.detach_claude_proxy_route(id) {
+            let _ = route.retire().await;
         }
         if let Some(owner) = self.antigravity_completions.lock().unwrap().remove(id) {
             owner.invalidate();
@@ -9818,6 +9828,7 @@ impl PtySupervisor {
         if let Some(owner) = self.claude_completions.lock().unwrap().remove(id) {
             owner.invalidate();
         }
+        let detached_claude_route = self.detach_claude_proxy_route(id);
         if let Some(owner) = self.antigravity_completions.lock().unwrap().remove(id) {
             owner.invalidate();
         }
@@ -9838,6 +9849,13 @@ impl PtySupervisor {
         let kill_viewer = force_kill_viewer
             || (codex_had_session && !codex_detached)
             || self.opencode_plugins.lock().unwrap().contains_key(id);
+        if let Some(route) = detached_claude_route {
+            if kill_viewer {
+                let _ = route.retire().await;
+            } else {
+                drop(route);
+            }
+        }
         let mut wait_viewer_cleanup = false;
         if let Some(backend) = self.pty_backends.lock().unwrap().remove(id) {
             if kill_viewer {
@@ -9891,6 +9909,9 @@ impl PtySupervisor {
         }
         for (_, owner) in self.claude_completions.lock().unwrap().drain() {
             owner.invalidate();
+        }
+        for (_, route) in self.claude_proxy_routes.lock().unwrap().drain() {
+            route.retire_in_background();
         }
         for (_, owner) in self.antigravity_completions.lock().unwrap().drain() {
             owner.invalidate();

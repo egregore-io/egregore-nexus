@@ -536,13 +536,49 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         "[nexus-hook] hello from headed claude"
     );
 
-    // 9. Retire the route and verify subsequent requests are refused (no silent fallback!).
-    route.retire().await.expect("retire route");
+    // 9. Attach route to a real PtySupervisor and verify kill_and_wait detaches + retires it
+    //    on the live proxy (stopping renewals and refusing subsequent requests 503).
+    let supervisor = nexus::daemon::pty_supervisor::PtySupervisor::new();
+    let sid = nexus_contracts::SessionId("s_headed_claude".into());
+    supervisor.attach_claude_proxy_route(sid.clone(), route);
+    assert!(supervisor.claude_proxy_base_url(&sid).is_some());
+    let _ = supervisor.kill_and_wait(&sid).await;
+    assert!(
+        supervisor.claude_proxy_base_url(&sid).is_none(),
+        "PtySupervisor::kill_and_wait must detach the Claude proxy route"
+    );
     let (retired_status, retired_body) =
         http1_post_json(model_port, &messages_path, &[], &claude_req_body).await;
     assert_eq!(
         retired_status, 503,
-        "retired route must refuse: {retired_body}"
+        "killed supervisor route must refuse subsequent requests: {retired_body}"
+    );
+
+    // 10. Also verify synchronous PtySupervisor::kill detaches and retires a second live route.
+    let route2 =
+        prepare_claude_proxy_route(&state, "a_headed_claude_2", "s_headed_claude_2", "r_headed_claude_2")
+            .await
+            .expect("prepare second headed Claude proxy route");
+    let url_path2 = route2
+        .base_url
+        .strip_prefix(&format!("http://127.0.0.1:{model_port}"))
+        .unwrap()
+        .to_string();
+    let sid2 = nexus_contracts::SessionId("s_headed_claude_2".into());
+    supervisor.attach_claude_proxy_route(sid2.clone(), route2);
+    assert!(supervisor.claude_proxy_base_url(&sid2).is_some());
+    let _ = supervisor.kill(&sid2);
+    assert!(
+        supervisor.claude_proxy_base_url(&sid2).is_none(),
+        "PtySupervisor::kill must synchronously detach the Claude proxy route"
+    );
+    // Give the background retire task a moment to complete against the local loopback proxy.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (retired_status2, retired_body2) =
+        http1_post_json(model_port, &format!("{url_path2}/v1/messages"), &[], &claude_req_body).await;
+    assert_eq!(
+        retired_status2, 503,
+        "sync-killed supervisor route must refuse subsequent requests: {retired_body2}"
     );
 
     let _ = proxy_child.kill().await;
