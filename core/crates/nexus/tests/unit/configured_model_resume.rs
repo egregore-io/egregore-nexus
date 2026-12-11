@@ -623,9 +623,11 @@ async fn self_registered_acp_planner_cold_resume_and_failed_publication_rollback
                 },
             );
         }
+        let mut config = nexus_common::Config::default();
+        config.revive_on_startup = false;
         let state = crate::daemon::AppState::wire_with_registry(
             Arc::new(daemon.compatibility_store()),
-            &nexus_common::Config::default(),
+            &config,
             registry,
         );
         state.wait_for_runtime_identity_ready().await.unwrap();
@@ -1297,9 +1299,11 @@ async fn split_no_hint_fallback_projects_root_before_publish_and_next_cold_resum
                 },
             );
         }
+        let mut config = nexus_common::Config::default();
+        config.revive_on_startup = false;
         let state = crate::daemon::AppState::wire_with_registry(
             Arc::new(daemon.compatibility_store()),
-            &nexus_common::Config::default(),
+            &config,
             registry,
         );
         state.wait_for_runtime_identity_ready().await.unwrap();
@@ -2094,9 +2098,11 @@ async fn t158_fu2_explicit_expected_key_refuses_unobserved_rootless_and_accepts_
             registry.register(&harness, factory);
         }
 
+        let mut config = nexus_common::Config::default();
+        config.revive_on_startup = false;
         let state = crate::daemon::AppState::wire_with_registry(
             Arc::new(daemon.compatibility_store()),
-            &nexus_common::Config::default(),
+            &config,
             registry,
         );
         state.hold_automatic_supervision_for_test().await.unwrap();

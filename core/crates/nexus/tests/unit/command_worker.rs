@@ -647,7 +647,9 @@ impl AgentTurnExecutionPort for FireAndForgetPromptBarrier {
 }
 
 async fn test_state_with_turn_exec(turn_exec: Arc<dyn AgentTurnExecutionPort>) -> AppState {
-    test_state_with_config(Config::default(), turn_exec).await
+    let mut config = Config::default();
+    config.revive_on_startup = false;
+    test_state_with_config(config, turn_exec).await
 }
 
 async fn test_state_with_config(

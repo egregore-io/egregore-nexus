@@ -196,6 +196,21 @@ impl MuxHarness {
         )))
     }
 
+    /// Best-effort diagnostic rendering of the last captured mux snapshot and deltas
+    /// (for post-exit error reporting when the child exited before a screen model attached).
+    pub fn last_screen_text(&self) -> String {
+        let state = self.inner.stream_state.lock().unwrap();
+        let (cols, rows) = *self.inner.size.lock().unwrap();
+        let mut screen = nexus_mux::MuxScreen::new(cols, rows, 0);
+        if let Some(ref bytes) = state.snapshot_bytes {
+            let _ = screen.feed(bytes);
+        }
+        for delta in &state.retained_deltas {
+            let _ = screen.feed(delta);
+        }
+        screen.full_text()
+    }
+
     /// Adopt an already-running `nexus mux-host` process from `<nexus_home>/mux/`.
     pub async fn adopt(nexus_home: &Path, session_id: &str) -> Result<Self, String> {
         let (manifest, client, hello, snapshot, events) =

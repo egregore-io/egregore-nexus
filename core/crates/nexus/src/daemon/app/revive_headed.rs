@@ -838,6 +838,20 @@ impl AppState {
         {
             return Err(pty_err("runtime replaced during revive readiness wait"));
         }
+        if row.agent_id.is_some() {
+            if let Some(cur) = Sessions::new(&self.store)
+                .find_by_session_id(&row.session_id)
+                .await
+                .map_err(|e| e.to_contract_error())?
+            {
+                if cur.agent_id != row.agent_id {
+                    return Err(NexusError::Invalid(
+                        "captured session and runtime agent bindings disagree".into(),
+                    )
+                    .to_contract_error());
+                }
+            }
+        }
         if !self
             .is_agent_revive_eligible(aid)
             .await
@@ -957,6 +971,14 @@ impl AppState {
                     .await
                     .map_err(|e| PlanRejection::Ineligible(e.to_contract_error()))?
                     .unwrap_or_else(|| row.clone());
+                if row.agent_id.is_some() && fresh_row.agent_id != row.agent_id {
+                    return Err(PlanRejection::Ineligible(
+                        NexusError::Invalid(
+                            "captured session and runtime agent bindings disagree".into(),
+                        )
+                        .to_contract_error(),
+                    ));
+                }
                 if revive_route(fresh_row.transport.as_deref()) != ReviveRoute::Acp {
                     return Err(PlanRejection::Ineligible(ContractError {
                         code: nexus_contracts::codes::INVALID_PARAMS,
@@ -1969,7 +1991,9 @@ impl AppState {
             return if observation.is_none() {
                 Ok(())
             } else {
-                Err(refused())
+                Err(pty_err(
+                    "opened adapter supplied no native root for owned native ACP identity publication",
+                ))
             };
         };
         let prior = meta.acp_identity.as_ref().ok_or_else(refused)?;

@@ -121,9 +121,11 @@ while True: time.sleep(1)
         store.migrate().await.unwrap();
         let publisher = GatewayStreamPublisher::new(128);
         let mut frames = publisher.subscribe();
+        let mut config = nexus_common::Config::default();
+        config.revive_on_startup = false;
         let state = crate::daemon::AppState::wire_pty_with_gateway_stream(
             store.clone(),
-            &nexus_common::Config::default(),
+            &config,
             Some(publisher),
         );
         state.wait_for_runtime_identity_ready().await.unwrap();
@@ -254,7 +256,7 @@ while True: time.sleep(1)
                     .model_observer_token,
                 first.model_observer_token
             );
-            state.pty_supervisor().unwrap().kill(&session);
+            state.pty_supervisor().unwrap().kill_and_wait(&session).await;
             state.presence.materialize_offline(&session).await.unwrap();
             state
                 .ensure_harness_live("native-model", "default")
@@ -320,7 +322,7 @@ while True: time.sleep(1)
                 assert!(usage.get("resetId").is_none());
                 assert_eq!(
                     body["modelReport"]["telemetry"]["context"]["capability"],
-                    "unsupported"
+                    "supported"
                 );
             }
             model_projection_artifacts::export("hermes", "headed", &fresh_frame, &newer, &stopped);
@@ -395,9 +397,11 @@ const wait = p => new Promise(resolve => { const t = setInterval(() => {if(fs.ex
     store.migrate().await.unwrap();
     let publisher = GatewayStreamPublisher::new(128);
     let mut frames = publisher.subscribe();
+    let mut config = nexus_common::Config::default();
+    config.revive_on_startup = false;
     let state = crate::daemon::AppState::wire_pty_with_gateway_stream(
         store.clone(),
-        &nexus_common::Config::default(),
+        &config,
         Some(publisher),
     );
     state.wait_for_runtime_identity_ready().await.unwrap();
@@ -527,7 +531,7 @@ const wait = p => new Promise(resolve => { const t = setInterval(() => {if(fs.ex
         first.model_observer_token,
         "hot path retains owner"
     );
-    state.pty_supervisor().unwrap().kill(&session);
+    state.pty_supervisor().unwrap().kill_and_wait(&session).await;
     state.presence.materialize_offline(&session).await.unwrap();
     std::fs::remove_file(&witness).unwrap();
     std::fs::remove_file(dir.path().join("emit")).unwrap();
@@ -1221,9 +1225,11 @@ async fn claude_model_actual_attachment(case: &str) {
     store.migrate().await.unwrap();
     let publisher = GatewayStreamPublisher::new(128);
     let mut frames = publisher.subscribe();
+    let mut config = nexus_common::Config::default();
+    config.revive_on_startup = false;
     let state = crate::daemon::AppState::wire_pty_with_gateway_stream(
         store.clone(),
-        &nexus_common::Config::default(),
+        &config,
         Some(publisher),
     );
     state.wait_for_runtime_identity_ready().await.unwrap();
@@ -5763,9 +5769,11 @@ async fn outer_activation_fixture() -> (
     let identity_gate = daemon.identity().write_lock();
     let store = Arc::new(daemon.compatibility_store());
     let executor = Arc::new(PtyTransport::default());
+    let mut config = nexus_common::Config::default();
+    config.revive_on_startup = false;
     let state = crate::daemon::AppState::wire_with_turn_exec(
         store.clone(),
-        &nexus_common::Config::default(),
+        &config,
         executor.clone(),
     );
     // Capture before the current-thread executor can poll boot. Its cloned AppState owns two
@@ -7263,7 +7271,11 @@ async fn real_raw_and_mux_claude_wrappers_require_fresh_native_receipt_and_match
             })
             .await
             .unwrap();
+        if let Some(parent) = paths.hook_log_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
         let mut hooks = std::fs::OpenOptions::new()
+            .create(true)
             .append(true)
             .open(&paths.hook_log_path)
             .unwrap();
@@ -9038,15 +9050,26 @@ impl RootModelFixture {
         } else {
             registry.register(&hid("other"), factory);
         }
+        let mut config = nexus_common::Config::default();
+        config.revive_on_startup = false;
         let state = crate::daemon::AppState::wire_with_registry(
             store,
-            &nexus_common::Config::default(),
+            &config,
             registry,
         );
         state.wait_for_runtime_identity_ready().await.unwrap();
         let mut req = shared_activation_request("root-model");
         req.cwd = Some(dir.path().to_string_lossy().into_owned());
         let session = state.identity.register(req).await.unwrap().session_id;
+        state
+            .store
+            .conn
+            .execute(
+                "UPDATE sessions SET harness_session_id = NULL WHERE session_id = ?1",
+                libsql::params![session.0.clone()],
+            )
+            .await
+            .unwrap();
         state.presence.materialize_offline(&session).await.unwrap();
         Self {
             state,
@@ -9506,16 +9529,16 @@ async fn root_model_cancel_after_agent_return_before_liveness_closes_outer_owner
     let held = f.state.store.lock_presence_transition().await;
     f.native.release.add_permits(1);
     // Exact +1 mutex-Arc witness during ONLY the target poll. This path's first new presence
-    // acquisition is mark_rebound_agent_live, after Agent returned/disarmed its inner guard.
+    // acquisition is establish_owned_acp_identity (before publishing the live agent binding).
     witness_combined_presence_wait(&held, pending.as_mut()).await;
-    assert_eq!(f.state.agent.is_harness_alive(&f.session), Some(true));
+    assert_eq!(f.state.agent.is_harness_alive(&f.session), Some(false));
     assert!(carrier.sink().accepts_profile(carrier.profile().identity()));
     drop(pending);
     assert!(!carrier.sink().observe(RootModelAdapter::update()));
     assert_eq!(
         f.state.agent.is_harness_alive(&f.session),
-        Some(true),
-        "native binding is not rolled back"
+        Some(false),
+        "native binding is not published before identity commit"
     );
     drop(held);
     f.drain().await;
@@ -10423,15 +10446,15 @@ async fn t65_b1c_background_task_revalidates_active_turn_and_binding_at_final_wr
     );
 
     // 2. Final raw-write-lane barrier: Stop arrives after quiet wait while waiting on raw_write_lane.
-    completion.observe_hooks(
-        &[native_hook("UserPromptSubmit", "turn-lane", 3)],
-        Some(3),
-        true,
-    );
+    let mut submit_lane = native_hook("UserPromptSubmit", "turn-lane", 3);
+    submit_lane.prompt_id = Some("B".into());
+    completion.observe_hooks(&[submit_lane], Some(3), true);
     assert!(completion.has_open_turn());
     {
         let _held = completion.raw_write_lane().lock().unwrap();
-        completion.observe_hooks(&[native_hook("Stop", "turn-lane", 4)], Some(4), true);
+        let mut stop_lane = native_hook("Stop", "turn-lane", 4);
+        stop_lane.prompt_id = Some("B".into());
+        completion.observe_hooks(&[stop_lane], Some(4), true);
     }
     assert_eq!(
         fenced_background_task_key(&terminal, completion.as_ref())
@@ -10442,11 +10465,9 @@ async fn t65_b1c_background_task_revalidates_active_turn_and_binding_at_final_wr
     assert!(writes.lock().unwrap().is_empty());
 
     // 3. Active & current positive control: writes exact single Ctrl+B (0x02) and returns Ok(true).
-    completion.observe_hooks(
-        &[native_hook("UserPromptSubmit", "turn-active", 5)],
-        Some(5),
-        true,
-    );
+    let mut submit_active = native_hook("UserPromptSubmit", "turn-active", 5);
+    submit_active.prompt_id = Some("C".into());
+    completion.observe_hooks(&[submit_active], Some(5), true);
     assert!(completion.has_open_turn());
     let sent = tokio::time::timeout(Duration::from_secs(2), harness.background_active_task())
         .await
@@ -10719,7 +10740,7 @@ async fn t632_delayed_empty_repaint_preserves_original(
                     // withhold repaint so the mirror still shows the original.
                     self.inner.buffer.lock().unwrap().clear();
                 }
-                if bytes == [0x7f] && self.clear_rounds.fetch_add(1, Ordering::SeqCst) + 1 == 6 {
+                if bytes == [0x7f] && self.clear_rounds.fetch_add(1, Ordering::SeqCst) + 1 == 12 {
                     self.final_clear.notify_one();
                 }
                 Ok(())
@@ -10776,7 +10797,7 @@ async fn t632_delayed_empty_repaint_preserves_original(
     };
     let delayed_repaint = async {
         writer.final_clear.notified().await;
-        assert_eq!(writer.clear_rounds.load(Ordering::SeqCst), 6);
+        assert_eq!(writer.clear_rounds.load(Ordering::SeqCst), 12);
         assert!(
             inner.current_buffer().is_empty(),
             "native clear must have taken effect"
@@ -10849,9 +10870,9 @@ async fn t632_unattempted_clear_keeps_original_without_a_saved_ghost(
             &self.raw_write_lane
         }
         fn is_current(&self) -> bool {
-            // The observation in writable_composer succeeds. The final
-            // ownership check under the raw-write and key fences fails.
-            self.owner_checks.fetch_add(1, Ordering::SeqCst) == 0
+            // The observations in writable_composer and ensure_main_conversation_view
+            // succeed; the final ownership check under the raw-write and key fences fails.
+            self.owner_checks.fetch_add(1, Ordering::SeqCst) < 2
         }
         fn has_open_turn(&self) -> bool {
             false
@@ -10922,7 +10943,7 @@ async fn t632_unattempted_clear_keeps_original_without_a_saved_ghost(
         error.contains("could not clear the composer draft"),
         "must reach clear ownership fence: {error}"
     );
-    assert_eq!(owner.owner_checks.load(Ordering::SeqCst), 2);
+    assert_eq!(owner.owner_checks.load(Ordering::SeqCst), 4);
     assert_eq!(writer.current_buffer(), original);
     assert!(terminal.non_dim_contents().contains(original));
     assert!(

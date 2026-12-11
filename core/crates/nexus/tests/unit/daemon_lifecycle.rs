@@ -498,9 +498,17 @@ fn launchd_stop_bootouts_when_loaded_and_is_idempotent_when_absent() {
     let expected_target = format!("gui/{uid}/io.egregore.nexus.daemon");
 
     let mut loaded_calls = Vec::new();
+    let mut booted_out = false;
     supervisor
         .stop_with(|args| {
             loaded_calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+            if args.first().copied() == Some("bootout") {
+                booted_out = true;
+                return Ok(());
+            }
+            if booted_out && args.first().copied() == Some("print") {
+                return Err((Some(113), "Could not find service".into()));
+            }
             Ok(())
         })
         .unwrap();
@@ -509,6 +517,7 @@ fn launchd_stop_bootouts_when_loaded_and_is_idempotent_when_absent() {
         vec![
             vec!["print".to_string(), expected_target.clone()],
             vec!["bootout".to_string(), expected_target.clone()],
+            vec!["print".to_string(), expected_target.clone()],
         ]
     );
 

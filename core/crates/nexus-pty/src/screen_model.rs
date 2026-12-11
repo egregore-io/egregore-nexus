@@ -705,6 +705,17 @@ impl ScreenModelBackend {
         self.contents_for_input().unwrap_or_default()
     }
 
+    /// Best-effort last parsed screen text for post-exit diagnostic messages even after
+    /// the backend has closed and `output_coherent` is false. Never use for input gating.
+    pub fn last_contents(&self) -> String {
+        self.parsers
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|model| model.screen.full_text())
+            .unwrap_or_default()
+    }
+
     /// Authoritative visible terminal contents for headed approval/elicitation detection and
     /// pre-write verification (`T-569`).
     ///
@@ -1276,6 +1287,9 @@ fn handle_reader_error(
                 };
             if dead {
                 *pending_chunk = None;
+                // Mark output incoherent so fresh snapshots/guarded submits fail closed,
+                // while retaining the final parsed screen for post-exit diagnostics (`contents()`).
+                model.output_coherent.store(false, Ordering::Release);
                 *settle_at = None;
                 *closed = true;
                 *retry_at = None;
