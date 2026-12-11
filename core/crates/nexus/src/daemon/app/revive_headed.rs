@@ -520,6 +520,67 @@ pub(super) fn derive_codex_state_dir_from_socket<'a>(
 }
 
 impl AppState {
+    /// Inspect native ownership without creating a model turn, opening a native session, or
+    /// preparing a launch plan. Missing managers and uncertain external owners remain unverified.
+    pub(super) async fn recovery_native_status(
+        &self,
+        row: &SessionRow,
+        confirmed_absent: bool,
+    ) -> Result<nexus_contracts::RecoveryStatus, ContractError> {
+        let sid = &row.session_id;
+        if row.transport.as_deref() == Some("acp") {
+            return Ok(
+                match self
+                    .agent_concrete
+                    .as_ref()
+                    .map(|agent| agent.native_owner_alive(sid))
+                {
+                    Some(Some(true)) => nexus_contracts::RecoveryStatus::Running,
+                    Some(Some(false)) => nexus_contracts::RecoveryStatus::Exited,
+                    Some(None) if confirmed_absent => nexus_contracts::RecoveryStatus::Exited,
+                    _ => nexus_contracts::RecoveryStatus::Unverified,
+                },
+            );
+        }
+        if !matches!(
+            revive_route(row.transport.as_deref()),
+            ReviveRoute::Pty | ReviveRoute::CodexAppServer | ReviveRoute::OpenCodePlugin
+        ) {
+            return Ok(nexus_contracts::RecoveryStatus::Unverified);
+        }
+        let Some(supervisor) = &self.pty else {
+            return Ok(nexus_contracts::RecoveryStatus::Unverified);
+        };
+        if supervisor.bound_harness_alive(sid) == Some(true) {
+            return Ok(nexus_contracts::RecoveryStatus::Running);
+        }
+        match supervisor.probe_mux_owner(sid).await {
+            nexus_mux::MuxOwnerProbe::LiveVerified { .. } => {
+                return Ok(nexus_contracts::RecoveryStatus::Running)
+            }
+            nexus_mux::MuxOwnerProbe::LiveUnresponsive { .. }
+            | nexus_mux::MuxOwnerProbe::LiveUnverified { .. } => {
+                return Ok(nexus_contracts::RecoveryStatus::Unverified)
+            }
+            nexus_mux::MuxOwnerProbe::NoOwner { .. } => {}
+        }
+        // An upstream owner may outlive its mux viewer. A failed probe is not native absence.
+        if revive_route(row.transport.as_deref()) == ReviveRoute::CodexAppServer {
+            let (socket, _) = self.codex_upstream_socket_and_pid(sid).await?;
+            match nexus_harness_codex::CodexAppServer::probe_socket_state_with_peer_pid(&socket)
+                .await
+                .0
+            {
+                nexus_harness_codex::SocketProbeState::Live => {
+                    return Ok(nexus_contracts::RecoveryStatus::Running)
+                }
+                nexus_harness_codex::SocketProbeState::AbsentOrRefused => {}
+                _ => return Ok(nexus_contracts::RecoveryStatus::Unverified),
+            }
+        }
+        Ok(nexus_contracts::RecoveryStatus::Exited)
+    }
+
     pub(super) async fn find_identity_capsule(
         &self,
         sid: &SessionId,

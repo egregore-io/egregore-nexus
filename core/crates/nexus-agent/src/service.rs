@@ -652,7 +652,7 @@ impl Agent {
         fallback: AcpResumeFallback,
         mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
     ) -> Result<UnpublishedAcpSession, ContractError> {
-        self.open_unpublished_raw(
+        Box::pin(self.open_unpublished_raw(
             session,
             name,
             project,
@@ -667,7 +667,7 @@ impl Agent {
             mcp_hub,
             Vec::new(),
             None,
-        )
+        ))
         .await
         .map_err(|(_, e, _)| e)
     }
@@ -689,7 +689,7 @@ impl Agent {
         extra_workspace_dirs: Vec<String>,
         initial_session_mode: Option<String>,
     ) -> Result<UnpublishedAcpSession, ContractError> {
-        self.open_unpublished_raw(
+        Box::pin(self.open_unpublished_raw(
             session,
             name,
             project,
@@ -704,7 +704,7 @@ impl Agent {
             mcp_hub,
             extra_workspace_dirs,
             initial_session_mode,
-        )
+        ))
         .await
         .map_err(|(_, e, _)| e)
     }
@@ -766,7 +766,7 @@ impl Agent {
         attempt: CancellationToken,
         mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
     ) -> Result<UnpublishedAcpSession, ContractError> {
-        self.open_unpublished_raw(
+        Box::pin(self.open_unpublished_raw(
             session,
             name,
             project,
@@ -781,7 +781,7 @@ impl Agent {
             mcp_hub,
             Vec::new(),
             None,
-        )
+        ))
         .await
         .map_err(|(_, e, _)| e)
     }
@@ -805,7 +805,7 @@ impl Agent {
         extra_workspace_dirs: Vec<String>,
         initial_session_mode: Option<String>,
     ) -> Result<UnpublishedAcpSession, ContractError> {
-        self.open_unpublished_raw(
+        Box::pin(self.open_unpublished_raw(
             session,
             name,
             project,
@@ -820,7 +820,7 @@ impl Agent {
             mcp_hub,
             extra_workspace_dirs,
             initial_session_mode,
-        )
+        ))
         .await
         .map_err(|(_, e, _)| e)
     }
@@ -845,7 +845,7 @@ impl Agent {
         extra_workspace_dirs: Vec<String>,
         initial_session_mode: Option<String>,
     ) -> Result<UnpublishedAcpSession, AcpOpenFailure> {
-        self.open_unpublished_raw(
+        Box::pin(self.open_unpublished_raw(
             session,
             name,
             project,
@@ -860,7 +860,7 @@ impl Agent {
             mcp_hub,
             extra_workspace_dirs,
             initial_session_mode,
-        )
+        ))
         .await
         .map_err(|(_, error, native_owner_absent)| AcpOpenFailure {
             error,

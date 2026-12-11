@@ -121,63 +121,6 @@ impl AppState {
         })
     }
 
-    /// Inspect native ownership without creating a model turn, opening a native session, or
-    /// preparing a launch plan. Missing managers and uncertain external owners remain unverified.
-    pub(super) async fn recovery_native_status(
-        &self,
-        row: &SessionRow,
-        confirmed_absent: bool,
-    ) -> Result<RecoveryStatus, ContractError> {
-        let sid = &row.session_id;
-        if row.transport.as_deref() == Some("acp") {
-            return Ok(
-                match self
-                    .agent_concrete
-                    .as_ref()
-                    .map(|agent| agent.native_owner_alive(sid))
-                {
-                    Some(Some(true)) => RecoveryStatus::Running,
-                    Some(Some(false)) => RecoveryStatus::Exited,
-                    Some(None) if confirmed_absent => RecoveryStatus::Exited,
-                    _ => RecoveryStatus::Unverified,
-                },
-            );
-        }
-        if !matches!(
-            row.transport.as_deref(),
-            Some("pty" | "codex-appserver" | "opencode-plugin")
-        ) {
-            return Ok(RecoveryStatus::Unverified);
-        }
-        let Some(supervisor) = &self.pty else {
-            return Ok(RecoveryStatus::Unverified);
-        };
-        if supervisor.bound_harness_alive(sid) == Some(true) {
-            return Ok(RecoveryStatus::Running);
-        }
-        match supervisor.probe_mux_owner(sid).await {
-            nexus_mux::MuxOwnerProbe::LiveVerified { .. } => return Ok(RecoveryStatus::Running),
-            nexus_mux::MuxOwnerProbe::LiveUnresponsive { .. }
-            | nexus_mux::MuxOwnerProbe::LiveUnverified { .. } => {
-                return Ok(RecoveryStatus::Unverified)
-            }
-            nexus_mux::MuxOwnerProbe::NoOwner { .. } => {}
-        }
-        // A Codex owner may outlive its mux viewer. Never treat a failed probe as native absence.
-        if row.transport.as_deref() == Some("codex-appserver") {
-            let (socket, _) = self.codex_upstream_socket_and_pid(sid).await?;
-            match nexus_harness_codex::CodexAppServer::probe_socket_state_with_peer_pid(&socket)
-                .await
-                .0
-            {
-                nexus_harness_codex::SocketProbeState::Live => return Ok(RecoveryStatus::Running),
-                nexus_harness_codex::SocketProbeState::AbsentOrRefused => {}
-                _ => return Ok(RecoveryStatus::Unverified),
-            }
-        }
-        Ok(RecoveryStatus::Exited)
-    }
-
     /// Caller holds the lifecycle lease. Only a matching prior positive cleanup receipt can
     /// cross the daemon's own metadata-only retirement; absence is never inferred here.
     pub(super) async fn confirmed_native_absence_revision(&self, row: &SessionRow) -> Option<u64> {
@@ -322,14 +265,13 @@ impl AppState {
             .map_err(|error| error.to_contract_error())?;
         let epoch = lease.revocation_epoch();
         drop(lease);
-        let (session_id, _) = self
-            .ensure_via_two_stage_holding_spawn(
-                row,
-                None,
-                EnsureAuthority::ConditionalRecovery(claimed),
-                epoch,
-            )
-            .await?;
+        let (session_id, _) = Box::pin(self.ensure_via_two_stage_holding_spawn(
+            row,
+            None,
+            EnsureAuthority::ConditionalRecovery(claimed),
+            epoch,
+        ))
+        .await?;
         if session_id != request.session_id {
             return Err(conflict("recovery returned a different canonical session"));
         }
