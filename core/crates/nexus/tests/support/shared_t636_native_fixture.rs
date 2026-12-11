@@ -185,10 +185,11 @@ impl ScratchEnv {
         )
         .unwrap();
         // Pre-seed Codex rollout for deterministic thread resume.
-        let rollout_dir = codex_home.join("sessions/2026/11");
+        // Match the existing fake app-server's append_rollout_user_message native writer.
+        let rollout_dir = codex_home.join("sessions");
         fs::create_dir_all(&rollout_dir).unwrap();
         fs::write(
-            rollout_dir.join("rollout-codex-e2e.jsonl"),
+            rollout_dir.join("rollout-codex-thread-e2e.jsonl"),
             "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-thread-e2e\"}}\n",
         )
         .unwrap();
@@ -493,7 +494,7 @@ impl ScratchEnv {
             serde_json::json!({"thread": {
                 "id": "codex-thread-e2e", "ephemeral": false, "turns": [],
                 "status": {"type": "idle"},
-                "path": self.codex_home.join("sessions/2026/11/rollout-codex-e2e.jsonl")
+                "path": self.codex_home.join("sessions/rollout-codex-thread-e2e.jsonl")
             }})
             .to_string(),
         )
