@@ -282,6 +282,31 @@ fn t937_old_interruption_never_closes_newer_hook_or_native_input() {
 }
 
 #[test]
+fn t1254_stop_snapshot_cannot_settle_after_new_native_input_before_its_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = t937_owner(&path);
+    let stop = owner.open_turn_snapshot_for_stop().unwrap();
+    let rows = vec![
+        t937_native_rows()[0].clone(),
+        json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"root-user-new",
+            "parentUuid":"root-user-old","promptId":"prompt-new","timestamp":"2026-12-03T02:30:12.813Z",
+            "message":{"role":"user","content":"new native prompt"}}),
+    ];
+    t937_write_rows(&path, &rows);
+    t937_poll(&owner, &path);
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+    assert!(owner.has_open_turn(), "the predecessor's submit hook is still the latest hook");
+
+    assert!(
+        !owner.close_interrupted_open_turn_returned_to_composer(&stop),
+        "a prior Stop snapshot cannot publish idle across a newer native input"
+    );
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+}
+
+#[test]
 fn t937_native_interruption_respects_eof_history_and_exact_source_continuity() {
     for case in [
         "historical",

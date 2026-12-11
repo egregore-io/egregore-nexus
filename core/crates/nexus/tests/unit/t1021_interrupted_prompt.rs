@@ -6275,3 +6275,40 @@ async fn t1254_pre_assistant_stop_does_not_close_turn_while_footer_busy_or_human
         "must not close open turn after human input advanced key_seq"
     );
 }
+
+#[test]
+fn t1254_closed_composer_without_footer_is_not_idle_evidence() {
+    let pane = format!("{RULE}\n❯ active prompt\n{RULE}");
+    assert_eq!(
+        TuiSubmitStrategy::Claude.claude_footer_shows_interrupt_hint(&pane),
+        None,
+        "a clipped or partially redrawn footer cannot prove the interrupt hint has gone"
+    );
+}
+
+#[tokio::test]
+async fn t1254_other_queued_draft_in_composer_does_not_close_the_open_prompt() {
+    let rig = make_t1021_rig(T1021OnEnter::Accept, true).await;
+    let queued = "the separate native queued prompt";
+    rig.fake.emit_user_prompt_submit_hook("the active foreground prompt");
+    let reg = rig.completion.register_accepted_input(
+        queued,
+        Arc::new(RecordingAcceptance::default()),
+    );
+    reg.mark_delivered_to_tui(true);
+    rig.fake.show(|s| {
+        s.footer_busy = true;
+        s.queue.push(queued.into());
+        s.escape_moves_queue_to_composer = true;
+    });
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    rig.harness.interrupt_active_turn().await.unwrap();
+    assert_eq!(rig.fake.snapshot(|s| s.composer.clone()), queued);
+    rig.fake.show(|s| s.footer_busy = false);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    assert!(
+        rig.completion.has_open_turn(),
+        "the separate queued draft is not a receipt for returning the active foreground prompt"
+    );
+}
