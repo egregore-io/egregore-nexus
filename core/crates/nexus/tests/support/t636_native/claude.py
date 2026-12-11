@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import json, os, select, subprocess, sys, termios, tty, uuid
+import datetime, json, os, select, subprocess, sys, termios, tty, uuid, time
 from controls import NativeFixture
 with open(os.environ["NEXUS_NATIVE_PID_LOG"], "a", encoding="utf-8") as _pf:
     _pf.write(f"{os.getpid()}\n")
@@ -28,7 +28,7 @@ if not os.path.exists(transcript_path):
 
 def emit(ev, payload):
     with open(hook_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps({"event": ev, "payload": payload}) + "\n")
+        f.write(json.dumps({"event": ev, "at": int(time.time() * 1000), "payload": payload}) + "\n")
         f.flush()
 
 session_source = "resume" if any(a == "--resume" or a.startswith("--resume=") for a in args) else "startup"
@@ -90,13 +90,16 @@ while True:
                 draw("")
                 if submitted.strip():
                     fixture.input(submitted)
-                    # Hooks alone cannot acknowledge current Claude delivery. Preserve the exact
-                    # submitted text in a native transcript user row before reporting completion.
+                    # Correlate the actual user receipt and assistant through the native typed
+                    # prompt ID/timestamp/parent chain. No transcript or prompt row is made on open.
+                    prompt_id = uuid.uuid4().hex
+                    user_uuid = str(uuid.uuid4())
+                    emit("UserPromptSubmit", {"hook_event_name": "UserPromptSubmit", "session_id": csid, "prompt_id": prompt_id, "prompt": submitted, "transcript_path": transcript_path})
+                    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
                     with open(transcript_path, "a", encoding="utf-8") as f:
-                        f.write(json.dumps({"type": "user", "uuid": str(uuid.uuid4()), "sessionId": csid, "message": {"role": "user", "content": submitted}}) + "\n")
-                        f.write(json.dumps({"type": "assistant", "uuid": str(uuid.uuid4()), "sessionId": csid, "message": {"id": "msg_" + uuid.uuid4().hex, "role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "fixture-completed"}], "stop_reason": "end_turn"}}) + "\n")
-                    emit("UserPromptSubmit", {"hook_event_name": "UserPromptSubmit", "session_id": csid, "prompt": submitted, "transcript_path": transcript_path})
-                    emit("Stop", {"hook_event_name": "Stop", "session_id": csid, "transcript_path": transcript_path})
+                        f.write(json.dumps({"type": "user", "uuid": user_uuid, "parentUuid": None, "sessionId": csid, "timestamp": stamp, "promptId": prompt_id, "message": {"role": "user", "content": submitted}}) + "\n")
+                        f.write(json.dumps({"type": "assistant", "uuid": str(uuid.uuid4()), "parentUuid": user_uuid, "sessionId": csid, "timestamp": stamp, "message": {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "fixture-completed"}], "stop_reason": "end_turn"}}) + "\n")
+                    emit("Stop", {"hook_event_name": "Stop", "session_id": csid, "prompt_id": prompt_id, "reason": "end_turn", "transcript_path": transcript_path})
                     fixture.completed()
                     if "PING_CLAUDE" in submitted:
                         subprocess.run([nexus_bin, "dm", "operator", "-m", "PONG_FROM_CLAUDE"], check=False)

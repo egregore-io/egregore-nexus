@@ -53,6 +53,7 @@ print("T636_LOCAL_RUNTIME_RECEIPT " + json.dumps({"source": receipt["source"],
 program = r'''
 import json, os, pathlib, subprocess, sys
 from gi.repository import Gio, GLib
+assert pathlib.Path('/usr/bin/busctl').is_file(), 'production AGY readiness prerequisite busctl absent'
 receipt = json.loads(os.environ.pop('T636_ARTIFACT_RECEIPT'))
 target = pathlib.Path(receipt['targetDir'])
 artifacts = receipt['artifacts']

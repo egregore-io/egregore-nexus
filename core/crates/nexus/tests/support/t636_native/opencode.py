@@ -63,7 +63,7 @@ while time.monotonic() < deadline:
     # This is the same native plugin turn/binding/receipt protocol as generated plugin.mjs.
     turn_id = turn['id']
     text = turn['text']
-    binding = {'sessionId': root, 'messageId': 'msg_' + uuid.uuid4().hex}
+    binding = {'sessionID': root, 'messageID': 'msg_' + uuid.uuid4().hex}
     request('POST', '/turn/' + turn_id + '/bind', binding)
     fixture.input(text)
     request('POST', '/turn/' + turn_id + '/accepted', {**binding, 'text': text})

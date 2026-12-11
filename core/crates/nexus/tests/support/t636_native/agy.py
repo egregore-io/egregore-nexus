@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import json, os, select, subprocess, sys, termios, tty, uuid
+import json, os, select, subprocess, sys, termios, tty, uuid, time
 from controls import NativeFixture
 with open(os.environ["NEXUS_NATIVE_PID_LOG"], "a", encoding="utf-8") as _pf:
     _pf.write(f"{os.getpid()}\n")
@@ -24,7 +24,7 @@ hook_path = os.path.join(nhome, "antigravity-sessions", sid, "bridge", "hooks.js
 os.makedirs(os.path.dirname(hook_path), exist_ok=True)
 def emit(ev, payload):
     with open(hook_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps({"event": ev, "payload": payload}) + "\n")
+        f.write(json.dumps({"event": ev, "at": int(time.time() * 1000), "payload": payload}) + "\n")
         f.flush()
 
 emit("SessionStart", {"hookEventName": "SessionStart", "conversationId": conv_id, "cwd": cwd, "modelName": "fake-agy"})
