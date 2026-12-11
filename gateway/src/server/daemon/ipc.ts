@@ -39,6 +39,27 @@ export interface DaemonIpcCaller {
   deviceAuthority?: DeviceCallerAuthority;
 }
 
+/** T-1234: session id of the Gateway's own service principal on daemon IPC. */
+export const GATEWAY_SERVICE_SESSION_ID = "gateway-service";
+
+/**
+ * T-1234: the Gateway's own principal for its background daemon calls (projection reads, device
+ * authority sync, hook metadata merge, delivery settlement, caller resolution). It is an app, not
+ * a human: the daemon admits it only for Gateway-internal methods and it never passes an operator
+ * check. Request-driven calls carry the request's caller instead (see api/daemonQueryCaller.ts).
+ */
+export const GATEWAY_SERVICE_IPC_CALLER: DaemonIpcCaller = Object.freeze({
+  name: "Nexus Gateway",
+  project: "default",
+  sessionId: GATEWAY_SERVICE_SESSION_ID,
+  runtimeId: GATEWAY_SERVICE_SESSION_ID,
+  kind: "app",
+  locality: "local",
+  access: "gateway",
+  principalId: "gateway",
+  tier: "admin",
+}) as DaemonIpcCaller;
+
 export type DaemonIpcCall =
   | {
       mode: "command";
@@ -171,15 +192,7 @@ export async function verifyDaemonOperatorToken(
     const res = await callDaemonQuery<{ token?: unknown; daemonBootId?: unknown }>(
       "local.operator.token",
       {},
-      {
-        name: "operator",
-        project: "default",
-        sessionId: "local-operator",
-        runtimeId: "local-operator",
-        kind: "human",
-        locality: "local",
-        tier: "admin",
-      },
+      GATEWAY_SERVICE_IPC_CALLER,
       options,
     );
     const liveToken = typeof res?.token === "string" ? res.token.trim() : "";
@@ -206,15 +219,7 @@ export async function resolveLocalCallerByClientKey(
     const resolved = await callDaemonQuery<ResolvedLocalCaller>(
       "local.caller.resolve",
       { clientKey: clean },
-      {
-        name: "operator",
-        project: "default",
-        sessionId: "local-operator",
-        runtimeId: "local-operator",
-        kind: "human",
-        locality: "local",
-        tier: "admin",
-      },
+      GATEWAY_SERVICE_IPC_CALLER,
       options,
     );
     if (!resolved || typeof resolved.name !== "string" || !resolved.name.trim()) {

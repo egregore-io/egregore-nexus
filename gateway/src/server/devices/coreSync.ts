@@ -3,6 +3,7 @@ import {
   callDaemonQuery,
   type DaemonIpcCaller,
   type DaemonIpcCallOptions,
+  GATEWAY_SERVICE_IPC_CALLER,
 } from "@server/daemon/ipc";
 import type { DeviceResourceSelection, DeviceScope } from "./crypto";
 
@@ -29,15 +30,7 @@ export interface DeviceAuthoritySync {
   syncDevice(params: DeviceAuthorityDeviceSyncParams): Promise<void>;
 }
 
-const LOCAL_OPERATOR_IPC_CALLER: DaemonIpcCaller = {
-  name: "operator",
-  project: "default",
-  sessionId: "local-operator",
-  runtimeId: "local-operator",
-  kind: "human",
-  locality: "local",
-  tier: "admin",
-};
+const LOCAL_OPERATOR_IPC_CALLER: DaemonIpcCaller = GATEWAY_SERVICE_IPC_CALLER;
 
 /**
  * Live Core authority sync client over daemon local-operator IPC.

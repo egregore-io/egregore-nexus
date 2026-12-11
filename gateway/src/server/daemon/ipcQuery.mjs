@@ -11,7 +11,22 @@ const VERSION = 1;
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 10_000;
 
+/** Internal Gateway principal for this module's background calls (mirror of ipc.ts). */
+export const GATEWAY_SERVICE_IPC_CALLER = Object.freeze({
+  name: "Nexus Gateway",
+  project: "default",
+  sessionId: "gateway-service",
+  runtimeId: "gateway-service",
+  kind: "app",
+  locality: "local",
+  access: "gateway",
+  principalId: "gateway",
+  tier: "admin",
+});
+
 export async function callDaemonQuery(method, params, options = {}) {
+  // T-1234: every daemon call names its principal; there is no default caller.
+  if (!options.caller) throw new Error(`daemon query ${method} requires an explicit caller`);
   const nexusHome = options.nexusHome ?? process.env.NEXUS_HOME?.trim() ?? join(homedir(), ".nexus");
   const manifestPath = join(nexusHome, "daemon-ipc-endpoint.json");
   let endpoint;
@@ -28,14 +43,7 @@ export async function callDaemonQuery(method, params, options = {}) {
     version: VERSION,
     token: endpoint.token,
     requestId,
-    caller: options.caller ?? {
-      name: "Nexus Gateway",
-      project: "default",
-      sessionId: "local-operator",
-      runtimeId: "local-operator",
-      kind: "human",
-      tier: "admin",
-    },
+    caller: options.caller,
     call: { mode: "query", method, params },
   }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   if (response.version !== VERSION) {

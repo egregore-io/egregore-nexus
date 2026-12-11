@@ -124,7 +124,7 @@ import {
 } from "@server/mcp/acl";
 import { browserMutationCsrfFailure } from "@server/auth/browserMutationAuth.mjs";
 import { DaemonIpcError } from "@server/daemon/ipc";
-import { callDaemonQuery } from "@server/daemon/ipcQuery.mjs";
+import { callDaemonQuery, GATEWAY_SERVICE_IPC_CALLER } from "@server/daemon/ipcQuery.mjs";
 import { boundAcpGrants, canAccessAcpTarget } from "@server/acp/authority";
 import {
   QUEUE_MODEL_SWITCH,
@@ -414,13 +414,13 @@ function getWriteDbLazy(): Promise<Client> {
 const realDispatchDeps: DispatchDeps = {
   sendNowAvailable: async () =>
     (await callDaemonQuery<{ available?: unknown }>(
-      "local.daemon.sendNowCapability", {}, { timeoutMs: 500 },
+      "local.daemon.sendNowCapability", {}, { timeoutMs: 500, caller: GATEWAY_SERVICE_IPC_CALLER },
     ))?.available === true,
   fetchRuntimeSubagents: async () => {
     try {
       const result = await callDaemonQuery<{
         byRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
-      }>("local.runtime.subagents", {}, { timeoutMs: 250 });
+      }>("local.runtime.subagents", {}, { timeoutMs: 250, caller: GATEWAY_SERVICE_IPC_CALLER });
       return result?.byRuntimeId && typeof result.byRuntimeId === "object"
         ? result.byRuntimeId
         : {};
