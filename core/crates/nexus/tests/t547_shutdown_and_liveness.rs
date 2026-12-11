@@ -552,11 +552,10 @@ impl HarnessInput for UnresponsiveAliveInput {
     }
 }
 
-/// P0-1 regression: `AppState::wire_pty` mounts `pty` BEFORE spawning the periodic heartbeat
-/// keeper so `recover_unhealthy_session` sees `self.pty.is_some()` and actually executes
-/// `teardown_harness_row` (unbinding the broken transport) during periodic recovery.
+/// T-636/T-1147 verdict: periodic health projects the mounted native owner and reports
+/// not_responding while retaining a live unresponsive process and its binding.
 #[tokio::test]
-async fn wire_pty_periodic_recovery_sees_mounted_pty_supervisor() {
+async fn t636_wire_pty_periodic_health_reports_without_killing_the_native_owner() {
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
     let mut config = Config::default();
@@ -602,19 +601,18 @@ async fn wire_pty_periodic_recovery_sees_mounted_pty_supervisor() {
     );
     assert!(sup.transport().is_bound(&sid));
 
-    // After 2 unresponsive ticks, periodic recovery invokes `teardown_harness_row` through the
-    // mounted `PtySupervisor` (unbinding the broken transport) before attempting resume.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        if !sup.transport().is_bound(&sid) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "expected wire_pty periodic recovery to have mounted PtySupervisor and unbind broken transport"
-        );
+        let presence = Sessions::new(&store).find_by_session_id(&sid).await.unwrap().and_then(|r| r.presence);
+        assert!(sup.transport().is_bound(&sid), "health reporting must retain the exact live binding");
+        assert_eq!(sup.transport().is_harness_alive(&sid), Some(true));
+        if presence.as_deref() == Some("not_responding") { break; }
+        assert!(tokio::time::Instant::now() < deadline, "periodic native health was not reported");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(sup.transport().is_bound(&sid));
+    assert_eq!(sup.transport().is_harness_alive(&sid), Some(true));
 
     state.teardown_owned_transports_for_shutdown().await;
 }
@@ -1105,12 +1103,11 @@ async fn respawn_pending_agents_preserves_not_responding_and_pending_mail() {
     state.teardown_owned_transports_for_shutdown().await;
 }
 
-/// Residual P0-3 / P1-1 regression: when periodic recovery fails OR is skipped due to cooldown /
-/// exhaustion, the heartbeat keeper must tear down and unbind the wedged `Unresponsive` backend
-/// BEFORE marking `not_responding`; and an explicit operator resume against a still-bound
-/// `Unresponsive` backend must tear it down rather than short-circuiting to `AlreadyLive`.
+/// T-636/T-1147 verdict: a periodic report never kills a live unresponsive owner, regardless
+/// of elapsed time or repeated failures. An explicit operator resume retains its deliberate
+/// teardown authority and must not short-circuit to AlreadyLive.
 #[tokio::test]
-async fn unresponsive_exhaustion_tears_down_backend_and_allows_explicit_resume() {
+async fn t636_unresponsive_reports_keep_native_binding_until_explicit_operator_resume() {
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
     let mut config = Config::default();
@@ -1134,9 +1131,7 @@ async fn unresponsive_exhaustion_tears_down_backend_and_allows_explicit_resume()
 
     let sup = state.pty_supervisor().expect("pty supervisor");
 
-    // Wave 1: bind a live-but-Unresponsive backend before waking so the keeper hits 2 strikes,
-    // attempts recovery (which fails for `other`), tears down the wedged backend, and marks
-    // `not_responding`.
+    // Wave 1: debounced health reports not_responding while retaining the native owner.
     let backend1 = Arc::new(FakeTestPtyBackend::new());
     let input1 = Arc::new(UnresponsiveAliveInput {
         alive: AtomicBool::new(true),
@@ -1165,23 +1160,23 @@ async fn unresponsive_exhaustion_tears_down_backend_and_allows_explicit_resume()
             .await
             .unwrap()
             .and_then(|r| r.presence);
-        if presence.as_deref() == Some("not_responding") && !sup.transport().is_bound(&sid) {
+        if presence.as_deref() == Some("not_responding") && sup.transport().is_bound(&sid) {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "wave 1 did not tear down wedged backend and mark not_responding in time (presence={presence:?}, bound={})",
+            "wave 1 did not report not_responding with its binding retained (presence={presence:?}, bound={})",
             sup.transport().is_bound(&sid)
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(
-        backend1.killed.load(Ordering::SeqCst),
-        "wave 1 must tear down wedged backend when recovery fails"
+        !backend1.killed.load(Ordering::SeqCst),
+        "wave 1 must not kill a live native owner"
     );
 
-    // Wave 2 (within 30s cooldown): recovery is SKIPPED by cooldown; the keeper must STILL tear
-    // down and unbind the wedged backend before marking `not_responding`.
+    // Wave 2: a later unhealthy binding is also report-only; no implicit cap or cooldown
+    // can grant the detector teardown authority.
     let backend2 = Arc::new(FakeTestPtyBackend::new());
     let input2 = Arc::new(UnresponsiveAliveInput {
         alive: AtomicBool::new(true),
@@ -1204,19 +1199,19 @@ async fn unresponsive_exhaustion_tears_down_backend_and_allows_explicit_resume()
             .await
             .unwrap()
             .and_then(|r| r.presence);
-        if presence.as_deref() == Some("not_responding") && !sup.transport().is_bound(&sid) {
+        if presence.as_deref() == Some("not_responding") && sup.transport().is_bound(&sid) {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "wave 2 (cooldown-skipped recovery) did not tear down wedged backend in time (presence={presence:?}, bound={})",
+            "wave 2 did not report unhealthy state with the binding retained (presence={presence:?}, bound={})",
             sup.transport().is_bound(&sid)
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(
-        backend2.killed.load(Ordering::SeqCst),
-        "wave 2 must tear down wedged backend even when recovery is skipped by cooldown"
+        !backend2.killed.load(Ordering::SeqCst),
+        "wave 2 must not kill a live native owner on repeated unhealthy reports"
     );
 
     // Wave 3: even if a wedged `Unresponsive` backend is still bound when an explicit operator

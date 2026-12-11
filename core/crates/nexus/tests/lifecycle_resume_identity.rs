@@ -388,3 +388,61 @@ async fn recovery_rejects_invalid_revisions_and_extra_input_fields() {
     }
     assert_eq!(executor.0.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn durable_recovery_command_rejects_stale_stop_without_reset_or_launch() {
+    use nexus_store::repos::{CommandIntents, DaemonState, NewCommandIntent};
+    let (state, executor) = fixture().await;
+    let entry = registered(&state, Kind::Agent).await;
+    let aid = entry.agent_id.as_ref().unwrap();
+    let ds = DaemonState::new(&state.store);
+    ds.enroll_runtime_recovery_intent(&entry.session_id.0, &aid.0, 1)
+        .await
+        .unwrap();
+    let revision = ds
+        .runtime_recovery_intent(&entry.session_id.0)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    ds.record_startup_revive_operator_stop(&entry.session_id.0, Some(&aid.0), 2)
+        .await
+        .unwrap();
+    CommandIntents::new(&state.store)
+        .insert_pending(NewCommandIntent {
+            command_id: "cmd_conditional_recover".into(),
+            kind: "harness.recover".into(),
+            project: "default".into(),
+            caller_name: "operator".into(),
+            caller_session_id: Some("local-operator".into()),
+            caller_agent_id: None,
+            caller_runtime_id: Some("local-operator".into()),
+            caller_client_key: None,
+            caller_principal_id: None,
+            caller_kind: Some("human".into()),
+            caller_tier: Some("admin".into()),
+            idempotency_key: None,
+            request_json: json!({"sessionId":entry.session_id,"expectedRevision":revision})
+                .to_string(),
+            created_at: nexus_common::now(),
+        })
+        .await
+        .unwrap();
+    assert!(nexus::daemon::command_worker::process_next(&state)
+        .await
+        .unwrap());
+    let done = CommandIntents::new(&state.store)
+        .get("cmd_conditional_recover")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, "error");
+    let error: Value = serde_json::from_str(done.error_json.as_deref().unwrap()).unwrap();
+    assert_eq!(error["code"], codes::CONFLICT);
+    assert!(ds
+        .startup_revive_operator_stopped()
+        .await
+        .unwrap()
+        .contains(&entry.session_id.0, &aid.0));
+    assert_eq!(executor.0.load(Ordering::SeqCst), 0);
+}

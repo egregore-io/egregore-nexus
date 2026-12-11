@@ -5148,13 +5148,10 @@ mod t1096_tests {
         cleanup_db(&path);
     }
 
-    /// R1 positive control:
-    /// When an already-live runtime carrying stale `attempts = 4` is adopted (`AlreadyLive`,
-    /// zero new spawns) AND this daemon actively observes it stay continuously alive across the
-    /// monotonic `crash_loop_window_ms`, `certify_adopted_stability` resets `attempts = 0` so a
-    /// subsequent reboot respawns immediately with zero backoff.
+    /// T-636 verdict: observed adoption is native liveness, never authority to refill an
+    /// optional policy budget. Prior real failures remain charged across a later reboot.
     #[tokio::test]
-    async fn t1096_observed_stable_adoption_certifies_zero_and_respawns_immediately_on_reboot() {
+    async fn t1096_observed_stable_adoption_preserves_budget_and_reboot_cap() {
         let path = unique_split_path("observed-stable-adopt-reboot");
         let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
         let store = Arc::new(daemon.compatibility_store());
@@ -5228,33 +5225,37 @@ mod t1096_tests {
             .store(false, Ordering::SeqCst);
         state1.start_startup_revive_coordinator().await;
 
-        // Wait for active monotonic observation to certify stability (`attempts: 4 -> 0`).
-        wait_for(Duration::from_secs(4), || async {
-            DaemonState::new(&store)
-                .startup_revive_state()
-                .await
-                .ok()
-                .flatten()
-                .and_then(|p| p.candidates.into_iter().find(|c| c.runtime_id == sid))
-                .is_some_and(|c| {
-                    c.state == CState::Adopted
-                        && c.attempts == 0
-                        && c.supervision
-                            .as_ref()
-                            .is_some_and(|s| s.report.restart_attempts == 0)
-                })
-        })
-        .await;
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        let retained = DaemonState::new(&store)
+            .startup_revive_state()
+            .await
+            .unwrap()
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|c| c.runtime_id == sid)
+            .unwrap();
+        assert_eq!(retained.state, CState::Adopted);
+        assert_eq!(retained.attempts, 4);
+        assert_eq!(
+            retained
+                .supervision
+                .as_ref()
+                .unwrap()
+                .report
+                .restart_attempts,
+            4
+        );
         assert_eq!(
             probe1.spawns.load(Ordering::SeqCst),
             1,
-            "observed adoption stability certification must not spawn any process"
+            "observed adoption must not spawn any process or refill a budget"
         );
 
         state1.shutdown_startup_revive_coordinator().await;
         drop(state1);
 
-        // Simulate full machine reboot (new boot epoch, no live process): must respawn immediately!
+        // A new boot has no live process; the retained four failures still exceed its cap.
         DaemonState::new(&store)
             .set_boot_epoch("boot_t1096_obs_2", now())
             .await
@@ -5270,7 +5271,7 @@ mod t1096_tests {
                 .ok()
                 .flatten()
                 .and_then(|p| p.candidates.into_iter().find(|c| c.runtime_id == sid))
-                .is_some_and(|c| c.state == CState::Respawned)
+                .is_some_and(|c| c.state == CState::Failed)
         })
         .await;
 
@@ -5283,9 +5284,9 @@ mod t1096_tests {
             .into_iter()
             .find(|c| c.runtime_id == sid)
             .unwrap();
-        assert_eq!(after_reboot.state, CState::Respawned);
-        assert_eq!(after_reboot.attempts, 1);
-        assert_eq!(probe2.spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(after_reboot.state, CState::Failed);
+        assert_eq!(after_reboot.attempts, 4);
+        assert_eq!(probe2.spawns.load(Ordering::SeqCst), 0);
 
         state2.shutdown_startup_revive_coordinator().await;
         drop(state2);

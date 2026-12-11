@@ -1249,32 +1249,28 @@ impl AppState {
             .await
     }
 
-    /// Feed a confirmed unhealthy transport into the one durable supervisor. This callback
-    /// admits work only; it never launches, waits for stability, or creates a second retry budget.
-    pub(crate) async fn recover_unhealthy_session(&self, session: &SessionId) -> bool {
-        // Health is evidence. An exited process may be cleaned up by the detector, but only
-        // an explicit conditional recovery request (or boot recovery) can own a silent restart.
-        let _ = session;
-        false
-    }
-
-    /// Tear down and unbind a wedged/unhealthy session backend so it cannot stay bound and block
-    /// a subsequent `ExplicitOperatorResume` with `RevivePlan::AlreadyLive`.
-    pub(crate) async fn teardown_unhealthy_session(&self, session: &SessionId) {
-        if let Ok(Some(row)) = Sessions::new(&self.store).find_by_session_id(session).await {
-            self.teardown_harness_row(&row).await;
-        } else {
-            self.revoke_mcp_hub_tokens_for_session(session).await;
-            if let Some(pty) = &self.pty {
-                pty.kill_and_wait(session).await;
-            }
-            if let Some(agent) = &self.agent_concrete {
-                let _ = agent.detach_session(session, true).await;
+    /// Health detection reports evidence under the exact lifecycle lease. It cannot kill a
+    /// native owner, detach its binding, reset a budget, or schedule a replacement. Returning
+    /// true keeps the detector out of its legacy teardown/retry fallback.
+    pub(crate) async fn report_unhealthy_session(&self, session: &SessionId) -> bool {
+        if self.presence.is_background_offline_fenced() {
+            return true;
+        }
+        let Ok(Some(row)) = Sessions::new(&self.store).find_by_session_id(session).await else {
+            return true;
+        };
+        let _lease = self.acquire_revive_gate(&row).await;
+        if matches!(
+            self.agent.check_harness_input_health(session),
+            Some(
+                nexus_contracts::InputHealth::Dead | nexus_contracts::InputHealth::Unresponsive(_)
+            )
+        ) {
+            if let Err(error) = self.presence.materialize_not_responding(session).await {
+                tracing::warn!(target: "nexus::revive", session=%session, %error, "failed to report unhealthy native owner");
             }
         }
-        if let Some(w) = &self.loop_wiring {
-            w.teardown_session_transports(session);
-        }
+        true
     }
 
     pub(crate) async fn ensure_alive_row_with_authority(
