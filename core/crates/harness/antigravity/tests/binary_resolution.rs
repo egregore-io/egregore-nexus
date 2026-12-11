@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 
 use nexus_agent::adapter::engine::build_new_session_request;
 use nexus_agent::{Adapter, LaunchCtx};
-use nexus_harness_antigravity::{antigravity_command_in_context, AntigravityAdapter};
 use nexus_harness_antigravity::native::bridge::SKILL_MD;
+use nexus_harness_antigravity::{antigravity_command_in_context, AntigravityAdapter};
 
 async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -66,7 +66,10 @@ async fn t771_headless_agy_uses_the_builtin_bus_skill_and_existing_acp_mcp() {
     let ctx = LaunchCtx {
         cwd: Some(root.to_string_lossy().into_owned()),
         env: vec![
-            ("NEXUS_ANTIGRAVITY_ACP_CMD".into(), binary.to_string_lossy().into_owned()),
+            (
+                "NEXUS_ANTIGRAVITY_ACP_CMD".into(),
+                binary.to_string_lossy().into_owned(),
+            ),
             ("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL".into(), "0".into()),
             ("NEXUS_SKIP_AGENT_SKILL_INSTALL".into(), "0".into()),
         ],
@@ -82,9 +85,58 @@ async fn t771_headless_agy_uses_the_builtin_bus_skill_and_existing_acp_mcp() {
 
     assert_eq!(request["mcpServers"].as_array().unwrap().len(), 1);
     assert_eq!(request["mcpServers"][0]["name"], "nexus-bus");
-    assert_eq!(skill.expect("the headless workspace includes Nexus bus instructions"), SKILL_MD);
+    assert_eq!(
+        skill.expect("the headless workspace includes Nexus bus instructions"),
+        SKILL_MD
+    );
     assert!(!has_headed_plugin, "ACP must not install the headed plugin");
     assert!(!adapter.command().args.iter().any(|arg| arg == "--settings"));
+}
+
+#[tokio::test]
+async fn t771_headless_agy_preserves_local_skills_and_honors_opt_out() {
+    let _lock = env_lock().await;
+    let root = temp_dir("t771-opt-out");
+    let binary = root.join("agy-fixture");
+    write_executable(&binary, "#!/bin/sh\nexit 0\n");
+    let launch = |cwd: &Path, skip_bootstrap: &str, skip_skill: &str| {
+        AntigravityAdapter::new(LaunchCtx {
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            env: vec![
+                (
+                    "NEXUS_ANTIGRAVITY_ACP_CMD".into(),
+                    binary.to_string_lossy().into_owned(),
+                ),
+                (
+                    "NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL".into(),
+                    skip_bootstrap.into(),
+                ),
+                ("NEXUS_SKIP_AGENT_SKILL_INSTALL".into(), skip_skill.into()),
+            ],
+            bus_name: Some("agy-fixture".into()),
+            bus_project: Some("fixture-project".into()),
+            ..Default::default()
+        })
+    };
+    let owned = root.join("owned");
+    let skill = owned.join(".agents/skills/nexus-bus/SKILL.md");
+    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    std::fs::write(&skill, "workspace instructions").unwrap();
+    launch(&owned, "0", "0");
+    let preserved = std::fs::read_to_string(&skill).unwrap();
+
+    let skipped_bootstrap = root.join("skip-bootstrap");
+    let skipped_skill = root.join("skip-skill");
+    std::fs::create_dir(&skipped_bootstrap).unwrap();
+    std::fs::create_dir(&skipped_skill).unwrap();
+    launch(&skipped_bootstrap, "1", "0");
+    launch(&skipped_skill, "0", "1");
+    let installed_when_skipped = skipped_bootstrap.join(".agents").exists()
+        || skipped_skill.join(".agents").exists();
+    std::fs::remove_dir_all(&root).unwrap();
+
+    assert_eq!(preserved, "workspace instructions");
+    assert!(!installed_when_skipped);
 }
 
 #[cfg(unix)]

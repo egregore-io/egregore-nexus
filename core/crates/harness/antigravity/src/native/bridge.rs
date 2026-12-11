@@ -3356,6 +3356,52 @@ fn install_plugin_bus_skill(plugin_root: &Path) -> std::io::Result<()> {
     write_file_atomic_no_symlink(&skill_dir.join("SKILL.md"), SKILL_MD.as_bytes(), 0o600)
 }
 
+/// Install the bundled bus instructions in the explicit ACP workspace. Do
+/// not follow a linked skills root, chmod an existing directory, or replace
+/// a user-authored skill. The managed caller-skill manifest does not own this.
+pub(crate) fn install_headless_bus_skill(cwd: &Path) -> std::io::Result<()> {
+    if !std::fs::symlink_metadata(cwd)?.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing a linked or non-directory Antigravity workspace",
+        ));
+    }
+    let mut root = cwd.to_path_buf();
+    let mut directories = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directories.mode(0o700);
+    }
+    for component in [".agents", "skills", "nexus-bus"] {
+        root.push(component);
+        match directories.create(&root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !std::fs::symlink_metadata(&root)?.file_type().is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing a linked or non-directory Antigravity skill path",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let skill = root.join("SKILL.md");
+    match std::fs::symlink_metadata(&skill) {
+        Ok(meta) if meta.file_type().is_file() => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            write_file_atomic_no_symlink_inner(&skill, SKILL_MD.as_bytes(), 0o600, false)
+        }
+        Err(error) => Err(error),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing a linked or non-regular Antigravity skill file",
+        )),
+    }
+}
+
 fn collect_nexus_env_passthrough() -> Vec<(String, String)> {
     let mut env = Vec::new();
     for key in ["NEXUS_HOME", "NEXUS_DB_PATH", "NEXUS_URL"] {
@@ -3432,6 +3478,15 @@ pub(crate) fn write_file_atomic_no_symlink(
     bytes: &[u8],
     mode: u32,
 ) -> std::io::Result<()> {
+    write_file_atomic_no_symlink_inner(path, bytes, mode, true)
+}
+
+fn write_file_atomic_no_symlink_inner(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    replace: bool,
+) -> std::io::Result<()> {
     use std::io::Write;
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(
@@ -3470,7 +3525,19 @@ pub(crate) fn write_file_atomic_no_symlink(
         drop(file);
         set_mode(&tmp_path, mode)?;
         reject_existing_symlink(path)?;
-        std::fs::rename(&tmp_path, path)?;
+        if replace {
+            std::fs::rename(&tmp_path, path)?;
+        } else {
+            match std::fs::hard_link(&tmp_path, path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Another workspace writer won; keep its regular file.
+                    reject_existing_symlink(path)?;
+                }
+                Err(error) => return Err(error),
+            }
+            std::fs::remove_file(&tmp_path)?;
+        }
         Ok(())
     })();
     if write_res.is_err() {

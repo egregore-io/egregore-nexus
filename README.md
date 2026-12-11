@@ -36,6 +36,8 @@ Nexus connects the agents you already run. Claude Code, Codex, OpenCode, and Her
 
 The Antigravity CLI harness uses `nexus launch agy`; `antigravity` names the GUI,
 not a Nexus launch alias. See the [harness compatibility notes](docs/adding-a-harness.md#agy-token-compatibility).
+Nexus-managed headless agy sessions get the bundled `nexus-bus` skill in their workspace
+alongside the existing ACP MCP bridge. This does not change tool approval rules.
 
 On Linux, AGY revival waits for the desktop login keyring to be unlocked before starting
 the vendor process. See [revival diagnostics](docs/debugging.md#linux-agy-waits-for-the-login-keyring).
