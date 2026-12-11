@@ -425,7 +425,7 @@ impl<'a> DaemonState<'a> {
             &mut StartupReviveOperatorStopped,
         ) -> Result<R, NexusError>,
     {
-        self.mutate_startup_revive_and_intent_checked_tx(label, now_ms, None, mutate)
+        Box::pin(self.mutate_startup_revive_and_intent_checked_tx(label, now_ms, None, mutate))
             .await
     }
 
@@ -549,7 +549,7 @@ impl<'a> DaemonState<'a> {
         agent_id: &str,
         now_ms: i64,
     ) -> Result<(), NexusError> {
-        self.mutate_startup_revive_and_intent_checked_tx(
+        Box::pin(self.mutate_startup_revive_and_intent_checked_tx(
             "recovery_intent_enroll",
             now_ms,
             Some((runtime_id, agent_id, HarnessDesiredState::Running, false)),
@@ -559,7 +559,7 @@ impl<'a> DaemonState<'a> {
                 }
                 Ok(())
             },
-        )
+        ))
         .await
     }
 
@@ -699,7 +699,7 @@ impl<'a> DaemonState<'a> {
         now_ms: i64,
     ) -> Result<bool, NexusError> {
         let agent = agent_id.unwrap_or_default();
-        self.mutate_startup_revive_and_intent_checked_tx(
+        Box::pin(self.mutate_startup_revive_and_intent_checked_tx(
             "startup_revive_operator_stop",
             now_ms,
             Some((
@@ -723,7 +723,7 @@ impl<'a> DaemonState<'a> {
                 }
                 Ok(changed)
             },
-        )
+        ))
         .await
     }
 
@@ -735,7 +735,7 @@ impl<'a> DaemonState<'a> {
         now_ms: i64,
     ) -> Result<bool, NexusError> {
         let agent = agent_id.unwrap_or_default();
-        self.mutate_startup_revive_and_intent_checked_tx(
+        Box::pin(self.mutate_startup_revive_and_intent_checked_tx(
             "startup_revive_operator_clear",
             now_ms,
             Some((runtime_id, agent, HarnessDesiredState::Running, true)),
@@ -772,7 +772,7 @@ impl<'a> DaemonState<'a> {
                 }
                 Ok(changed)
             },
-        )
+        ))
         .await
     }
 
