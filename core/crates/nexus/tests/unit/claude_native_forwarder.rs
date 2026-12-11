@@ -761,7 +761,18 @@ fn t1255_session_start_compact_clears_open_turn_while_startup_stays_fail_closed(
         "SessionStart(startup) must not close an open turn"
     );
 
-    // SessionStart(source="compact") proves compaction completed between turns and clears open.
+    // An operator `/compact` (manual PreCompact, which Claude only runs between turns) followed
+    // by SessionStart(source="compact") proves the still-open turn is stale and clears it.
+    let manual = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "PreCompact",
+            "at": 1_800,
+            "payload": {"session_id": "native", "prompt_id": "pc-manual", "trigger": "manual"}
+        }),
+        180,
+    );
+    owner.observe_hooks(&[manual], Some(180), true);
+    assert!(owner.has_open_turn(), "PreCompact alone does not end a turn");
     let compact = nexus_harness_claude::native::transcript::parse_hook_record(
         &json!({
             "event": "SessionStart",
