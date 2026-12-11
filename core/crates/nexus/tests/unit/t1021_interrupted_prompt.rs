@@ -6442,3 +6442,62 @@ async fn t1254_other_queued_draft_in_composer_does_not_close_the_open_prompt() {
         "the separate queued draft is not a receipt for returning the active foreground prompt"
     );
 }
+
+#[tokio::test]
+async fn headed_claude_admits_mid_turn_operator_prompt_into_native_queue_immediately() {
+    let rig = make_t1021_rig(T1021OnEnter::Queue, false).await;
+    let session_id = "s_headed_claude_busy_admit";
+    let (state, operator, worker) = setup_t1029_worker_state(&rig, session_id).await;
+    let repo = CommandIntents::new(&state.store);
+
+    assert!(
+        state
+            .agent
+            .accepts_prompt_while_busy(&SessionId::from(session_id)),
+        "headed Claude accepts NativeComposerQueue"
+    );
+    assert!(
+        state
+            .agent
+            .admits_operator_prompt_while_busy(&SessionId::from(session_id)),
+        "headed Claude must admit operator prompts into its native queue immediately while busy"
+    );
+
+    // Open an active native turn (e.g. Claude running a tool).
+    rig.fake.emit_user_prompt_submit_hook("active tool turn");
+    assert!(rig.completion.has_open_turn());
+
+    // Enqueue a mid-turn operator prompt: Nexus must claim and paste it into Claude's
+    // native composer queue immediately instead of holding it pending until the turn ends.
+    let followup = "follow up while Claude is working";
+    repo.insert_pending(t1029_prompt_intent(
+        "cmd_headed_busy_op",
+        "cm_headed_busy_op",
+        &operator,
+        session_id,
+        followup,
+    ))
+    .await
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(row) = repo.get("cmd_headed_busy_op").await.unwrap() {
+            if row.status == "done" {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "mid-turn operator prompt stayed held in command_intents instead of entering Claude's native queue"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let queued = rig.fake.snapshot(|s| s.queue.clone());
+    assert!(
+        queued.iter().any(|item| item == followup),
+        "expected follow-up to land in Claude's native queue, got: {queued:?}"
+    );
+    worker.abort();
+}
