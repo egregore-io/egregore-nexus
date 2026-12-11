@@ -149,7 +149,9 @@ fn accepts_empty_and_whitespace_server_command_arguments_like_claude() {
         let settings = &adapter
             .session_meta()
             .expect("session_meta should be populated")["claudeCode"]["options"]["settings"];
-        let denied = settings["deniedMcpServers"].as_array().expect("deniedMcpServers array");
+        let denied = settings["deniedMcpServers"]
+            .as_array()
+            .expect("deniedMcpServers array");
         assert!(
             denied.contains(&entry),
             "serverCommand with empty/whitespace string arguments must be kept like Claude does: {entry}"
@@ -204,4 +206,31 @@ async fn rejects_invalid_denied_mcp_server_entries_fail_closed() {
         );
         assert!(adapter.runtime_process_ids().is_none());
     }
+}
+
+#[test]
+fn t1234_a_tail_permission_mode_replaces_the_default_bypass() {
+    use nexus_harness_claude::headed::keep_tail_permission_mode;
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let mut argv = nexus_harness_claude::headed_pty_args("ada", "lens", "/usr/bin/nexus");
+    let base = argv.len();
+    argv.extend(s(&["--resume", "abc", "--permission-mode", "manual"]));
+    keep_tail_permission_mode(&mut argv);
+    assert_eq!(argv.iter().filter(|a| *a == "--permission-mode").count(), 1);
+    assert!(!argv.iter().any(|a| a == "bypassPermissions"));
+    assert_eq!(
+        &argv[base - 2..],
+        s(&["--resume", "abc", "--permission-mode", "manual"])
+    );
+
+    let mut argv = nexus_harness_claude::headed_pty_args("ada", "lens", "/usr/bin/nexus");
+    argv.push("--permission-mode=plan".into());
+    keep_tail_permission_mode(&mut argv);
+    assert!(!argv.iter().any(|a| a == "bypassPermissions"));
+
+    // No tail choice: the historical default stays.
+    let mut argv = nexus_harness_claude::headed_pty_args("ada", "lens", "/usr/bin/nexus");
+    let before = argv.clone();
+    keep_tail_permission_mode(&mut argv);
+    assert_eq!(argv, before);
 }
