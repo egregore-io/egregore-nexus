@@ -2499,45 +2499,43 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
             }
             // Pin the first observed conversation id once. A foreign or missing conversation id
             // must never overwrite the bound session, clear open work, or settle receipts.
-            // A verified root `SessionStart` (`rootConversationId == conversationId`) rotates the
-            // runtime to the new root conversation (e.g. account switch, `/new`, or fresh
-            // conversation after a 429) without letting subagents hijack the root.
-            if record.event.as_deref() == Some("SessionStart") {
-                if let Some(conv_id) = record.conversation_id.as_ref() {
-                    let is_verified_root =
-                        record.root_conversation_id.as_deref() == Some(conv_id.as_str());
-                    if is_verified_root && state.native_session.as_deref() != Some(conv_id.as_str())
-                    {
-                        state.native_session = Some(conv_id.clone());
-                        state.open = None;
-                        state.ambiguous = false;
-                        state.unknown = false;
-                        state.last_invocation_prompt = None;
-                        subagent_actions.push(AgySubagentHookAction::ClearAll);
-                        let rotated_ok = state.model_reporting.as_mut().map(|reporter| {
-                            if reporter.reporting.sink().rotate_native_root(conv_id) {
-                                reporter.source = None;
-                                reporter.offset = 0;
-                                reporter.messages.clear();
-                                reporter.message_bytes = 0;
-                                reporter.usage_messages.clear();
-                                reporter.usage_message_bytes = 0;
-                                reporter.pending = hook_log_path.as_ref().map(|hook_path| {
-                                    AntigravityModelSource::Pending {
-                                        hook_path: hook_path.clone(),
-                                        after_offset: 0,
-                                        root: Some(conv_id.clone()),
-                                        stored: None,
-                                    }
-                                });
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                        if rotated_ok == Some(false) {
-                            state.model_reporting.take();
+            // Any verified root hook (`rootConversationId == conversationId`) rotates the runtime
+            // to the new root conversation (e.g. account switch, `/new`, fresh conversation after
+            // a 429, or recovering past a `SessionStart` already skipped by an older daemon)
+            // without letting subagents hijack the root.
+            if let Some(conv_id) = record.conversation_id.as_ref() {
+                let is_verified_root =
+                    record.root_conversation_id.as_deref() == Some(conv_id.as_str());
+                if is_verified_root && state.native_session.as_deref() != Some(conv_id.as_str()) {
+                    state.native_session = Some(conv_id.clone());
+                    state.open = None;
+                    state.ambiguous = false;
+                    state.unknown = false;
+                    state.last_invocation_prompt = None;
+                    subagent_actions.push(AgySubagentHookAction::ClearAll);
+                    let rotated_ok = state.model_reporting.as_mut().map(|reporter| {
+                        if reporter.reporting.sink().rotate_native_root(conv_id) {
+                            reporter.source = None;
+                            reporter.offset = 0;
+                            reporter.messages.clear();
+                            reporter.message_bytes = 0;
+                            reporter.usage_messages.clear();
+                            reporter.usage_message_bytes = 0;
+                            reporter.pending = hook_log_path.as_ref().map(|hook_path| {
+                                AntigravityModelSource::Pending {
+                                    hook_path: hook_path.clone(),
+                                    after_offset: 0,
+                                    root: Some(conv_id.clone()),
+                                    stored: None,
+                                }
+                            });
+                            true
+                        } else {
+                            false
                         }
+                    });
+                    if rotated_ok == Some(false) {
+                        state.model_reporting.take();
                     }
                 }
             }

@@ -245,7 +245,7 @@ pub async fn forward_once_with_observations_in_brain_root(
             .iter()
             .enumerate()
             .find_map(|(idx, r)| {
-                verified_root_session_start_id(r)
+                verified_root_conversation_id(r)
                     .filter(|cid| *cid != old_conv)
                     .map(|cid| (idx, cid))
             })
@@ -1321,8 +1321,8 @@ struct ResolvedTail {
     rotated: bool,
 }
 
-fn verified_root_session_start_id(record: &AntigravityHookRecord) -> Option<&str> {
-    if !record.valid || record.event.as_deref() != Some("SessionStart") {
+fn verified_root_conversation_id(record: &AntigravityHookRecord) -> Option<&str> {
+    if !record.valid {
         return None;
     }
     let conv_id = record.conversation_id.as_deref()?;
@@ -1350,12 +1350,13 @@ async fn resolve_transcript_tail(
 
     // Once a root conversation is bound (explicit `--conversation` or first valid root hook),
     // keep it pinned so subagents firing hooks with foreign conversationIds cannot hijack it.
-    // A verified root `SessionStart` (`rootConversationId == conversationId`) rotates the active
-    // root conversation (e.g. account switch, `/new`, or fresh conversation after a 429).
+    // Any verified root hook (`rootConversationId == conversationId`) rotates the active root
+    // conversation (e.g. account switch, `/new`, fresh conversation after a 429, or recovering
+    // after a daemon upgrade where `hook_cursor` was already past the new root's `SessionStart`).
     let rotated_root_session = hook_records
         .iter()
         .rev()
-        .find_map(verified_root_session_start_id)
+        .find_map(verified_root_conversation_id)
         .map(str::to_owned);
     let first_hook_session = hook_records
         .iter()
