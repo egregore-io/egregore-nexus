@@ -88,6 +88,13 @@ pub mod parse {
         }
     }
 
+    /// Parse a default approval mode (`auto`|`accept-edits`|`ask`|`skip-all`).
+    pub fn approval_mode(s: &str) -> Result<nexus_contracts::ApprovalMode, String> {
+        nexus_contracts::ApprovalMode::parse(s).ok_or_else(|| {
+            format!("unknown approval mode '{s}' (auto|accept-edits|ask|skip-all)")
+        })
+    }
+
     /// Parse an auto-reply policy token (`off`|`humans`|`all`).
     pub fn auto_reply(s: &str) -> Result<AutoReplyMode, String> {
         AutoReplyMode::parse(s)

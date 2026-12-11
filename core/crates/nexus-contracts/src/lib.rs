@@ -149,7 +149,7 @@ pub use daemon_ipc::{
     DAEMON_IPC_PROTOCOL_VERSION,
 };
 pub use enums::{
-    AgentAccessRole, AutoReplyMode, DeliveryState, Kind, Locality, Presence, Scope, Tier,
+    AgentAccessRole, ApprovalMode, AutoReplyMode, DeliveryState, Kind, Locality, Presence, Scope, Tier,
 };
 pub use events::{
     AgentUpdateKind, ChildResolution, ChildStream, DeveloperEventEnvelope, DeveloperEventKind,

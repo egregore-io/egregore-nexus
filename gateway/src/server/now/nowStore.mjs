@@ -1286,6 +1286,10 @@ export function createGatewayNowStore(options = {}) {
       const autoReply = typeof rawAutoReply === "string" && ["off", "humans", "all"].includes(rawAutoReply.trim().toLowerCase())
         ? rawAutoReply.trim().toLowerCase()
         : (effectiveTransport === "acp" ? "humans" : "off");
+      // T-1234: the stored default approval mode, when the operator set one.
+      const rawMode = identity.metadata?.default_mode ?? identity.metadata?.defaultMode;
+      const modeToken = typeof rawMode === "string" ? rawMode.trim().toLowerCase().replace(/_/g, "-") : undefined;
+      const defaultMode = ["auto", "accept-edits", "ask", "skip-all"].includes(modeToken) ? modeToken : undefined;
       return {
         agent: {
           agentId: identity.agentId,
@@ -1294,6 +1298,7 @@ export function createGatewayNowStore(options = {}) {
           tier: identity.tier,
           disabled: identity.metadata?.disabledAt !== undefined && identity.metadata?.disabledAt !== null,
           autoReply,
+          ...(defaultMode ? { defaultMode } : {}),
           activeRuntime,
         },
         runtimes: list,

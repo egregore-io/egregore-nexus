@@ -151,6 +151,7 @@ impl Harness for ClaudeHarness {
             identity.agent,
         );
         args.extend(tail.iter().cloned());
+        headed::keep_tail_permission_mode(&mut args);
         Ok(HeadedCommand {
             program: self.program().to_string(),
             args,

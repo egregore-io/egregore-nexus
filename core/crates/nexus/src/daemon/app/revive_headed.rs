@@ -1108,6 +1108,14 @@ impl AppState {
                 } else {
                     (Vec::new(), None)
                 };
+                // T-1234: the agent's default approval mode replaces a captured mode on resume.
+                let initial_session_mode = self
+                    .acp_initial_mode(
+                        fresh_row.agent_id.as_deref(),
+                        fresh_kind.as_str(),
+                        initial_session_mode,
+                    )
+                    .await;
                 let mut acp_meta = meta(cwd.clone().unwrap_or_default(), None);
                 acp_meta.kind = fresh_kind;
                 acp_meta.row = fresh_row.clone();
@@ -1613,6 +1621,10 @@ impl AppState {
                         tail.extend(pair.iter().cloned());
                     }
                 }
+                // T-1234: reapply the agent's default approval mode on every headed resume.
+                let tail = self
+                    .revive_tail_with_default_mode(row.agent_id.as_deref(), kind.as_str(), &tail)
+                    .await;
                 let fb = (backend == "tmux").then_some("legacy_backend_fallback_to_pty");
                 Ok(RevivePlan::HeadedPty(meta(cwd, fb), tail, gw))
             }

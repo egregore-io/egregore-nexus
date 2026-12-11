@@ -7219,6 +7219,7 @@ impl PtySupervisor {
             if mcp_hub.is_some() {
                 args = headed_pty_args_with_mcp_hub(&paths.mcp_config_path());
                 args.extend(harness_args.iter().cloned());
+                nexus_harness_claude::headed::keep_tail_permission_mode(&mut args);
             }
             append_claude_settings_arg(&mut args, &paths);
             let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(
@@ -7311,6 +7312,7 @@ impl PtySupervisor {
                 merged.extend(args);
                 args = merged;
             }
+            nexus_harness_codex::headed::keep_tail_policy(&mut args);
         }
         let resolved_memory = self.resolved_agent_memory(agent, Some(t.agent_id));
         let mut env = merge_agent_memory_env(
@@ -10360,7 +10362,21 @@ impl PtySupervisor {
             on_thread_discovered,
             false,
         );
-        // Revive has no launch args: the config of the resumed home alone decides policy.
+        // Revive has no user launch args: the resumed home's config decides policy, unless the
+        // agent has a default approval mode, which is reapplied on every resume (T-1234).
+        if let Some(store) = &self.runtime_store {
+            let mode = nexus_store::repos::Agents::new(store)
+                .find_by_id(t.agent_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|row| {
+                    nexus_store::repos::parse_agent_default_mode(row.metadata_json.as_deref())
+                });
+            if let Some(mode) = mode {
+                bo.launch_args = crate::daemon::approval_mode::native_mode_args("codex", mode);
+            }
+        }
         bo.model_reporting = model_reporting;
         bo.memory_limits = shared_memory.scope_limits();
         bo.launch_config = launch_config;

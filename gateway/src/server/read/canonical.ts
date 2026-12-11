@@ -16,6 +16,7 @@ import {
   type MessagePageOptions,
 } from "../store/repos/messages";
 import {
+  ApprovalMode,
   AutoReplyMode,
   Kind,
   Scope,
@@ -416,9 +417,12 @@ export async function canonicalAgentShow(
     const runtimes = runtimeRows?.runtimes ?? [];
     const activeRuntime = runtimes.find((runtime) => runtime.active);
     const effectiveTransport = activeRuntime?.transport ?? runtimes[0]?.transport;
-    const explicitAutoReply = parseAutoReplyMode(
-      identity.metadata.auto_reply ?? identity.metadata.autoReply,
-    );
+    // T-1234: per-agent settings live in the agent metadata bag. agent_metadata holds the latest
+    // revision (identity.upserted and identity.metadata.updated both write it); the identity row
+    // keeps the whole identity.upserted payload, with the bag under agentMetadata.
+    const settings = await canonicalAgentSettings(db, identity);
+    const explicitAutoReply = parseAutoReplyMode(settings.auto_reply ?? settings.autoReply);
+    const defaultMode = parseApprovalMode(settings.default_mode ?? settings.defaultMode);
     const autoReply =
       explicitAutoReply ?? (effectiveTransport === "acp" ? AutoReplyMode.Humans : AutoReplyMode.Off);
     return {
@@ -429,6 +433,7 @@ export async function canonicalAgentShow(
         tier: identity.tier,
         disabled: identity.metadata.disabledAt !== undefined && identity.metadata.disabledAt !== null,
         autoReply,
+        ...(defaultMode ? { defaultMode } : {}),
         activeRuntime,
       },
       runtimes,
@@ -1478,6 +1483,30 @@ function canonicalRuntimeTransport(mode: unknown, backend: unknown): string | un
     return "pty";
   }
   return value;
+}
+
+async function canonicalAgentSettings(
+  db: Client,
+  identity: CanonicalIdentity,
+): Promise<Record<string, unknown>> {
+  const live = await db.execute({
+    sql: "SELECT metadata_json FROM agent_metadata WHERE agent_id = ? LIMIT 1",
+    args: [identity.agentId],
+  });
+  if (live.rows[0]) return parseObject(live.rows[0].metadata_json);
+  const payloadBag = identity.metadata.agentMetadata ?? identity.metadata.agent_metadata;
+  if (payloadBag && typeof payloadBag === "object" && !Array.isArray(payloadBag)) {
+    return payloadBag as Record<string, unknown>;
+  }
+  return identity.metadata;
+}
+
+function parseApprovalMode(value: unknown): ApprovalMode | undefined {
+  if (typeof value !== "string") return undefined;
+  const token = value.trim().toLowerCase().replace(/_/g, "-");
+  return (Object.values(ApprovalMode) as string[]).includes(token)
+    ? (token as ApprovalMode)
+    : undefined;
 }
 
 function parseAutoReplyMode(value: unknown): AutoReplyMode | undefined {

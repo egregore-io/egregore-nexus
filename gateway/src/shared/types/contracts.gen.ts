@@ -349,6 +349,18 @@ export interface AgentCreateRequest {
 	autoReply?: AutoReplyMode;
 }
 
+/**
+ * Per-agent default approval mode (`T-1234`), applied on every launch, resume and headed/headless
+ * switch through the harness's own flag or ACP `session/set_mode`. Unset keeps each harness's
+ * historical default.
+ */
+export enum ApprovalMode {
+	Auto = "auto",
+	AcceptEdits = "accept-edits",
+	Ask = "ask",
+	SkipAll = "skip-all",
+}
+
 /** Presence state (backend §8). */
 export enum Presence {
 	Online = "online",
@@ -562,6 +574,8 @@ export interface AgentSummary {
 	disabled: boolean;
 	/** Effective auto-reply policy (`off` | `humans` | `all`). */
 	autoReply?: AutoReplyMode;
+	/** Stored default approval mode (`T-1234`); `None` means each harness's historical default. */
+	defaultMode?: ApprovalMode;
 	activeRuntime?: AgentRuntimeSummary;
 }
 

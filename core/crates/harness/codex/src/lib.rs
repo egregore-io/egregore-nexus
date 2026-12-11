@@ -164,6 +164,7 @@ impl Harness for CodexHarness {
             identity.agent,
         );
         args.extend(resolved.argv);
+        headed::keep_tail_policy(&mut args);
         Ok(HeadedCommand {
             program: self.program().to_string(),
             args,
@@ -185,6 +186,7 @@ impl Harness for CodexHarness {
             identity.agent,
         );
         args.extend(resolved.argv);
+        headed::keep_tail_policy(&mut args);
         Ok(HeadedCommand {
             program: self.program().to_string(),
             args,

@@ -11,7 +11,7 @@
 use libsql::params;
 
 use nexus_common::NexusError;
-use nexus_contracts::AutoReplyMode;
+use nexus_contracts::{ApprovalMode, AutoReplyMode};
 
 use crate::error::{store_err, store_msg};
 use crate::repos::sessions::{get_opt_int, get_opt_text, get_text};
@@ -101,6 +101,21 @@ pub fn agent_metadata_is_system_identity(metadata_json: Option<&str>) -> bool {
 /// Canonical agent-metadata key configuring the daemon auto-reply policy (`off` | `humans` | `all`).
 pub const AGENT_AUTO_REPLY_METADATA_KEY: &str = "auto_reply";
 const AGENT_AUTO_REPLY_CAMEL_KEY: &str = "autoReply";
+
+/// Canonical agent-metadata key holding the per-agent default approval mode (`T-1234`):
+/// `auto` | `accept-edits` | `ask` | `skip-all`. Operator-only to set, change or clear.
+pub const AGENT_DEFAULT_MODE_METADATA_KEY: &str = "default_mode";
+const AGENT_DEFAULT_MODE_CAMEL_KEY: &str = "defaultMode";
+
+/// The agent's stored default approval mode, if any, from serialized agent `metadata_json`.
+pub fn parse_agent_default_mode(metadata_json: Option<&str>) -> Option<ApprovalMode> {
+    let parsed: serde_json::Value = serde_json::from_str(metadata_json?).ok()?;
+    let obj = parsed.as_object()?;
+    obj.get(AGENT_DEFAULT_MODE_METADATA_KEY)
+        .or_else(|| obj.get(AGENT_DEFAULT_MODE_CAMEL_KEY))
+        .and_then(serde_json::Value::as_str)
+        .and_then(ApprovalMode::parse)
+}
 
 /// Canonical message-metadata key marking daemon-emitted automatic replies (`T-954`).
 pub const MESSAGE_AUTO_REPLY_METADATA_KEY: &str = "auto_reply";
@@ -494,6 +509,7 @@ impl<'a> Metadata<'a> {
                 value.clone()
             };
             normalize_and_validate_agent_auto_reply(&mut next_metadata)?;
+            normalize_and_validate_agent_default_mode(&mut next_metadata)?;
             let next_revision = current_revision
                 .checked_add(1)
                 .ok_or_else(|| NexusError::Store("agent metadata revision exhausted".into()))?;
@@ -735,6 +751,37 @@ fn normalize_and_validate_agent_auto_reply(
     Ok(())
 }
 
+fn normalize_and_validate_agent_default_mode(
+    metadata: &mut serde_json::Value,
+) -> Result<(), NexusError> {
+    let Some(map) = metadata.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(camel_val) = map.remove(AGENT_DEFAULT_MODE_CAMEL_KEY) {
+        if !camel_val.is_null() && !map.contains_key(AGENT_DEFAULT_MODE_METADATA_KEY) {
+            map.insert(AGENT_DEFAULT_MODE_METADATA_KEY.to_string(), camel_val);
+        }
+    }
+    let Some(raw) = map.get(AGENT_DEFAULT_MODE_METADATA_KEY) else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        map.remove(AGENT_DEFAULT_MODE_METADATA_KEY);
+        return Ok(());
+    }
+    let Some(mode) = raw.as_str().and_then(ApprovalMode::parse) else {
+        return Err(NexusError::Invalid(format!(
+            "invalid `{AGENT_DEFAULT_MODE_METADATA_KEY}` value {raw} \
+             (expected auto|accept-edits|ask|skip-all)"
+        )));
+    };
+    map.insert(
+        AGENT_DEFAULT_MODE_METADATA_KEY.to_string(),
+        serde_json::Value::String(mode.as_str().to_string()),
+    );
+    Ok(())
+}
+
 /// Compare the protected agent-metadata keys before and after an external write (see
 /// [`Metadata::write_agent_metadata_as`]). Runs inside the write transaction, so the comparison
 /// and the write see the same stored document.
@@ -758,22 +805,40 @@ fn guard_protected_agent_metadata(
              be written or removed through metadata.set"
         )));
     }
-    let role_before = current.get(AGENT_ROLE_METADATA_KEY);
-    let role_after = next.get(AGENT_ROLE_METADATA_KEY);
-    if role_before == role_after {
+    // Operator-only keys: an agent's role, and its default approval mode (skip-all escalates).
+    for (key, what) in [
+        (AGENT_ROLE_METADATA_KEY, "role"),
+        (AGENT_DEFAULT_MODE_METADATA_KEY, "default approval mode"),
+    ] {
+        guard_operator_only_agent_key(current, next, writer, next_revision, key, what)?;
+    }
+    Ok(())
+}
+
+fn guard_operator_only_agent_key(
+    current: &serde_json::Value,
+    next: &mut serde_json::Value,
+    writer: &AgentMetadataWriter,
+    next_revision: i64,
+    key: &str,
+    what: &str,
+) -> Result<(), NexusError> {
+    let before = current.get(key).cloned();
+    let after = next.get(key).cloned();
+    if before == after {
         return Ok(());
     }
     if !writer.operator {
         return Err(NexusError::Forbidden(format!(
-            "agent metadata key `{AGENT_ROLE_METADATA_KEY}` is operator-only: only a local \
-             operator can set, change or clear an agent's role"
+            "agent metadata key `{key}` is operator-only: only a local operator can set, change \
+             or clear an agent's {what}"
         )));
     }
     let event = serde_json::json!({
-        "op": "role",
-        "kind": "role",
-        "from": role_before.cloned().unwrap_or(serde_json::Value::Null),
-        "to": role_after.cloned().unwrap_or(serde_json::Value::Null),
+        "op": key,
+        "kind": key,
+        "from": before.unwrap_or(serde_json::Value::Null),
+        "to": after.unwrap_or(serde_json::Value::Null),
         "actor": writer.actor,
         "actorId": writer.actor_id,
         "actorProject": writer.actor_project,

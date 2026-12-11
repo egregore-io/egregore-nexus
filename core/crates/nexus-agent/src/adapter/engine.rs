@@ -973,7 +973,9 @@ pub struct LaunchCtx {
     /// Antigravity `--add-dir` targets preserved across headed -> headless mode switches).
     pub extra_workspace_dirs: Vec<String>,
     /// Optional initial ACP session/approval mode (e.g. `"auto"`, `"plan"`, `"accept-edits"`)
-    /// carried across launches, resumes, and headed <-> headless mode switches.
+    /// carried across launches, resumes, and headed <-> headless mode switches. It may list several
+    /// `|`-separated candidate ids (the agent's default approval mode, T-1234); the engine applies
+    /// the first one the session advertises after every open, load and resume.
     pub initial_session_mode: Option<String>,
     /// Optional resolved per-agent launch configuration (`T-1103`) supplied by the Lens Nexus
     /// plugin or CLI (settings, custom non-Hub MCP servers, Hub grants, and launch-local skills).
@@ -3299,6 +3301,76 @@ impl AcpEngine {
     /// [`build_new_session_request_for_capabilities`] so the launched agent receives the bus tools
     /// over ACP.
     pub async fn new_session(&self, cwd: Option<&str>, ctx: &LaunchCtx) -> Result<(), NexusError> {
+        self.new_session_unmoded(cwd, ctx).await?;
+        self.apply_initial_session_mode(ctx).await;
+        Ok(())
+    }
+
+    /// Re-attach to an existing ACP session (`session/load`), then apply the launch's mode.
+    pub async fn load_session(
+        &self,
+        resume_key: &str,
+        cwd: Option<&str>,
+        ctx: &LaunchCtx,
+    ) -> Result<(), NexusError> {
+        self.load_session_unmoded(resume_key, cwd, ctx).await?;
+        self.apply_initial_session_mode(ctx).await;
+        Ok(())
+    }
+
+    /// Resume an existing ACP session (`session/resume`), then apply the launch's mode.
+    pub async fn resume_session(
+        &self,
+        resume_key: &str,
+        cwd: Option<&str>,
+        ctx: &LaunchCtx,
+    ) -> Result<(), NexusError> {
+        self.resume_session_unmoded(resume_key, cwd, ctx).await?;
+        self.apply_initial_session_mode(ctx).await;
+        Ok(())
+    }
+
+    /// Apply `ctx.initial_session_mode` after the session is open (T-1234). The value may list
+    /// several `|`-separated candidate mode ids; the first one the session advertises is applied.
+    /// Runs after the open call returns, because the mode setter takes the config lock.
+    async fn apply_initial_session_mode(&self, ctx: &LaunchCtx) {
+        let Some(spec) = ctx.initial_session_mode.as_deref() else {
+            return;
+        };
+        match self.apply_session_mode_candidates(spec).await {
+            Ok(Some(applied)) => tracing::info!(
+                target: "nexus::approval_mode",
+                mode = %applied,
+                "applied the launch approval mode to the ACP session"
+            ),
+            Ok(None) => tracing::warn!(
+                target: "nexus::approval_mode",
+                candidates = spec,
+                "the ACP session advertises none of the requested approval modes; left unchanged"
+            ),
+            Err(error) => tracing::warn!(
+                target: "nexus::approval_mode",
+                candidates = spec,
+                %error,
+                "failed to apply the launch approval mode to the ACP session"
+            ),
+        }
+    }
+
+    /// Try each `|`-separated mode id in order; returns the id that took effect.
+    pub async fn apply_session_mode_candidates(
+        &self,
+        spec: &str,
+    ) -> Result<Option<String>, NexusError> {
+        for candidate in spec.split('|').map(str::trim).filter(|id| !id.is_empty()) {
+            if self.apply_session_mode(candidate).await? {
+                return Ok(Some(candidate.to_string()));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn new_session_unmoded(&self, cwd: Option<&str>, ctx: &LaunchCtx) -> Result<(), NexusError> {
         let _config = self.config_lock.lock().await;
         validate_launch_config_for_ctx(ctx).map_err(NexusError::Invalid)?;
         let req = build_new_session_request_for_capabilities(cwd, ctx, self.supports_mcp_http());
@@ -3372,7 +3444,7 @@ impl AcpEngine {
     }
 
     /// Re-attach to an existing ACP session (`session/load`) by `resume_key`, rooted at `cwd`.
-    pub async fn load_session(
+    async fn load_session_unmoded(
         &self,
         resume_key: &str,
         cwd: Option<&str>,
@@ -3473,7 +3545,7 @@ impl AcpEngine {
 
     /// Re-attach to an existing ACP session (`session/resume`) by `resume_key`, rooted at `cwd`,
     /// without replaying historical turns.
-    pub async fn resume_session(
+    async fn resume_session_unmoded(
         &self,
         resume_key: &str,
         cwd: Option<&str>,

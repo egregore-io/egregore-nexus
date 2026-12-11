@@ -111,6 +111,46 @@ pub enum DeliveryState {
     Acked,
 }
 
+/// Per-agent default approval mode (`T-1234`), applied on every launch, resume and headed/headless
+/// switch through the harness's own flag or ACP `session/set_mode`. Unset keeps each harness's
+/// historical default.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalMode {
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "accept-edits")]
+    AcceptEdits,
+    #[serde(rename = "ask")]
+    Ask,
+    #[serde(rename = "skip-all")]
+    SkipAll,
+}
+
+impl ApprovalMode {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::AcceptEdits, Self::Ask, Self::SkipAll];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::AcceptEdits => "accept-edits",
+            Self::Ask => "ask",
+            Self::SkipAll => "skip-all",
+        }
+    }
+
+    /// Case-insensitive; `_` and `-` are interchangeable (`Accept_Edits` == `accept-edits`).
+    pub fn parse(token: &str) -> Option<Self> {
+        match token.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "auto" => Some(Self::Auto),
+            "accept-edits" => Some(Self::AcceptEdits),
+            "ask" => Some(Self::Ask),
+            "skip-all" => Some(Self::SkipAll),
+            _ => None,
+        }
+    }
+}
+
 /// Per-agent automatic reply policy applied on bus-triggered turn completion (`T-954`).
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]

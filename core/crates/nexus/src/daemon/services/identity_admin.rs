@@ -207,6 +207,8 @@ impl IdentityAdminService {
             row.metadata_json.as_deref(),
             active_transport,
         ));
+        let default_mode =
+            nexus_store::repos::parse_agent_default_mode(row.metadata_json.as_deref());
         AgentSummary {
             agent_id: AgentId(row.agent_id),
             name: row.name,
@@ -216,6 +218,7 @@ impl IdentityAdminService {
             tier: Some(row.tier),
             disabled: row.disabled_at.is_some(),
             auto_reply,
+            default_mode,
             active_runtime: active_runtime.map(|rt| {
                 Self::row_to_runtime_summary_with_subagents(
                     rt,
