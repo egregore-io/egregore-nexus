@@ -1904,7 +1904,10 @@ export const ensureSystemIdentity: Handler = async (ctx) => {
   const now = nowMs(deps);
   let binding: { sessionId: string; clientKey: string } | null;
   if (typeof ensured.credential === "string" && ensured.credential) {
-    const clientKey = `ck_${randomBytes(24).toString("base64url")}`;
+    // Re-register the identity's existing daemon session when there is one (the daemon resumes it
+    // by client key); a new key would collide with that still-registered session's name.
+    const previous = await latestScriptBinding(db, agentId, now, { includeRevoked: true });
+    const clientKey = previous?.clientKey ?? `ck_${randomBytes(24).toString("base64url")}`;
     const registered = await requireCommands(deps).submit(
       COMMAND_KINDS.identityRegister,
       {

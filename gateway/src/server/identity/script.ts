@@ -86,18 +86,25 @@ export async function revokeScriptCredentials(
   return Number(res.rowsAffected);
 }
 
-/** The daemon session of the identity's newest live script credential, if any. */
+/**
+ * The daemon session of the identity's newest live script credential, if any. With
+ * `includeRevoked`, the newest one ever issued: the Gateway re-registers that same session (the
+ * daemon resumes it by client key) when the daemon hands it a fresh runtime credential.
+ */
 export async function latestScriptBinding(
   db: CredentialDb,
   agentId: string,
   now: number,
+  opts: { includeRevoked?: boolean } = {},
 ): Promise<ScriptBinding | null> {
+  const live = opts.includeRevoked
+    ? ""
+    : "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)";
   const res = await db.execute({
     sql: `SELECT metadata_json FROM credentials
-          WHERE kind = 'script' AND principal_id = ? AND revoked_at IS NULL
-            AND (expires_at IS NULL OR expires_at > ?)
-          ORDER BY created_at DESC LIMIT 1`,
-    args: [agentId, now],
+          WHERE kind = 'script' AND principal_id = ? ${live}
+          ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+    args: opts.includeRevoked ? [agentId] : [agentId, now],
   });
   const raw = res.rows[0]?.metadata_json;
   if (raw == null) return null;
