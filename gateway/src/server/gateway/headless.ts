@@ -8,6 +8,7 @@ import { dispatchNetworkMcp } from "../httpApi/mcp";
 import type { Client } from "@libsql/client";
 import { dispatchApiV1, dispatchPeerAuthorizedApiV1, authorizeGatewayAcp, resolveGatewayAcpContextOwner } from "../httpApi/v1/$";
 import { handleConversationPromptPost } from "../httpApi/conversation.prompt";
+import { handleConversationQueueGet } from "../command/sessionQueue";
 import { handleConversationInterruptPost } from "../httpApi/conversation.interrupt";
 import { handleConversationSteerPost } from "../httpApi/conversation.steer";
 import { handleConversationCompactPost } from "../httpApi/conversation.compact";
@@ -109,6 +110,16 @@ import {
   stopGatewayHotCache,
 } from "../recording/hotCacheRuntime";
 import { sessionFanout } from "../stream/sessionFanout";
+
+let activeCommandQueueHub:
+  | {
+      subscribe: (
+        request: Request,
+        target: Record<string, unknown>,
+        callbacks: Record<string, unknown>,
+      ) => (() => void) | undefined;
+    }
+  | undefined;
 
 export {
   attachGatewayRecording,
@@ -290,6 +301,8 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
       interrupt: (req, peerAuth) => handleConversationInterruptPost(req, { peerAuth }),
       steer: (req, peerAuth) => handleConversationSteerPost(req, { peerAuth }),
       compact: (req, peerAuth) => handleConversationCompactPost(req, { peerAuth }),
+      queue: (req, peerAuth) => handleConversationQueueGet(req, { peerAuth }),
+      commandQueueHub: () => activeCommandQueueHub,
       hookDecisions: () => getSharedHookDecisionsClient(),
       pushEvents: gatewayPushEvents,
       deviceSessionHub: sharedDeviceSessionHub,
@@ -793,6 +806,9 @@ export async function attachHeadlessGatewayWs(
       tunnelRelay: options.tunnelRelay,
       publicOrigin: publicOrigin || undefined,
     });
+    if ((wss as { commandQueueHub?: typeof activeCommandQueueHub }).commandQueueHub) {
+      activeCommandQueueHub = (wss as { commandQueueHub?: typeof activeCommandQueueHub }).commandQueueHub;
+    }
   } catch (error) {
     unregisterDaemonModelState();
     await Promise.allSettled([acpTransport?.close(), acpLaneBridge?.close()]);
@@ -804,6 +820,9 @@ export async function attachHeadlessGatewayWs(
   const shutdown = wss.shutdown.bind(wss);
   let closing: Promise<void> | undefined;
   Object.assign(wss, { shutdown: () => closing ??= shutdown().finally(() => {
+    if (activeCommandQueueHub === (wss as { commandQueueHub?: typeof activeCommandQueueHub }).commandQueueHub) {
+      activeCommandQueueHub = undefined;
+    }
     unregisterDaemonModelState();
     if (ownsDeveloperEvents) developerEvents.close();
     if (ownsRuntimeSnapshots) runtimeSnapshots.close();

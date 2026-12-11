@@ -47,6 +47,7 @@ export const PEER_SESSION_RPC_METHODS = {
   facts: "session.facts",
   prompt: "session.prompt",
   interrupt: "session.interrupt",
+  queueSnapshot: "session.queue.snapshot",
   switchMode: "session.switchMode",
   steer: "session.steer",
   compact: "session.compact",
@@ -65,6 +66,7 @@ export const PEER_SESSION_STREAM_KINDS = {
   acpRequests: "session.acpRequests",
   terminal: "session.terminal",
   push: "session.push",
+  queue: "session.queue",
 } as const;
 
 const TALK_ALLOWED_EVENT_VIEWS = new Set(["agui", "nexus"]);
@@ -111,6 +113,38 @@ export interface PeerSessionHomeDeps {
   interrupt: (request: Request, peerAuth: PeerHomeAuthorizedContext) => Promise<Response>;
   steer?: (request: Request, peerAuth: PeerHomeAuthorizedContext) => Promise<Response>;
   compact?: (request: Request, peerAuth: PeerHomeAuthorizedContext) => Promise<Response>;
+  queue?: (request: Request, peerAuth: PeerHomeAuthorizedContext) => Promise<Response>;
+  commandQueueHub?:
+    | {
+        subscribe: (
+          request: Request,
+          target: Record<string, unknown>,
+          callbacks: {
+            onSnapshot?: (snapshot: Record<string, unknown>) => void;
+            onNativeQueueState?: (nativeQueue: Record<string, unknown>) => void;
+            onSendNow?: (payload: Record<string, unknown>) => void;
+            onTransition?: (transition: Record<string, unknown>) => void;
+            onError?: (error: unknown, details?: Record<string, unknown>) => void;
+            onRestored?: (seq: unknown) => void;
+          },
+        ) => (() => void) | undefined;
+      }
+    | (() =>
+        | {
+            subscribe: (
+              request: Request,
+              target: Record<string, unknown>,
+              callbacks: {
+                onSnapshot?: (snapshot: Record<string, unknown>) => void;
+                onNativeQueueState?: (nativeQueue: Record<string, unknown>) => void;
+                onSendNow?: (payload: Record<string, unknown>) => void;
+                onTransition?: (transition: Record<string, unknown>) => void;
+                onError?: (error: unknown, details?: Record<string, unknown>) => void;
+                onRestored?: (seq: unknown) => void;
+              },
+            ) => (() => void) | undefined;
+          }
+        | undefined);
   hookDecisions?: () => HookDecisionsClient | undefined;
   pushEvents?: typeof gatewayPushEvents;
   deviceSessionHub?: DeviceSessionHub;
@@ -1344,6 +1378,113 @@ export function registerPeerSessionHandlers(
       );
     },
   );
+
+  // ── T-1084 Owner-only remote session queue snapshot RPC & live queue stream ──
+  manager.registerRpcHandler(PEER_SESSION_RPC_METHODS.queueSnapshot, async (rawParams, ctx) => {
+    if (ctx.linkMode !== "owner") {
+      throw new PeerLinkError(
+        "forbidden",
+        "queue operations are restricted to owner links",
+        403,
+      );
+    }
+    const { p, auth } = await authorizeHomeCall(rawParams, "session.queue.snapshot", "session.read", ctx);
+    if (!home.queue) {
+      throw new PeerLinkError("unavailable", "home queue snapshot handler is unavailable", 503);
+    }
+    const url = new URL("/api/conversation/prompt", origin);
+    if (typeof p.name === "string" && p.name.trim()) url.searchParams.set("name", p.name.trim());
+    url.searchParams.set("agentId", auth.target.agentId);
+    url.searchParams.set("expectedSessionId", auth.target.sessionId);
+    if (typeof p.clientMessageId === "string" && p.clientMessageId.trim()) {
+      url.searchParams.set("clientMessageId", p.clientMessageId.trim());
+    }
+    const res = await home.queue(new Request(url, { method: "GET" }), auth);
+    return serializeJsonResponse(res);
+  });
+
+  manager.registerStreamHandler(
+    PEER_SESSION_STREAM_KINDS.queue,
+    async (rawParams, { emitter, signal, peerNode, wireNodeName, linkGeneration, linkMode }) => {
+      if (linkMode !== "owner") {
+        emitter.close("forbidden");
+        return;
+      }
+      let authorized: { p: Record<string, unknown>; auth: PeerHomeAuthorizedContext };
+      try {
+        authorized = await authorizeHomeCall(rawParams, "session.queue", "session.read", {
+          peerNode,
+          wireNodeName,
+          linkGeneration,
+          linkMode,
+        });
+      } catch (error) {
+        const peerErr = error instanceof PeerLinkError ? error : undefined;
+        emitter.close(peerErr?.code ?? "forbidden");
+        return;
+      }
+      const { p, auth } = authorized;
+      if (signal.aborted) return;
+      const hub =
+        typeof home.commandQueueHub === "function"
+          ? home.commandQueueHub()
+          : home.commandQueueHub;
+      if (!hub) {
+        emitter.close("queue_hub_unavailable");
+        return;
+      }
+      const url = new URL("/api/agui/ws", origin);
+      url.searchParams.set("agentId", auth.target.agentId);
+      url.searchParams.set("expectedSessionId", auth.target.sessionId);
+      if (typeof p.name === "string" && p.name.trim()) {
+        url.searchParams.set("session", p.name.trim());
+      }
+      const unsub = hub.subscribe(
+        new Request(url, { method: "GET" }),
+        {
+          ...(typeof p.name === "string" && p.name.trim() ? { name: p.name.trim() } : {}),
+          agentId: auth.target.agentId,
+          expectedSessionId: auth.target.sessionId,
+        },
+        {
+          onSnapshot: (snapshot) => emitter.send({ kind: "frame", frame: { t: "queue.snapshot", ...snapshot } }),
+          onNativeQueueState: (nativeQueue) => emitter.send({ kind: "frame", frame: { t: "queue.state", ...nativeQueue } }),
+          onSendNow: (payload) => emitter.send({ kind: "frame", frame: { t: "queue.send_now", ...payload } }),
+          onTransition: (transition) => emitter.send({ kind: "frame", frame: { t: "command.transition", ...transition } }),
+          onError: (error, details = {}) =>
+            emitter.send({
+              kind: "frame",
+              frame: {
+                t: "queue.err",
+                error,
+                phase: details.phase ?? "events",
+                fatal: details.fatal === true,
+              },
+            }),
+          onRestored: (seq) => emitter.send({ kind: "frame", frame: { t: "queue.restored", seq } }),
+        },
+      );
+      const lease = {
+        peerNode,
+        linkGeneration,
+        agentId: auth.target.agentId,
+        operation: "session.read" as const,
+        close: (reason: string) => {
+          try { unsub?.(); } catch { /* ignore */ }
+          emitter.close(reason);
+        },
+      };
+      activeStreams.add(lease);
+      signal.addEventListener(
+        "abort",
+        () => {
+          activeStreams.delete(lease);
+          try { unsub?.(); } catch { /* ignore */ }
+        },
+        { once: true },
+      );
+    },
+  );
 }
 
 // ── Client-side Gateway proxy helpers ────────────────────────────────────────
@@ -1684,6 +1825,63 @@ export async function syncOwnerCredentialsWithPeer(
     appliedRemote: typeof body.applied === "number" ? body.applied : 0,
     revokedLocalSessions: localMerge.revokedSessions,
   };
+}
+
+export async function proxyRemoteSessionQueueSnapshot(
+  manager: PeerLinkManager,
+  target: RemoteSessionTarget,
+  caller: PeerCallerContext,
+  query: { clientMessageId?: string | null } = {},
+): Promise<Response> {
+  if (manager.currentLinkMode(target.node) !== "owner") {
+    return jsonResponse(
+      { error: "queue operations are not supported on remote peer sessions" },
+      501,
+    );
+  }
+  return callProxiedRpc(manager, target, PEER_SESSION_RPC_METHODS.queueSnapshot, {
+    caller,
+    name: target.remoteName,
+    agentId: target.agentId,
+    sessionId: target.sessionId,
+    runtimeId: target.runtimeId,
+    expectedSessionId: target.sessionId,
+    ...(query.clientMessageId ? { clientMessageId: query.clientMessageId } : {}),
+  });
+}
+
+export function subscribeRemoteSessionQueue(
+  manager: PeerLinkManager,
+  target: RemoteSessionTarget,
+  caller: PeerCallerContext,
+  onFrame: (frame: unknown) => void,
+): () => void {
+  if (manager.currentLinkMode(target.node) !== "owner") {
+    return () => {};
+  }
+  try {
+    const handle = manager.openStream(
+      target.node,
+      PEER_SESSION_STREAM_KINDS.queue,
+      {
+        caller,
+        name: target.remoteName,
+        sessionId: target.sessionId,
+        agentId: target.agentId,
+        runtimeId: target.runtimeId,
+      },
+      {
+        onEvent: (raw) => {
+          if (raw && typeof raw === "object" && (raw as { kind?: unknown }).kind === "frame") {
+            onFrame((raw as { frame: unknown }).frame);
+          }
+        },
+      },
+    );
+    return () => handle.close("ws_unsubscribed");
+  } catch {
+    return () => {};
+  }
 }
 
 export function subscribeRemoteSessionPush(
