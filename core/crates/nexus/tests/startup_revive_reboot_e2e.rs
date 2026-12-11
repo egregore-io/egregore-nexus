@@ -396,24 +396,53 @@ fn scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stoppe
         ("claude-e2e", claude_sid.as_str(), "PONG_FROM_CLAUDE"),
         ("codex-e2e", codex_sid.as_str(), "PONG_FROM_CODEX"),
     ];
+    let export = |kind: &str| {
+        let response = env.operator_ipc(
+            &rt,
+            nexus_contracts::DaemonIpcCall::Query {
+                method: "local.store.export".into(),
+                params: serde_json::json!({"kind":kind,"limit":100}),
+            },
+        );
+        assert!(
+            response.error.is_none(),
+            "canonical transport export failed: {:?}",
+            response.error
+        );
+        let result = response.result.unwrap();
+        assert_eq!(result["authority"], "transport");
+        assert!(
+            result["nextCursor"].is_null(),
+            "private fixture export must fit one bounded page"
+        );
+        result["rows"].as_array().unwrap().clone()
+    };
     let mut committed_counts = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        committed_counts = rt.block_on(async {
-            let db = libsql::Builder::new_local(&db_path).build().await.unwrap();
-            let conn = db.connect().unwrap();
-            let mut counts = Vec::new();
-            for (sender, sid, body) in replies {
-                let candidate = cands.iter().find(|c| c["runtime_id"] == sid).unwrap();
-                let aid = candidate["agent_id"].as_str().unwrap();
-                let mut rows = conn.query(
-                    "SELECT COUNT(*) FROM messages m WHERE from_name=?1 AND from_agent_id=?2 AND to_name='operator' AND to_agent_id IS NULL AND kind='dm' AND body=?3 AND NOT EXISTS (SELECT 1 FROM in_flight i WHERE i.message_id=m.message_id)",
-                    libsql::params![sender, aid, body],
-                ).await.unwrap();
-                counts.push(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap());
-            }
-            counts
-        });
+        let messages = export("messages");
+        let deliveries = export("delivery_outcomes");
+        committed_counts = replies
+            .iter()
+            .map(|(sender, sid, body)| {
+                let candidate = cands.iter().find(|c| c["runtime_id"] == *sid).unwrap();
+                let aid = &candidate["agent_id"];
+                messages
+                    .iter()
+                    .filter(|m| {
+                        m["from_name"] == *sender
+                            && &m["from_agent_id"] == aid
+                            && m["to_name"] == "operator"
+                            && m["to_agent_id"].is_null()
+                            && m["kind"] == "dm"
+                            && m["body"] == *body
+                            && !deliveries
+                                .iter()
+                                .any(|d| d["message_id"] == m["message_id"])
+                    })
+                    .count()
+            })
+            .collect::<Vec<_>>();
         if committed_counts.iter().all(|count| *count == 1) {
             break;
         }
