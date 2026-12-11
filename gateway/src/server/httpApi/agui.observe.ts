@@ -16,7 +16,7 @@ import type { Client } from "@libsql/client";
 
 import { handleObserve, handleAgentSession } from "@server/agui/http";
 import { getReadDb } from "@drizzle/client";
-import { hasReachOverAgent } from "@server/permissions/authorize";
+import { canAccessAgent } from "@server/permissions/agentAccess";
 import {
   agentAccessGrantsByAgentId,
   agentOwnerByName,
@@ -192,25 +192,8 @@ export function canObserveAgentSession(
     ) {
       return true;
     }
-  }
-  if (!agent || (!agent.ownerAgentId && !agent.ownerName)) return true;
-  if (agent.ownerAgentId) {
-    if (agent.ownerAgentId === identity.agentId) return true;
-  } else if (agent.ownerSessionId) {
-    if (agent.ownerSessionId === identity.sessionId) return true;
-  } else if (agent.ownerName === identity.name) {
-    return true;
-  }
-  if (hasReachOverAgent(identity, agent)) return true;
-  return grants.some((grant) => {
-      const principalMatches = grant.principalAgentId
-        ? grant.principalAgentId === identity.agentId
-        : grant.principalSessionId
-          ? grant.principalSessionId === identity.sessionId
-          : grant.principalName === identity.name;
-    return ( principalMatches && (grant.role === "viewer" || grant.role === "co_owner")
-    );
-  });
+  }  // T-1234 2(b): the one shared agent-access rule (permissions/agentAccess).
+  return canAccessAgent(identity, agent, grants, "observe");
 }
 
 /** Attach the immutable lane identity that WebSocket mutation handling binds once per socket. */

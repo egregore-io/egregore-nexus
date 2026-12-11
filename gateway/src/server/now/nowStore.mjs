@@ -4,7 +4,7 @@
 // plain Node without TypeScript transforms or path aliases.
 
 import { randomUUID } from "node:crypto";
-import { hasReachOverAgent } from "../permissions/authorize";
+import { agentAccessCaller, canAccessAgent, matchingGrants } from "../permissions/agentAccess";
 
 export const NOW_TOPICS = Object.freeze([
   "now.agent.status",
@@ -163,36 +163,16 @@ export function isDeviceResourceAllowedSync(dp, kind, id) {
 }
 
 
+/** T-1234 2(b): observation goes through the one shared agent-access rule (permissions/agentAccess). */
 export function canObserveOwnerSync(owner, caller, permittedGrants = []) {
   if (!caller) return false;
   if (caller.devicePrincipal && !hasDeviceReadScope(caller.devicePrincipal)) return false;
-  if (!owner || (!owner.ownerAgentId && !owner.ownerName)) return true;
-  if (owner.ownerAgentId) {
-    if (owner.ownerAgentId === caller.agentId) return true;
-  } else if (owner.ownerSessionId) {
-    if (owner.ownerSessionId === caller.sessionId) return true;
-  } else if (owner.ownerName === caller.name) {
-    return true;
-  }
-  if (hasReachOverAgent(caller, owner)) return true;
-  return permittedGrants.some((grant) => {
-    const principalMatches = grant.principalAgentId
-      ? grant.principalAgentId === caller.agentId
-      : grant.principalSessionId
-        ? grant.principalSessionId === caller.sessionId
-        : grant.principalName === caller.name;
-    return principalMatches && (grant.role === "viewer" || grant.role === "co_owner");
-  });
+  return canAccessAgent(caller, owner, permittedGrants, "observe");
 }
 
 function filterBoundObserveGrants(grants, caller) {
   if (!caller || !Array.isArray(grants)) return [];
-  return grants.filter((grant) =>
-    grant.principalProject === (caller.project ?? "default")
-    && (grant.role === "co_owner" || grant.role === "viewer")
-    && (!grant.principalAgentId || grant.principalAgentId === caller.agentId)
-    && (!grant.principalSessionId || grant.principalSessionId === caller.sessionId),
-  );
+  return matchingGrants(grants, agentAccessCaller(caller), "observe");
 }
 
 function isAgentMemberKind(kind) {

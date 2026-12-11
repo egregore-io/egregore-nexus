@@ -2,7 +2,7 @@ import type { Client } from "@libsql/client";
 import type { GatewayCallerIdentity } from "../api/http";
 import { resolveGatewayCaller, type GatewayIdentityDeps } from "../auth/requestIdentity";
 import { principalHasScope } from "../auth/principal";
-import { hasReachOverAgent } from "../permissions/authorize";
+import { agentAccessCaller, agentAccessTarget, decideAgentAccess, matchingGrants } from "../permissions/agentAccess";
 import { browserMutationCsrfFailure, bindWebSocketCsrf } from "../auth/browserMutationAuth.mjs";
 import { isLocalOperatorWebAuthMode, webAuthModeFromEnv } from "../auth/webAuthMode";
 import { canonicalAgentAccessGrantsByAgentId, canonicalAgentSessionTarget } from "../read/canonical";
@@ -37,10 +37,7 @@ const scopes: Record<AcpAuthorityOperation, readonly string[]> = {
 };
 
 export function boundAcpGrants(grants: AgentAccessGrantRow[], caller: GatewayCallerIdentity, control: boolean) {
-  return grants.filter(grant =>
-    grant.principalProject === caller.project && (grant.role === "co_owner" || (!control && grant.role === "viewer")) &&
-    (!grant.principalAgentId || grant.principalAgentId === caller.agentId) &&
-    (!grant.principalSessionId || grant.principalSessionId === caller.sessionId));
+  return matchingGrants(grants, agentAccessCaller(caller), control ? "control" : "read");
 }
 
 /** Private in-process authorization. Never serialize the returned caller to a client. */
@@ -104,13 +101,11 @@ export function makeAcpAuthorizer(deps: AcpAuthorityDeps) {
 
 /** Unlike legacy observation, absent ownership never means open ACP control. */
 export function canAccessAcpTarget(owner: AgentOwnerRow, caller: GatewayCallerIdentity, grants: AgentAccessGrantRow[], ownerProject: unknown): boolean {
-  if (hasReachOverAgent(caller, owner)) return true;
-  if (owner.ownerAgentId ? owner.ownerAgentId === caller.agentId
-    : owner.ownerSessionId ? owner.ownerSessionId === caller.sessionId
-      : owner.ownerName !== undefined && owner.ownerName === caller.name && ownerProject === caller.project) return true;
-  return grants.some(grant => grant.principalAgentId ? grant.principalAgentId === caller.agentId
-    : grant.principalSessionId ? grant.principalSessionId === caller.sessionId
-      : grant.principalName === caller.name);
+  // T-1234 2(b): the one shared agent-access rule. `grants` arrive bound for the operation
+  // (boundAcpGrants), so "read" here never widens a control decision.
+  // Self is withheld: callers decide self per operation (a respond never lets an agent approve itself).
+  const target = { ...agentAccessTarget(owner), agentId: null, sessionId: null, ownerProject: typeof ownerProject === "string" ? ownerProject : owner.ownerProject ?? null };
+  return decideAgentAccess(agentAccessCaller(caller), target, grants, "read").allow;
 }
 
 /** A long-lived connection must not change identity when credential precedence changes. */
