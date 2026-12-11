@@ -14,6 +14,7 @@ import select
 import shutil
 import signal
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -158,6 +159,14 @@ class Scratch:
     def owners(self):
         return [row for row in self.launches() if alive(row['pid'])]
 
+    def native_key(self, session):
+        # Read-only assertion on this scratch durable artifact, matching the shared native
+        # Rust qualification. Only the daemon writes runtime identity.
+        with contextlib.closing(sqlite3.connect(f'file:{self.nexus / "nexus.db"}?mode=ro', uri=True)) as database:
+            row = database.execute('SELECT native_resume_key FROM identity_sessions WHERE runtime_id=?',
+                                   (session,)).fetchone()
+        return row[0] if row else None
+
     def silent(self):
         assert not records(self.nexus / 'native-inputs.jsonl'), 'recovery injected native input or a model turn'
         assert not self.ipc_query('local.store.export', {'kind': 'delivery_outcomes', 'limit': 100})['rows'], \
@@ -249,7 +258,7 @@ async def qualify(args):
                 snap = await client.agents.recovery_snapshot(agent, session)
                 hooks = records(scratch.nexus / 'claude-sessions' / session / 'bridge/hooks.jsonl')
                 return snap if (snap['status'] == 'running' and snap['desired'] == 'running'
-                                and snap['resumable'] and len(scratch.owners()) == 1
+                                and len(scratch.owners()) == 1 and scratch.native_key(session)
                                 and any(item['event'] == 'SessionStart' for item in hooks)) else None
 
             await wait_until('initial native owner and durable resume', ready_owner)
@@ -264,7 +273,7 @@ async def qualify(args):
 
             async def exited():
                 snap = await client.agents.recovery_snapshot(agent, session)
-                return snap if snap['status'] == 'exited' and not scratch.owners() else None
+                return snap if snap['status'] == 'exited' and snap['resumable'] and not scratch.owners() else None
 
             controls = scratch.nexus / 'fixture-controls/claude'
             (controls / 'self-exit').write_text('ordinary')
