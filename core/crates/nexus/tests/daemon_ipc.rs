@@ -32,6 +32,37 @@ async fn state() -> AppState {
     state
 }
 
+#[tokio::test]
+async fn t1293_bus_ipc_separates_publisher_from_consumer_and_preserves_bytes() {
+    use serde_json::{json, Value};
+    let db = nexus_store::DaemonStore::open(":memory:").await.unwrap();
+    let app = AppState::wire(Arc::new(db.compatibility_store()), &Config::default());
+    app.wait_for_runtime_identity_ready().await.unwrap();
+    let query = |caller, operation: &str, params: Value| daemon_ipc::handle_request(
+        &app, "boot", DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION, token:"boot".into(), request_id:"consumer".into(),
+            caller: Some(caller), call:DaemonIpcCall::Query{method:format!("bus.{operation}"),params}
+        });
+    let mut service = queue_operator();
+    service.kind = Kind::App;
+    service.session_id = Some("gateway-service".into());
+    service.runtime_id = service.session_id.clone();
+    assert!(query(service.clone(),"register",json!({"name":"sink"})).await.error.is_some());
+    let status=json!({"channel":"sys.agent.status","key":"a_test","payload":"AA==","ttlMs":60000});
+    assert!(query(queue_operator(),"send",status.clone()).await.error.is_some());
+    assert!(query(service,"publishStatus",status).await.error.is_none());
+    let read=query(queue_operator(),"receive",json!({"channel":"sys.agent.status"})).await;
+    assert_eq!(read.result.unwrap()["deliveries"][0]["payload"],"AA==");
+    assert!(query(queue_operator(),"register",json!({"name":"sink"})).await.error.is_none());
+    let sent=query(queue_operator(),"send",json!({"to":"sink","payload":"AP+A"})).await.result.unwrap();
+    let page=query(queue_operator(),"receive",json!({"name":"sink"})).await.result.unwrap();
+    let row=&page["deliveries"][0];
+    assert_eq!(row["messageId"],sent["id"]);
+    assert_eq!(row["payload"],"AP+A");
+    let ack=query(queue_operator(),"ack",json!({"name":"sink","ids":[row["id"]]})).await;
+    assert_eq!(ack.result.unwrap()["count"],1);
+}
+
 struct ObservedQueueExec {
     session: &'static str,
 }
