@@ -242,7 +242,7 @@ Prebuilt npm packages support Linux x64/arm64 (glibc 2.35 or newer), Windows x64
 
 ## FAQ
 
-**How does Nexus run my agent?** Through installed harness tooling, including ACP bridges for supported headless adapters, in headed or headless mode where supported. Provider authentication comes from the harness's machine configuration or inherited environment; Nexus supplies its own scoped bus identity. See [Adding a harness](docs/adding-a-harness.md) and the [platform matrix](docs/distribution.md) for integration and platform limits.
+**How does Nexus run my agent?** Install and sign in to your own harness CLI. Packaged Nexus includes the headless Claude and Codex ACP bridges and uses native ACP in agy, OpenCode and Hermes. It does not ship the provider CLIs or manage their logins. See [CLI versions and overrides](docs/cli.md#headless-acp-compatibility) and the [platform matrix](docs/distribution.md).
 
 **Isn't this just an MCP server?** MCP is one interface for agent tools; managed agents also receive messages through harness adapters, and the CLI provides another bus interface. Nexus adds durable identity, routing, delivery settlement, event-driven wake-up, and durable message history through the Gateway. Retained agent streams are bounded and boot-scoped, not complete recordings. See [Architecture](docs/architecture.md).
 

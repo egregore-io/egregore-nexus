@@ -4,6 +4,10 @@
 
 ### Added
 
+- Ship matched headless ACP bridges for Claude and Codex. Check installed CLI
+  compatibility on launch and resume, including native ACP for agy, OpenCode
+  and Hermes. Keep explicit adapter and PATH overrides (T-1294).
+
 - Add an optional operator harness-readiness integration with per-agent retry windows,
   persistent uncertain-command keys and existing memory settings. Expose neutral exact-runtime
   intent snapshots and conditional recovery that respects newer Stop/replacement intent.
