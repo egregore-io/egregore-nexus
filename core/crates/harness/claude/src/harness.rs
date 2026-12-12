@@ -305,7 +305,8 @@ impl ClaudeAdapter {
             {
                 let probe = self.engine.cli_probe(&executable.to_string_lossy(), &command);
                 nexus_common::acp_bundle::check_native("claude", probe)
-                    .await.map_err(NexusError::Adapter)?;
+                    .await
+                    .map_err(NexusError::Adapter)?;
             } else if let Some(declared_min) =
                 command_declared_min_claude_version(&command, launch_cwd, &command.env)
             {
@@ -477,8 +478,8 @@ pub fn claude_command_in_context(
 /// environment.
 ///
 /// Prefers `NEXUS_CLAUDE_ACP_CMD`, then explicit opt-in `NEXUS_CLAUDE_ACP_PACKAGE`, then the
-/// user-installed `claude-agent-acp` binary on `PATH` (falling back to the bare
-/// `claude-agent-acp` program name if not yet present on `PATH`).
+/// user-installed `claude-agent-acp` on `PATH`, then the packaged adapter. Only
+/// this preview helper uses the bare program name if resolution fails.
 pub fn claude_command(cwd: Option<String>) -> HarnessCommand {
     claude_command_in_context(cwd.as_deref().map(Path::new), &[]).unwrap_or_else(|_| {
         HarnessCommand {

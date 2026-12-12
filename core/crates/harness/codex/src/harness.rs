@@ -250,15 +250,20 @@ impl CodexAdapter {
     }
 
     async fn check_bundled_cli(&self) -> Result<(), NexusError> {
-        if self.require_model_catalog
-            && nexus_common::acp_bundle::selected("codex", &self.command.args)
-                .map_err(NexusError::Adapter)?
+        if nexus_common::acp_bundle::selected("codex", &self.command.args)
+            .map_err(NexusError::Adapter)?
         {
-            let cli = self.command.env.iter().rev().find(|(k, _)| k == CODEX_PATH_ENV)
+            let (_, cli) = self
+                .command
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == CODEX_PATH_ENV)
                 .ok_or_else(|| NexusError::Adapter("missing installed Codex executable".into()))?;
-            let probe = self.engine.cli_probe(&cli.1, &self.command);
+            let probe = self.engine.cli_probe(cli, &self.command);
             nexus_common::acp_bundle::check_native("codex", probe)
-                .await.map_err(NexusError::Adapter)?;
+                .await
+                .map_err(NexusError::Adapter)?;
         }
         Ok(())
     }
@@ -671,8 +676,8 @@ pub fn codex_command_in_context(
 /// environment.
 ///
 /// Prefers `NEXUS_CODEX_ACP_CMD`, then explicit opt-in `NEXUS_CODEX_ACP_PACKAGE`, then the
-/// user-installed `codex-acp` binary on `PATH` (falling back to the bare `codex-acp` program
-/// name if not yet present on `PATH`).
+/// user-installed `codex-acp` on `PATH`, then the packaged adapter. Only this
+/// preview helper uses the bare program name if resolution fails.
 pub fn codex_command(cwd: Option<String>) -> HarnessCommand {
     codex_command_in_context(cwd.as_deref().map(Path::new), &[]).unwrap_or_else(|_| {
         HarnessCommand {

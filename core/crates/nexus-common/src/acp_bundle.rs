@@ -109,14 +109,29 @@ pub fn validate_version(harness: &str, output: &str) -> Result<(), String> {
     Err(format!("{harness} CLI version {observed} is not supported by this runtime; expected a stable version >={min} and <{before}. Select a compatible installed CLI or provide your own ACP adapter."))
 }
 
+// A wrapper may return before a descendant closes its pipes. Keep the group
+// alive in the guard until *both* the wait and the pipe reads have finished.
+#[cfg(unix)]
+struct ProbeGroup(Option<u32>);
+
+#[cfg(unix)]
+impl Drop for ProbeGroup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // SAFETY: the child leads a new process group. Cancellation and
+            // timeout must not leave its helper processes behind.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    }
+}
+
 /// Probe with the same cwd, executable and scrubbed environment used at spawn.
 /// Source checkouts without a runtime bundle do not impose its version policy.
 pub async fn check_native(harness: &str, mut cmd: Command) -> Result<(), String> {
     if root()?.is_none() {
         return Ok(());
-    }
-    if harness == "agy" {
-        cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
     }
     cmd.arg("--version")
         .stdin(Stdio::null())
@@ -129,7 +144,7 @@ pub async fn check_native(harness: &str, mut cmd: Command) -> Result<(), String>
         .spawn()
         .map_err(|e| format!("cannot check {harness} CLI version: {e}"))?;
     #[cfg(unix)]
-    let group = child.id();
+    let mut group = ProbeGroup(child.id());
     let mut stdout = child.stdout.take().unwrap().take(8193);
     let mut stderr = child.stderr.take().unwrap().take(8193);
     let mut out = vec![];
@@ -142,15 +157,6 @@ pub async fn check_native(harness: &str, mut cmd: Command) -> Result<(), String>
         )
     })
     .await;
-    #[cfg(unix)]
-    if !matches!(&probe, Ok(Ok(_))) {
-        if let Some(pid) = group {
-            // SAFETY: the probe is the leader of its own newly created process group.
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-        }
-    }
     let (_, _, status) = probe
         .map_err(|_| format!("{harness} CLI version check timed out"))?
         .map_err(|e| format!("cannot check {harness} CLI version: {e}"))?;
@@ -158,6 +164,10 @@ pub async fn check_native(harness: &str, mut cmd: Command) -> Result<(), String>
         return Err(format!(
             "cannot determine installed {harness} CLI version (--version: {status})"
         ));
+    }
+    #[cfg(unix)]
+    {
+        group.0 = None;
     }
     let data = if out.iter().all(u8::is_ascii_whitespace) {
         err

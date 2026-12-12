@@ -893,7 +893,9 @@ impl HarnessCommand {
         cwd: Option<&std::path::Path>,
         env: &[(String, String)],
     ) -> Result<Self, String> {
-        use nexus_harness_core::{native_acp_adapter_names, resolve_executable_in_context, NativeProcessPlatform};
+        use nexus_harness_core::{
+            native_acp_adapter_names, resolve_executable_in_context, NativeProcessPlatform,
+        };
         let names = native_acp_adapter_names(binary, NativeProcessPlatform::current());
         let names: Vec<_> = names.iter().map(String::as_str).collect();
         let (program, args) = match resolve_executable_in_context(binary, &names, &[], cwd, env) {
