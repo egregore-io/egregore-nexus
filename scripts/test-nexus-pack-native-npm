@@ -108,8 +108,9 @@ pack_with_evidence() {
   shift 4
   local digest
   digest=$(sha256sum -- "$binary" | cut -d' ' -f1)
-  PATH="$tools" NEXUS_TEST_TOOL_LOG="$TMP/tool.log" \
-    "$ROOT/scripts/nexus-pack-native-npm" \
+  PATH="$tools" NEXUS_TEST_TOOL_LOG="$TMP/tool.log" NEXUS_VERSION_ROOT="$ROOT" \
+    FIXTURE_ACP_SPEC="$ROOT/core/crates/nexus-common/src/acp-manifest.json" \
+    "${PACK_ROOT:-$ROOT}/scripts/nexus-pack-native-npm" \
       --target "$target" \
       --binary "$binary" \
       --output "$output" \
@@ -401,6 +402,13 @@ SH
 done
 printf '%s\n' 'ELF-RUST_SYMBOL /home/private-builder/Projects/egregore-nexus' >"$TMP/linux-fixture"
 
+# Use the production packer against a disposable, offline ACP builder.
+PACK_ROOT="$TMP/fixture"
+mkdir -p "$PACK_ROOT/scripts"
+cp "$ROOT/scripts/nexus-pack-native-npm" "$ROOT/scripts/nexus-version" "$PACK_ROOT/scripts/"
+cp "$ROOT/packages/nexus-cli/tests/acp-fixture.mjs" "$PACK_ROOT/scripts/stage-acp.mjs"
+ln -s "$ROOT/packages" "$PACK_ROOT/packages"
+ln -s "$ROOT/VERSION" "$PACK_ROOT/VERSION"
 for target in linux-x64-gnu linux-arm64-gnu darwin-x64 darwin-arm64 win32-x64-msvc; do
   case "$target" in
     linux-*) tools="$TMP/linux-tools"; binary="$TMP/linux-fixture" ;;
@@ -431,13 +439,15 @@ assert.equal(manifest.version, version);
 assert.deepEqual(manifest.os, [target.split("-")[0]]);
 assert.deepEqual(manifest.cpu, [target.split("-")[1]]);
 assert.deepEqual(manifest.libc, target.startsWith("linux-") ? ["glibc"] : undefined);
-assert.deepEqual(manifest.files, [`bin/${executable}`, "integrity.json"]);
+assert.deepEqual(manifest.files, [`bin/${executable}`, "acp", "integrity.json"]);
 for (const field of ["scripts", "bin", "dependencies", "optionalDependencies", "devDependencies", "peerDependencies"]) {
   assert.equal(Object.hasOwn(manifest, field), false, field);
 }
-assert.deepEqual(integrity, { version, target, sha256: digest });
+const acpSha256 = createHash("sha256").update(readFileSync(join(root, "acp/SHA256SUMS"))).digest("hex");
+assert.deepEqual(integrity, { version, target, sha256: digest, acpSha256 });
 assert.match(integrity.sha256, /^[a-f0-9]{64}$/);
-assert.deepEqual(readdirSync(root).sort(), ["LICENSE", "README.md", "bin", "integrity.json", "package.json"]);
+assert.deepEqual(readdirSync(root).sort(), ["LICENSE", "README.md", "acp", "bin", "integrity.json", "package.json"]);
+assert.deepEqual(readdirSync(join(root, "acp/bin")).sort(), ["claude-agent-acp.mjs", "codex-acp.mjs"]);
 assert.deepEqual(readdirSync(join(root, "bin")), [executable]);
 assert.match(readFileSync(join(root, "LICENSE"), "utf8"), /Apache License/);
 if (process.platform !== "win32") assert.equal(statSync(staged).mode & 0o777, 0o755);
@@ -452,6 +462,36 @@ JS
     darwin-arm64) grep -Fq 'llvm-strip --strip-all' "$TMP/tool.log" ;;
   esac
 done
+
+# A reusable workflow archive must contain the same adapter bytes as its inventory.
+mkdir -p "$TMP/packet"
+for target in linux-x64-gnu linux-arm64-gnu darwin-x64 darwin-arm64 win32-x64-msvc; do
+  cp -R "$TMP/platform-$target" "$TMP/package"
+  tar -czf "$TMP/packet/egregore-nexus-cli-$target-$VERSION.tgz" -C "$TMP" package
+  rm -rf "$TMP/package"
+done
+for component in nexus nexus-cli nexus-gateway; do
+  mkdir "$TMP/package"
+  if [ "$component" = nexus-gateway ]; then
+    cp "$ROOT/gateway/package.json" "$TMP/package/"
+    mkdir "$TMP/package/dist-gateway"
+    for asset in headless.mjs sqlite-worker.mjs THIRD_PARTY_NOTICES.txt; do
+      printf 'fixture\n' >"$TMP/package/dist-gateway/$asset"
+    done
+  else
+    cp "$ROOT/packages/$component/package.json" "$TMP/package/"
+  fi
+  tar -czf "$TMP/packet/egregore-$component-$VERSION.tgz" -C "$TMP" package
+  rm -rf "$TMP/package"
+done
+node "$ROOT/scripts/nexus-npm-packet.mjs" "$TMP/packet" "$VERSION" >/dev/null
+cp -R "$TMP/platform-linux-x64-gnu" "$TMP/package"
+rm "$TMP/package/acp/bin/codex-acp.mjs"
+tar -czf "$TMP/packet/egregore-nexus-cli-linux-x64-gnu-$VERSION.tgz" -C "$TMP" package
+if node "$ROOT/scripts/nexus-npm-packet.mjs" "$TMP/packet" "$VERSION" >"$TMP/packet.out" 2>"$TMP/packet.err"; then
+  echo "expected the release packet gate to reject a dropped adapter" >&2; exit 1
+fi
+grep -Fq 'ACP' "$TMP/packet.err"
 
 # Refuse a dirty package assembly rather than mixing unrelated or facade files into it.
 cp "$TMP/platform-win32-x64-msvc/integrity.json" "$TMP/platform-integrity.before"

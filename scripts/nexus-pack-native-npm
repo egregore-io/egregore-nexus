@@ -8,11 +8,12 @@ Usage: scripts/nexus-pack-native-npm --binary PATH --output DIR [--target TARGET
        [--version-output TEXT --expected-sha256 HEX]
 
 Stage an already-built Nexus binary in an @egregore/nexus-cli package assembly.
-This command never compiles source.
+The native executable must already be built. Platform packages also build the
+locked JS adapter bundle on the release host.
 
---platform-package stages one binary-only @egregore/nexus-cli-TARGET package at
-DIR, including bin/nexus[.exe] and integrity.json for its final stripped/signed
-bytes. Without this flag, the existing DIR/native/TARGET layout is unchanged.
+--platform-package stages one @egregore/nexus-cli-TARGET package at DIR, including
+bin/nexus[.exe], pinned acp/ adapters and integrity.json for both. Without this
+flag, the existing DIR/native/TARGET layout is unchanged.
 
 Cross-host packaging may supply the exact --version output and SHA-256 recorded
 by the native validation host. Both evidence arguments are required together.
@@ -222,12 +223,13 @@ fi
 
 if [ "$PLATFORM_PACKAGE" -eq 1 ]; then
   node --input-type=module - "$ROOT/packages/nexus-cli-$TARGET" "$TMP/$EXECUTABLE" \
-    "$OUTPUT" "$EXECUTABLE" "$TARGET" "$VERSION" <<'JS'
+    "$OUTPUT" "$EXECUTABLE" "$TARGET" "$VERSION" "$ROOT/scripts/stage-acp.mjs" <<'JS'
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, chmodSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-const [template, binary, output, executable, target, version] = process.argv.slice(2);
+const [template, binary, output, executable, target, version, stageAcp] = process.argv.slice(2);
 try {
   const manifest = JSON.parse(readFileSync(join(template, "package.json"), "utf8"));
   const [os, cpu] = target.split("-");
@@ -236,18 +238,23 @@ try {
       || JSON.stringify(manifest.os) !== JSON.stringify([os])
       || JSON.stringify(manifest.cpu) !== JSON.stringify([cpu])
       || (os === "linux" ? JSON.stringify(manifest.libc) !== '["glibc"]' : manifest.libc !== undefined)
-      || JSON.stringify(manifest.files) !== JSON.stringify([`bin/${executable}`, "integrity.json"])
+      || JSON.stringify(manifest.files) !== JSON.stringify([`bin/${executable}`, "acp", "integrity.json"])
       || ["scripts", "bin", "dependencies", "optionalDependencies", "devDependencies", "peerDependencies"].some(key => Object.hasOwn(manifest, key))) {
-    throw new Error("platform package template does not match the exact target/version/binary-only contract");
+    throw new Error("platform package template does not match the exact target/version/runtime contract");
   }
-  // Read all template inputs before creating an assembly. No npm install or lifecycle hook runs.
+  // Read all template inputs before invoking the build-host-only adapter builder.
   const files = new Map(["package.json", "README.md", "LICENSE"].map(name => [name, readFileSync(join(template, name))]));
   if (existsSync(output) && readdirSync(output).length !== 0) {
     throw new Error("platform package output must be absent or empty");
   }
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(binary)) hash.update(chunk);
-  const integrity = { version, target, sha256: hash.digest("hex") };
+  const acp = resolve(output, "acp");
+  const args = [stageAcp, "--dest", acp];
+  execFileSync(process.execPath, args);
+  execFileSync(process.execPath, [...args, "--verify"]);
+  const acpSha256 = createHash("sha256").update(readFileSync(join(acp, "SHA256SUMS"))).digest("hex");
+  const integrity = { version, target, sha256: hash.digest("hex"), acpSha256 };
   mkdirSync(join(output, "bin"), { recursive: true });
   for (const [name, contents] of files) writeFileSync(join(output, name), contents, { flag: "wx" });
   const destination = join(output, "bin", executable);
