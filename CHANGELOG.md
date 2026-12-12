@@ -12,6 +12,10 @@
 - Expose a trusted opt-in ACP channel on an already running headed Hermes
   session. A prompt settles from its own native Hermes result after its
   published text, not from an unrelated display update (T-1212).
+- Add read-only `nexus plugin status egregore.proxy --json` over authenticated
+  daemon IPC and a reduced, restored historical grant/Control v1 health reader.
+  No setup, registration, epoch authoring or activation ships; production ready
+  remains unreachable until separately reviewed wiring exists.
 
 - Add an opt-in shared Chrome DevTools MCP provider with caller-owned pages,
   generation-fenced cleanup and Nexus MCP grant checks. Keep native versions and

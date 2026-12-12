@@ -28,6 +28,7 @@ pub mod metadata;
 pub mod native_thread_bindings;
 pub mod notifications;
 pub mod producer_identities;
+pub mod proxy_state;
 pub mod remote_devices;
 pub mod routing_threads;
 pub mod sessions;

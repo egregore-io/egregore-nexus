@@ -28,6 +28,24 @@ async function fixture() {
 afterEach(async () => { untrustedOwner.path = ""; await Promise.all(roots.splice(0).map(p => rm(p, { recursive: true, force: true }))); });
 
 describe("explicit recording ownership", () => {
+  it("keeps the private recording manifest unchanged when the kernel owner is reacquired", async () => {
+    const f = await fixture(); const gateway = "http://127.0.0.1:4100";
+    const first = await acquireRecordingRoot(f.root, gateway, testPython);
+    await first();
+    const manifest = join(f.root, ".gateway-recording.json");
+    const before = await lstat(manifest, { bigint: true });
+    const bytes = await readFile(manifest);
+
+    const next = await acquireRecordingRoot(f.root, gateway, testPython);
+    try {
+      expect(await readFile(manifest)).toEqual(bytes);
+      const after = await lstat(manifest, { bigint: true });
+      expect(after.ino).toBe(before.ino);
+      expect(after.mtimeNs).toBe(before.mtimeNs);
+      if (process.platform !== "win32") expect(after.mode & 0o777n).toBe(0o600n);
+      next.assertHeld();
+    } finally { await next(); }
+  });
   it("waits briefly for an existing kernel owner to release without stealing its lock", async () => {
     const f = await fixture(); const gateway = "http://127.0.0.1:4100";
     const release = await acquireRecordingRoot(f.root, gateway, testPython);

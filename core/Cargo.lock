@@ -914,6 +914,8 @@ dependencies = [
  "egregore-nexus-notify",
  "figment",
  "futures",
+ "hex",
+ "hmac",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -939,6 +941,7 @@ dependencies = [
  "nexus-transcript",
  "portable-pty",
  "rustix 1.1.4",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -960,6 +963,7 @@ name = "egregore-nexus-common"
 version = "0.2.5"
 dependencies = [
  "figment",
+ "hex",
  "keyring",
  "libc",
  "nexus-contracts",

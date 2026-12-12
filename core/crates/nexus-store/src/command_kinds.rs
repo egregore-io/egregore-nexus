@@ -204,3 +204,8 @@ pub mod mcp_hub {
     /// Inspect the MCP grant mutation audit trail.
     pub const AUDIT: &str = "mcp_hub.audit";
 }
+
+/// Operator-authorized separate plugin registration, through the existing command queue.
+pub mod plugin {
+    pub const REGISTER: &str = "plugin.register";
+}

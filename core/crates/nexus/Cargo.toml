@@ -18,6 +18,7 @@ name = "nexus"
 path = "src/lib.rs"
 
 [dependencies]
+semver = "=1.0.28"
 nexus-contracts = { workspace = true }
 nexus-common = { workspace = true }
 nexus-store = { workspace = true }
@@ -60,7 +61,9 @@ hyper = { workspace = true }
 hyper-util = { workspace = true }
 http-body-util = { workspace = true }
 uuid = { workspace = true }
+hmac = { workspace = true }
 sha2 = { workspace = true }
+hex = "0.4"
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]

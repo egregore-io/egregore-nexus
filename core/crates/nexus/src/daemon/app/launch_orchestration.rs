@@ -1152,6 +1152,33 @@ impl AppState {
                 )
                 .await?;
             hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
+            let mut claude_proxy_attached = false;
+            if req.kind.as_str() == "claude"
+                && crate::daemon::proxy_control::claude_route::proxy_claude_enabled()
+            {
+                match crate::daemon::proxy_control::claude_route::prepare_claude_proxy_route(
+                    self,
+                    &identity.agent_id,
+                    &session.0,
+                    &session.0,
+                )
+                .await
+                {
+                    Ok(route) => {
+                        supervisor.attach_claude_proxy_route(session.clone(), route);
+                        claude_proxy_attached = true;
+                    }
+                    Err(error) => {
+                        hub_guard.revoke_now().await;
+                        if let Some((registered, _)) = &registered {
+                            self.mark_initial_prompt_failed(registered, &error.message)
+                                .await;
+                            self.fail_initial_prompt_runtime(registered).await;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
             let launch_result = supervisor
                 .launch_headed_pty_observed_with_mcp_hub(
                     &session,
@@ -1176,6 +1203,11 @@ impl AppState {
                     code: -32004,
                     message: format!("headed mux harness launch failed: {e}"),
                 });
+            if launch_result.is_err() && claude_proxy_attached {
+                if let Some(route) = supervisor.detach_claude_proxy_route(&session) {
+                    let _ = route.retire().await;
+                }
+            }
             // Structured native harnesses stream from their stores; do not scrape their
             // full-screen TUIs. Generic screen harnesses still use pty_output + ScreenText.
             launch_result.map(|()| {

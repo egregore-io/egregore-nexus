@@ -460,6 +460,10 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn nexus_home(&self) -> &str {
+        &self.nexus_home
+    }
+
     /// Assemble `AppState` from pre-built port `Arc`s and the shared store + sink. The
     /// [`AppState::wire`] helper builds the concrete services in dependency order; this constructor
     /// is the low-level seam tests use to inject mock ports.

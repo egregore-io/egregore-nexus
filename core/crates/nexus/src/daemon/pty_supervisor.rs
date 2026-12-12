@@ -343,6 +343,9 @@ pub struct PtySupervisor {
     terminal_screens: Arc<Mutex<HashMap<SessionId, Arc<ScreenModelBackend>>>>,
     setup_screen_kinds: Arc<Mutex<HashMap<SessionId, SetupScreenKind>>>,
     claude_completions: Arc<Mutex<HashMap<SessionId, Arc<ClaudeTurnCompletion>>>>,
+    claude_proxy_routes: Arc<
+        Mutex<HashMap<SessionId, crate::daemon::proxy_control::claude_route::ClaudeProxyRoute>>,
+    >,
     antigravity_completions: Arc<Mutex<HashMap<SessionId, Arc<AntigravityTurnCompletion>>>>,
     terminal: TerminalSocketRegistry,
     ctrl_c_guard: Arc<PtySupervisorCtrlCGuard>,
@@ -6691,6 +6694,7 @@ impl Default for PtySupervisor {
             terminal_screens: Arc::new(Mutex::new(HashMap::new())),
             setup_screen_kinds: Arc::new(Mutex::new(HashMap::new())),
             claude_completions: Arc::new(Mutex::new(HashMap::new())),
+            claude_proxy_routes: Arc::new(Mutex::new(HashMap::new())),
             antigravity_completions: Arc::new(Mutex::new(HashMap::new())),
             terminal: TerminalSocketRegistry::default(),
             ctrl_c_guard,
@@ -7000,6 +7004,32 @@ impl PtySupervisor {
         gateways
             .get(session)?
             .with_current_model_binding(reporting, callback)
+    }
+
+    pub fn attach_claude_proxy_route(
+        &self,
+        session: SessionId,
+        route: crate::daemon::proxy_control::claude_route::ClaudeProxyRoute,
+    ) {
+        self.claude_proxy_routes
+            .lock()
+            .unwrap()
+            .insert(session, route);
+    }
+
+    pub fn claude_proxy_base_url(&self, session: &SessionId) -> Option<String> {
+        self.claude_proxy_routes
+            .lock()
+            .unwrap()
+            .get(session)
+            .map(|r| r.base_url.clone())
+    }
+
+    pub fn detach_claude_proxy_route(
+        &self,
+        session: &SessionId,
+    ) -> Option<crate::daemon::proxy_control::claude_route::ClaudeProxyRoute> {
+        self.claude_proxy_routes.lock().unwrap().remove(session)
     }
 
     pub fn new() -> Self {
@@ -7460,6 +7490,15 @@ impl PtySupervisor {
             if let Some(hub) = &mcp_hub {
                 env.push((NEXUS_MCP_URL_ENV.into(), hub.hub_url.clone()));
                 env.push((NEXUS_MCP_TOKEN_ENV.into(), hub.token.clone()));
+            }
+        }
+        if agent == "claude" {
+            if let Some(base_url) = self.claude_proxy_base_url(t.session) {
+                env.push(("ANTHROPIC_BASE_URL".into(), base_url));
+            } else if crate::daemon::proxy_control::claude_route::proxy_claude_enabled() {
+                return Err(PtyError::Spawn(
+                    "proxy_unavailable: headed Claude requires an active proxy route when NEXUS_PROXY_CLAUDE_ENABLED=1".into(),
+                ));
             }
         }
         if agent == "codex" {
@@ -9359,6 +9398,9 @@ impl PtySupervisor {
         if let Some(owner) = self.claude_completions.lock().unwrap().remove(id) {
             owner.invalidate();
         }
+        if let Some(route) = self.detach_claude_proxy_route(id) {
+            route.retire_in_background();
+        }
         if let Some(owner) = self.antigravity_completions.lock().unwrap().remove(id) {
             owner.invalidate();
         }
@@ -9394,6 +9436,9 @@ impl PtySupervisor {
         }
         if let Some(owner) = self.claude_completions.lock().unwrap().remove(id) {
             owner.invalidate();
+        }
+        if let Some(route) = self.detach_claude_proxy_route(id) {
+            let _ = route.retire().await;
         }
         if let Some(owner) = self.antigravity_completions.lock().unwrap().remove(id) {
             owner.invalidate();
@@ -9783,6 +9828,7 @@ impl PtySupervisor {
         if let Some(owner) = self.claude_completions.lock().unwrap().remove(id) {
             owner.invalidate();
         }
+        let detached_claude_route = self.detach_claude_proxy_route(id);
         if let Some(owner) = self.antigravity_completions.lock().unwrap().remove(id) {
             owner.invalidate();
         }
@@ -9803,6 +9849,13 @@ impl PtySupervisor {
         let kill_viewer = force_kill_viewer
             || (codex_had_session && !codex_detached)
             || self.opencode_plugins.lock().unwrap().contains_key(id);
+        if let Some(route) = detached_claude_route {
+            if kill_viewer {
+                let _ = route.retire().await;
+            } else {
+                drop(route);
+            }
+        }
         let mut wait_viewer_cleanup = false;
         if let Some(backend) = self.pty_backends.lock().unwrap().remove(id) {
             if kill_viewer {
@@ -9856,6 +9909,9 @@ impl PtySupervisor {
         }
         for (_, owner) in self.claude_completions.lock().unwrap().drain() {
             owner.invalidate();
+        }
+        for (_, route) in self.claude_proxy_routes.lock().unwrap().drain() {
+            route.retire_in_background();
         }
         for (_, owner) in self.antigravity_completions.lock().unwrap().drain() {
             owner.invalidate();

@@ -7,8 +7,35 @@ import { isEvent, Presence } from "@shared/types";
 import type { AgentRuntimeSummary, RuntimeTelemetryReport } from "./contracts.gen";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import type { RegisterPlugin, PluginRegistration, ProxyPluginStatus } from "./contracts.gen";
+import { ProxyErrorCode, ProxyProtocol } from "./contracts.gen";
 
 describe("types", () => {
+  it("shares the closed registration request/receipt golden without key bytes", () => {
+    const wire: {request: RegisterPlugin; receipt: PluginRegistration} = JSON.parse(readFileSync(
+      resolve("../core/crates/nexus-contracts/fixtures/proxy.registration.json"), "utf8"));
+    expect(wire.request.kind).toBe("plugin.register");
+    expect(wire.request.expectedRegistryRevision).toBe(0);
+    expect(wire.receipt.registryRevision).toBe(1);
+    expectTypeOf<PluginRegistration>().not.toHaveProperty("controlKey");
+    expect(JSON.parse(JSON.stringify(wire))).toEqual(wire);
+  });
+  it("shares the redacted proxy discovery union and Rust golden fixture", () => {
+    const rows: ProxyPluginStatus[] = JSON.parse(readFileSync(
+      resolve("../core/crates/nexus-contracts/fixtures/proxy.discovery.json"), "utf8"));
+    expect(rows.map(row => row.state)).toEqual(["absent", "unavailable", "ready"]);
+    for (const row of rows) {
+      expect(row.schemaVersion).toBe(1);
+      if (row.state === "ready") {
+        expect(row.health.protocols).toEqual([ProxyProtocol.AnthropicMessages, ProxyProtocol.OpenaiResponses]);
+        expectTypeOf(row).not.toHaveProperty("error");
+      } else {
+        expect(row.error.code).toBe(row.state === "absent" ? ProxyErrorCode.ProxyNotInstalled : ProxyErrorCode.ProxyUnavailable);
+        expectTypeOf(row).not.toHaveProperty("health");
+      }
+    }
+    expect(JSON.parse(JSON.stringify(rows))).toEqual(rows);
+  });
   it("shares the canonical telemetry fixture and generated optional report shape", () => {
     // This is fixture/type evidence, not a runtime validator or native collector capture.
     // Resolve from the Gateway test root; Vite rewrites asset URLs for the browser environment.

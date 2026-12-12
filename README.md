@@ -119,6 +119,22 @@ Prebuilt npm binaries cover Linux x64/arm64 (glibc 2.35 or newer), Windows x64, 
 
 Install and authenticate your chosen agent harness separately.
 
+`nexus plugin status egregore.proxy --json` is a read-only discovery interface for
+separately installed Nexus Proxy. The proxy is not bundled with Nexus. This slice
+restores the historical reader formats and signed-health path. The existing daemon
+boot setter now atomically authors the boot marker and numeric `core_epoch` when
+that counter is usable. Corrupt or exhausted proxy state leaves the numeric value
+untouched, commits the boot marker and warns; it never blocks daemon startup or
+changes runtime Stop behavior. Discovery refuses invalid/exhausted epochs and
+remains read-only. `nexus plugin register --request-file <path|->
+[--idempotency-key <key>] --json` submits a closed operator request through the
+existing daemon command queue. It pins the package/manifest inventory and provisions
+one raw32 private control key; it never installs packages or starts the proxy.
+Standalone setup/process wiring and real operator qualification remain separate. A missing registration returns
+`proxy_not_installed`; unverified or revoked records return `proxy_unavailable`.
+Package files alone never grant authority. See the
+[reader boundary](docs/architecture.md#proxy-plugin-discovery).
+
 ### 2. Start Nexus
 
 ```bash

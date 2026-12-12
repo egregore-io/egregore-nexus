@@ -92,6 +92,7 @@ pub mod processing;
 pub mod processing_ports;
 pub mod project;
 pub mod prompt;
+pub mod proxy;
 pub mod register;
 pub mod rpc;
 pub mod runtime_snapshot;
@@ -247,3 +248,11 @@ pub use agents::{
     RuntimeSupervisionReason, RuntimeSupervisionReport, RuntimeSupervisionState,
     MAX_RUNTIME_SUPERVISION_REVISION,
 };
+
+pub use proxy::{
+    PluginInterfaceVersion, ProxyControlOperation, ProxyControlRefusalCode, ProxyDiscoveryError,
+    ProxyDiscoveryHealth, ProxyErrorCode, ProxyPluginStatus, ProxyProtocol,
+    ProxyRegistrationSummary, ProxyStatusRequest,
+};
+
+pub use proxy::{PluginRegistration, ProxyCapability, RegisterPlugin};

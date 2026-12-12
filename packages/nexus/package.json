@@ -22,6 +22,8 @@
     "bin/nexus.mjs",
     "bin/nexus-gateway.mjs",
     "bin/nexus-webui.mjs",
+    "lib/private-file.mjs",
+    "lib/private-file.d.mts",
     "scripts/check-version.mjs",
     "scripts/pin-gateway-node.mjs",
     "README.md"

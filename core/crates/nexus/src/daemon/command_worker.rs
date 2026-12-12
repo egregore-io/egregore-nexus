@@ -1268,6 +1268,33 @@ async fn complete_claimed_row_with_fence(
         }
         return Ok(disposition);
     }
+    if row.kind == command_kinds::plugin::REGISTER {
+        let result = super::proxy_control::registration::COMMAND_CLAIM
+            .scope(row.clone(), execute_rpc_boxed(state, row.clone(), None))
+            .await;
+        if let Err(error) = result {
+            // Failures before the registration handler arms are known no-effect outcomes. Once
+            // armed, this original row no longer matches; handler/recovery owns its settlement.
+            let tx = state
+                .store
+                .begin_identity_write_txn("registration_dispatch_refusal")
+                .await?;
+            let result = repo
+                .settle_registration_in_txn(&tx, &row, None, Some(&json_string(&error)?), now())
+                .await;
+            match result {
+                Ok(_) => {
+                    tx.commit().await?;
+                }
+                Err(error) => {
+                    tx.rollback(&error).await?;
+                    return Err(error);
+                }
+            }
+            state.store.events().command_intent_completed().signal();
+        }
+        return Ok(ClaimedRowDisposition::Continue);
+    }
     if let Some(claimed_at) = claimed_at {
         if !repo
             .mark_started_for_claim(&command_id, claimed_at, now())
@@ -2215,6 +2242,7 @@ fn command_method(kind: &str) -> Option<&'static str> {
         command_kinds::source::ROTATE => Some("source.rotate"),
         command_kinds::source::REMOVE => Some("source.remove"),
         command_kinds::source::PUSH => Some("push"),
+        command_kinds::plugin::REGISTER => Some("plugin.register"),
         command_kinds::mcp_hub::GRANT => Some("mcp_hub.grant"),
         command_kinds::mcp_hub::REVOKE => Some("mcp_hub.revoke"),
         command_kinds::mcp_hub::RESET => Some("mcp_hub.reset"),

@@ -19,6 +19,10 @@ use crate::state::{Store, WriteTxn};
 pub const STARTUP_REVIVE_STATE_KEY: &str = "startup_revive_state";
 pub const STARTUP_REVIVE_OPERATOR_STOPPED_KEY: &str = "startup_revive_operator_stopped";
 pub const RUNTIME_BINDING_EPOCH_PREFIX: &str = "runtime_binding_epoch:";
+// Control v1 carries this daemon-incarnation ordinal as an exact JSON integer. This proxy-only
+// bound must not alter runtime binding epochs' established SQLite CAST or Stop behavior.
+const CORE_EPOCH_KEY: &str = "core_epoch";
+const MAX_CORE_EPOCH: u64 = 9_007_199_254_740_991;
 
 /// Neutral lifecycle intent lives beside the existing stop tombstones and binding epochs.
 pub const RUNTIME_RECOVERY_INTENT_PREFIX: &str = "runtime_recovery_intent:";
@@ -76,12 +80,33 @@ pub(crate) async fn bump_runtime_binding_epoch_in_txn(
     runtime_id: &str,
     now_ms: i64,
 ) -> Result<(), NexusError> {
+    bump_epoch_in_txn(tx, &runtime_binding_epoch_key(runtime_id), now_ms).await
+}
+
+/// Core-only validation: never let the proxy's counter reset corrupt values or wrap.
+fn parse_epoch(raw: &str, maximum: u64) -> Result<u64, NexusError> {
+    let invalid = || NexusError::Store("invalid daemon state epoch".into());
+    if raw.is_empty()
+        || !raw.bytes().all(|byte| byte.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return Err(invalid());
+    }
+    let value = raw.parse::<u64>().map_err(|_| invalid())?;
+    if value > maximum {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+/// The one increment algorithm, always under the identity writer held by the caller.
+async fn bump_epoch_in_txn(tx: &WriteTxn, key: &str, now_ms: i64) -> Result<(), NexusError> {
     tx.execute(
         "INSERT INTO daemon_state (key, value, updated_at) VALUES (?1, '1', ?2) \
          ON CONFLICT(key) DO UPDATE SET \
          value = CAST(CAST(daemon_state.value AS INTEGER) + 1 AS TEXT), \
          updated_at = excluded.updated_at",
-        params![runtime_binding_epoch_key(runtime_id), now_ms],
+        params![key, now_ms],
     )
     .await?;
     Ok(())
@@ -356,18 +381,55 @@ impl<'a> DaemonState<'a> {
         DaemonState { store }
     }
 
+    /// Commit the boot marker even when the proxy ordinal is corrupt or exhausted. Only the
+    /// known numeric validation failure degrades proxy discovery; database failures still abort
+    /// and roll back both keys. Repeating the current marker never repairs or increments it.
     pub async fn set_boot_epoch(&self, epoch: &str, now: i64) -> Result<(), NexusError> {
-        self.store
-            .identity_conn()
-            .execute(
-                "INSERT INTO daemon_state (key, value, updated_at) VALUES ('boot_epoch', ?1, ?2) \
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, \
-                 updated_at = excluded.updated_at",
-                params![epoch, now],
-            )
-            .await
-            .map_err(store_err)?;
-        Ok(())
+        let tx = self
+            .store
+            .begin_identity_write_txn("set_boot_epoch")
+            .await?;
+        let result: Result<bool, NexusError> = async {
+            let changed = get_raw_in_txn(&tx, "boot_epoch").await?.as_deref() != Some(epoch);
+            let raw = get_raw_in_txn(&tx, CORE_EPOCH_KEY).await?;
+            let (advance, unavailable) = match raw.as_deref() {
+                None => (changed, !changed),
+                Some(raw) => match parse_epoch(raw, MAX_CORE_EPOCH) {
+                    Ok(value) if value < MAX_CORE_EPOCH => (
+                        true,
+                        if changed { value == MAX_CORE_EPOCH - 1 } else { value == 0 },
+                    ),
+                    // Keep the exact bad/exhausted numeric evidence; only discovery refuses it.
+                    _ => (false, true),
+                },
+            };
+            if changed {
+                if advance { bump_epoch_in_txn(&tx, CORE_EPOCH_KEY, now).await?; }
+                tx.execute(
+                    "INSERT INTO daemon_state (key, value, updated_at) VALUES ('boot_epoch', ?1, ?2) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, \
+                     updated_at = excluded.updated_at",
+                    params![epoch, now],
+                ).await?;
+            }
+            Ok(unavailable)
+        }.await;
+        match result {
+            Ok(unavailable) => {
+                tx.commit().await?;
+                if unavailable {
+                    // The sole production caller runs once per startup. No raw values or secrets.
+                    tracing::warn!(
+                        "proxy discovery unavailable: daemon core epoch is invalid or exhausted"
+                    );
+                }
+                Ok(())
+            }
+            Err(error) => {
+                tx.rollback(&error).await?;
+                Err(error)
+            }
+        }
     }
 
     pub async fn boot_epoch(&self) -> Result<Option<String>, NexusError> {
@@ -380,6 +442,21 @@ impl<'a> DaemonState<'a> {
             .await?
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "0".to_string()))
+    }
+
+    /// Read the boot ordinal; missing/stored zero is unavailable and MAX is exhausted.
+    /// This reader never advances, initializes or repairs an epoch.
+    pub async fn current_core_epoch(&self) -> Result<u64, NexusError> {
+        match self.get_raw(CORE_EPOCH_KEY).await? {
+            None => Ok(0),
+            Some(value) => {
+                let epoch = parse_epoch(&value, MAX_CORE_EPOCH)?;
+                if epoch == MAX_CORE_EPOCH {
+                    return Err(NexusError::Store("daemon core epoch exhausted".into()));
+                }
+                Ok(epoch)
+            }
+        }
     }
 
     pub async fn startup_revive_state(&self) -> Result<Option<StartupReviveState>, NexusError> {
@@ -816,7 +893,7 @@ impl<'a> DaemonState<'a> {
         .await
     }
 
-    async fn get_raw(&self, key: &str) -> Result<Option<String>, NexusError> {
+    pub(crate) async fn get_raw(&self, key: &str) -> Result<Option<String>, NexusError> {
         let mut rows = self
             .store
             .identity_conn()

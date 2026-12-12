@@ -41,6 +41,12 @@ export type NotifyTarget = NotifyTargetWire;
 export type ProcessingProgramResult = ProcessingProgramResultWire;
 
 /**
+ * Discovery distinguishes absence, a refused/unavailable registration and verified current health.
+ * Every use must recheck current authority; a status snapshot is not an execution capability.
+ */
+export type ProxyPluginStatus = ProxyPluginStatusWire;
+
+/**
  * A command-envelope request id — a number or a string (the two id forms JSON-RPC allows).
  * `#[serde(untagged)]` so it serializes as a bare `7` or `"abc"` on the wire.
  *
@@ -2198,6 +2204,20 @@ export interface NotifySendRequest {
 	idempotencyKey?: string;
 }
 
+/** No key bytes or process authority are returned by registration. */
+export interface PluginRegistration {
+	schemaVersion: number;
+	kind: string;
+	pluginId: string;
+	grantId: string;
+	manifestSha256: string;
+	packageRoot: string;
+	manifestPath: string;
+	packageVersion: string;
+	interfaceVersion: number;
+	registryRevision: number;
+}
+
 export enum ProcessingProtocol {
 	V1 = "nexus.processing/v1",
 }
@@ -2419,6 +2439,45 @@ export interface PromptResponse {
 	sessionId?: SessionId;
 }
 
+/** Canonical proxy error codes surfaced by core and harness qualification seams. */
+export enum ProxyErrorCode {
+	ProxyNotInstalled = "proxy_not_installed",
+	ProxyUnavailable = "proxy_unavailable",
+}
+
+/** Sanitized discovery failure. The code is the canonical proxy error enum. */
+export interface ProxyDiscoveryError {
+	code: ProxyErrorCode;
+	message: string;
+}
+
+/** Closed v1 upstream model-traffic protocols supported by the Nexus proxy contract. */
+export enum ProxyProtocol {
+	AnthropicMessages = "anthropic.messages",
+	OpenaiResponses = "openai.responses",
+}
+
+/** Authenticated health snapshot, not a grant to start a model request or a native turn. */
+export interface ProxyDiscoveryHealth {
+	instanceId: string;
+	protocols: ProxyProtocol[];
+	interfaceVersion: number;
+	observedAtMs: number;
+}
+
+/** Redacted operator registration identity; private paths, endpoints and secrets are not public. */
+export interface ProxyRegistrationSummary {
+	grantId: string;
+	manifestSha256: string;
+	packageVersion: string;
+	interfaceVersion: number;
+}
+
+/** Read-only plugin discovery. No package installation, grant or process is created by this call. */
+export interface ProxyStatusRequest {
+	pluginId: string;
+}
+
 /**
  * `POST /push` body. Sent by an authenticated source to push an event onto the bus.
  * The source token is carried via [`SOURCE_SIGNATURE_HEADER`]; it is NOT a JSON field.
@@ -2458,6 +2517,23 @@ export interface QueuedModelSwitchParams {
  */
 export interface ReadRequest {
 	id: MessageId;
+}
+
+/** Closed v1 plugin capabilities. */
+export enum ProxyCapability {
+	ModelProxy = "model.proxy",
+	Health = "health",
+}
+
+/** Closed operator request; unknown fields/versions refuse before effects. */
+export interface RegisterPlugin {
+	schemaVersion: number;
+	kind: string;
+	manifestPath: string;
+	packageRoot: string;
+	manifestSha256: string;
+	grant: ProxyCapability[];
+	expectedRegistryRevision: number;
 }
 
 /**
@@ -3247,6 +3323,12 @@ export type MessageId = string;
 export type ThreadId = string;
 export type TopicId = string;
 export type ProjectId = string;
+
+/** Read-only discovery projection; matches src/proxy.rs and its golden fixtures. */
+export type ProxyPluginStatusWire =
+  | { state: "absent"; schemaVersion: 1; pluginId: string; error: ProxyDiscoveryError }
+  | { state: "unavailable"; schemaVersion: 1; pluginId: string; error: ProxyDiscoveryError }
+  | { state: "ready"; schemaVersion: 1; pluginId: string; registration: ProxyRegistrationSummary; health: ProxyDiscoveryHealth };
 
 /** JSON-RPC request id — a bare number or string ([`RequestId`], `#[serde(untagged)]`). */
 export type RequestIdWire = number | string;
