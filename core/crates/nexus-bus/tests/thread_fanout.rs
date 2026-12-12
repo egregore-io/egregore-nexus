@@ -580,6 +580,90 @@ async fn split_authority_topic_publish_composes_identity_and_transport_edges() {
 }
 
 #[tokio::test]
+async fn topic_legacy_publish_survives_restart_and_shares_pull_groups_without_fake_wakes() {
+    use nexus_store::repos::consumer_bus::{ConsumerBus, Principal};
+    use serde_json::json;
+
+    let (dir, store) = split_store().await;
+    seed_agent_runtime(&store, "a_writer", "writer", "s_writer").await;
+    seed_agent_runtime(&store, "a_worker", "worker", "s_worker").await;
+    let topics = Topics::new(&store);
+    topics.ensure("jobs", PROJECT).await.unwrap();
+    topics.subscribe("jobs", "s_worker", None).await.unwrap();
+    let call = ConsumerBus::new(&store);
+    for id in ["first", "second"] {
+        for (op, params) in [
+            ("register", json!({})),
+            ("subscribe", json!({"channel":"jobs", "group":"pool"})),
+        ] {
+            call.request(Principal::consumer(id, id), op, params, nexus_common::now())
+                .await
+                .unwrap();
+        }
+    }
+    drop(store);
+    let daemon = DaemonStore::open(dir.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(daemon.compatibility_store());
+    let bells = Arc::new(MockRealtime::default());
+    let bus = Bus::new(
+        store.clone(),
+        bells.clone(),
+        Arc::new(RejectResolveIdentity),
+        Arc::new(NullSink),
+    );
+    for n in 1..=2 {
+        let ack = bus
+            .send(
+                &caller_with_agent("writer", "s_writer", "a_writer"),
+                SendRequest {
+                    to: SendTarget::Publish {
+                        topic: "jobs".into(),
+                    },
+                    summary: None,
+                    body: "hello".into(),
+                    mention: vec![],
+                    metadata: None,
+                    idempotency_key: Some(format!("job-{n}")),
+                    auto_reply: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack.fanout, Some(2));
+    }
+    assert_eq!(bells.recipients(), vec![SessionId("s_worker".into()); 2]);
+    let pull = ConsumerBus::new(&store);
+    for id in ["first", "second"] {
+        let page = pull
+            .request(
+                Principal::consumer(id, id),
+                "receive",
+                json!({}),
+                nexus_common::now(),
+            )
+            .await
+            .unwrap();
+        let deliveries = page["deliveries"].as_array().unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0]["payload"], "aGVsbG8=");
+        assert_eq!(deliveries[0]["origin"], "writer");
+        assert_eq!(deliveries[0]["channel"], "jobs");
+        let ack = pull
+            .request(
+                Principal::consumer(id, id),
+                "ack",
+                json!({"ids":[deliveries[0]["deliveryId"]]}),
+                nexus_common::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack["count"], 1);
+    }
+}
+
+#[tokio::test]
 async fn split_authority_reply_reads_transport_with_identity_resolved_separately() {
     let (_directory, store) = split_store().await;
     seed_agent_runtime(&store, "a_reply_sender", "reply-sender", "s_reply_sender").await;
