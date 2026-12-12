@@ -83,6 +83,53 @@ async fn t1293_agent_consumer_keeps_opaque_envelope_until_harness_acceptance() {
 }
 
 #[tokio::test]
+async fn t1293_agent_legacy_send_cannot_set_the_admission_clock() {
+    let store = split_store().await;
+    seed_agent_runtime(&store, "a_ben", "ben", "s_ben").await;
+    seed_agent_runtime(&store, "a_erin", "erin", "s_erin").await;
+    let identity = identity_with_agents(&[("ben", "s_ben", "a_ben"), ("erin", "s_erin", "a_erin")]);
+    let (bus, _) = build(store.clone(), identity);
+    let sender = caller_with_agent("erin", "s_erin", "a_erin");
+    let request = |ttl| SendRequest {
+        to: SendTarget::dm_agent(AgentId("a_ben".into()), None),
+        body: "hello".into(),
+        summary: None,
+        mention: vec![],
+        metadata: Some(
+            [(
+                "busEnvelope".into(),
+                serde_json::json!({
+                    "payload": "aGVsbG8=", "ttlMs": ttl, "acceptedAt": 1
+                }),
+            )]
+            .into_iter()
+            .collect(),
+        ),
+        idempotency_key: Some(format!("legacy-{ttl}")),
+        auto_reply: false,
+    };
+    let ack = bus.send(&sender, request(60_000_i64)).await.unwrap();
+    let rows = nexus_store::repos::DeliveryObligations::new(&store)
+        .pending()
+        .await
+        .unwrap();
+    let capsule: serde_json::Value = serde_json::from_str(&rows[0].payload_json).unwrap();
+    assert!(capsule["busEnvelope"].get("acceptedAt").is_none());
+    assert_eq!(capsule["busEnvelope"]["ttlMs"], 60_000);
+    let inbox = Inbox::new(&store);
+    let session = SessionId("s_ben".into());
+    inbox.mark_notified(&session).await.unwrap();
+    assert_eq!(
+        inbox
+            .mark_injecting(&ack.message_id, &session)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(bus.send(&sender, request(i64::MAX)).await.is_err());
+}
+
+#[tokio::test]
 async fn t1293_agent_binary_is_not_lossy_text_or_terminal_input() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let store = split_store().await;
