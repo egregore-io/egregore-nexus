@@ -82,9 +82,15 @@ async fn t1293_agent_consumer_keeps_opaque_envelope_until_harness_acceptance() {
     assert!(capsule["busEnvelope"]["acceptedAt"].is_i64());
 
     // Deduplication must survive a new sender session and a discarded transport projection.
-    store.conn.execute("UPDATE messages SET idempotency_key=NULL",()).await.unwrap();
-    let retry = agent::send(&bus, &sender, AgentId("a_ben".into()), &envelope).await.unwrap();
-    assert_eq!(retry.message_id,admission.message_id);
+    store
+        .conn
+        .execute("UPDATE messages SET idempotency_key=NULL", ())
+        .await
+        .unwrap();
+    let retry = agent::send(&bus, &sender, AgentId("a_ben".into()), &envelope)
+        .await
+        .unwrap();
+    assert_eq!(retry.message_id, admission.message_id);
     assert_eq!(realtime.enqueue_count(), 1);
 }
 
@@ -133,6 +139,88 @@ async fn t1293_agent_legacy_send_cannot_set_the_admission_clock() {
         1
     );
     assert!(bus.send(&sender, request(i64::MAX)).await.is_err());
+}
+
+#[tokio::test]
+async fn t1293_agent_legacy_dlq_respects_discard_retention_and_purge_scope() {
+    use nexus_store::repos::inbox::{DeadLetterFilter, DeadLetterSelector};
+    let store = split_store().await;
+    seed_agent_runtime(&store, "a_ben", "ben", "s_ben").await;
+    seed_agent_runtime(&store, "a_erin", "erin", "s_erin").await;
+    let identity = identity_with_agents(&[("ben", "s_ben", "a_ben"), ("erin", "s_erin", "a_erin")]);
+    let (bus, _) = build(store.clone(), identity);
+    let sender = caller_with_agent("erin", "s_erin", "a_erin");
+    let inbox = Inbox::new(&store);
+    for i in 0..4 {
+        let envelope = serde_json::json!({"payload":"aGVsbG8=", "ttlMs":60_000,
+            "idempotencyKey":format!("dlq-{i}")});
+        agent::send(&bus, &sender, AgentId("a_ben".into()), &envelope)
+            .await
+            .unwrap();
+    }
+    let expired = inbox
+        .dead_letter_expired_deliveries(nexus_common::now() + 120_000, 1000)
+        .await
+        .unwrap();
+    assert_eq!(expired.count, 4);
+    let rows = inbox
+        .dead_letters(DeadLetterFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+    let select = |i: usize| DeadLetterSelector::InFlightId(rows[i].in_flight_id.clone());
+    let db = store.identity_conn();
+    // Simulate a consumer discard, then an expired entry before the next retention sweep.
+    db.execute(
+        "DELETE FROM bus_dead WHERE message_id=?1",
+        libsql::params![rows[0].message_id.0.clone()],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "UPDATE bus_dead SET expired=1 WHERE message_id=?1",
+        libsql::params![rows[1].message_id.0.clone()],
+    )
+    .await
+    .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE in_flight SET failed_at=1 WHERE in_flight_id=?1",
+            libsql::params![rows[1].in_flight_id.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        inbox.requeue_dead_letters(select(0)).await.unwrap().count,
+        0
+    );
+    assert_eq!(
+        inbox.requeue_dead_letters(select(1)).await.unwrap().count,
+        0
+    );
+    assert_eq!(inbox.purge_dead_letters(select(2)).await.unwrap().count, 1);
+    let mut remaining = db
+        .query("SELECT message_id FROM bus_dead WHERE expired>1", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        remaining
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<String>(0)
+            .unwrap(),
+        rows[3].message_id.0
+    );
+    assert!(remaining.next().await.unwrap().is_none());
+    drop(remaining);
+    let retry = inbox
+        .requeue_dead_letters(DeadLetterSelector::Filter(DeadLetterFilter::default()))
+        .await
+        .unwrap();
+    assert_eq!(retry.in_flight_ids, vec![rows[3].in_flight_id.clone()]);
 }
 
 #[tokio::test]
