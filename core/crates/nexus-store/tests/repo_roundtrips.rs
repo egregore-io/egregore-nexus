@@ -2224,8 +2224,10 @@ mod inbox {
         use nexus_store::repos::DeliveryObligations;
         let store = split_ttl_fixture().await;
         let inbox = Inbox::new(&store);
+        // Same cutoff (9000), but dead-letter today, within the new 24h retry window.
+        let ts = nexus_common::now();
         inbox
-            .dead_letter_expired_deliveries(10_000, 1_000)
+            .dead_letter_expired_deliveries(ts, ts - 9_000)
             .await
             .unwrap();
         store.conn.execute("UPDATE in_flight SET attempt_count = 3, delivery_timing = 'after_tool_loop' WHERE in_flight_id = 'if_ttl_shared'", ()).await.unwrap();
@@ -2270,6 +2272,9 @@ mod inbox {
             .any(|row| row.message_id == "m_ttl_fallback"
                 && row.recipient_agent_id == "s_legacy"
                 && row.recipient_runtime_id.as_deref() == Some("s_legacy")));
+        assert_eq!(inbox.dead_letter_expired_deliveries(ts + 1, ts - 9_000).await.unwrap().count,0);
+        let mut rows = store.identity_conn().query("SELECT count(*) FROM bus_dead",()).await.unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 0);
     }
 
     #[tokio::test]
@@ -2337,8 +2342,9 @@ mod inbox {
         use nexus_store::repos::DeliveryObligations;
         let store = split_ttl_fixture().await;
         let inbox = Inbox::new(&store);
+        let ts = nexus_common::now();
         inbox
-            .dead_letter_expired_deliveries(10_000, 1_000)
+            .dead_letter_expired_deliveries(ts, ts - 9_000)
             .await
             .unwrap();
         store
