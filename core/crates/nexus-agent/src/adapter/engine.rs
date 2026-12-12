@@ -885,6 +885,36 @@ pub struct HarnessCommand {
 }
 
 impl HarnessCommand {
+    /// Prefer a user-managed bridge. Otherwise use the matching runtime's standalone
+    /// ESM entrypoint, executed by Node from the launch context, never by npx.
+    pub fn external_bridge(
+        harness: &str,
+        binary: &str,
+        cwd: Option<&std::path::Path>,
+        env: &[(String, String)],
+    ) -> Result<Self, String> {
+        use nexus_harness_core::{native_acp_adapter_names, resolve_executable_in_context, NativeProcessPlatform};
+        let names = native_acp_adapter_names(binary, NativeProcessPlatform::current());
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let (program, args) = match resolve_executable_in_context(binary, &names, &[], cwd, env) {
+            Ok(path) => (path, Vec::new()),
+            Err(_) => {
+                let script = nexus_common::acp_bundle::bridge(harness)?.ok_or_else(|| {
+                    format!("{binary} was not found on PATH or in the Nexus runtime; install the matching runtime or set NEXUS_{}_ACP_CMD", harness.to_ascii_uppercase())
+                })?;
+                let node = if cfg!(windows) { "node.exe" } else { "node" };
+                let path = resolve_executable_in_context("Node.js 22+", &[node], &[], cwd, env)?;
+                (path, vec![script.display().to_string()])
+            }
+        };
+        Ok(Self {
+            program: program.display().to_string(),
+            args,
+            cwd: cwd.map(|p| p.display().to_string()),
+            ..Default::default()
+        })
+    }
+
     /// A readable one-line preview (program + args) for logs — never the env.
     fn preview(&self) -> String {
         format!("{} {}", self.program, self.args.join(" "))

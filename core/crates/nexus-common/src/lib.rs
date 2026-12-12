@@ -5,6 +5,7 @@
 //! [`now`], in-band provenance rendering ([`render_nexus`]/[`render_batch`]/[`is_plain_user_dm`]),
 //! the figment-loaded [`Config`], and tracing init [`init_tracing`].
 
+pub mod acp_bundle;
 pub mod agent_memory;
 pub mod config;
 pub mod credential;

@@ -963,6 +963,7 @@ dependencies = [
  "keyring",
  "libc",
  "nexus-contracts",
+ "semver",
  "serde",
  "serde_json",
  "sha1",
