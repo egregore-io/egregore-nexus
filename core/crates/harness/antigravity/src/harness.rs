@@ -16,7 +16,7 @@ use std::path::Path;
 
 use async_trait::async_trait;
 
-use nexus_agent::adapter::engine::{AcpEngine, HarnessCommand, LaunchCtx};
+use nexus_agent::adapter::engine::{AcpEngine, HarnessCommand, LaunchCtx, NativeAcpLaunch};
 use nexus_agent::adapter::{NativeSteerError, NativeSteerOutcome};
 use nexus_agent::{Adapter, AdapterInjectError, StreamEvent};
 use nexus_common::NexusError;
@@ -36,7 +36,7 @@ pub const STRIPPED_AMBIENT_API_KEYS: &[&str] = &[
 
 /// Antigravity (`agy acp`) adapter. Owns the resolved spawn command and the live ACP engine.
 pub struct AntigravityAdapter {
-    command: HarnessCommand,
+    launch: NativeAcpLaunch,
     stripped_env: Vec<String>,
     engine: AcpEngine,
     ctx: LaunchCtx,
@@ -101,19 +101,19 @@ impl AntigravityAdapter {
     /// Construct an Antigravity adapter that spawns the real `agy acp` binary for `ctx`.
     pub fn new(ctx: LaunchCtx) -> Self {
         let launch_cwd = ctx.cwd.as_deref().map(Path::new);
-        let (mut command, binary_error) =
-            match antigravity_command_in_context(launch_cwd, &ctx.env) {
-                Ok(cmd) => (cmd, None),
-                Err(err) => (
-                    HarnessCommand {
-                        program: default_native_program(),
-                        args: vec!["acp".into()],
-                        cwd: ctx.cwd.clone(),
-                        ..Default::default()
-                    },
-                    Some(err),
-                ),
-            };
+        let (mut launch, binary_error) = match resolve_launch(launch_cwd, &ctx.env) {
+            Ok(cmd) => (cmd, None),
+            Err(err) => (
+                NativeAcpLaunch::explicit(HarnessCommand {
+                    program: default_native_program(),
+                    args: vec!["acp".into()],
+                    cwd: ctx.cwd.clone(),
+                    ..Default::default()
+                }),
+                Some(err),
+            ),
+        };
+        let command = &mut launch.command;
         let has_auto_update = ctx
             .env
             .iter()
@@ -135,7 +135,7 @@ impl AntigravityAdapter {
                     .push((nexus_common::NEXUS_MCP_TOKEN_ENV.into(), hub.token.clone()));
             }
         }
-        append_extra_workspace_dirs(&mut command, &ctx);
+        append_extra_workspace_dirs(command, &ctx);
         // `agy acp` does not accept `--settings` (flags provided but not defined: -settings), and
         // `agy` rejects unknown top-level `"mcp"` settings. ACP sessions receive the single hub
         // server directly in `session/new` / `session/load` (`mcpServers`); validate the hub
@@ -226,7 +226,7 @@ impl AntigravityAdapter {
             .filter(|&&key| !ctx.env.iter().any(|(explicit, _)| explicit == key))
             .map(|&key| key.to_string())
             .collect();
-        let mut adapter = Self::build(command, stripped_env, ctx);
+        let mut adapter = Self::build(launch, stripped_env, ctx);
         adapter.preparation_error = hub_error.or(binary_error);
         adapter
     }
@@ -243,10 +243,10 @@ impl AntigravityAdapter {
 
     /// Construct over an explicit command with an already-captured [`LaunchCtx`].
     pub fn with_command_and_context(command: HarnessCommand, ctx: LaunchCtx) -> Self {
-        Self::build(command, Vec::new(), ctx)
+        Self::build(NativeAcpLaunch::explicit(command), Vec::new(), ctx)
     }
 
-    fn build(command: HarnessCommand, mut stripped_env: Vec<String>, ctx: LaunchCtx) -> Self {
+    fn build(launch: NativeAcpLaunch, mut stripped_env: Vec<String>, ctx: LaunchCtx) -> Self {
         for key in &ctx.env_remove {
             if !stripped_env.iter().any(|existing| existing == key) {
                 stripped_env.push(key.clone());
@@ -263,7 +263,7 @@ impl AntigravityAdapter {
         .with_env_remove(stripped_env.clone())
         .with_memory_limits(ctx.memory_limits.clone());
         Self {
-            command,
+            launch,
             stripped_env,
             engine,
             ctx,
@@ -273,7 +273,7 @@ impl AntigravityAdapter {
 
     /// The resolved spawn command this adapter will run (program + args + cwd + env).
     pub fn command(&self) -> &HarnessCommand {
-        &self.command
+        &self.launch.command
     }
 
     /// Ambient environment variable names stripped before applying [`HarnessCommand::env`].
@@ -389,27 +389,21 @@ pub fn antigravity_command_in_context(
     cwd: Option<&Path>,
     env: &[(String, String)],
 ) -> Result<HarnessCommand, String> {
-    let cwd_string = cwd.map(|p| p.to_string_lossy().into_owned());
-    if let Some((program, args)) = resolve_acp_cmd_override(
+    resolve_launch(cwd, env).map(|launch| launch.command)
+}
+
+fn resolve_launch(cwd: Option<&Path>, env: &[(String, String)]) -> Result<NativeAcpLaunch, String> {
+    NativeAcpLaunch::resolve(
+        cwd,
+        env,
         "NEXUS_ANTIGRAVITY_ACP_CMD",
         "NEXUS_ANTIGRAVITY_ACP_ARGS",
         &["acp"],
-        env,
-    ) {
-        return Ok(HarnessCommand {
-            program,
-            args,
-            cwd: cwd_string,
-            ..Default::default()
-        });
-    }
-    let executable = resolve_harness_executable_in_context(crate::HARNESS_ID, cwd, env)?;
-    Ok(HarnessCommand {
-        program: executable.to_string_lossy().into_owned(),
-        args: vec!["acp".into()],
-        cwd: cwd_string,
-        ..Default::default()
-    })
+        || {
+            resolve_harness_executable_in_context(crate::HARNESS_ID, cwd, env)
+                .map(|path| path.to_string_lossy().into_owned())
+        },
+    )
 }
 
 /// Resolve the exact subprocess to launch **Antigravity** in ACP mode.
@@ -456,7 +450,7 @@ impl Adapter for AntigravityAdapter {
         if let Some(error) = &self.preparation_error {
             return Err(NexusError::Adapter(error.clone()));
         }
-        self.engine.spawn_and_initialize(&self.command).await?;
+        self.launch.spawn(&self.engine).await?;
         self.engine
             .new_session(self.ctx.cwd.as_deref(), &self.ctx)
             .await?;
@@ -468,7 +462,7 @@ impl Adapter for AntigravityAdapter {
         if let Some(error) = &self.preparation_error {
             return Err(NexusError::Adapter(error.clone()));
         }
-        self.engine.spawn_and_initialize(&self.command).await?;
+        self.launch.spawn(&self.engine).await?;
         // Use `session/resume` exclusively: `agy acp` advertises
         // `agentCapabilities.sessionCapabilities.resume` and reopens the conversation silently
         // without replaying prior history turns. If the spawned server does not advertise

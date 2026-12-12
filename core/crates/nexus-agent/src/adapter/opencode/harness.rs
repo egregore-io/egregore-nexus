@@ -45,13 +45,13 @@ use nexus_harness_core::{
 };
 use serde_json::Value;
 
-use super::super::engine::{AcpEngine, HarnessCommand, LaunchCtx};
+use super::super::engine::{AcpEngine, HarnessCommand, LaunchCtx, NativeAcpLaunch};
 use super::super::provider_limit::classify_structured_provider_payload;
 use super::super::{Adapter, AdapterInjectError, StreamEvent};
 
 /// OpenCode ACP adapter. Owns the resolved spawn command and the live ACP engine.
 pub struct OpenCodeAdapter {
-    command: HarnessCommand,
+    launch: NativeAcpLaunch,
     engine: AcpEngine,
     ctx: LaunchCtx,
     preparation_error: Option<String>,
@@ -125,19 +125,19 @@ impl OpenCodeAdapter {
         // engine's stdio injection: the bus is wired via opencode's own config channel.
         ctx.suppress_acp_mcp = true;
         let launch_cwd = ctx.cwd.as_deref().map(Path::new);
-        let (mut command, binary_resolution_error) =
-            match opencode_command_in_context(launch_cwd, &ctx.env) {
-                Ok(cmd) => (cmd, None),
-                Err(err) => (
-                    HarnessCommand {
-                        program: default_native_program(),
-                        args: vec!["acp".into()],
-                        cwd: ctx.cwd.clone(),
-                        ..Default::default()
-                    },
-                    Some(err),
-                ),
-            };
+        let (mut launch, binary_resolution_error) = match resolve_launch(launch_cwd, &ctx.env) {
+            Ok(cmd) => (cmd, None),
+            Err(err) => (
+                NativeAcpLaunch::explicit(HarnessCommand {
+                    program: default_native_program(),
+                    args: vec!["acp".into()],
+                    cwd: ctx.cwd.clone(),
+                    ..Default::default()
+                }),
+                Some(err),
+            ),
+        };
+        let command = &mut launch.command;
         command.env = ctx.env.clone();
         let skills_error = if let (Some(cwd), Some(cfg)) = (ctx.cwd.as_deref(), ctx.launch_config.as_ref()) {
             let skills_root = Path::new(cwd).join(".opencode").join("skills");
@@ -147,7 +147,7 @@ impl OpenCodeAdapter {
         } else {
             None
         };
-        let preparation_error = add_launch_config(&mut command, &ctx)
+        let preparation_error = add_launch_config(command, &ctx)
             .err()
             .or(skills_error)
             .or(binary_resolution_error);
@@ -170,7 +170,7 @@ impl OpenCodeAdapter {
             command.env.retain(|(key, _)| key != "OPENCODE_DB");
             command.env.push(("OPENCODE_DB".to_string(), db_path));
         }
-        let mut adapter = Self::with_command_and_context(command, ctx);
+        let mut adapter = Self::build(launch, ctx);
         adapter.preparation_error = preparation_error;
         adapter
     }
@@ -189,10 +189,14 @@ impl OpenCodeAdapter {
     /// Construct over an explicit command with an already-captured launch context.
     /// The command is used verbatim; launch bootstrap/config preparation stays in `new`.
     /// Reporting is seeded before initialize through the same assembly as normal launches.
-    pub fn with_command_and_context(command: HarnessCommand, mut ctx: LaunchCtx) -> Self {
+    pub fn with_command_and_context(command: HarnessCommand, ctx: LaunchCtx) -> Self {
+        Self::build(NativeAcpLaunch::explicit(command), ctx)
+    }
+
+    fn build(launch: NativeAcpLaunch, mut ctx: LaunchCtx) -> Self {
         ctx.suppress_acp_mcp = true;
         Self {
-            command,
+            launch,
             engine: AcpEngine::for_harness(
                 HarnessId::new("opencode").expect("builtin harness id is valid"),
             )
@@ -208,7 +212,7 @@ impl OpenCodeAdapter {
 
     /// The resolved spawn command this adapter will run (program + args + cwd).
     pub fn command(&self) -> &HarnessCommand {
-        &self.command
+        &self.launch.command
     }
 }
 
@@ -374,27 +378,18 @@ pub fn opencode_command_in_context(
     cwd: Option<&Path>,
     env: &[(String, String)],
 ) -> Result<HarnessCommand, String> {
-    let cwd_string = cwd.map(|p| p.to_string_lossy().into_owned());
-    if let Some((program, args)) = resolve_acp_cmd_override(
+    resolve_launch(cwd, env).map(|launch| launch.command)
+}
+
+fn resolve_launch(cwd: Option<&Path>, env: &[(String, String)]) -> Result<NativeAcpLaunch, String> {
+    NativeAcpLaunch::resolve(
+        cwd,
+        env,
         "NEXUS_OPENCODE_ACP_CMD",
         "NEXUS_OPENCODE_ACP_ARGS",
         &["acp"],
-        env,
-    ) {
-        return Ok(HarnessCommand {
-            program,
-            args,
-            cwd: cwd_string,
-            ..Default::default()
-        });
-    }
-    let program = resolve_opencode_executable_in_context(cwd, env)?;
-    Ok(HarnessCommand {
-        program,
-        args: vec!["acp".into()],
-        cwd: cwd_string,
-        ..Default::default()
-    })
+        || resolve_opencode_executable_in_context(cwd, env),
+    )
 }
 
 /// Resolve the exact subprocess to put **OpenCode** into ACP mode.
@@ -694,7 +689,7 @@ impl Adapter for OpenCodeAdapter {
         if let Some(error) = &self.preparation_error {
             return Err(NexusError::Adapter(error.clone()));
         }
-        self.engine.spawn_and_initialize(&self.command).await?;
+        self.launch.spawn(&self.engine).await?;
         self.engine
             .new_session(self.ctx.cwd.as_deref(), &self.ctx)
             .await
@@ -704,7 +699,7 @@ impl Adapter for OpenCodeAdapter {
         if let Some(error) = &self.preparation_error {
             return Err(NexusError::Adapter(error.clone()));
         }
-        self.engine.spawn_and_initialize(&self.command).await?;
+        self.launch.spawn(&self.engine).await?;
         self.engine
             .load_session(resume_key, self.ctx.cwd.as_deref(), &self.ctx)
             .await

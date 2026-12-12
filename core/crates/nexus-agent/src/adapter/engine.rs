@@ -891,6 +891,67 @@ impl HarnessCommand {
     }
 }
 
+/// Capture the origin together with the resolved program: an explicit ACP command may be an
+/// arbitrary bridge and must never be probed as though it were the native harness CLI.
+pub struct NativeAcpLaunch {
+    pub command: HarnessCommand,
+    integrated: bool,
+}
+
+impl NativeAcpLaunch {
+    pub fn explicit(command: HarnessCommand) -> Self {
+        Self {
+            command,
+            integrated: false,
+        }
+    }
+
+    pub fn resolve(
+        cwd: Option<&std::path::Path>,
+        env: &[(String, String)],
+        cmd_key: &str,
+        args_key: &str,
+        default_args: &[&str],
+        native_program: impl FnOnce() -> Result<String, String>,
+    ) -> Result<Self, String> {
+        let (program, args, integrated) = match nexus_harness_core::resolve_acp_cmd_override(
+            cmd_key,
+            args_key,
+            default_args,
+            env,
+        ) {
+            Some((program, args)) => (program, args, false),
+            None => (
+                native_program()?,
+                default_args.iter().map(|s| s.to_string()).collect(),
+                true,
+            ),
+        };
+        Ok(Self {
+            command: HarnessCommand {
+                program,
+                args,
+                cwd: cwd.map(|p| p.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            integrated,
+        })
+    }
+
+    pub async fn spawn(&self, engine: &AcpEngine) -> Result<(), NexusError> {
+        if self.integrated {
+            let harness = engine.harness.as_ref().ok_or_else(|| {
+                NexusError::Adapter("integrated ACP requires a harness identity".into())
+            })?;
+            let probe = engine.cli_probe(&self.command.program, &self.command);
+            nexus_common::acp_bundle::check_native(harness.as_str(), probe)
+                .await
+                .map_err(NexusError::Adapter)?;
+        }
+        engine.spawn_and_initialize(&self.command).await
+    }
+}
+
 /// Explicit trusted permission to execute same-process workspace bootstrap. This does not
 /// remove existing process credentials, configuration or user hooks, and is not a sandbox.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -3048,6 +3109,35 @@ impl AcpEngine {
         }
     }
 
+    /// Build a CLI probe with the same provider homes, identity scrubbing and cwd as ACP.
+    /// The caller supplies probe arguments; never forward ACP arguments to a version check.
+    pub fn cli_probe(&self, program: &str, cmd: &HarnessCommand) -> Command {
+        self.child_command(program, cmd)
+    }
+
+    fn child_command(&self, program: &str, cmd: &HarnessCommand) -> Command {
+        let mut command = Command::new(program);
+        #[cfg(target_os = "linux")]
+        // SAFETY: the keyring helper issues one async-signal-safe SYS_keyctl syscall.
+        unsafe {
+            command.pre_exec(nexus_common::isolate_child_session_keyring_for_pre_exec);
+        }
+        if let Some(cwd) = &cmd.cwd {
+            command.current_dir(cwd);
+        }
+        // Reapply only the launch's explicit runtime identity and provider home, never a
+        // stale Nexus identity from the daemon or the operator shell.
+        scrub_inherited_identity_env(&mut command);
+        for key in &self.env_remove {
+            command.env_remove(key);
+        }
+        for (key, value) in &cmd.env {
+            command.env(key, value);
+        }
+        command.kill_on_drop(true);
+        command
+    }
+
     /// Spawn `cmd`, wire the SDK client over its stdio, and complete the ACP `initialize`
     /// handshake. On success the live connection handle is stored for subsequent
     /// `session/new` / `session/prompt`. Idempotent guard: a second call while already
@@ -3077,39 +3167,14 @@ impl AcpEngine {
             resolve_acp_spawn_command(scope_label, cmd, &self.memory_limits).await?;
 
         let preview = cmd.preview();
-        let mut command = Command::new(&spawn_program);
+        let mut command = self.child_command(&spawn_program, cmd);
         command
             .args(&spawn_args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         #[cfg(unix)]
-        {
-            command.process_group(0);
-            #[cfg(target_os = "linux")]
-            // SAFETY: `isolate_child_session_keyring_for_pre_exec` issues a single async-signal-safe `SYS_keyctl` syscall.
-            unsafe {
-                command.pre_exec(nexus_common::isolate_child_session_keyring_for_pre_exec);
-            }
-        }
-        if let Some(cwd) = &cmd.cwd {
-            command.current_dir(cwd);
-        }
-        // Drop any identity/harness-home state inherited from the daemon or operator shell before
-        // applying this runtime's explicit env. A launched agent must authenticate as itself, never
-        // as whichever agent last registered in the parent process environment.
-        scrub_inherited_identity_env(&mut command);
-        // Strip adapter-declared ambient env vars before applying explicit per-child overrides.
-        for key in &self.env_remove {
-            command.env_remove(key);
-        }
-        // Per-child env overrides. Used by the hermetic tests to script the fake harness's reply
-        // without a process-global env race, and by real launches to inject the runtime identity.
-        for (k, v) in &cmd.env {
-            command.env(k, v);
-        }
-        // Don't leave a zombie if the parent task is dropped mid-handshake.
-        command.kill_on_drop(true);
+        command.process_group(0);
 
         // Capture configured authority before spawn/initialize can await. Re-resolving this path
         // after initialization could grant a different directory if a symlink was retargeted.
