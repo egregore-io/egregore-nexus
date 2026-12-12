@@ -2232,6 +2232,7 @@ dependencies = [
 name = "nexus-store"
 version = "0.2.5"
 dependencies = [
+ "base64",
  "egregore-nexus-common",
  "libsql",
  "libsql-sys",

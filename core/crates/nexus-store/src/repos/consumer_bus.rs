@@ -2,6 +2,7 @@
 //! The caller identity comes from verified daemon IPC, never from an envelope field.
 use crate::repos::sessions::{get_opt_text, get_text};
 use crate::{error::store_err, Store, WriteTxn};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use libsql::params;
 use nexus_common::{
     input_receipt::sha256_hex_parts, new_binding_id, new_message_id, NexusError as E,
@@ -11,6 +12,9 @@ use serde_json::{json, Value};
 const DAY: i64 = 86_400_000;
 const DEFAULT_TTL: i64 = 1_800_000;
 
+/// Supplied by the daemon only. The ledger never renders application bytes.
+type Adapter<'a> = dyn Fn(&str, &Value) -> Result<Value, E> + Sync + 'a;
+
 pub struct Principal<'a> {
     pub owner: &'a str,
     pub name: &'a str,
@@ -18,6 +22,8 @@ pub struct Principal<'a> {
     pub system: bool,
     pub peer: bool,
     pub agent: Option<&'a str>,
+    pub runtime: Option<&'a str>,
+    pub adapter: Option<&'a Adapter<'a>>,
 }
 impl<'a> Principal<'a> {
     pub fn consumer(owner: &'a str, name: &'a str) -> Self {
@@ -28,6 +34,8 @@ impl<'a> Principal<'a> {
             system: false,
             peer: false,
             agent: None,
+            runtime: None,
+            adapter: None,
         }
     }
 }
@@ -148,6 +156,11 @@ async fn expire(tx: &WriteTxn, now: i64) -> Result<(), E> {
     .await?;
     tx.execute("DELETE FROM bus_dead WHERE expired<=?1", params![now - DAY])
         .await?;
+    tx.execute(
+        "UPDATE bus_positions SET leased_until=NULL WHERE leased_until<=?1",
+        params![now],
+    )
+    .await?;
     Ok(())
 }
 async fn execute(
@@ -171,8 +184,8 @@ async fn execute(
         if !who.operator && name != who.name {
             return Err(E::Unauthorized);
         }
-        if let Some((owner, _)) = consumer(tx, name).await? {
-            if owner != who.owner {
+        if let Some((owner, existing)) = consumer(tx, name).await? {
+            if owner != who.owner || who.agent.is_some_and(|a| a != existing) {
                 return Err(E::Unauthorized);
             }
             if p.get("ttlMs").is_some() {
@@ -183,16 +196,22 @@ async fn execute(
                 .await?;
             }
         } else {
-            tx.execute(
-                "INSERT INTO bus_consumers(name,owner,consumer,ttl) VALUES(?1,?2,?3,?4)",
+            let changed=tx.execute(
+                "INSERT INTO bus_consumers(name,owner,consumer,ttl,runtime) VALUES(?1,?2,?3,?4,?5)
+                ON CONFLICT(consumer) DO UPDATE SET name=excluded.name,runtime=excluded.runtime,
+                   ttl=coalesce(?6,bus_consumers.ttl)
+                WHERE bus_consumers.owner=excluded.owner",
                 params![
                     name,
                     who.owner,
                     who.agent.map(str::to_owned).unwrap_or_else(new_binding_id),
-                    ttl
+                    ttl,who.runtime,p.get("ttlMs").and_then(Value::as_i64)
                 ],
             )
             .await?;
+            if changed == 0 {
+                return Err(E::Unauthorized);
+            }
         }
         return Ok(json!({"name":name,"registered":true}));
     }
@@ -205,8 +224,8 @@ async fn execute(
             .filter(|s| matches!(*s, "normal" | "ephemeral"))
             .ok_or_else(|| invalid("channelType required"))?;
         tx.execute(
-            "INSERT OR IGNORE INTO bus_channels VALUES (?1,?2,?3)",
-            params![ch, kind, who.owner],
+            "INSERT OR IGNORE INTO bus_channels(channel,kind,owner,created_at) VALUES (?1,?2,?3,?4)",
+            params![ch, kind, who.owner,now],
         )
         .await?;
         if one(tx
@@ -247,8 +266,14 @@ async fn execute(
         let mut rows=tx.query("SELECT seq,envelope,expires FROM bus_latest WHERE channel=?1 AND seq>?2 ORDER BY seq LIMIT ?3",params![channel,cursor,limit]).await?;
         let mut values = vec![];
         let mut last = cursor;
+        let mut bytes = 0;
         while let Some(r) = rows.next().await.map_err(store_err)? {
-            let mut v = decode(&get_text(&r, 1)?)?;
+            let raw = get_text(&r, 1)?;
+            bytes += raw.len();
+            if bytes > 2 * 1024 * 1024 && !values.is_empty() {
+                break;
+            }
+            let mut v = decode(&raw)?;
             last = r.get(0).map_err(store_err)?;
             v["sequence"] = json!(last);
             v["expiresAt"] = json!(r.get::<i64>(2).map_err(store_err)?);
@@ -277,7 +302,7 @@ async fn execute(
         "subscribe" => {
             let ch = channel.ok_or_else(|| invalid("channel required"))?;
             let group = field(&p, "group")?.map(label).transpose()?;
-            tx.execute("INSERT INTO bus_subscribers VALUES (?1,?2,?3) ON CONFLICT(channel,consumer) DO UPDATE SET team=excluded.team",params![ch,c.as_str(),group]).await?;
+            tx.execute("INSERT INTO bus_subscribers(channel,consumer,team,subscribed_at) VALUES (?1,?2,?3,?4) ON CONFLICT(channel,consumer) DO UPDATE SET team=excluded.team",params![ch,c.as_str(),group,now]).await?;
             Ok(json!({"subscribed":true,"channel":ch}))
         }
         "receive" => receive(tx, &c, &p, channel, now, limit).await,
@@ -301,8 +326,14 @@ async fn send(
         return Err(invalid("provide exactly one of to or channel"));
     }
     let payload = field(p, "payload")?.ok_or_else(|| invalid("payload required"))?;
-    if payload.len() > 1024 * 1024 || p["headers"].to_string().len() > 16384 {
+    if payload.len() > 1024 * 1024
+        || p["headers"].to_string().len() > 16384
+        || p.to_string().len() > 2 * 1024 * 1024
+    {
         return Err(invalid("envelope too large"));
+    }
+    if STANDARD.decode(payload).is_err() {
+        return Err(invalid("invalid base64 payload"));
     }
     let key = field(p, "idempotencyKey")?;
     let fingerprint = sha256_hex_parts(&[&p.to_string()]);
@@ -333,10 +364,11 @@ async fn send(
     v["origin"] = json!(who.name);
     v["acceptedAt"] = json!(now);
     let mut count = 0;
+    let mut wake = vec![];
+    let mut retain = DAY;
     if ephemeral {
         let k = field(p, "key")?
-            .map(label)
-            .transpose()?
+            .filter(|key| !key.is_empty() && key.len() <= 512)
             .ok_or_else(|| invalid("latest-value channel requires key"))?;
         tx.execute(
             "INSERT OR REPLACE INTO bus_latest(channel,k,envelope,expires) VALUES(?1,?2,?3,?4)",
@@ -346,9 +378,9 @@ async fn send(
     } else {
         let mut rows = tx
             .query(
-                "SELECT c.consumer,c.ttl,s.team FROM bus_consumers c
+                "SELECT c.consumer,c.ttl,s.team,c.runtime FROM bus_consumers c
               LEFT JOIN bus_subscribers s ON s.consumer=c.consumer AND s.channel=?2
-              WHERE c.name=?1 OR s.channel=?2 ORDER BY c.consumer",
+              WHERE c.name=?1 OR s.channel=?2 ORDER BY c.high_water,c.consumer",
                 params![to, channel],
             )
             .await?;
@@ -358,41 +390,62 @@ async fn send(
             if get_opt_text(&r, 2)?.is_some_and(|g| !groups.insert(g)) {
                 continue;
             }
-            recipients.push((get_text(&r, 0)?, r.get::<i64>(1).map_err(store_err)?));
+            recipients.push((
+                get_text(&r, 0)?,
+                r.get::<i64>(1).map_err(store_err)?,
+                get_opt_text(&r, 3)?,
+            ));
         }
         drop(rows);
         if recipients.is_empty() && to.is_some() {
             return Err(E::NotFound("destination consumer".into()));
         }
-        for (consumer, default) in recipients {
-            v["ttlMs"] = json!(if p.get("ttlMs").is_some() {
+        for (consumer, default, runtime) in recipients {
+            let effective = if p.get("ttlMs").is_some() {
                 ttl
             } else {
                 default
-            });
+            };
+            retain = retain.max(effective);
+            v["ttlMs"] = json!(effective);
+            // Compatibility messages have per-recipient metadata, the envelope ID stays shared.
+            let (local, state, capsule) = if runtime.is_some() {
+                let local = new_message_id().0;
+                let adapter = who
+                    .adapter
+                    .ok_or_else(|| invalid("native delivery adapter unavailable"))?;
+                let capsule = adapter(&local, &v)?;
+                wake.push(json!([local, consumer]));
+                (local, "pending", capsule)
+            } else {
+                (id.clone(), "queued", json!({"busEnvelope":v}))
+            };
             tx.execute(
                 "INSERT INTO delivery_obligations
-             (message_id,recipient_agent_id,payload_json,dedupe_key,state,created_at,updated_at)
-             VALUES(?1,?2,?3,?4,'queued',?5,?5)",
+             (message_id,recipient_agent_id,payload_json,dedupe_key,state,created_at,updated_at,recipient_runtime_id)
+             VALUES(?1,?2,?3,?4,?6,?5,?5,?7)",
                 params![
-                    id.as_str(),
+                    local,
                     consumer.as_str(),
-                    json!({"busEnvelope":v}).to_string(),
+                    capsule.to_string(),
                     format!("{id}:{consumer}"),
-                    now
+                    now,state,runtime
                 ],
             )
             .await?;
             count += 1;
         }
     }
-    let result = json!({"id":id,"messageId":id,"admitted":true,"fanout":count});
+    let mut result = json!({"id":id,"messageId":id,"admitted":true,"fanout":count});
     if let Some(k) = key {
         tx.execute(
             "INSERT INTO bus_receipts VALUES(?1,?2,?3,?4,?5)",
-            params![who.owner, k, fingerprint, result.to_string(), now + DAY],
+            params![who.owner, k, fingerprint, result.to_string(), now + retain],
         )
         .await?;
+    }
+    if !wake.is_empty() {
+        result["rehydrate"] = Value::Array(wake);
     }
     Ok(result)
 }
@@ -510,7 +563,7 @@ async fn dlq(
     if matches!(action, "list" | "peek") {
         let mut rows = tx
             .query(
-                "SELECT seq,id,message_id,attempt,expired,reason,
+                "SELECT seq,id,coalesce(json_extract(capsule,'$.busEnvelope.messageId'),message_id),attempt,expired,reason,
             CASE WHEN ?1 THEN capsule END FROM bus_dead WHERE consumer=?2 AND seq>?3
             AND (NOT ?1 OR id IN (SELECT value FROM json_each(?4))) ORDER BY seq LIMIT ?5",
                 params![
@@ -566,7 +619,7 @@ async fn dlq(
             )
             .await?;
         while let Some(r) = rows.next().await.map_err(store_err)? {
-            rehydrate.push(get_text(&r, 0)?)
+            rehydrate.push(json!([get_text(&r, 0)?, c]))
         }
         drop(rows);
         tx.execute(

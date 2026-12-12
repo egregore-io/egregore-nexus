@@ -3,17 +3,17 @@
 CREATE TABLE IF NOT EXISTS bus_consumers(
   name TEXT PRIMARY KEY, owner TEXT NOT NULL, consumer TEXT UNIQUE NOT NULL,
   ttl INTEGER NOT NULL DEFAULT 1800000, cursor INTEGER NOT NULL DEFAULT 0,
-  high_water INTEGER NOT NULL DEFAULT 0
+  high_water INTEGER NOT NULL DEFAULT 0, runtime TEXT
 );
 CREATE TABLE IF NOT EXISTS bus_channels(
   channel TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('normal','ephemeral')),
-  owner TEXT NOT NULL
+  owner TEXT NOT NULL, project TEXT, created_at INTEGER
 );
-INSERT OR IGNORE INTO bus_channels VALUES
+INSERT OR IGNORE INTO bus_channels(channel,kind,owner) VALUES
  ('sys.agent.status','ephemeral','system'), ('sys.agent.lifecycle','ephemeral','system'),
  ('sys.link.status','ephemeral','system'), ('sys.runtime.model','ephemeral','system');
 CREATE TABLE IF NOT EXISTS bus_subscribers(
-  channel TEXT NOT NULL, consumer TEXT NOT NULL, team TEXT,
+  channel TEXT NOT NULL, consumer TEXT NOT NULL, team TEXT, subscribed_at INTEGER,
   PRIMARY KEY(channel,consumer)
 );
 CREATE TABLE IF NOT EXISTS bus_positions(
@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS bus_positions(
 );
 CREATE INDEX IF NOT EXISTS bus_receive ON bus_positions(consumer,seq);
 CREATE INDEX IF NOT EXISTS bus_expire ON bus_positions(expires);
+CREATE INDEX IF NOT EXISTS bus_leases ON bus_positions(leased_until) WHERE leased_until IS NOT NULL;
 CREATE TABLE IF NOT EXISTS bus_dead(
   seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, message_id TEXT NOT NULL,
   consumer TEXT NOT NULL, runtime TEXT, capsule TEXT NOT NULL, dedupe TEXT NOT NULL,

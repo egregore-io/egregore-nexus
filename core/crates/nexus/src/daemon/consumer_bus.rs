@@ -3,7 +3,10 @@
 use super::{app::AppState, daemon_ipc::GATEWAY_SERVICE_SESSION_ID, device_authority, routing};
 use crate::error::{contract_to_rpc, invalid_params, nexus_error_to_rpc, unauthorized};
 use nexus_common::{now, NexusError};
-use nexus_contracts::{AgentId, Caller, Kind, RpcError};
+use nexus_contracts::{
+    AgentId, Caller, DeliveryTiming, Kind, Message, MessageId, ProjectId, Provenance, RpcError,
+    Scope, TopicId,
+};
 use nexus_store::repos::{
     consumer_bus::{ConsumerBus, Principal},
     Agents, Sessions,
@@ -76,11 +79,25 @@ pub(super) async fn route(
             return Err(unauthorized("recipient changed during peer delivery"));
         }
     }
+    let registration;
     if let Some(agent) = &target {
         let aid = agent.agent_id.as_str();
         who.agent = Some(aid);
         if op == "register" && !operator && owner != aid {
             return Err(unauthorized("consumer belongs to another identity"));
+        }
+        if op == "register" {
+            who.owner = aid;
+            registration = Sessions::new(&state.store)
+                .find_by_agent_id(aid)
+                .await
+                .map_err(db)?;
+            if !registration
+                .as_ref()
+                .is_some_and(AppState::is_externally_drained_session)
+            {
+                who.runtime = Some(registration.as_ref().map_or(aid, |r| &r.session_id.0));
+            }
         }
         if op == "send" {
             if p.get("channel").is_some() || agent.disabled_at.is_some() {
@@ -145,20 +162,49 @@ pub(super) async fn route(
             }
         }
     }
+    let at = now();
+    let adapt = |local: &str, envelope: &Value| {
+        let topic = envelope["channel"]
+            .as_str()
+            .ok_or_else(|| NexusError::Invalid("expected native topic".into()))?;
+        let message = Message {
+            id: MessageId(local.into()),
+            project: ProjectId(caller.project.clone()),
+            from: caller.name.clone(),
+            scope: Scope::Topic,
+            thread: None,
+            topic: Some(TopicId(topic.into())),
+            body: nexus_bus::agent::render(envelope).map_err(|e| NexusError::Invalid(e.message))?,
+            summary: None,
+            provenance: Provenance {
+                from: caller.name.clone(),
+                kind: kind.unwrap_or(if operator { Kind::Human } else { Kind::Agent }),
+                locality: caller.locality,
+                access: caller.access.clone(),
+                thread: None,
+                topic: Some(topic.into()),
+                stamp: None,
+            },
+            created_at: at,
+            auto_reply: false,
+        };
+        let timing = if envelope["headers"]["priority"] == "urgent" {
+            DeliveryTiming::default()
+        } else {
+            DeliveryTiming::YieldTurn
+        };
+        Ok(json!({"message":message,"deliveryTiming":timing,"busEnvelope":envelope}))
+    };
+    who.adapter = Some(&adapt);
     let mut reply = ConsumerBus::new(&state.store)
-        .request(who, op, p, now())
+        .request(who, op, p, at)
         .await
         .map_err(db)?;
     if let Some(ids) = reply.as_object_mut().and_then(|v| v.remove("rehydrate")) {
-        if let Some(agent) = target {
-            for id in ids
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
+        for pair in ids.as_array().into_iter().flatten() {
+            if let (Some(id), Some(consumer)) = (pair[0].as_str(), pair[1].as_str()) {
                 state
-                    .rehydrate_requeued_agent(id, &agent.agent_id)
+                    .rehydrate_requeued_agent(id, consumer)
                     .await
                     .map_err(db)?;
             }

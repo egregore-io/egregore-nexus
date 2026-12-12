@@ -89,8 +89,10 @@ def matrix_case(runtime, harness, mode, root, children):
                NEXUS_GATEWAY_DB=f"file:{db}", NEXUS_GATEWAY_PORT=str(port),
                NEXUS_GATEWAY_BIND="127.0.0.1", HOST="127.0.0.1", PORT=str(port),
                RUST_MIN_STACK="33554432", PATH=f"{executable.parent}:{os.environ['PATH']}")
-    if harness == "codex" and mode == "headless" and not shutil.which("codex-acp", path=env["PATH"]):
-        raise GateFailure("codex-acp missing in validator PATH")
+    if harness == "codex" and mode == "headless":
+        bridge = env.get("NEXUS_CODEX_ACP_CMD") or "codex-acp"
+        if not shutil.which(bridge, path=env["PATH"]):
+            raise GateFailure("provide codex-acp on PATH or set NEXUS_CODEX_ACP_CMD")
 
     def spawn(args, cwd):
         child = subprocess.Popen(args, env=env, cwd=cwd, start_new_session=True,
@@ -162,7 +164,7 @@ def main():
     args = parser.parse_args()
     if not any(Path(p).is_file() for p in ("/.dockerenv", "/run/.containerenv")):
         parser.error("run inside a disposable Linux validator")
-    if any(k.startswith("NEXUS_") for k in os.environ):
+    if any(k.startswith("NEXUS_") and k != "NEXUS_CODEX_ACP_CMD" for k in os.environ):
         parser.error("start with a clean validator environment, not an existing Nexus session")
     if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0):  # PR_SET_CHILD_SUBREAPER
         parser.error("cannot adopt detached test processes")
