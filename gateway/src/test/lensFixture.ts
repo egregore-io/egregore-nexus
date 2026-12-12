@@ -65,3 +65,32 @@ export async function expectLensRoundtrip(ws: WebSocket) {
   expect(data.toString()).toBe("Lens request");
   expect(binary).toBe(false);
 }
+
+// Advance only intervals: exercise real client, relay and Lens sockets while
+// keeping the fixture's session clock and ordinary I/O timeouts untouched.
+export async function expectIdleLens(connect: () => WebSocket, dropPongs = false) {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    const ws = connect();
+    let pings = 0;
+    let healthy = true;
+    ws.on("ping", (data) => {
+      pings++;
+      if (dropPongs && healthy) ws.pong(data);
+    });
+    await expectLensRoundtrip(ws);
+    for (let i = 1; i <= 4; i++) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      await vi.waitFor(() => expect(pings).toBe(i), { timeout: 500, interval: 10 });
+    }
+    expect(ws.readyState).toBe(WebSocket.OPEN);
+    if (dropPongs) {
+      healthy = false;
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(() => expect(ws.readyState).toBe(WebSocket.CLOSED));
+    }
+    return ws;
+  } finally {
+    vi.useRealTimers();
+  }
+}

@@ -49,7 +49,7 @@ import {
   NodeTlsCertManager,
 } from "./acmeTlsAlpn01";
 import { seedSignedUpOwner } from "../../test/ownerFixture";
-import { expectLensRoundtrip, startLensFixture } from "../../test/lensFixture";
+import { expectIdleLens, startLensFixture } from "../../test/lensFixture";
 import { once } from "node:events";
 
 const tempDirs: string[] = [];
@@ -737,9 +737,10 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
       const bad = connect(origin);
       await expect(once(bad, "open")).rejects.toThrow("403");
     }
-    const ws = connect(h.expectedPublicUrl);
+    const ws = await expectIdleLens(() => connect(h.expectedPublicUrl));
     cleanups.push(() => ws.terminate());
-    await expectLensRoundtrip(ws);
+    expect((await get("/lens/assets/main-aBC3D-89.css", lens.cookie)).headers["cache-control"])
+      .toBe("private, max-age=31536000, immutable");
     const ended = once(ws, "close");
     const logout = await httpsOverSniTap({
       tapPort, hostname: h.subdomainHost, caCertPem: ca.caCertPem,
@@ -754,7 +755,7 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
     expect((await get("/lens/", scoped.cookiePair)).status).toBe(403);
     expect((await get("/lens/assets/app.js", scoped.cookiePair)).status).toBe(403);
     await expect(once(connect(h.expectedPublicUrl, scoped.cookiePair), "open")).rejects.toThrow("403");
-    expect(lens.requests).toHaveLength(2);
+    expect(lens.requests).toHaveLength(3);
   });
 
   it("RED-1: proves relay sees only opaque TLS ciphertext end-to-end over HTTPS & WSS while enforcing T-957 auth/CSRF/CSWSH and flipping pairing.ready", async () => {
