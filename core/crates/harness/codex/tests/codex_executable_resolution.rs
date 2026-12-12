@@ -24,6 +24,81 @@ use nexus_harness_codex::{
 };
 
 #[cfg(unix)]
+#[tokio::test]
+async fn t1294_packaged_codex_checks_host_cli_before_open_and_resume() {
+    use std::fs;
+    let here = std::env::current_exe().unwrap();
+    if std::env::var_os("T1294_Codex_CHILD").is_none() {
+        let root = temp_dir("bundle");
+        let child = root.join("bin/test");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("acp/bin")).unwrap();
+        fs::copy(&here, &child).unwrap();
+        fs::write(
+            root.join("acp/manifest.json"),
+            include_str!("../../../nexus-common/src/acp-manifest.json"),
+        )
+        .unwrap();
+        fs::write(root.join("acp/bin/codex-acp.mjs"), "// fixture").unwrap();
+        let status = std::process::Command::new(child)
+            .args([
+                "--exact",
+                "t1294_packaged_codex_checks_host_cli_before_open_and_resume",
+            ])
+            .env_clear()
+            .env("HOME", &root)
+            .env("T1294_Codex_CHILD", "1")
+            .status()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(status.success());
+        return;
+    }
+    let root = here.parent().unwrap().parent().unwrap();
+    let bin = root.join("host");
+    write_executable(
+        &bin.join("node"),
+        "#!/bin/sh\necho started > node-started\nexit 9\n",
+    );
+    let selected = root.join("configured codex");
+    write_executable(
+        &selected,
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo 0.0.1\n",
+    );
+    let mut env = vec![
+        ("PATH".into(), bin.display().to_string()),
+        (NEXUS_CODEX_BIN_ENV.into(), selected.display().to_string()),
+    ];
+    let cmd = codex_command_in_context(Some(root), &env).unwrap();
+    assert_eq!(
+        cmd.args,
+        [root.join("acp/bin/codex-acp.mjs").display().to_string()]
+    );
+    let adapter = CodexAdapter::new(LaunchCtx {
+        cwd: Some(root.display().to_string()),
+        env: env.clone(),
+        ..Default::default()
+    });
+    for err in [
+        adapter.open_session().await.unwrap_err(),
+        adapter.resume("previous").await.unwrap_err(),
+    ] {
+        assert!(err.to_string().contains("0.0.1"), "{err}");
+    }
+    assert!(!root.join("node-started").exists());
+    write_executable(&bin.join("codex-acp"), "#!/bin/sh\nexit 0\n");
+    assert_eq!(
+        codex_command_in_context(Some(root), &env).unwrap().program,
+        bin.join("codex-acp").display().to_string()
+    );
+    env.push(("NEXUS_CODEX_ACP_CMD".into(), "my-bridge".into()));
+    assert_eq!(
+        codex_command_in_context(Some(root), &env).unwrap().program,
+        "my-bridge"
+    );
+}
+
+#[cfg(unix)]
 async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await

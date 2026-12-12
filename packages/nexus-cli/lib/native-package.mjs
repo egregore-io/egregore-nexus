@@ -1,6 +1,6 @@
 import {
-  accessSync, closeSync, constants, copyFileSync, fstatSync, fsyncSync, linkSync,
-  lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, unlinkSync,
+  accessSync, closeSync, constants, copyFileSync, cpSync, fstatSync, fsyncSync, linkSync,
+  lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, rmSync, unlinkSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
@@ -66,6 +66,37 @@ function digest(path) {
     return fail("invalid_binary");
   } finally { if (fd !== undefined) closeSync(fd); }
 }
+
+// Rebuild the exact inventory from disk. Neither extra files nor links are covered
+// by a normal sha256sum --check, and no paths from a manifest should be followed.
+export function acpChecksums(root) {
+  if (!lstatSync(root).isDirectory()) return fail("acp_integrity_mismatch");
+  const required = ["manifest.json", "bin/codex-acp.mjs", "bin/claude-agent-acp.mjs"];
+  const paths = [];
+  for (const path of readdirSync(root)) {
+    if (path === "bin" && lstatSync(join(root, path)).isDirectory()) {
+      for (const name of readdirSync(join(root, path))) paths.push("bin/" + name);
+    } else {
+      paths.push(path);
+    }
+  }
+  if (!required.every(path => paths.includes(path))) return fail("acp_integrity_mismatch");
+  return paths.sort().map(path => {
+    const file = join(root, path);
+    if (!lstatSync(file).isFile()) return fail("acp_integrity_mismatch");
+    if (path === "SHA256SUMS") return "";
+    if (!required.includes(path) && !/^LICENSE-[@a-zA-Z0-9._-]+$/.test(path)) return fail("acp_integrity_mismatch");
+    return `${digest(file)}  ${path}\n`;
+  }).join("");
+}
+
+export function verifiedAcp(root, expected) {
+  try {
+    const checksums = acpChecksums(root);
+    return createHash("sha256").update(checksums).digest("hex") === expected
+      && digest(join(root, "SHA256SUMS")) === expected;
+  } catch { return false; }
+}
 function runtime() {
   return {
     platform: process.platform,
@@ -98,14 +129,18 @@ export function selectedNativePackage({ packageRoot, ...host } = {}) {
     return fail("platform_mismatch");
   }
   const integrity = metadata(join(root, "integrity.json"));
-  if (Object.keys(integrity).sort().join(",") !== "sha256,target,version"
+  if (Object.keys(integrity).sort().join(",") !== "acpSha256,sha256,target,version"
     || integrity.version !== version || integrity.target !== target
+    || typeof integrity.acpSha256 !== "string" || !/^[a-f0-9]{64}$/.test(integrity.acpSha256)
     || typeof integrity.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(integrity.sha256)) {
     return fail("invalid_integrity");
   }
   const binary = join(root, "bin", platform === "win32" ? "nexus.exe" : "nexus");
   if (!executable(binary, platform) || digest(binary) !== integrity.sha256) return fail("integrity_mismatch");
-  return Object.freeze({ name, version, target, binary, sha256: integrity.sha256, platform });
+  const acp = join(root, "acp");
+  if (!verifiedAcp(acp, integrity.acpSha256)) return fail("acp_integrity_mismatch");
+  return Object.freeze({ name, version, target, binary, sha256: integrity.sha256, platform,
+    acp, acpSha256: integrity.acpSha256 });
 }
 
 function compatibilityPath(packageRoot, selected) {
@@ -113,7 +148,9 @@ function compatibilityPath(packageRoot, selected) {
 }
 function verifiedCompatibility(path, selected) {
   if (!executable(path, selected.platform)) return false;
-  try { return digest(path) === selected.sha256; } catch { return false; }
+  try {
+    return digest(path) === selected.sha256 && verifiedAcp(join(dirname(path), "acp"), selected.acpSha256);
+  } catch { return false; }
 }
 
 /** Explicit override is intentional; a missing npm platform dependency never falls back to Cargo. */
@@ -145,6 +182,9 @@ export function materializeNativeBinary({
     if (!lstatSync(directory).isDirectory() || lstatSync(directory).isSymbolicLink()) return fail("invalid_native_directory");
   }
   const temporary = join(dirname(compatibility), `.nexus-${randomUUID()}.tmp`);
+  const acp = join(dirname(compatibility), "acp");
+  const staged = temporary + ".acp";
+  const backup = temporary + ".previous";
   let fd;
   try {
     try { operations.linkSync(selected.binary, temporary); }
@@ -154,9 +194,23 @@ export function materializeNativeBinary({
     }
     if (!executable(temporary, selected.platform) || digest(temporary) !== selected.sha256) return fail("integrity_mismatch");
     fd = openSync(temporary, "r+"); fsyncSync(fd); closeSync(fd); fd = undefined;
-    // Never copy into/truncate the old file: an old updater or daemon can still execute its inode.
-    operations.renameSync(temporary, compatibility);
-    if (!verifiedCompatibility(compatibility, selected)) return fail("integrity_mismatch");
+    cpSync(selected.acp, staged, { recursive: true, force: false, errorOnExist: true });
+    if (!verifiedAcp(staged, selected.acpSha256)) return fail("acp_integrity_mismatch");
+    const previous = lstatSync(acp, { throwIfNoEntry: false });
+    if (previous && !previous.isDirectory()) return fail("invalid_native_directory");
+    if (previous) renameSync(acp, backup);
+    let installed = false;
+    try {
+      renameSync(staged, acp);
+      installed = true;
+      // Commit the new runtime by atomically replacing the captured binary inode.
+      operations.renameSync(temporary, compatibility);
+    } catch (error) {
+      if (installed) rmSync(acp, { recursive: true, force: true });
+      if (previous) renameSync(backup, acp);
+      throw error;
+    }
+    if (previous) rmSync(backup, { recursive: true });
     return compatibility;
   } catch (error) {
     if (error instanceof NativePackageError) throw error;
@@ -164,5 +218,6 @@ export function materializeNativeBinary({
   } finally {
     if (fd !== undefined) closeSync(fd);
     try { unlinkSync(temporary); } catch { /* Exclusive temporary may already have been renamed. */ }
+    rmSync(staged, { recursive: true, force: true });
   }
 }

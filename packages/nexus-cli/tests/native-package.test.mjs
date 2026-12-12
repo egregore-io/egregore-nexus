@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { materializeNativeBinary, resolveNativeBinary, selectedNativePackage } from "../lib/native-package.mjs";
 import { platformTarget } from "../lib/platform-target.mjs";
+import { acpFixture } from "./acp-fixture.mjs";
 
 const currentHost = {
   platform: process.platform, arch: process.arch,
@@ -40,7 +41,8 @@ function fixture(host = currentHost) {
     ...(host.platform === "linux" ? { libc: ["glibc"] } : {}) };
   writeFileSync(join(optional, "package.json"), JSON.stringify(manifest));
   writeFileSync(binary, bytes); chmodSync(binary, 0o755);
-  const integrity = { version: "0.2.4", target, sha256: createHash("sha256").update(bytes).digest("hex") };
+  const integrity = { version: "0.2.4", target, sha256: createHash("sha256").update(bytes).digest("hex"),
+    acpSha256: acpFixture(join(optional, "acp")) };
   writeFileSync(join(optional, "integrity.json"), JSON.stringify(integrity));
   return { directory, packageRoot, optional, binary, compatibility, bytes, manifest, integrity,
     options: { packageRoot, ...host }, close: () => rmSync(directory, { recursive: true, force: true }) };
@@ -61,7 +63,78 @@ for (const host of hosts) test(`selects and verifies only ${platformTarget(host)
     assert.equal(existsSync(f.compatibility), false); // --ignore-scripts has no materialized facade binary.
     assert.equal(materializeNativeBinary(f.options), f.compatibility);
     assert.deepEqual(readFileSync(f.compatibility), f.bytes);
+    assert.equal(acpFixture(join(dirname(f.compatibility), "acp"), "original", true), f.integrity.acpSha256);
     assert.equal(resolveNativeBinary({ ...f.options, env: {} }), f.compatibility);
+  } finally { f.close(); }
+});
+
+test("refuses missing, stale, or extra ACP files before replacing a captured runtime", () => {
+  const f = fixture();
+  try {
+    oldCompatibility(f);
+    const root = join(f.optional, "acp");
+    for (const tamper of [
+      () => rmSync(join(root, "bin/codex-acp.mjs")),
+      () => writeFileSync(join(root, "manifest.json"), "{}"),
+      () => acpFixture(root, "stale"),
+      () => writeFileSync(join(root, "bin/claude"), "unwanted CLI"),
+    ]) {
+      acpFixture(root);
+      tamper();
+      assert.throws(() => materializeNativeBinary(f.options), code("acp_integrity_mismatch"));
+      assert.equal(readFileSync(f.compatibility, "utf8"), "old-running-binary");
+    }
+  } finally { f.close(); }
+});
+
+test("a damaged compatibility adapter selects the intact platform runtime until repaired", () => {
+  const f = fixture();
+  try {
+    const captured = materializeNativeBinary(f.options);
+    const file = join(dirname(captured), "acp/bin/codex-acp.mjs");
+    rmSync(file);
+    if (process.platform !== "win32") symlinkSync(join(f.optional, "acp/bin/codex-acp.mjs"), file);
+    assert.equal(resolveNativeBinary({ ...f.options, env: {} }), f.binary);
+    assert.equal(materializeNativeBinary(f.options), captured);
+    assert.equal(resolveNativeBinary({ ...f.options, env: {} }), captured);
+  } finally { f.close(); }
+});
+
+test("failed replacement restores the old adapter tree; upgrade and rollback follow the exact package", () => {
+  const f = fixture();
+  try {
+    const captured = materializeNativeBinary(f.options);
+    const installed = join(dirname(captured), "acp");
+    function select(revision) {
+      const version = revision === "original" ? "0.2.4" : "0.2.5";
+      const bytes = revision === "original" ? f.bytes : Buffer.from("new-binary");
+      const acpSha256 = acpFixture(join(f.optional, "acp"), revision);
+      rmSync(f.binary); // Simulate npm replacing the source inode, not truncating the old hard link.
+      writeFileSync(f.binary, bytes, { mode: 0o755 });
+      writeFileSync(join(f.packageRoot, "package.json"), JSON.stringify({
+        name: "@egregore/nexus-cli", version, optionalDependencies: { [f.manifest.name]: version },
+      }));
+      writeFileSync(join(f.optional, "package.json"), JSON.stringify({ ...f.manifest, version }));
+      writeFileSync(join(f.optional, "integrity.json"), JSON.stringify({
+        ...f.integrity, version, acpSha256, sha256: createHash("sha256").update(bytes).digest("hex"),
+      }));
+    }
+    select("upgraded");
+    assert.throws(() => materializeNativeBinary({ ...f.options, operations: {
+      linkSync, copyFileSync, renameSync() {
+        acpFixture(installed, "upgraded", true);
+        throw new Error("binary replacement failed");
+      },
+    } }), code("materialization_failed"));
+    assert.deepEqual(readFileSync(captured), f.bytes);
+    acpFixture(installed, "original", true);
+    assert.equal(materializeNativeBinary(f.options), captured);
+    assert.equal(readFileSync(captured, "utf8"), "new-binary");
+    acpFixture(installed, "upgraded", true);
+    select("original");
+    assert.equal(materializeNativeBinary(f.options), captured);
+    assert.deepEqual(readFileSync(captured), f.bytes);
+    acpFixture(installed, "original", true);
   } finally { f.close(); }
 });
 
@@ -164,7 +237,8 @@ test("EXDEV uses an exclusive temporary copy; copy/rename failures preserve the 
         materializeNativeBinary({ ...f.options, operations });
         assert.deepEqual(readFileSync(f.compatibility), f.bytes);
       }
-      assert.deepEqual(readdirSync(dirname(f.compatibility)), [process.platform === "win32" ? "nexus.exe" : "nexus"]);
+      assert.deepEqual(readdirSync(dirname(f.compatibility)).sort(),
+        [...(failure ? [] : ["acp"]), process.platform === "win32" ? "nexus.exe" : "nexus"]);
     } finally { f.close(); }
   }
 });

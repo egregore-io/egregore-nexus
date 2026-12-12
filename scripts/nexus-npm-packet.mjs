@@ -1,7 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createReadStream, lstatSync, readdirSync } from 'node:fs';
+import { createReadStream, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { verifiedAcp } from '../packages/nexus-cli/lib/native-package.mjs';
 import { facade, gateway, nativeTargets, releasePackageNames, tarballName, umbrella, usesPlatformPackages } from './nexus-npm-release-layout.mjs';
 
 const [directory, version] = process.argv.slice(2);
@@ -13,6 +15,22 @@ if (JSON.stringify(found) !== JSON.stringify([...files].sort())) throw new Error
 
 function entry(archive, file, encoding = 'utf8') {
   return execFileSync('tar', ['-xOzf', archive, `package/${file}`], { encoding, maxBuffer: 192 * 1024 * 1024 });
+}
+
+// Check the actual tarball, including reused native artifacts, against this release's pins.
+function verifyAdapters(archive, expected) {
+  const temp = mkdtempSync(join(tmpdir(), 'nexus-packet-'));
+  try {
+    execFileSync('tar', ['-xzf', archive, '-C', temp, 'package/acp']);
+    const acp = join(temp, 'package/acp');
+    const pinned = readFileSync(new URL('../core/crates/nexus-common/src/acp-manifest.json', import.meta.url), 'utf8');
+    if (!verifiedAcp(acp, expected)
+        || readFileSync(join(acp, 'manifest.json'), 'utf8').replaceAll('\r\n', '\n') !== pinned.replaceAll('\r\n', '\n')) {
+      throw new Error(`${archive} has missing or mismatched ACP adapters`);
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
 }
 
 const packages = [];
@@ -45,6 +63,7 @@ for (const [index, name] of names.entries()) {
       const [os, cpu] = target.split('-');
       const executable = `bin/nexus${os === 'win32' ? '.exe' : ''}`;
       native = JSON.parse(entry(archive, 'integrity.json'));
+      verifyAdapters(archive, native.acpSha256);
       const binary = entry(archive, executable, null);
       if (native.target !== target || native.version !== version || native.sha256 !== createHash('sha256').update(binary).digest('hex')
           || JSON.stringify(manifest.os) !== JSON.stringify([os]) || JSON.stringify(manifest.cpu) !== JSON.stringify([cpu])

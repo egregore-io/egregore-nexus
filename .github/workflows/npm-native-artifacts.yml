@@ -105,7 +105,9 @@ jobs:
       - name: Verify native packager failure contracts
         if: matrix.target == 'linux-x64-gnu'
         shell: bash
-        run: scripts/test-nexus-pack-native-npm
+        run: |
+          scripts/test-nexus-pack-native-npm
+          node --test scripts/nexus-runtime-acp.test.mjs
       - uses: pnpm/action-setup@v4
         if: matrix.target == 'win32-x64-msvc'
         with:
@@ -290,9 +292,13 @@ jobs:
           mkdir -p dist/native
           staging="$(mktemp -d "$RUNNER_TEMP/nexus-release.XXXXXX")"
           trap 'rm -rf "$staging"' EXIT
-          cp -p "$native/nexus" "$staging/nexus"
-          (cd "$staging" && shasum -a 256 nexus > SHA256SUMS)
-          tar -czf "dist/native/$archive" -C "$staging" nexus SHA256SUMS
+          mkdir "$staging/bin"
+          cp -p "$native/nexus" "$staging/bin/nexus"
+          ln -s bin/nexus "$staging/nexus"
+          cp -R "$native/../acp" "$staging/acp"
+          node scripts/stage-acp.mjs --dest "$staging/acp" --verify
+          (cd "$staging" && shasum -a 256 bin/nexus acp/SHA256SUMS > SHA256SUMS)
+          tar -czf "dist/native/$archive" -C "$staging" bin/nexus nexus acp SHA256SUMS
           (cd dist/native && shasum -a 256 "$archive" > "$archive.sha256")
       - uses: actions/upload-artifact@v4
         with:

@@ -33,7 +33,7 @@ use nexus_contracts::{HarnessId, SteerCapability};
 use nexus_agent::adapter::engine::{AcpEngine, HarnessCommand, LaunchCtx};
 use nexus_agent::{Adapter, AdapterInjectError, StreamEvent};
 use nexus_harness_core::{
-    first_non_empty_env_in_context, native_acp_adapter_names, native_npm_runner,
+    first_non_empty_env_in_context, native_npm_runner,
     resolve_acp_cmd_override, resolve_executable_in_context, resolve_harness_executable_in_context,
     NativeProcessPlatform,
 };
@@ -300,7 +300,14 @@ impl ClaudeAdapter {
         let launch_cwd = command.cwd.as_deref().map(Path::new);
         if self.resolve_installed_claude {
             let executable = resolve_claude_code_executable_in_context(launch_cwd, &command.env)?;
-            if let Some(declared_min) =
+            if nexus_common::acp_bundle::selected("claude", &command.args)
+                .map_err(NexusError::Adapter)?
+            {
+                let probe = self.engine.cli_probe(&executable.to_string_lossy(), &command);
+                nexus_common::acp_bundle::check_native("claude", probe)
+                    .await
+                    .map_err(NexusError::Adapter)?;
+            } else if let Some(declared_min) =
                 command_declared_min_claude_version(&command, launch_cwd, &command.env)
             {
                 if parse_min_semver_requirement(&declared_min).is_some() {
@@ -439,8 +446,7 @@ fn default_claude_acp_program() -> String {
 ///    `NEXUS_CLAUDE_ACP_ARGS`). Empty or whitespace-only values are ignored as unset.
 /// 2. Explicit opt-in non-empty `NEXUS_CLAUDE_ACP_PACKAGE`, launched via `npx -y <package>`.
 /// 3. User-installed `claude-agent-acp` resolved from launch-context `PATH`.
-/// 4. Clear fail-closed error when `claude-agent-acp` is not installed on `PATH` (never invokes
-///    `npx -y` with a pinned package version by default).
+/// 4. Version-matched runtime bridge, or a clear error if not packaged.
 pub fn claude_command_in_context(
     cwd: Option<&Path>,
     env: &[(String, String)],
@@ -464,35 +470,16 @@ pub fn claude_command_in_context(
             ..Default::default()
         });
     }
-    let names = native_acp_adapter_names(
-        CLAUDE_ACP_ADAPTER_BINARY,
-        NativeProcessPlatform::current(),
-    );
-    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let adapter_path =
-        resolve_executable_in_context("Claude ACP adapter", &name_refs, &[], cwd, env).map_err(
-            |_| {
-                NexusError::Adapter(format!(
-                    "Claude ACP adapter `{CLAUDE_ACP_ADAPTER_BINARY}` was not found on PATH; \
-                     run `npm install -g @agentclientprotocol/claude-agent-acp`, \
-                     or set `NEXUS_CLAUDE_ACP_CMD` (or explicit opt-in `NEXUS_CLAUDE_ACP_PACKAGE`)"
-                ))
-            },
-        )?;
-    Ok(HarnessCommand {
-        program: adapter_path.to_string_lossy().into_owned(),
-        args: Vec::new(),
-        cwd: cwd_string,
-        ..Default::default()
-    })
+    HarnessCommand::external_bridge("claude", CLAUDE_ACP_ADAPTER_BINARY, cwd, env)
+        .map_err(NexusError::Adapter)
 }
 
 /// Resolve the exact subprocess to put **Claude Code** into ACP mode using the current process
 /// environment.
 ///
 /// Prefers `NEXUS_CLAUDE_ACP_CMD`, then explicit opt-in `NEXUS_CLAUDE_ACP_PACKAGE`, then the
-/// user-installed `claude-agent-acp` binary on `PATH` (falling back to the bare
-/// `claude-agent-acp` program name if not yet present on `PATH`).
+/// user-installed `claude-agent-acp` on `PATH`, then the packaged adapter. Only
+/// this preview helper uses the bare program name if resolution fails.
 pub fn claude_command(cwd: Option<String>) -> HarnessCommand {
     claude_command_in_context(cwd.as_deref().map(Path::new), &[]).unwrap_or_else(|_| {
         HarnessCommand {

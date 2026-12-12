@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { platformTarget } from "../lib/platform-target.mjs";
+import { acpFixture } from "./acp-fixture.mjs";
 
 import { findOtherNexusBinaries, pathGuidance } from "../lib/path-guidance.mjs";
 
@@ -229,6 +230,7 @@ function runPostinstall(overrides) {
     writeFileSync(join(optional, "package.json"), JSON.stringify({ name, version,
       os: [process.platform], cpu: [process.arch], ...(process.platform === "linux" ? { libc: ["glibc"] } : {}) }));
     writeFileSync(join(optional, "integrity.json"), JSON.stringify({ version, target,
+      acpSha256: acpFixture(join(optional, "acp")),
       sha256: createHash("sha256").update(bytes).digest("hex") }));
     return spawnSync(process.execPath, [join(root, "scripts/postinstall.mjs")], {
       encoding: "utf8", env: { ...process.env, ...overrides },

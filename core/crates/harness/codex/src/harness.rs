@@ -31,8 +31,8 @@ use nexus_contracts::{HarnessId, SteerCapability};
 use nexus_agent::adapter::engine::{AcpEngine, HarnessCommand, LaunchCtx};
 use nexus_agent::{Adapter, AdapterInjectError, StreamEvent};
 use nexus_harness_core::{
-    first_non_empty_env_in_context, native_acp_adapter_names, native_harness_program,
-    native_npm_runner, resolve_acp_cmd_override, resolve_executable_in_context,
+    first_non_empty_env_in_context, native_harness_program,
+    native_npm_runner, resolve_acp_cmd_override,
     NativeProcessPlatform,
 };
 
@@ -247,6 +247,25 @@ impl CodexAdapter {
         adapter.preparation_error = preparation_error;
         adapter.require_model_catalog = true;
         adapter
+    }
+
+    async fn check_bundled_cli(&self) -> Result<(), NexusError> {
+        if nexus_common::acp_bundle::selected("codex", &self.command.args)
+            .map_err(NexusError::Adapter)?
+        {
+            let (_, cli) = self
+                .command
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == CODEX_PATH_ENV)
+                .ok_or_else(|| NexusError::Adapter("missing installed Codex executable".into()))?;
+            let probe = self.engine.cli_probe(cli, &self.command);
+            nexus_common::acp_bundle::check_native("codex", probe)
+                .await
+                .map_err(NexusError::Adapter)?;
+        }
+        Ok(())
     }
 
     /// Construct a Codex adapter over an explicit [`HarnessCommand`] (the hermetic tests point
@@ -626,8 +645,7 @@ fn default_codex_acp_program() -> String {
 ///    `NEXUS_CODEX_ACP_ARGS`). Empty or whitespace-only values are ignored as unset.
 /// 2. Explicit opt-in non-empty `NEXUS_CODEX_ACP_PACKAGE`, launched via `npx -y <package>`.
 /// 3. User-installed `codex-acp` resolved from launch-context `PATH`.
-/// 4. Clear fail-closed error when `codex-acp` is not installed on `PATH` (never invokes
-///    `npx -y` with a pinned package version by default).
+/// 4. Version-matched runtime bridge, or a clear error if not packaged.
 pub fn codex_command_in_context(
     cwd: Option<&Path>,
     env: &[(String, String)],
@@ -651,35 +669,15 @@ pub fn codex_command_in_context(
             ..Default::default()
         });
     }
-    let names = native_acp_adapter_names(
-        CODEX_ACP_ADAPTER_BINARY,
-        NativeProcessPlatform::current(),
-    );
-    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let adapter_path =
-        resolve_executable_in_context("Codex ACP adapter", &name_refs, &[], cwd, env).map_err(
-            |_| {
-                format!(
-                    "Codex ACP adapter `{CODEX_ACP_ADAPTER_BINARY}` was not found on PATH; \
-                     install `@agentclientprotocol/codex-acp` so `{CODEX_ACP_ADAPTER_BINARY}` is on PATH, \
-                     or set `NEXUS_CODEX_ACP_CMD` (or explicit opt-in `NEXUS_CODEX_ACP_PACKAGE`)"
-                )
-            },
-        )?;
-    Ok(HarnessCommand {
-        program: adapter_path.to_string_lossy().into_owned(),
-        args: Vec::new(),
-        cwd: cwd_string,
-        ..Default::default()
-    })
+    HarnessCommand::external_bridge("codex", CODEX_ACP_ADAPTER_BINARY, cwd, env)
 }
 
 /// Resolve the exact subprocess to put **Codex** into ACP mode using the current process
 /// environment.
 ///
 /// Prefers `NEXUS_CODEX_ACP_CMD`, then explicit opt-in `NEXUS_CODEX_ACP_PACKAGE`, then the
-/// user-installed `codex-acp` binary on `PATH` (falling back to the bare `codex-acp` program
-/// name if not yet present on `PATH`).
+/// user-installed `codex-acp` on `PATH`, then the packaged adapter. Only this
+/// preview helper uses the bare program name if resolution fails.
 pub fn codex_command(cwd: Option<String>) -> HarnessCommand {
     codex_command_in_context(cwd.as_deref().map(Path::new), &[]).unwrap_or_else(|_| {
         HarnessCommand {
@@ -743,11 +741,15 @@ impl Adapter for CodexAdapter {
         if let Some(error) = &self.preparation_error {
             return Err(NexusError::Adapter(error.clone()));
         }
+        self.check_bundled_cli().await?;
         self.engine.spawn_and_initialize(&self.command).await?;
         self.new_session_only().await
     }
 
     async fn resume(&self, resume_key: &str) -> Result<(), NexusError> {
+        if self.preparation_error.is_none() {
+            self.check_bundled_cli().await?;
+        }
         if let Some(hint) = &self.ctx.resume_configured_model {
             let result = async {
                 if hint.native_session_id() != resume_key || self.preparation_error.is_some() {

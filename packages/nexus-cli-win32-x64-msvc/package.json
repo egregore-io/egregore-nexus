@@ -12,6 +12,7 @@
   ],
   "files": [
     "bin/nexus.exe",
+    "acp",
     "integrity.json"
   ],
   "publishConfig": {

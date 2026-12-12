@@ -229,3 +229,93 @@ async fn antigravity_honors_nexus_agy_bin_and_alias_ignores_empty_acp_cmd_and_re
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn packaged_native_acp_checks_launch_and_resume_but_not_explicit_bridges() {
+    use nexus_agent::adapter::{HermesAdapter, OpenCodeAdapter};
+
+    // Re-exec in a release layout, without installing anything beside the developer's binaries.
+    let current = std::env::current_exe().unwrap();
+    if !current.ends_with("bin/nexus") {
+        let root = temp_dir("packaged").canonicalize().unwrap();
+        let exe = root.join("bin/nexus");
+        std::fs::create_dir(root.join("bin")).unwrap();
+        std::fs::create_dir(root.join("acp")).unwrap();
+        std::fs::copy(&current, &exe).unwrap();
+        std::fs::write(
+            root.join("acp/manifest.json"),
+            nexus_common::acp_bundle::MANIFEST,
+        )
+        .unwrap();
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "packaged_native_acp_checks_launch_and_resume_but_not_explicit_bridges",
+            ])
+            .env_clear()
+            .env("HOME", &root)
+            .env("PATH", &root)
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let root = current.parent().unwrap().parent().unwrap();
+    let home = root.join("provider");
+    std::fs::create_dir(&home).unwrap();
+    let ctx = LaunchCtx {
+        cwd: Some(root.display().to_string()),
+        env: vec![
+            ("HOME".into(), home.display().to_string()),
+            ("HERMES_HOME".into(), home.display().to_string()),
+            ("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL".into(), "1".into()),
+        ],
+        ..Default::default()
+    };
+    for harness in ["agy", "opencode", "hermes"] {
+        write_executable(
+            &root.join(harness),
+            r#"#!/bin/sh
+echo "$*|$HOME|$HERMES_HOME" >> calls
+echo '0.0.1'
+"#,
+        );
+        let adapter: Box<dyn Adapter> = match harness {
+            "agy" => Box::new(AntigravityAdapter::new(ctx.clone())),
+            "opencode" => Box::new(OpenCodeAdapter::new(ctx.clone())),
+            _ => Box::new(HermesAdapter::new(ctx.clone())),
+        };
+        let launch = adapter.open_session().await.unwrap_err();
+        let resume = adapter.resume("saved").await.unwrap_err();
+        for err in [launch, resume] {
+            assert!(err.to_string().contains("0.0.1"), "{harness}: {err}");
+        }
+        let probe = format!("--version|{0}|{0}\n", home.display());
+        assert_eq!(
+            std::fs::read_to_string(root.join("calls")).unwrap(),
+            probe.repeat(2)
+        );
+        std::fs::remove_file(root.join("calls")).unwrap();
+    }
+
+    let mut custom = ctx;
+    custom.env.extend([
+        (
+            "NEXUS_ANTIGRAVITY_ACP_CMD".into(),
+            root.join("agy").display().to_string(),
+        ),
+        ("NEXUS_ANTIGRAVITY_ACP_ARGS".into(), "custom bridge".into()),
+    ]);
+    // This fixture exits immediately instead of speaking ACP; only the explicit args may run.
+    AntigravityAdapter::new(custom)
+        .open_session()
+        .await
+        .unwrap_err();
+    assert_eq!(
+        std::fs::read_to_string(root.join("calls")).unwrap(),
+        format!("custom bridge|{0}|{0}\n", home.display())
+    );
+}

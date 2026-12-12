@@ -107,15 +107,36 @@ Important launch rules:
 - Managed revival preserves the durable Nexus identity, harness, mode, backend, working directory,
   and exact native resume correlation where the harness exposes one.
 
+### Headless ACP compatibility
+
 Every harness resolves the user's installed CLI from explicit absolute overrides
 (`NEXUS_CLAUDE_BIN` / `CLAUDE_CODE_EXECUTABLE`, `NEXUS_CODEX_BIN` / `CODEX_PATH`,
 `NEXUS_OPENCODE_BIN`, `NEXUS_AGY_BIN` / `NEXUS_ANTIGRAVITY_BIN`, `NEXUS_HERMES_BIN`) or
-launch-context `PATH`. Headless Claude and Codex resolve user-installed `claude-agent-acp` and
-`codex-acp` bridges from `PATH` (or explicit `NEXUS_*_ACP_CMD` / opt-in `NEXUS_*_ACP_PACKAGE`)
-and point them at the user's installed `claude` / `codex` executable instead of bundled copies or
-pinned `npx -y` versions. Headless Claude uses the installed `claude` binary as-is unless the
-resolved ACP adapter declares a minimum Claude Code version in its `package.json` metadata, in
-which case Nexus verifies it before launch. For headless Codex, configure the model in the machine
+launch-context `PATH`. Nexus uses the selected harness's machine home, including configured
+`CODEX_HOME`, `CLAUDE_CONFIG_DIR` and `HERMES_HOME`. The packaged bridges need Node.js 22+
+on PATH, not npm or a separately installed ACP server.
+
+| Harness | Packaged adapter or native command | Installed stable CLI range |
+| --- | --- | --- |
+| Codex | codex-acp 1.1.2 | >=0.144.0, <1.0.0 |
+| Claude Code | claude-agent-acp 0.58.1 | >=2.1.205, <3.0.0 |
+| agy | agy acp | >=1.5.14, <2.0.0 |
+| OpenCode | opencode acp | >=1.17.17, <3.0.0 |
+| Hermes | hermes acp --accept-hooks | >=0.17.0, <1.0.0 |
+
+Packaged launch and resume check the selected CLI with `--version` before starting ACP.
+A missing, unrecognized or incompatible version stops launch. Nexus never substitutes
+another CLI, downloads one, or changes a harness installation to satisfy a range.
+The [release manifest](../core/crates/nexus-common/src/acp-manifest.json) defines the ranges.
+
+To bring your own adapter, use `NEXUS_<HARNESS>_ACP_CMD` and optional `_ACP_ARGS`
+(`ANTIGRAVITY` for agy). For Codex and Claude an explicitly requested `_ACP_PACKAGE`
+via npx comes next, then a bridge executable on PATH, then the packaged bridge.
+A user-supplied adapter owns its own compatibility policy; Nexus still checks an
+explicit minimum declared by a Claude adapter. A source-only build without the
+runtime's `acp/` directory needs an external bridge for Claude and Codex.
+
+For headless Codex, configure the model in the machine
 Codex home (`CODEX_HOME` or `~/.codex`); launch and resume report an error before prompting if the
 executable is missing or the client does not offer the selected model.
 

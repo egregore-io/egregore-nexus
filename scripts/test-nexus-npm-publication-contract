@@ -143,8 +143,8 @@ for (const target of nativeTargets) {
     throw new Error(`${target}: platform identity/selectors drifted`);
   }
   if (manifest.scripts || manifest.dependencies || manifest.optionalDependencies
-      || JSON.stringify(manifest.files) !== JSON.stringify([os === "win32" ? "bin/nexus.exe" : "bin/nexus", "integrity.json"])) {
-    throw new Error(`${target}: platform package must contain only its binary and integrity metadata`);
+      || JSON.stringify(manifest.files) !== JSON.stringify([os === "win32" ? "bin/nexus.exe" : "bin/nexus", "acp", "integrity.json"])) {
+    throw new Error(`${target}: platform package must contain only its binary, ACP adapters and integrity metadata`);
   }
 }
 

@@ -11,6 +11,9 @@
   resume, recover and switch, send-now, MCP grants and ACL, roles, terminal attach and system
   identity control. Daemon stop, shutdown and restart, agent delete and remove, tier grants,
   approval mode and acts as the human stay with the human operator (T-1296).
+- Ship matched headless ACP bridges for Claude and Codex. Check installed CLI
+  compatibility on launch and resume, including native ACP for agy, OpenCode
+  and Hermes. Keep explicit adapter and PATH overrides (T-1294).
 
 - Add an optional operator harness-readiness integration with per-agent retry windows,
   persistent uncertain-command keys and existing memory settings. Expose neutral exact-runtime
