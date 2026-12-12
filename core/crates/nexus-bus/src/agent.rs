@@ -19,7 +19,8 @@ fn invalid(message: &str) -> ContractError {
     }
 }
 
-fn render(envelope: &Value) -> PortResult<String> {
+/// Render an opaque agent payload only at the native consumer boundary.
+pub fn render(envelope: &Value) -> PortResult<String> {
     let encoded = envelope["payload"]
         .as_str()
         .ok_or_else(|| invalid("missing base64 payload"))?;
@@ -43,6 +44,32 @@ pub(crate) fn envelope(metadata: Option<&Map<String, Value>>) -> Option<&Value> 
     metadata?.get("busEnvelope").filter(|value| {
         value["payload"].is_string() && value["ttlMs"].as_i64().is_some_and(|ttl| ttl > 0)
     })
+}
+
+/// Legacy DM metadata and message hooks can also carry a bus envelope. Only
+/// restore/requeue may supply an admission clock; every new write starts now.
+pub(crate) fn normalize_admission(metadata: Option<&mut Map<String, Value>>) -> PortResult<()> {
+    if let Some(envelope) = metadata
+        .and_then(|map| map.get_mut("busEnvelope"))
+        .filter(|value| value["payload"].is_string())
+        .and_then(Value::as_object_mut)
+    {
+        envelope.remove("acceptedAt");
+        if let Some(ttl) = envelope.get("ttlMs") {
+            validate_ttl(ttl)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_ttl(value: &Value) -> PortResult<()> {
+    if !value
+        .as_i64()
+        .is_some_and(|ttl| (1..=31_536_000_000).contains(&ttl))
+    {
+        return Err(invalid("ttlMs must be between 1 and 31536000000"));
+    }
+    Ok(())
 }
 
 pub(crate) fn timing(metadata: Option<&Map<String, Value>>) -> DeliveryTiming {
@@ -83,9 +110,7 @@ pub async fn send_with_kind(
     let ttl = fields
         .entry("ttlMs")
         .or_insert(nexus_store::repos::inbox::DELIVERY_TIMEOUT_TTL_MS.into());
-    if !ttl.as_i64().is_some_and(|ttl| ttl > 0) {
-        return Err(invalid("ttlMs must be a positive integer"));
-    }
+    validate_ttl(ttl)?;
     // Unkeyed sends must not be coalesced by the compatibility text-duplicate window.
     let key = envelope["idempotencyKey"]
         .as_str()

@@ -340,7 +340,7 @@ impl AppState {
             .store
             .identity_conn()
             .query(
-                "SELECT payload_json, created_at FROM delivery_obligations
+                "SELECT payload_json, created_at, recipient_runtime_id FROM delivery_obligations
              WHERE message_id = ?1 AND recipient_agent_id = ?2 AND state = 'pending'",
                 libsql::params![message_id, agent_id],
             )
@@ -352,18 +352,46 @@ impl AppState {
         };
         let raw = row.get::<String>(0).map_err(store_err)?;
         let created_at = row.get::<i64>(1).map_err(store_err)?;
+        let runtime = row.get::<Option<String>>(2).map_err(store_err)?;
         drop(rows);
         let payload = decode_delivery_obligation(&raw)
             .map_err(|error| NexusError::Store(error.to_string()))?;
-        if payload.message.id.0 != message_id
-            || nexus_store::repos::Agents::new(&self.store)
-                .find_by_id(agent_id)
-                .await?
-                .is_none()
-        {
+        if payload.message.id.0 != message_id {
             return Err(NexusError::Invalid(
                 "requeued delivery does not match agent".into(),
             ));
+        }
+        if Agents::new(&self.store)
+            .find_by_id(agent_id)
+            .await?
+            .is_none()
+        {
+            // Legacy session-only recipients have no durable agent to follow. A
+            // replacement identity must never inherit a prior session's delivery.
+            let session = SessionId(agent_id.into());
+            if runtime.as_deref() != Some(agent_id)
+                || !Sessions::new(&self.store)
+                    .find_by_session_id(&session)
+                    .await?
+                    .is_some_and(|row| row.agent_id.is_none() && row.is_agent())
+            {
+                return Err(NexusError::Invalid(
+                    "requeued delivery does not match session".into(),
+                ));
+            }
+            self.restore_agent_input(
+                payload,
+                agent_id,
+                false,
+                Some(session.clone()),
+                created_at,
+                true,
+            )
+            .await?;
+            if let Some(wiring) = &self.loop_wiring {
+                wiring.ring(&session);
+            }
+            return Ok(());
         }
         let agent = AgentId(agent_id.into());
         let project = payload.message.project.0.clone();
@@ -410,9 +438,11 @@ impl AppState {
             self.store
                 .conn
                 .execute(
-                    "DELETE FROM in_flight WHERE message_id = ?1 AND recipient_agent_id = ?2
+                    "DELETE FROM in_flight WHERE message_id = ?1
+                       AND (recipient_agent_id = ?2 OR
+                            (recipient_agent_id IS NULL AND recipient_session = ?2 AND ?3 = 0))
                        AND state = 'error' AND error_code IS NOT 'delivery_outcome_unknown'",
-                    libsql::params![message.id.0.clone(), recipient],
+                    libsql::params![message.id.0.clone(), recipient, stable_agent as i64],
                 )
                 .await
                 .map_err(|e| NexusError::Store(e.to_string()))?;
