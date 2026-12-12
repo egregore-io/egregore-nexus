@@ -1408,6 +1408,7 @@ impl UnreadableHoldState {
         target: &DeliveryTarget<'_>,
         timing: DeliveryTiming,
         now: Instant,
+        full_pane: Option<&str>,
     ) -> Result<(), String> {
         if !self.notice_shown {
             self.notice_shown = true;
@@ -1416,11 +1417,34 @@ impl UnreadableHoldState {
                 "our paste waits in a composer that cannot be read; holding it \
                  boundedly until the composer reads again or the operator presses Enter"
             );
+            if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
+                crate::daemon::delivery_timeline::log_gate_decision(
+                    &trace.session_id,
+                    &trace.message_ids,
+                    "hold",
+                    "composer_unreadable_after_paste",
+                    None,
+                );
+            }
             target
                 .terminal
                 .set_waiting_delivery_notice(Some(UNREADABLE_COMPOSER_NOTICE.into()));
             self.alert_at = Some(now + timing.unreadable_alert_after);
             self.hard_deadline = Some(now + timing.unreadable_hold);
+        }
+        if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
+            if let Some(screen) = full_pane {
+                crate::daemon::delivery_timeline::record_held_and_maybe_snapshot(
+                    &trace.session_id,
+                    &trace.message_ids,
+                    "composer_unreadable_after_paste",
+                    None,
+                    screen,
+                    target.strategy,
+                    now,
+                    crate::daemon::delivery_timeline::HOLD_SNAPSHOT_THRESHOLD,
+                );
+            }
         }
         signal_held();
         if !self.stuck_reported && self.alert_at.is_some_and(|at| now >= at) {
@@ -1445,6 +1469,12 @@ impl UnreadableHoldState {
         if self.notice_shown {
             self.notice_shown = false;
             target.terminal.set_waiting_delivery_notice(None);
+            if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
+                crate::daemon::delivery_timeline::clear_held(
+                    &trace.session_id,
+                    &trace.message_ids,
+                );
+            }
         }
         if self.stuck_reported {
             self.stuck_reported = false;
@@ -1984,7 +2014,62 @@ async fn submit_paste(
                     // `unreadable_hold` instead of waiting forever.
                     if now >= deadline {
                         pre_enter_gate = None;
-                        if let Err(error) = unreadable_hold.step(target, timing, now) {
+                        if let Err(error) =
+                            unreadable_hold.step(target, timing, now, full_pane.as_deref())
+                        {
+                            // T-1298: No Enter was ever sent (`enters == 0`). When no human
+                            // keystroke or dialog intervened, send the composer clear sequence to
+                            // remove our own unsent pasted text; if the composer then proves
+                            // readable and empty, clear `delivery_stuck` and defer/requeue instead
+                            // of leaving unsent text in the composer and failing closed as
+                            // uncertain.
+                            let cleared = if last_key(target.terminal) == key_mark
+                                && dialog_open(target).is_none()
+                                && !target.owner.question_open()
+                            {
+                                let ok = clear_composer(
+                                    target,
+                                    key_mark,
+                                    expected_mux_viewer_seq,
+                                    timing,
+                                    written.lines().count(),
+                                    Some(written),
+                                )
+                                .await;
+                                if ok && composer_state(target) == ComposerDraftState::Empty {
+                                    target
+                                        .owner
+                                        .retire_unsubmitted_paste_if_painted(
+                                            target.terminal.key_seq(),
+                                        );
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if cleared {
+                                unreadable_hold.clear(target);
+                                if let Some(trace) =
+                                    crate::daemon::delivery_timeline::current_delivery_trace()
+                                {
+                                    crate::daemon::delivery_timeline::log_receipt(
+                                        &trace.session_id,
+                                        &trace.message_ids,
+                                        "requeued",
+                                        "unreadable_hold_timeout_cleared",
+                                    );
+                                }
+                                return (
+                                    Err(headed_pre_entry_deferred_error(
+                                        "composer remained unreadable after paste; cleared unsent paste and requeued",
+                                    )),
+                                    key_mark,
+                                    expected_mux_viewer_seq,
+                                    false,
+                                );
+                            }
                             return (Err(error), key_mark, expected_mux_viewer_seq, false);
                         }
                     }

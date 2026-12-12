@@ -16,7 +16,7 @@ use crate::protocol::{
 use crate::transport::{MuxListener, MuxStream};
 use crate::vt::{MuxScreen, ScreenCommit};
 use crate::{
-    MuxError, DEFAULT_COLS, DEFAULT_ROWS, DEFAULT_SCROLLBACK_LINES,
+    detached_pty_size, MuxError, DEFAULT_SCROLLBACK_LINES, MIN_DRIVER_COLS, MIN_DRIVER_ROWS,
     DEFAULT_SNAPSHOT_SCROLLBACK_LINES, PROTOCOL_VERSION,
 };
 
@@ -55,8 +55,8 @@ impl MuxHostConfig {
             socket_path: socket_path.into(),
             token: token.into(),
             scope_unit: None,
-            cols: DEFAULT_COLS,
-            rows: DEFAULT_ROWS,
+            cols: detached_pty_size().0,
+            rows: detached_pty_size().1,
             scrollback_lines: DEFAULT_SCROLLBACK_LINES,
             snapshot_scrollback_lines: DEFAULT_SNAPSHOT_SCROLLBACK_LINES,
             cwd: None,
@@ -1049,6 +1049,11 @@ async fn handle_client(shared: Arc<HostShared>, stream: MuxStream) -> Result<(),
                         }
                     };
                     if allowed {
+                        let (cols, rows) = if role == ClientRole::Driver {
+                            (cols.max(MIN_DRIVER_COLS), rows.max(MIN_DRIVER_ROWS))
+                        } else {
+                            (cols, rows)
+                        };
                         let _ = shared_in.apply_resize(cols, rows);
                     }
                 }
@@ -1111,12 +1116,24 @@ async fn handle_client(shared: Arc<HostShared>, stream: MuxStream) -> Result<(),
 }
 
 fn unregister_client(shared: &HostShared, client_id: u64) {
-    let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-    guard.subscribers.remove(&client_id);
-    // Keep last PTY size on detach (never thrash back to 80x24); clear active_driver so the
-    // next active driver cleanly claims resize authority on input or resize.
-    if guard.active_driver == Some(client_id) {
-        guard.active_driver = None;
+    let restore_detached = {
+        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = guard.subscribers.remove(&client_id);
+        if guard.active_driver == Some(client_id) {
+            guard.active_driver = None;
+        }
+        let was_driver = removed
+            .as_ref()
+            .is_some_and(|sub| sub.role == ClientRole::Driver);
+        let any_driver_left = guard
+            .subscribers
+            .values()
+            .any(|sub| sub.role == ClientRole::Driver);
+        was_driver && !any_driver_left && guard.child_alive
+    };
+    if restore_detached {
+        let (cols, rows) = detached_pty_size();
+        let _ = shared.apply_resize(cols, rows);
     }
 }
 

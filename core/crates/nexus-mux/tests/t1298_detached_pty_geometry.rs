@@ -45,9 +45,10 @@ async fn t1298_viewers_never_shrink_pty_below_safe_floor_and_detach_restores_200
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    let (observer, mut obs_rx) = MuxClient::connect(&sock, "tok-t1298-geom", ClientRole::Observer)
-        .await
-        .unwrap();
+    let (observer, _, _, mut obs_rx) =
+        MuxClient::connect(&sock, "tok-t1298-geom", ClientRole::Observer)
+            .await
+            .unwrap();
     let st0 = observer.query_screen().await.unwrap();
     assert_eq!((st0.cols, st0.rows), (200, 50));
 
@@ -62,9 +63,10 @@ async fn t1298_viewers_never_shrink_pty_below_safe_floor_and_detach_restores_200
     );
 
     // 2. Driver sending phone-sized 61x25 must be clamped to at least (MIN_DRIVER_COLS, MIN_DRIVER_ROWS).
-    let (driver, _drv_rx) = MuxClient::connect(&sock, "tok-t1298-geom", ClientRole::Driver)
-        .await
-        .unwrap();
+    let (driver, _, _, _drv_rx) =
+        MuxClient::connect(&sock, "tok-t1298-geom", ClientRole::Driver)
+            .await
+            .unwrap();
     driver.resize(61, 25).await.unwrap();
     let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
@@ -100,9 +102,10 @@ async fn t1298_viewers_never_shrink_pty_below_safe_floor_and_detach_restores_200
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    let (daemon, _) = MuxClient::connect(&sock, "tok-t1298-geom", ClientRole::Daemon)
-        .await
-        .unwrap();
+    let (daemon, _, _, _) =
+        MuxClient::connect(&sock, "tok-t1298-geom", ClientRole::Daemon)
+            .await
+            .unwrap();
     let _ = daemon.kill().await;
     let _ = tokio::time::timeout(Duration::from_secs(3), host_handle).await;
 }

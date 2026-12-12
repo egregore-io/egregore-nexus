@@ -115,10 +115,10 @@ mod unix_host_tests {
         observer.resize(60, 15).await.unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
         let st_after_obs = observer.query_screen().await.unwrap();
-        assert_eq!((st_after_obs.cols, st_after_obs.rows), (120, 40));
+        assert_eq!((st_after_obs.cols, st_after_obs.rows), (200, 50));
 
         // Active Driver resize must update PTY and broadcast Resize to both Driver & Observer.
-        driver.resize(96, 32).await.unwrap();
+        driver.resize(120, 36).await.unwrap();
 
         async fn wait_resize(rx: &mut tokio::sync::mpsc::Receiver<MuxStreamEvent>) -> (u16, u16) {
             let dl = Instant::now() + Duration::from_secs(3);
@@ -131,8 +131,8 @@ mod unix_host_tests {
             }
             panic!("timed out waiting for Resize broadcast");
         }
-        assert_eq!(wait_resize(&mut driver_ev).await, (96, 32));
-        assert_eq!(wait_resize(&mut observer_ev).await, (96, 32));
+        assert_eq!(wait_resize(&mut driver_ev).await, (120, 36));
+        assert_eq!(wait_resize(&mut observer_ev).await, (120, 36));
 
         // Concurrent QueryScreen + Ping calls must all resolve without stranding or misordering.
         let (q1, q2, p1) = tokio::join!(
@@ -140,11 +140,11 @@ mod unix_host_tests {
             driver.query_screen(),
             observer.ping(Duration::from_secs(2)),
         );
-        assert_eq!((q1.unwrap().cols, q2.unwrap().cols), (96, 96));
+        assert_eq!((q1.unwrap().cols, q2.unwrap().cols), (120, 120));
         p1.unwrap();
 
-        // Quiet detach: dropping Driver while the PTY is silent must preserve last size (96x32),
-        // never thrashing back to 80x24, and immediately close Driver's event stream.
+        // Quiet detach: dropping the last Driver restores sane detached geometry (200x50),
+        // never leaving a narrow client size behind, and immediately closes Driver's event stream.
         drop(driver);
         assert!(
             tokio::time::timeout(Duration::from_secs(1), driver_ev.recv())
@@ -155,7 +155,10 @@ mod unix_host_tests {
         );
         tokio::time::sleep(Duration::from_millis(80)).await;
         let st_after_detach = observer.query_screen().await.unwrap();
-        assert_eq!((st_after_detach.cols, st_after_detach.rows), (96, 32));
+        assert_eq!(
+            (st_after_detach.cols, st_after_detach.rows),
+            nexus_mux::detached_pty_size()
+        );
 
         // Reconnect as Daemon and kill cleanly.
         let (daemon2, _, _, _) =

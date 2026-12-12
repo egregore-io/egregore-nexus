@@ -522,6 +522,37 @@ impl TuiSubmitStrategy {
     ) -> ComposerInk {
         let ink = self.composer_ink(full_pane, non_dim_pane);
         if ink != ComposerInk::Ink {
+            // T-1298: On a narrow or short Claude viewport, a multi-line paste can push
+            // Claude's bottom composer rule off-screen (`!full.closed`), causing `composer_ink`
+            // to return `Hidden`. When no blocking dialog is open, the prompt is rendered, and
+            // our own paste (or a paste placeholder) is visibly painted in the unclosed
+            // composer region, recognize it as `ComposerInk::Ink` so Enter can be submitted.
+            if self == Self::Claude
+                && ink == ComposerInk::Hidden
+                && self.blocking_dialog(full_pane).is_none()
+                && self.prompt_rendered(full_pane)
+            {
+                if let Some(full) = self.locate_composer_region(full_pane) {
+                    if !full.closed && panes_correspond_for_composer(full_pane, non_dim_pane, &full)
+                    {
+                        let (non_dim_region, _) = self.composer_region_from(
+                            non_dim_pane,
+                            full.prompt_idx,
+                            full.prompt_prefix_chars,
+                            full.end_idx,
+                        );
+                        if uncertain_composer_marker(&non_dim_region).is_some() {
+                            return ComposerInk::Ink;
+                        }
+                        let rendered = normalize_extracted_composer_draft(&non_dim_region);
+                        if !rendered.is_empty()
+                            && composer_text_matches_written(&rendered, written)
+                        {
+                            return ComposerInk::Ink;
+                        }
+                    }
+                }
+            }
             return ink;
         }
         let Some(full) = self.locate_composer_region(full_pane) else {
