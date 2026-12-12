@@ -10,7 +10,6 @@ real initial prompt per harness. Never install adapters or mount live homes.
 import argparse
 import ctypes
 import hashlib
-import http.client
 import json
 import os
 from pathlib import Path
@@ -23,7 +22,6 @@ import subprocess
 import tempfile
 import time
 from contextlib import closing
-from urllib.parse import urlencode
 
 ADAPTERS = {"claude": "claude-agent-acp", "codex": "codex-acp"}
 
@@ -108,47 +106,30 @@ def bundled_process(daemon_pid, node, adapter):
             continue
 
 
-def verify_reply(lines, sid, prompt, expected):
-    # An idle Gateway sends heartbeat comments faster than the socket timeout.
-    deadline = time.monotonic() + 45
-    accepted = False
-    chunks = []
-    for line in lines:
-        if time.monotonic() >= deadline:
-            raise GateFailure("timeout: assistant turn end")
-        if not line.startswith(b"data:"):
-            continue
-        frame = json.loads(line[5:])
-        if frame.get("name") == "nexus.recording.source" and frame["value"]["sessionId"] == sid:
-            continue
-        event = frame.get("event", {})
-        if event.get("type") != "agent.update" or event.get("sessionId") != sid:
-            raise GateFailure("unexpected session event or replay gap")
-        kind, data = event["kind"], event["data"]
-        if kind == "user_input":
-            if accepted or data.get("source") != "initial_prompt" or data.get("text") != prompt:
-                raise GateFailure("unexpected prompt")
-            accepted = True
-        elif kind == "text" and accepted:
-            chunks.append(data["text"])
-        elif kind == "turn_end":
-            if data.get("outcome") == "error" or data.get("stopReason", "end_turn") != "end_turn":
-                raise GateFailure("failed assistant turn")
-            if not accepted or "".join(chunks).strip() != expected:
-                raise GateFailure("assistant reply mismatch")
-            return data["streamEventId"]
-    raise GateFailure("missing assistant turn end")
-
-
-def read_reply(port, aid, sid, prompt, expected):
-    params = urlencode(dict(agentId=aid, expectedSessionId=sid, replay="retained", view="nexus"))
-    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=30)) as connection:
-        connection.request("GET", f"/api/v1/agent-sessions/{sid}/events?{params}")
-        with connection.getresponse() as stream:
-            if (stream.status != 200 or stream.headers.get("x-nexus-session-id") != sid
-                    or stream.headers.get("x-nexus-agent-id") != aid):
-                raise GateFailure(f"unbound session stream, HTTP {stream.status}")
-            return verify_reply(stream, sid, prompt, expected)
+def final_reply(db, sid, prompt, expected):
+    # The daemon atomically materializes the turn on turn_end. Only inspect
+    # this disposable stack's test session; don't request operator credentials.
+    rows = db.execute("""
+        SELECT t.id, t.last_stream_event_id, m.role, m.content_json
+        FROM agent_session_turns t JOIN agent_session_messages m
+          ON m.turn_id=t.id AND m.session_id=t.session_id
+        WHERE t.session_id=? AND t.status='final' AND m.status='final'
+        ORDER BY t.last_stream_event_id, m.ordinal LIMIT 3
+    """, (sid,)).fetchall()
+    if not rows:
+        return None
+    if (len(rows) != 2 or rows[0][:2] != rows[1][:2]
+            or [row[2] for row in rows] != ["user", "assistant"]):
+        raise GateFailure("unexpected finalized turn")
+    user, reply = (json.loads(row[3])["blocks"] for row in rows)
+    if (len(user) != 1 or user[0].get("type") != "text"
+            or user[0].get("source") != "initial_prompt" or user[0].get("text") != prompt):
+        raise GateFailure("unexpected prompt")
+    if any(block.get("type") == "turn_error" for block in reply):
+        raise GateFailure("failed assistant turn")
+    if "".join(b["text"] for b in reply if b.get("type") == "text").strip() != expected:
+        raise GateFailure("assistant reply mismatch")
+    return rows[0][1]
 
 
 def prove(runtime, harness, root, children):
@@ -214,7 +195,9 @@ def prove(runtime, harness, root, children):
                    AND backend='acp' AND status!='stopped'""", (sid, harness)).fetchone()
 
     aid, = wait_for(descriptor, children, "active headless ACP descriptor", 45)
-    event_id = read_reply(port, aid, sid, prompt, expected)
+    with closing(sqlite3.connect(f"file:{home}/nexus.db?mode=ro", uri=True)) as store:
+        event_id = wait_for(lambda: final_reply(store, sid, prompt, expected), children,
+                            "finalized ACP reply", 90)
     return dict(sessionId=sid, agentId=aid, backend="acp", adapter=str(adapter.relative_to(runtime)),
                 adapterPid=pid, turnEndEventId=event_id, replyMatched=True)
 
@@ -243,7 +226,7 @@ def main():
                 result = prove(runtime, harness, Path(root), children)
             except GateFailure as error:
                 result = {"failure": str(error)}
-            except (OSError, KeyError, ValueError, sqlite3.Error, http.client.HTTPException,
+            except (OSError, KeyError, ValueError, sqlite3.Error,
                     subprocess.SubprocessError) as error:
                 result = {"failure": type(error).__name__}
             finally:

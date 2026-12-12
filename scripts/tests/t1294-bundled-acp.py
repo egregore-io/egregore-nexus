@@ -61,11 +61,6 @@ class RuntimeChecks(unittest.TestCase):
             self.assertIsNone(gate.bundled_process(17, self.tools / "node", adapter))
 
 
-def event(kind, sid="s_test", **data):
-    body = {"type": "agent.update", "sessionId": sid, "kind": kind, "data": data}
-    return b"data: " + json.dumps({"event": body}).encode() + b"\n"
-
-
 class ReplyChecks(unittest.TestCase):
     prompt = "Reply only abcdef"
 
@@ -93,37 +88,11 @@ class ReplyChecks(unittest.TestCase):
             add("assistant", [{"type":"text","text":"abcdef"}, {"type":"turn_error"}], 1)
             with self.assertRaises(gate.GateFailure):
                 read()
-    user = event("user_input", source="initial_prompt", text=prompt)
-    reply = event("text", text="abcdef")
-    end = event("turn_end", streamEventId=5)
 
-    def verify(self, lines):
-        return gate.verify_reply(lines, "s_test", self.prompt, "abcdef")
-
-    def test_split_reply(self):
-        self.assertEqual(self.verify([
-            self.user, b": ping\n", event("thinking", text="not a reply"),
-            event("text", text="abc"), event("text", text="def\n"), self.end,
-        ]), 5)
-
-    def test_reject_unconfirmed_turns(self):
-        for lines in (
-            [self.user, self.reply],
-            [self.user, self.end],
-            [self.reply, self.end],
-            [self.user, event("text", text=self.prompt), self.end],
-            [self.user, event("text", "s_other", text="abcdef"), self.end],
-            [self.user, self.reply, event("turn_end", outcome="error")],
-            [self.user, self.reply, event("turn_end", stopReason="cancelled")],
-            [self.user, self.reply, b'data: {"event":{"type":"resync"}}', self.end],
-        ):
-            with self.subTest(lines=lines), self.assertRaises(gate.GateFailure):
-                self.verify(lines)
-
-    def test_heartbeats_cannot_extend_deadline(self):
-        with patch.object(gate.time, "monotonic", side_effect=[0, 50]):
+    def test_missing_turn_times_out(self):
+        with patch.object(gate.time, "monotonic", side_effect=[0, 95]):
             with self.assertRaisesRegex(gate.GateFailure, "timeout"):
-                self.verify([b": ping\n"])
+                gate.wait_for(lambda: None, [], "reply", 90)
 
 
 if __name__ == "__main__":
