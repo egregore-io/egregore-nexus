@@ -1535,3 +1535,69 @@ async fn a_registered_callers_kind_and_tier_come_from_its_session() {
     };
     assert_eq!(whoami_as(&state, under_claim).await.tier, Tier::System);
 }
+
+/// T-1296: a privileged agent (a registered agent granted the admin tier) has operator authority
+/// over system identities except `ensure`, which mints a credential; it never reaches daemon
+/// shutdown or act-as-the-human methods. Its authority comes from the registered session, not the
+/// tier the client claims.
+#[tokio::test]
+async fn t1296_privileged_agent_controls_system_identities_but_never_ensures_or_shuts_down() {
+    let state = state().await;
+    ensure(&state, "guarded", SHA_A).await;
+    let mut agent = registered_agent_caller(&state).await;
+
+    // Before the grant, the same caller claiming the admin tier is still refused.
+    let mut claimed = agent.clone();
+    claimed.tier = Tier::Admin;
+    let refused = call(&state, Some(claimed), "local.system.list", Value::Null).await;
+    assert_eq!(refused.error.map(|e| e.code), Some(codes::FORBIDDEN));
+
+    let operator_rpc = nexus_contracts::Caller {
+        agent_id: None,
+        session: nexus_contracts::SessionId("local-operator".into()),
+        name: "operator".into(),
+        project: "default".into(),
+        tier: Tier::Admin,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+    };
+    state
+        .grant_agent_tier(
+            &operator_rpc,
+            nexus_contracts::GrantTierRequest {
+                agent_id: None,
+                name: "plain-agent".into(),
+                tier: Tier::Admin,
+            },
+        )
+        .await
+        .expect("the operator grants the admin tier");
+    agent.tier = Tier::Admin;
+
+    for (method, params) in [
+        ("local.system.list", Value::Null),
+        ("local.system.show", json!({"name": "guarded"})),
+        ("local.system.revoke", json!({"name": "guarded"})),
+        ("local.system.restore", json!({"name": "guarded"})),
+    ] {
+        let response = call(&state, Some(agent.clone()), method, params).await;
+        assert!(response.error.is_none(), "{method}: {:?}", response.error);
+    }
+    for (method, params) in [
+        ("local.system.ensure", ensure_params("guarded", "/opt/g.py", SHA_B)),
+        ("local.daemon.shutdown", Value::Null),
+        ("local.caller.resolve", json!({"clientKey": "client-plain-agent"})),
+    ] {
+        let response = call(&state, Some(agent.clone()), method, params).await;
+        let error = response
+            .error
+            .unwrap_or_else(|| panic!("{method} must stay with the human operator"));
+        assert!(
+            error.code == codes::FORBIDDEN || error.code == codes::UNAUTHORIZED,
+            "{method}: {error:?}"
+        );
+    }
+    let show = ok(&state, "local.system.show", json!({"name": "guarded"})).await;
+    assert_eq!(show["fingerprint"]["sha256"], SHA_A, "the refused ensure changed nothing");
+}

@@ -18,6 +18,7 @@ import { gatewayPushEvents } from "@server/agui/pushEventsBus.mjs";
 import type { Client } from "@libsql/client";
 import { boundAcpGrants } from "@server/acp/authority";
 import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
+import { isPrivilegedAgent } from "@server/permissions/authorize";
 import { isDeviceResourceAllowed, isOwnerPasskeyCaller } from "@server/devices/auth";
 import {
   extractPeerStamp,
@@ -1420,7 +1421,8 @@ async function protectedAgentMetadataFailure(
   metadata: Record<string, unknown>,
   replace: boolean,
 ): Promise<ApiResponse | undefined> {
-  const operator = isLocalOperator(ctx.req.caller);
+  // T-1296: a privileged agent has operator authority over the operator-only role key.
+  const operator = isLocalOperator(ctx.req.caller) || isPrivilegedAgent(ctx.req.caller);
   const protectedKeys = operator ? [AGENT_ACL_AUDIT_METADATA_KEY] : [MCP_ROLE_METADATA_KEY, AGENT_ACL_AUDIT_METADATA_KEY];
   const named = protectedKeys.filter((key) => Object.prototype.hasOwnProperty.call(metadata, key));
   if (!replace && named.length === 0) return undefined;
@@ -1852,8 +1854,12 @@ function parseSystemIdentityName(raw: string | undefined): string {
 
 function assertSystemIdentityOperator(
   caller: GatewayCallerIdentity | undefined,
+  allowPrivilegedAgent = false,
 ): asserts caller is GatewayCallerIdentity {
   assertLifecycleOperator(caller);
+  // T-1296: a privileged agent may list, show, revoke and restore system identities (the daemon
+  // checks it from its registered session). `ensure` mints a credential and stays operator-only.
+  if (allowPrivilegedAgent && isPrivilegedAgent(caller)) return;
   // The daemon requires its own local-operator proof, so an admin that is not the verified
   // local operator can never reach these routes.
   if (!isLocalOperatorCaller(caller)) {
@@ -1867,7 +1873,7 @@ async function systemIdentityQuery(
   params: Record<string, unknown>,
   name?: string,
 ) {
-  assertSystemIdentityOperator(req.caller);
+  assertSystemIdentityOperator(req.caller, true);
   if (name !== undefined) parseSystemIdentityName(name);
   if (!deps.daemonQuery) throw new GatewayError(503, "daemon IPC query is unavailable");
   try {
@@ -1888,7 +1894,7 @@ export const getSystemIdentity: Handler = (ctx) =>
 export const revokeSystemIdentity: Handler = async (ctx) => {
   // The daemon revokes its own credentials; the Gateway revokes the script credentials it issued.
   // Check the credentials store first so a revoke never half-applies.
-  assertSystemIdentityOperator(ctx.req.caller);
+  assertSystemIdentityOperator(ctx.req.caller, true);
   const credentialDb = requireCredentialDb(ctx.deps);
   const res = await systemIdentityQuery(
     ctx, "local.system.revoke", { name: ctx.params.name ?? "" }, ctx.params.name,
@@ -2061,6 +2067,11 @@ export const deleteAgent: Handler = async ({ deps, params, req }) => {
   //   ?evict=1  → leave every thread (session + process kept)
   //   default / ?kill=1 → kill the process (kill=1) or detach (kill=0); record kept, resumable
   const commands = requireCommands(deps);
+  // T-1296 exclusion: agent delete and remove are reserved to the human operator. An agent
+  // caller (a privileged admin-tier agent included) may evict but never delete or remove.
+  if (!boolParam(req.query.evict) && (req.caller?.kind === Kind.Agent || isPrivilegedAgent(req.caller))) {
+    throw new GatewayError(403, "agent delete and remove are reserved to the human operator");
+  }
   if (boolParam(req.query.delete)) {
     let result: unknown;
     try {
@@ -3462,10 +3473,10 @@ function mcpAclOperatorFailure(caller: GatewayCallerIdentity | undefined): ApiRe
   if ((caller.locality ?? Locality.Local) !== Locality.Local) {
     return fail(403, "requires a local operator", "forbidden");
   }
-  // Same operator notion as the metadata.role guard: a local human, never an agent, even an
-  // Admin-tier agent holding admin:*, so no agent can edit the ACL to grant itself access.
-  if (!isLocalOperator(caller)) {
-    return fail(403, "requires a local human operator", "forbidden");
+  // Same operator notion as the metadata.role guard: a local human or (T-1296) a privileged agent,
+  // never another agent. A privileged agent already holds operator authority.
+  if (!isLocalOperator(caller) && !isPrivilegedAgent(caller)) {
+    return fail(403, "requires a local human operator or a privileged agent", "forbidden");
   }
   return undefined;
 }

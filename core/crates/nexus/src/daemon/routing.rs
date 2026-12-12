@@ -775,7 +775,7 @@ async fn route_launch(
         require(caller)?
     };
     let request: SpawnRequest = parse(&req.params)?;
-    if request.launch_config.is_some() {
+    if request.launch_config.is_some() && !is_privileged_agent(state, caller).await? {
         if super::device_authority::is_verified_device_caller(caller)
             || caller.agent_id.is_some()
             || caller.tier != nexus_contracts::Tier::Admin
@@ -843,17 +843,21 @@ async fn route_revive(
         request
     } else {
         let caller = require_admin_or_owner_peer(caller)?;
-        if caller.agent_id.is_some()
-            || (caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
-                && !is_local_operator_caller(caller))
+        let privileged_agent = is_privileged_agent(state, caller).await?;
+        if !privileged_agent
+            && (caller.agent_id.is_some()
+                || (caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
+                    && !is_local_operator_caller(caller)))
         {
             return Err(unauthorized("resume requires a verified human operator"));
         }
         let kind = authenticated_caller_kind(state, caller).await?;
-        if !matches!(
-            nexus_contracts::entity_kind::parse(&kind),
-            Some((_, nexus_contracts::Kind::Human))
-        ) {
+        if !privileged_agent
+            && !matches!(
+                nexus_contracts::entity_kind::parse(&kind),
+                Some((_, nexus_contracts::Kind::Human))
+            )
+        {
             return Err(unauthorized(
                 "resume is an operator control; a human admin is required",
             ));
@@ -873,7 +877,7 @@ async fn route_recovery(
     caller: &Option<Caller>,
     req: &Request,
 ) -> Result<Value, RpcError> {
-    require_human_operator(state, caller, "recovery").await?;
+    require_operator_authority(state, caller, "recovery").await?;
     if req.method == "recoverySnapshot" {
         let request: nexus_contracts::RecoverySnapshotRequest = parse(&req.params)?;
         let snapshot = state
@@ -900,19 +904,23 @@ async fn route_switch_mode(
     req: &Request,
 ) -> Result<Value, RpcError> {
     let caller = require_admin_or_owner_peer(caller)?;
-    if caller.agent_id.is_some()
-        || (caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
-            && !is_local_operator_caller(caller))
+    let privileged_agent = is_privileged_agent(state, caller).await?;
+    if !privileged_agent
+        && (caller.agent_id.is_some()
+            || (caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
+                && !is_local_operator_caller(caller)))
     {
         return Err(unauthorized(
             "mode switch requires a verified human operator",
         ));
     }
     let kind = authenticated_caller_kind(state, caller).await?;
-    if !matches!(
-        nexus_contracts::entity_kind::parse(&kind),
-        Some((_, nexus_contracts::Kind::Human))
-    ) {
+    if !privileged_agent
+        && !matches!(
+            nexus_contracts::entity_kind::parse(&kind),
+            Some((_, nexus_contracts::Kind::Human))
+        )
+    {
         return Err(unauthorized(
             "mode switch is an operator control; a human admin is required",
         ));
@@ -925,14 +933,25 @@ async fn route_switch_mode(
     Ok(serde_json::to_value(response).unwrap())
 }
 
-/// Operator lifecycle controls (restart, stop) admit only a verified human admin, before
-/// payload parsing or target lookup.
-async fn require_human_operator<'a>(
+/// T-1296: a local admin-tier agent with its own credential (granted through the keyring).
+async fn is_privileged_agent(state: &AppState, caller: &Caller) -> Result<bool, RpcError> {
+    state
+        .caller_is_admin_agent(caller)
+        .await
+        .map_err(|error| contract_to_rpc(&error))
+}
+
+/// Operator lifecycle controls (session restart, stop, recovery) admit a verified human admin or
+/// (T-1296) a privileged agent, before payload parsing or target lookup.
+async fn require_operator_authority<'a>(
     state: &AppState,
     caller: &'a Option<Caller>,
     action: &str,
 ) -> Result<&'a Caller, RpcError> {
     let caller = require_admin(caller)?;
+    if is_privileged_agent(state, caller).await? {
+        return Ok(caller);
+    }
     if caller.agent_id.is_some()
         || (caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
             && !is_local_operator_caller(caller))
@@ -959,7 +978,7 @@ async fn route_restart(
     caller: &Option<Caller>,
     req: &Request,
 ) -> Result<Value, RpcError> {
-    require_human_operator(state, caller, "restart").await?;
+    require_operator_authority(state, caller, "restart").await?;
     let request: nexus_contracts::RestartRequest = parse(&req.params)?;
     let response = state
         .restart_runtime(&request.session_id)
@@ -974,7 +993,7 @@ async fn route_stop(
     caller: &Option<Caller>,
     req: &Request,
 ) -> Result<Value, RpcError> {
-    let caller = require_human_operator(state, caller, "stop").await?;
+    let caller = require_operator_authority(state, caller, "stop").await?;
     let request: nexus_contracts::StopRequest = parse(&req.params)?;
     let response = state
         .stop_agent_session(caller, &request.session_id)
@@ -1501,7 +1520,7 @@ async fn route_interrupt(
             .agent
             .stop_active_turn(
                 &session,
-                if is_local_operator_caller(c) {
+                if is_local_operator_caller(c) || is_privileged_agent(state, c).await? {
                     nexus_contracts::ports::StopMode::DeliverQueued
                 } else {
                     nexus_contracts::ports::StopMode::InterruptOnly
@@ -1874,8 +1893,9 @@ async fn route_request_inner(
             let c = require(caller)?;
             // Target write authorization (narrow, documented policy): send_now presses a harness
             // key in an agent's terminal, an operator control like Stop. Only the verified local
-            // operator may use it; agents and other principals are refused before anything resolves.
-            if !is_local_operator_caller(c) {
+            // operator may use it, or (T-1296) a privileged agent; other agents and principals are
+            // refused before anything resolves.
+            if !is_local_operator_caller(c) && !is_privileged_agent(state, c).await? {
                 return Err(unauthorized(
                     "send_now is an operator control: only the local operator may press a harness send-now key",
                 ));
@@ -2386,7 +2406,9 @@ async fn route_request_inner(
         }
         "mcp_hub.grant" => {
             let c = require(caller)?;
-            crate::daemon::app::mcp_grants::require_local_human_operator(c)
+            state
+                .require_mcp_grant_operator(c)
+                .await
                 .map_err(|e| contract_to_rpc(&e))?;
             let r: McpGrantSetRequest = parse(p)?;
             let out = state
@@ -2397,7 +2419,9 @@ async fn route_request_inner(
         }
         "mcp_hub.revoke" => {
             let c = require(caller)?;
-            crate::daemon::app::mcp_grants::require_local_human_operator(c)
+            state
+                .require_mcp_grant_operator(c)
+                .await
                 .map_err(|e| contract_to_rpc(&e))?;
             let r: McpGrantSetRequest = parse(p)?;
             let out = state
@@ -2408,7 +2432,9 @@ async fn route_request_inner(
         }
         "mcp_hub.reset" => {
             let c = require(caller)?;
-            crate::daemon::app::mcp_grants::require_local_human_operator(c)
+            state
+                .require_mcp_grant_operator(c)
+                .await
                 .map_err(|e| contract_to_rpc(&e))?;
             let r: McpGrantResetRequest = parse(p)?;
             let out = state
@@ -2419,7 +2445,9 @@ async fn route_request_inner(
         }
         "mcp_hub.list" => {
             let c = require(caller)?;
-            crate::daemon::app::mcp_grants::require_local_human_operator(c)
+            state
+                .require_mcp_grant_operator(c)
+                .await
                 .map_err(|e| contract_to_rpc(&e))?;
             let r: McpGrantListRequest = parse(p)?;
             let out = state
@@ -2430,7 +2458,9 @@ async fn route_request_inner(
         }
         "mcp_hub.effective" => {
             let c = require(caller)?;
-            crate::daemon::app::mcp_grants::require_local_human_operator(c)
+            state
+                .require_mcp_grant_operator(c)
+                .await
                 .map_err(|e| contract_to_rpc(&e))?;
             let r: McpGrantEffectiveRequest = parse(p)?;
             let out = state
@@ -2441,7 +2471,9 @@ async fn route_request_inner(
         }
         "mcp_hub.audit" => {
             let c = require(caller)?;
-            crate::daemon::app::mcp_grants::require_local_human_operator(c)
+            state
+                .require_mcp_grant_operator(c)
+                .await
                 .map_err(|e| contract_to_rpc(&e))?;
             let r: McpGrantAuditRequest = parse(p)?;
             let out = state

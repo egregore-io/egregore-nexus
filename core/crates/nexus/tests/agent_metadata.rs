@@ -524,18 +524,8 @@ async fn agent_role_metadata_is_operator_only_and_every_change_is_audited() {
         )
         .await,
     );
-    // Neither can an Admin-tier agent, nor a remote Admin Principal.
-    let admin_agent = agent_caller(&one_id, &one_session, "role-one", Tier::Admin);
-    assert_forbidden(
-        set_agent_metadata(
-            &state,
-            admin_agent,
-            &two_id,
-            serde_json::json!({ "role": "lead" }),
-            false,
-        )
-        .await,
-    );
+    // A remote Admin Principal has no operator authority over roles (T-1296 privileged agents
+    // do: see the end of this test).
     assert_forbidden(
         set_agent_metadata(
             &state,
@@ -711,6 +701,30 @@ async fn agent_role_metadata_is_operator_only_and_every_change_is_audited() {
             .len(),
         4
     );
+
+    // T-1296: an Admin-tier (privileged) agent has operator authority over roles. A remote Admin
+    // Principal still has none.
+    let admin_agent = agent_caller(&one_id, &one_session, "role-one", Tier::Admin);
+    let granted = set_agent_metadata(
+        &state,
+        admin_agent.clone(),
+        &two_id,
+        serde_json::json!({ "role": "lead" }),
+        false,
+    )
+    .await
+    .expect("a privileged agent may set another agent's role");
+    assert_eq!(granted.metadata["role"], "lead");
+    let reset = set_agent_metadata(
+        &state,
+        admin_agent,
+        &two_id,
+        serde_json::json!({ "role": null }),
+        false,
+    )
+    .await
+    .expect("a privileged agent may clear the role again");
+    assert!(reset.metadata.get("role").is_none_or(|role| role.is_null()));
 }
 
 #[tokio::test]

@@ -342,3 +342,56 @@ describe("T-636 neutral recovery", () => {
     expect(f.enqueue).not.toHaveBeenCalled();
   });
 });
+
+describe("T-1296: a privileged agent (local admin-tier agent with its own credential)", () => {
+  const privileged: GatewayCallerIdentity = {
+    name: "trisha", project: "default", kind: Kind.Agent, locality: Locality.Local, tier: Tier.Admin,
+    agentId: "a_trisha", tokenId: "tok_trisha", credentialFacet: "machine",
+    scopes: ["agent:lifecycle"], sessionId: "s_trisha", runtimeId: "s_trisha",
+  };
+
+  it.each([
+    ["stop", "harness.stop"],
+    ["restart", "harness.restart"],
+    ["resume", "harness.revive"],
+  ] as const)("accepts %s and enqueues %s as the agent itself", async (action, kind) => {
+    const f = await fixture();
+    vi.mocked(resolveGatewayCaller).mockResolvedValue({ caller: privileged });
+    const res = await f.dispatch(post("a_ben", { sessionId: "s_ben", action }));
+    expect(res.status).toBe(202);
+    expect(f.enqueue).toHaveBeenCalledWith(kind, { sessionId: "s_ben" }, privileged, {});
+  });
+
+  it.each([
+    ["no locality", { ...privileged, locality: undefined }],
+    ["remote", { ...privileged, locality: Locality.External }],
+    ["no own credential", { ...privileged, tokenId: undefined, clientKey: undefined }],
+    ["no agent id", { ...privileged, agentId: undefined }],
+    ["peer-delegated", { ...privileged, access: "peer" }],
+    ["guest", { ...privileged, access: "guest" }],
+    ["system tier", { ...privileged, tier: Tier.System }],
+    ["agent tier", { ...privileged, tier: Tier.Agent }],
+  ])("refuses a near-miss caller (%s)", async (_label, caller) => {
+    const f = await fixture();
+    vi.mocked(resolveGatewayCaller).mockResolvedValue({ caller: caller as GatewayCallerIdentity });
+    const res = await f.dispatch(post("a_ben", { sessionId: "s_ben", action: "restart" }));
+    expect(res.status).toBe(403);
+    expect(f.enqueue).not.toHaveBeenCalled();
+  });
+
+  it.each(["?delete=1", "", "?kill=1"])("refuses agent delete/remove (%s) before the daemon", async (query) => {
+    const f = await fixture();
+    vi.mocked(resolveGatewayCaller).mockResolvedValue({ caller: privileged });
+    const res = await f.dispatch(new Request(`http://localhost/api/v1/agents/a_ben${query}`, { method: "DELETE" }));
+    expect(res.status).toBe(403);
+    expect(f.submit).not.toHaveBeenCalled();
+  });
+
+  it("still lets the human operator delete", async () => {
+    const f = await fixture();
+    f.submit.mockResolvedValueOnce({ status: "removed" } as never);
+    const res = await f.dispatch(new Request("http://localhost/api/v1/agents/a_ben", { method: "DELETE" }));
+    expect(res.status).not.toBe(403);
+    expect(f.submit).toHaveBeenCalled();
+  });
+});

@@ -232,8 +232,12 @@ pub fn agent_acl_audit_with_event(
 /// checked against this inside the write transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentMetadataWriter {
-    /// True only for a local human operator (local, human, Admin tier).
+    /// Operator authority: a local human operator (local, human, Admin tier) or, since T-1296, a
+    /// privileged agent (local admin-tier agent with its own credential). Gates `role`.
     pub operator: bool,
+    /// T-1296: true only for the local human operator. Gates `default_mode`: removing approvals
+    /// (skip-all) is the human's oversight, kept from privileged agents like tier grants.
+    pub human_operator: bool,
     /// Display name of the caller, recorded in the role-change audit event.
     pub actor: String,
     /// Stable caller identity (`agent:<id>`, `principal:<id>` or `session:<id>`).
@@ -806,11 +810,15 @@ fn guard_protected_agent_metadata(
         )));
     }
     // Operator-only keys: an agent's role, and its default approval mode (skip-all escalates).
-    for (key, what) in [
-        (AGENT_ROLE_METADATA_KEY, "role"),
-        (AGENT_DEFAULT_MODE_METADATA_KEY, "default approval mode"),
+    for (key, what, allowed) in [
+        (AGENT_ROLE_METADATA_KEY, "role", writer.operator),
+        (
+            AGENT_DEFAULT_MODE_METADATA_KEY,
+            "default approval mode",
+            writer.human_operator,
+        ),
     ] {
-        guard_operator_only_agent_key(current, next, writer, next_revision, key, what)?;
+        guard_operator_only_agent_key(current, next, writer, allowed, next_revision, key, what)?;
     }
     Ok(())
 }
@@ -819,6 +827,7 @@ fn guard_operator_only_agent_key(
     current: &serde_json::Value,
     next: &mut serde_json::Value,
     writer: &AgentMetadataWriter,
+    allowed: bool,
     next_revision: i64,
     key: &str,
     what: &str,
@@ -828,7 +837,7 @@ fn guard_operator_only_agent_key(
     if before == after {
         return Ok(());
     }
-    if !writer.operator {
+    if !allowed {
         return Err(NexusError::Forbidden(format!(
             "agent metadata key `{key}` is operator-only: only a local operator can set, change \
              or clear an agent's {what}"

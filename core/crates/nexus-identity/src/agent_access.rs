@@ -74,8 +74,9 @@ fn present(value: Option<&str>) -> Option<&str> {
     value.filter(|v| !v.is_empty())
 }
 
-/// Admin-tier agents, admin or human sessions and leads are protected: only a human admin
-/// reaches them unasked.
+/// Admin-tier agents, admin or human sessions and leads are protected: only operator authority (a
+/// human admin, or since T-1296 a privileged admin-tier agent) reaches them unasked. A system
+/// identity's reach stops at them.
 pub fn is_protected_target(target: &AgentAccessTarget<'_>) -> bool {
     target.agent_tier == Some("admin")
         || target.session_kind == Some("human")
@@ -87,10 +88,12 @@ fn has_reach(caller: &AgentAccessCaller<'_>, target: &AgentAccessTarget<'_>) -> 
     if caller.device {
         return false;
     }
-    if caller.human && caller.tier == Some(Tier::Admin) {
+    // T-1296: operator authority (a human admin or a privileged admin-tier agent) reaches every
+    // target. Peer-delegated and device callers never carry the admin tier here.
+    if caller.tier == Some(Tier::Admin) {
         return true;
     }
-    matches!(caller.tier, Some(Tier::Admin) | Some(Tier::System)) && !is_protected_target(target)
+    caller.tier == Some(Tier::System) && !is_protected_target(target)
 }
 
 /// Observation treats project as metadata; ACP read/control needs the same project.

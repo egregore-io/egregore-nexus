@@ -2435,7 +2435,7 @@ async fn admin_remove_cascades_acl_grants_for_removed_principal() {
 }
 
 #[tokio::test]
-async fn agent_access_agent_admin_override_respects_protected_targets() {
+async fn t1296_agent_admin_access_override_reaches_protected_targets() {
     let state = state().await;
     register_agent_runtime(&state, "agent-admin", "demo").await;
     create_agent(&state, "ordinary").await;
@@ -2495,7 +2495,7 @@ async fn agent_access_agent_admin_override_respects_protected_targets() {
     .await;
     assert_eq!(ordinary.principal, "alice");
 
-    let admin_target = call_err(
+    let admin_target: AgentAccessGrantResponse = call_ok(
         &state,
         agent_admin.clone(),
         "agent.grantAccess",
@@ -2509,9 +2509,10 @@ async fn agent_access_agent_admin_override_respects_protected_targets() {
         },
     )
     .await;
-    assert_eq!(admin_target.code, codes::UNAUTHORIZED);
+    // T-1296: a privileged agent has the operator override on protected targets.
+    assert_eq!(admin_target.principal, "alice");
 
-    let lead_target = call_err(
+    let lead_target: AgentAccessGrantResponse = call_ok(
         &state,
         agent_admin,
         "agent.grantAccess",
@@ -2525,7 +2526,8 @@ async fn agent_access_agent_admin_override_respects_protected_targets() {
         },
     )
     .await;
-    assert_eq!(lead_target.code, codes::UNAUTHORIZED);
+    // T-1296: a privileged agent has the operator override on protected targets.
+    assert_eq!(lead_target.principal, "alice");
 }
 
 #[tokio::test]
@@ -2727,7 +2729,7 @@ async fn acl_name_principals_resolve_globally_and_snapshot_their_stable_id() {
 }
 
 #[tokio::test]
-async fn agent_owner_transfer_admin_override_respects_protected_targets() {
+async fn t1296_agent_admin_owner_transfer_reaches_protected_targets() {
     let state = state().await;
     register_agent_runtime(&state, "agent-admin", "demo").await;
     create_agent(&state, "ordinary").await;
@@ -2787,7 +2789,7 @@ async fn agent_owner_transfer_admin_override_respects_protected_targets() {
     .await;
     assert_eq!(transferred.owner, "new-owner");
 
-    let admin_target = call_err(
+    let admin_target: AgentOwnerTransferResponse = call_ok(
         &state,
         agent_admin.clone(),
         "agent.transferOwner",
@@ -2800,9 +2802,10 @@ async fn agent_owner_transfer_admin_override_respects_protected_targets() {
         },
     )
     .await;
-    assert_eq!(admin_target.code, codes::UNAUTHORIZED);
+    // T-1296: a privileged agent has the operator override on protected targets.
+    assert_eq!(admin_target.owner, "new-owner");
 
-    let lead_target = call_err(
+    let lead_target: AgentOwnerTransferResponse = call_ok(
         &state,
         agent_admin,
         "agent.transferOwner",
@@ -2815,7 +2818,8 @@ async fn agent_owner_transfer_admin_override_respects_protected_targets() {
         },
     )
     .await;
-    assert_eq!(lead_target.code, codes::UNAUTHORIZED);
+    // T-1296: a privileged agent has the operator override on protected targets.
+    assert_eq!(lead_target.owner, "new-owner");
 }
 
 #[tokio::test]
@@ -2918,7 +2922,7 @@ async fn agent_cannot_self_escalate_or_grant_admin_to_another_agent() {
 }
 
 #[tokio::test]
-async fn agent_admin_can_remove_agents_but_not_root_human_admin() {
+async fn t1296_agent_admin_cannot_remove_agents_and_human_operator_still_can() {
     let state = state().await;
     register_agent_runtime(&state, "ember", "demo").await;
     register_agent_runtime(&state, "target", "demo").await;
@@ -2955,9 +2959,36 @@ async fn agent_admin_can_remove_agents_but_not_root_human_admin() {
         Tier::Agent
     );
 
-    let removed: RemoveResponse = call_ok(
+    // T-1296 exclusion: agent remove is reserved to the human operator, even for an admin agent.
+    let refused = call_err(
         &state,
         ember_admin.clone(),
+        "admin.remove",
+        &RemoveRequest {
+            agent_id: None,
+            name: "target".into(),
+            kill: false,
+        },
+    )
+    .await;
+    assert_eq!(refused.code, codes::UNAUTHORIZED);
+    assert!(refused.message.contains("reserved to the human operator"), "{refused:?}");
+    let refused_delete = call_err(
+        &state,
+        ember_admin.clone(),
+        "admin.delete",
+        &RemoveRequest {
+            agent_id: None,
+            name: "target".into(),
+            kill: false,
+        },
+    )
+    .await;
+    assert_eq!(refused_delete.code, codes::UNAUTHORIZED);
+
+    let removed: RemoveResponse = call_ok(
+        &state,
+        caller("operator", "demo", Tier::Admin),
         "admin.remove",
         &RemoveRequest {
             agent_id: None,

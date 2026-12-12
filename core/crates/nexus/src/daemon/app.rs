@@ -1637,6 +1637,24 @@ impl AppState {
         self.identity_admin.caller_is_human_admin(caller).await
     }
 
+    /// T-1296: a local admin-tier agent with its own credential (see `IdentityAdmin`).
+    pub(crate) async fn caller_is_admin_agent(
+        &self,
+        caller: &Caller,
+    ) -> Result<bool, ContractError> {
+        self.identity_admin.caller_is_admin_agent(caller).await
+    }
+
+    /// T-1296: operator authority = the verified human operator or a privileged agent.
+    pub(crate) async fn caller_has_operator_authority(
+        &self,
+        caller: &Caller,
+    ) -> Result<bool, ContractError> {
+        self.identity_admin
+            .caller_has_operator_authority(caller)
+            .await
+    }
+
     pub async fn assign_agent_group(
         &self,
         caller: &Caller,

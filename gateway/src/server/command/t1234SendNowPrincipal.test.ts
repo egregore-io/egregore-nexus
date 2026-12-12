@@ -61,4 +61,24 @@ describe("T-1234: send_now names the principal that pressed it", () => {
     expect(sendNow).not.toHaveBeenCalled();
     expect(res.status).toBe(403);
   });
+
+  it("T-1296: forwards a privileged agent's bearer to the daemon as the agent itself, never as the operator", async () => {
+    const db = await freshDb();
+    const scopes = ["agent:read", "message:send", "agent:configure"] as never[];
+    const { accessToken } = await issueBearerToken({ actor: {
+      name: "trisha", project: "default", agentId: "a_trisha", kind: Kind.Agent, tier: Tier.Admin,
+      sessionId: "s_trisha", clientKey: "ck_trisha", scopes, credentialFacet: "machine",
+    }, scopes }, { db, now: Date.now });
+    const sendNow = vi.fn(async (_p: Record<string, string>, _c: DaemonIpcCaller) => ({ sent: true, sessionId: "s_target" }));
+    const res = await handleConversationSendNowPost(req({ authorization: `Bearer ${accessToken}` }), {
+      env: { NEXUS_WEB_AUTH_MODE: "local-operator" },
+      getIdentityDb: async () => db,
+      sendNow,
+    });
+    expect(res.status).toBe(200);
+    const caller = sendNow.mock.calls[0]![1];
+    expect(caller.sessionId).not.toBe("local-operator");
+    expect(caller.kind).toBe("agent");
+    expect(caller.clientKey).toBe("ck_trisha");
+  });
 });

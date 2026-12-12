@@ -42,6 +42,25 @@ pub(crate) fn require_local_human_operator(caller: &Caller) -> Result<(), Contra
     Ok(())
 }
 
+impl AppState {
+    /// T-1296: MCP grants are operator authority. The local human operator, or a privileged
+    /// agent (local admin-tier agent with its own credential). Remote Admins stay refused.
+    pub(crate) async fn require_mcp_grant_operator(
+        &self,
+        caller: &Caller,
+    ) -> Result<(), ContractError> {
+        if require_local_human_operator(caller).is_ok()
+            || self.caller_is_admin_agent(caller).await?
+        {
+            return Ok(());
+        }
+        Err(ContractError {
+            code: codes::FORBIDDEN,
+            message: "MCP access grants require local operator authority".into(),
+        })
+    }
+}
+
 fn actor_label(caller: &Caller) -> String {
     format!("operator:{}:{}", caller.project, caller.name)
 }
@@ -171,7 +190,7 @@ impl AppState {
         req: McpGrantSetRequest,
         effect: McpGrantEffect,
     ) -> Result<McpGrantMutationResponse, ContractError> {
-        require_local_human_operator(caller)?;
+        self.require_mcp_grant_operator(caller).await?;
         let canonical_target = GrantTarget::parse(&req.target)
             .map_err(map_hub_err)?
             .canonical();
@@ -209,7 +228,7 @@ impl AppState {
         caller: &Caller,
         req: McpGrantResetRequest,
     ) -> Result<McpGrantResetResponse, ContractError> {
-        require_local_human_operator(caller)?;
+        self.require_mcp_grant_operator(caller).await?;
         let target = match req.target.as_deref() {
             Some(raw) if !raw.trim().is_empty() => {
                 Some(GrantTarget::parse(raw).map_err(map_hub_err)?.canonical())
@@ -245,7 +264,7 @@ impl AppState {
         caller: &Caller,
         req: McpGrantListRequest,
     ) -> Result<McpGrantListResponse, ContractError> {
-        require_local_human_operator(caller)?;
+        self.require_mcp_grant_operator(caller).await?;
         let agent_id = match req.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => Some(self.resolve_grant_agent(caller, raw).await?.0),
             None => None,
@@ -302,7 +321,7 @@ impl AppState {
         caller: &Caller,
         req: McpGrantEffectiveRequest,
     ) -> Result<McpGrantEffectiveResponse, ContractError> {
-        require_local_human_operator(caller)?;
+        self.require_mcp_grant_operator(caller).await?;
         let (agent_id, agent_name) = self.resolve_grant_agent(caller, &req.agent).await?;
         let nexus_home = Path::new(&self.nexus_home);
         let mut names = HashMap::new();
@@ -378,7 +397,7 @@ impl AppState {
         caller: &Caller,
         req: McpGrantAuditRequest,
     ) -> Result<McpGrantAuditResponse, ContractError> {
-        require_local_human_operator(caller)?;
+        self.require_mcp_grant_operator(caller).await?;
         let limit = req.limit.unwrap_or(50) as usize;
         if limit == 0 || limit > MAX_GRANT_AUDIT_ENTRIES {
             return Err(ContractError {

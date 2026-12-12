@@ -564,7 +564,18 @@ impl AppState {
         kill: bool,
         stop_only: bool,
     ) -> Result<nexus_contracts::RemoveResponse, nexus_contracts::ContractError> {
-        if protected_remove_target(&row) && !self.caller_is_human_admin(caller).await? {
+        // T-1296: stop is operator authority (a privileged agent may stop any session, protected
+        // ones included); agent removal stays with the human operator.
+        if !stop_only {
+            self.refuse_agent_caller_for_removal(caller, "agent remove")
+                .await?;
+        }
+        let authorized = if stop_only {
+            self.caller_has_operator_authority(caller).await?
+        } else {
+            self.caller_is_human_admin(caller).await?
+        };
+        if protected_remove_target(&row) && !authorized {
             return Err(NexusError::Unauthorized.to_contract_error());
         }
         self.stamp_selected_session_agent_id(&mut row, agent_id)
@@ -652,12 +663,33 @@ impl AppState {
     /// thread memberships, in_flight rows, and messages from the daemon store. Id-capable callers
     /// purge the exact resolved row/session instead of re-resolving by name. (The gateway separately
     /// purges the web console's own Turso conversation/messages/logs.)
+    /// T-1296 exclusion: agent delete and remove are reserved to the human operator. A non-human
+    /// caller with an agent identity is refused whatever its tier, including a privileged
+    /// (admin-tier) agent. A human admin keeps it even when its session carries a durable id.
+    async fn refuse_agent_caller_for_removal(
+        &self,
+        caller: &Caller,
+        action: &str,
+    ) -> Result<(), ContractError> {
+        if (caller.agent_id.is_some() || self.caller_is_admin_agent(caller).await?)
+            && !self.caller_is_human_admin(caller).await?
+        {
+            return Err(ContractError {
+                code: nexus_contracts::codes::UNAUTHORIZED,
+                message: format!("{action} is reserved to the human operator"),
+            });
+        }
+        Ok(())
+    }
+
     pub async fn delete_agent(
         &self,
         caller: &Caller,
         agent_id: Option<&AgentId>,
         name: &str,
     ) -> Result<nexus_contracts::RemoveResponse, nexus_contracts::ContractError> {
+        self.refuse_agent_caller_for_removal(caller, "agent delete")
+            .await?;
         let project = &caller.project;
         let preview = self
             .resolve_session_for_agent_request(project, agent_id, name)

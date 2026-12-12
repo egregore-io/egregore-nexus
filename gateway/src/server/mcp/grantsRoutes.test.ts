@@ -109,19 +109,26 @@ async function fixture() {
 }
 
 describe("/api/v1/mcp/grants thin Nexus pass-through (T-921)", () => {
-  it("forbids unauthenticated, agent, local Admin-tier agent, and remote Admin on all six routes", async () => {
+  it("forbids unauthenticated, agent and remote Admin on all six routes", async () => {
     const f = await fixture();
     const agentTok = await f.token(AGENT);
-    const adminAgentTok = await f.token(LOCAL_ADMIN_AGENT);
     const remoteTok = await f.token(REMOTE_ADMIN);
 
     for (const [method, path, body] of GRANT_ROUTES) {
       expect((await f.rest(method, path, undefined, body)).status).toBe(401);
       expect((await f.rest(method, path, agentTok, body)).status).toBe(403);
-      expect((await f.rest(method, path, adminAgentTok, body)).status).toBe(403);
       expect((await f.rest(method, path, remoteTok, body)).status).toBe(403);
     }
     expect(f.submit).not.toHaveBeenCalled();
+  });
+
+  it("T-1296: forwards all six routes for a privileged agent (local Admin-tier agent, own credential)", async () => {
+    const f = await fixture();
+    const adminAgentTok = await f.token(LOCAL_ADMIN_AGENT);
+    for (const [method, path, body] of GRANT_ROUTES) {
+      expect((await f.rest(method, path, adminAgentTok, body)).status, `${method} ${path}`).toBe(200);
+    }
+    expect(f.submit).toHaveBeenCalledTimes(GRANT_ROUTES.length);
   });
 
   it("forwards all six routes for a local human operator to Nexus daemon command kinds", async () => {

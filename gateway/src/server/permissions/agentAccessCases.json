@@ -41,7 +41,7 @@
       "expect": "reach"
     },
     {
-      "name": "an admin agent does not reach a human session",
+      "name": "T-1296: an admin agent reaches a human session",
       "mode": "control",
       "caller": {
         "tier": "admin"
@@ -49,10 +49,10 @@
       "target": {
         "sessionKind": "human"
       },
-      "expect": "deny"
+      "expect": "reach"
     },
     {
-      "name": "an admin agent does not reach an admin-tier agent",
+      "name": "T-1296: an admin agent reaches an admin-tier agent",
       "mode": "read",
       "caller": {
         "tier": "admin"
@@ -60,10 +60,10 @@
       "target": {
         "agentTier": "admin"
       },
-      "expect": "deny"
+      "expect": "reach"
     },
     {
-      "name": "an admin agent does not reach an admin-tier session",
+      "name": "T-1296: an admin agent reaches an admin-tier session",
       "mode": "observe",
       "caller": {
         "tier": "admin"
@@ -71,10 +71,10 @@
       "target": {
         "sessionTier": "admin"
       },
-      "expect": "deny"
+      "expect": "reach"
     },
     {
-      "name": "an admin agent does not reach a lead",
+      "name": "T-1296: an admin agent reaches a lead",
       "mode": "control",
       "caller": {
         "tier": "admin"
@@ -82,7 +82,7 @@
       "target": {
         "role": "Lead"
       },
-      "expect": "deny"
+      "expect": "reach"
     },
     {
       "name": "a system identity reaches an unprotected target to observe",

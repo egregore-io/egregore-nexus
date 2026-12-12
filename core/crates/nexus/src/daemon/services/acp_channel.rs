@@ -129,6 +129,9 @@ pub struct Authority {
     pub(crate) promotion: Option<Arc<dyn AcpBootstrapPromotion>>,
     /// The seam is active: this channel opted in and its driver accepted.
     pub(crate) context_descriptors: bool,
+    /// T-1296: the caller is a privileged agent (local admin-tier agent, own credential),
+    /// resolved once from the registered session at channel open.
+    pub(crate) operator_authority: bool,
 }
 impl Authority {
     /// Re-resolve retained credential evidence, not a copied principalId or requested access.
@@ -218,10 +221,9 @@ impl Authority {
                 );
         }
         // T-1234: send-now presses a harness key in the agent's terminal, an operator control
-        // like the `send_now` RPC: only the verified local operator, whatever the channel access.
-        if method == Some(crate::daemon::headed_acp::SEND_QUEUED_NOW)
-            && !crate::daemon::routing::is_local_operator_caller(&self.caller)
-        {
+        // like the `send_now` RPC: only operator authority (T-1296: the verified local operator
+        // or a privileged agent), whatever the channel access.
+        if method == Some(crate::daemon::headed_acp::SEND_QUEUED_NOW) && !self.operator_authority {
             return false;
         }
         match kind {
@@ -527,6 +529,8 @@ pub async fn open(
         )
     })?;
     let caller = before_shutdown(state, resolve_acp_channel_caller(state, &evidence)).await??;
+    let operator_authority = crate::daemon::routing::is_local_operator_caller(&caller)
+        || state.caller_is_admin_agent(&caller).await?;
     let mut authority = Authority {
         _lease: None,
         state: state.clone(),
@@ -542,6 +546,7 @@ pub async fn open(
         bootstrap: req.intent.is_some(),
         promotion: None,
         context_descriptors: false,
+        operator_authority,
     };
     let gate = authority.boundary(req.access == Access::Control).await?;
     // The supported backend waits only before constructing/returning an attachment. Cancellation
