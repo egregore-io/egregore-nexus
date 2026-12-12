@@ -10,6 +10,8 @@ import { createClient, type Client } from "@libsql/client";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { makeDispatch } from "../../routes/api/v1/$";
+import { runWithSocketLocality } from "../auth/requestIdentity";
+import { classifyTunnelHttpRoute } from "../remote/tunnelProtocol";
 import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
 import { migrateGatewayStore } from "../store/migrations";
 import { canonicalEnrollmentProofPayload, sha256Buffer } from "./crypto";
@@ -162,6 +164,67 @@ async function createStandaloneConsoleEnv(options?: {
     },
   };
 }
+
+it("T-1302 exchanges a fresh owner proof once on the issuing relay with S256 and a 60s deadline", async () => {
+  const rpId = "node.egregorelabs.io";
+  const env = await createStandaloneConsoleEnv({ relayUrl: "https://" + rpId });
+  const origin = "https://" + env.signing.nodeId + "." + rpId;
+  const owner = makeWebAuthnKey("owner_phone");
+  const dir = join(env.folder, "android-app-links.d");
+  await import("node:fs/promises").then(fs => fs.mkdir(dir, { mode: 0o700 }));
+  await writeFile(join(dir, "lens.json"), JSON.stringify({
+    packageName: "io.egregorelabs.lens.phone", sha256CertFingerprint: Array(32).fill("AA").join(":"),
+  }), { mode: 0o600 });
+  async function post(path: string, body: object, local = false, site = origin) {
+    const req = new Request((local ? "http://127.0.0.1:4100" : site) + "/api/v1/" + path, {
+      method: "POST", body: JSON.stringify(body),
+      headers: { origin: site, "content-type": "application/json",
+        ...(local ? { "x-nexus-operator-token": "nx_op_t1231_test" } : {}) },
+    });
+    return local ? env.dispatch(req) : runWithSocketLocality({
+      forwarded: true, remoteAddress: "tunnel:test", tunnelPublicOrigin: site,
+    }, () => env.dispatch(req));
+  }
+  const ch = await (await post("devices/owner/challenge", { ownerName: "Owner" }, true)).json();
+  const enrolled = await post("devices/owner/register", {
+    challengeId: ch.challengeId, ownerName: "Owner", deviceKind: "browser",
+    authKind: "webauthn_es256", publicKeySpkiB64: owner.spkiB64, credentialId: owner.credentialId,
+    proofAssertion: owner.buildAssertion({ challengeB64: ch.challengeB64, origin, rpId, type: "webauthn.create" }),
+  }, true);
+  expect(enrolled.status).toBe(201);
+  const codeVerifier = "a".repeat(43);
+  const state = "b".repeat(43);
+  const android = { state, codeChallenge: sha256Buffer(codeVerifier).toString("base64url") };
+  async function grant() {
+    const start = await post("device-auth/challenge", { role: "owner", android });
+    expect(start.status).toBe(200);
+    const c = await start.json();
+    const proof = await post("device-auth/verify", {
+      credentialId: owner.credentialId, challengeId: c.challengeId, keyEpoch: c.keyEpoch, android,
+      assertion: owner.buildAssertion({ challengeB64: c.challengeB64, origin, rpId, type: "webauthn.get" }),
+    });
+    expect(proof.status).toBe(200);
+    expect(proof.headers.has("set-cookie")).toBe(false);
+    const response = await proof.json();
+    expect(response).toEqual({ code: expect.stringMatching(/^[\w-]{43}$/), state });
+    return { ...response, codeVerifier };
+  }
+  const path = "device-auth/android/exchange";
+  const first = await grant();
+  expect(classifyTunnelHttpRoute("POST", "/api/v1/" + path)).toBe("public");
+  expect((await post(path, first, false, "https://other." + rpId)).status).toBe(403);
+  expect((await post(path, { ...first, codeVerifier: "c".repeat(43) })).status).toBe(401);
+  expect((await post(path, { ...first, state: "d".repeat(43) })).status).toBe(401);
+  const pair = await Promise.all([post(path, first), post(path, first)]);
+  expect(pair.map(r => r.status).sort()).toEqual([204, 401]);
+  expect(pair.find(r => r.ok)?.headers.get("set-cookie")).toMatch(/^nexus_device_session=nx_dev_[\w-]{43}; HttpOnly; SameSite=Lax; Path=\/; Secure$/);
+  const second = await grant();
+  env.advanceClock(60_000);
+  expect((await post(path, second)).status).toBe(401);
+  const third = await grant();
+  await rm(join(dir, "lens.json"));
+  expect((await post(path, third)).status).toBe(403);
+});
 
 describe("T-1231: standalone webconsole passkey origins, rpId, and fail-closed discovery", () => {
   it("allows owner passkey registration, discoverable sign-in, and device enrollment from the live standalone webconsole without setting publicUrl", async () => {
