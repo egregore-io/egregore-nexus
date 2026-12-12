@@ -46,6 +46,7 @@ import {
 import { TunnelRelay } from "./tunnelRelay";
 import { TunnelClient } from "./tunnelClient";
 import { seedSignedUpOwner } from "../../test/ownerFixture";
+import { expectLensRoundtrip, startLensFixture } from "../../test/lensFixture";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -265,6 +266,8 @@ async function startTwoServerTunnelHarness(options: {
   });
 
   const nodeDispatchers: HeadlessGatewayDispatchers = {
+    canonicalDb: () => nodeDb,
+    deviceSessionHub: hub,
     aguiObserve: options.observeHandler ?? (async () => new Response("data: {}\n\n", {
       status: 200,
       headers: { "content-type": "text/event-stream" },
@@ -334,6 +337,43 @@ async function startTwoServerTunnelHarness(options: {
 }
 
 describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
+  it("T-1300 routes Lens through the owning Gateway, never the webconsole fallback", async () => {
+    const h = await startTwoServerTunnelHarness();
+    await h.nodeDispatch(new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+      method: "PUT", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: true, carrierMode: "relay", relayUrl: h.relayPublicUrl, relayConsentAccepted: true }),
+    }));
+    await vi.waitFor(() => expect(h.tunnelClient().getStatus().state).toBe("connected"), { timeout: 3000 });
+    const lens = await startLensFixture(h.nodeDb, h.nodeDir);
+    cleanups.push(lens.stop);
+    const get = (path: string, headers: Record<string, string> = {}) =>
+      httpOverRelay({ hostHeader: h.subdomainHost, port: h.relayPort, path, headers });
+    expect(await get("/lens/")).toMatchObject({
+      status: 303, headers: { location: "/login?mode=device&returnTo=%2Flens%2F" },
+    });
+    expect((await get("/lens/assets/app.js")).status).toBe(401);
+    expect((await get("/lens/", { cookie: "nexus_human=other" })).status).toBe(403);
+    const cookie = lens.cookie;
+    expect((await get("/lens/socket", { cookie })).status).toBe(403);
+    expect((await get("/lens/", { cookie, origin: "https://other.example" })).status).toBe(403);
+    expect(lens.requests).toHaveLength(0);
+    expect(await get("/lens/", { cookie })).toMatchObject({ status: 200, body: "/lens/" });
+    const asset = await get("/lens/assets/app.js?cache=1", { cookie });
+    expect(asset).toMatchObject({ status: 200, body: "/lens/assets/app.js" });
+    expect(asset.headers["cache-control"]).toContain("no-store");
+    expect(asset.headers["set-cookie"]).toBeUndefined();
+    const ws = new WebSocket(`ws://127.0.0.1:${h.relayPort}/lens/socket`, {
+      headers: { host: h.subdomainHost, origin: h.expectedPublicUrl, cookie },
+    });
+    cleanups.push(() => ws.terminate());
+    await expectLensRoundtrip(ws);
+    expect(lens.requests).toHaveLength(3);
+    for (const { headers } of lens.requests) {
+      expect(headers.host).toBe("localhost");
+      expect(headers.cookie ?? headers.authorization ?? headers.origin).toBeUndefined();
+    }
+  });
+
   it("validates tunnelProtocol helpers, Option A subdomain routing, and WS/HTTP path guards", () => {
     const nodeId = "74b636d3-9bbe-587f-8484-5d5ff381b070";
     expect(buildTunnelPublicUrl("https://node.egregorelabs.io", nodeId)).toBe(

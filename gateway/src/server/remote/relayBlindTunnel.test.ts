@@ -49,6 +49,8 @@ import {
   NodeTlsCertManager,
 } from "./acmeTlsAlpn01";
 import { seedSignedUpOwner } from "../../test/ownerFixture";
+import { expectLensRoundtrip, startLensFixture } from "../../test/lensFixture";
+import { once } from "node:events";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -428,6 +430,8 @@ async function startBlindTunnelHarness(options: {
   });
 
   const nodeDispatchers: HeadlessGatewayDispatchers = {
+    canonicalDb: () => nodeDb,
+    deviceSessionHub: hub,
     aguiObserve: async () =>
       new Response('data: {"type":"RUN_STARTED"}\n\n', {
         status: 200,
@@ -481,6 +485,7 @@ async function startBlindTunnelHarness(options: {
     nodeDir,
     tlsStorageDir,
     nodeServer,
+    hub,
     nodeDispatch,
     signing,
     tlsCertManager,
@@ -670,7 +675,7 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
     });
   });
 
-  it("RED-1: proves relay sees only opaque TLS ciphertext end-to-end over HTTPS & WSS while enforcing T-957 auth/CSRF/CSWSH and flipping pairing.ready", async () => {
+  async function connectedBlindNode() {
     const ca = createTestCa();
     const harness = await startBlindTunnelHarness();
 
@@ -709,6 +714,47 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
       { timeout: 5_000 },
     );
 
+    return { ca, harness, sniAddr };
+  }
+
+  it("T-1300 authenticates Lens inside blind TLS and disconnects on owner logout", async () => {
+    const { ca, harness: h, sniAddr } = await connectedBlindNode();
+    const lens = await startLensFixture(h.nodeDb, h.nodeDir);
+    cleanups.push(lens.stop);
+    const tapPort = sniAddr!.port;
+    const get = (path: string, cookie?: string) => httpsOverSniTap({
+      tapPort, hostname: h.subdomainHost, caCertPem: ca.caCertPem, path, headers: cookie ? { cookie } : {},
+    });
+    const connect = (origin?: string) => new WebSocket(`wss://${h.subdomainHost}/lens/socket`, {
+      createConnection: () => tls.connect({
+        host: "127.0.0.1", port: tapPort, servername: h.subdomainHost, ca: ca.caCertPem,
+      }),
+      headers: { cookie: lens.cookie, ...(origin && { origin }) },
+    });
+    expect((await get("/lens/")).status).toBe(303);
+    expect(await get("/lens/", lens.cookie)).toMatchObject({ status: 200, body: "/lens/" });
+    for (const origin of [undefined, "https://other.example"]) {
+      const bad = connect(origin);
+      await expect(once(bad, "open")).rejects.toThrow("403");
+    }
+    const ws = connect(h.expectedPublicUrl);
+    cleanups.push(() => ws.terminate());
+    await expectLensRoundtrip(ws);
+    const ended = once(ws, "close");
+    const logout = await httpsOverSniTap({
+      tapPort, hostname: h.subdomainHost, caCertPem: ca.caCertPem,
+      path: "/api/v1/device-auth/logout", method: "POST",
+      headers: { cookie: lens.cookie, origin: h.expectedPublicUrl, "content-type": "application/json" }, body: "{}",
+    });
+    expect(logout.status).toBe(200);
+    expect((await ended)[0]).toBe(4403);
+    expect(h.hub.activeCount()).toBe(0);
+    expect((await get("/lens/assets/app.js", lens.cookie)).status).toBe(401);
+    expect(lens.requests).toHaveLength(2);
+  });
+
+  it("RED-1: proves relay sees only opaque TLS ciphertext end-to-end over HTTPS & WSS while enforcing T-957 auth/CSRF/CSWSH and flipping pairing.ready", async () => {
+    const { ca, harness, sniAddr } = await connectedBlindNode();
     // Verify overview.remoteAccess.pairing flips to relayBlind: true, ready: true.
     const overviewRes = await harness.nodeDispatch(
       new Request("http://127.0.0.1/api/v1/devices"),

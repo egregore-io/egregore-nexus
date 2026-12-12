@@ -1,0 +1,63 @@
+import { once } from "node:events";
+import { createServer, type IncomingMessage } from "node:http";
+import { join } from "node:path";
+
+import type { Client } from "@libsql/client";
+import { expect, vi } from "vitest";
+import WebSocket, { WebSocketServer } from "ws";
+
+import { readRemoteAccessPolicy } from "@server/devices/store";
+import { mintCredential } from "@server/identity/credentials";
+import { TEST_OWNER_DEVICE_ID } from "./ownerFixture";
+
+/** Disposable Lens endpoint. Seed a verified owner session on the node, never on the relay. */
+export async function startLensFixture(db: Client, dir: string) {
+  const now = Date.now();
+  const { credential, token } = await mintCredential(db, {
+    kind: "device", principalId: TEST_OWNER_DEVICE_ID, now, ttlMs: 60_000,
+  });
+  await db.execute({
+    sql: `INSERT INTO device_sessions
+            (session_id, token_hash, device_id, key_epoch, policy_revision, expires_at,
+             created_at, last_seen_at, last_activity_at)
+          VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+    args: [credential.credentialId, credential.secretHash, TEST_OWNER_DEVICE_ID,
+      (await readRemoteAccessPolicy(db)).policyRevision, credential.expiresAt, now, now, now],
+  });
+  const requests: IncomingMessage[] = [];
+  const server = createServer((req, res) => {
+    requests.push(req);
+    res.setHeader("content-type", "text/javascript");
+    res.setHeader("set-cookie", "not_for_browser=1");
+    res.end(req.url);
+  });
+  const sockets = new WebSocketServer({ server, path: "/lens/socket" });
+  sockets.on("connection", (ws, req) => {
+    requests.push(req);
+    ws.on("message", (data, binary) => ws.send(data, { binary }));
+  });
+  const socket = join(dir, "lens.sock");
+  server.listen(socket);
+  await once(server, "listening");
+  vi.stubEnv("LENS_MOBILE_SOCKET", socket);
+  return {
+    cookie: `nexus_device_session=${token}`,
+    requests,
+    async stop() {
+      vi.unstubAllEnvs();
+      for (const ws of sockets.clients) ws.terminate();
+      sockets.close();
+      server.close();
+      await once(server, "close");
+    },
+  };
+}
+
+export async function expectLensRoundtrip(ws: WebSocket) {
+  await once(ws, "open");
+  const reply = once(ws, "message");
+  ws.send("Lens request");
+  const [data, binary] = await reply;
+  expect(data.toString()).toBe("Lens request");
+  expect(binary).toBe(false);
+}
