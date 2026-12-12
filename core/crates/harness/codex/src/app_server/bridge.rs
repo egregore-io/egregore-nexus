@@ -22,7 +22,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use nexus_common::RuntimeProcessIds;
@@ -1431,6 +1431,7 @@ impl CodexBridge {
                 runtime_store_for_gate.as_deref(),
                 None,
                 &socket,
+                Some(home.as_path()),
                 &tid,
                 resume_cwd.as_deref(),
                 policy,
@@ -1457,6 +1458,7 @@ impl CodexBridge {
                             transport_for_gate.clone(),
                             c.clone(),
                             socket.clone(),
+                            Some(home.clone()),
                             tid.clone(),
                             resume_cwd.clone(),
                             policy,
@@ -2125,7 +2127,8 @@ impl CodexBridge {
                 message,
                 data: None,
             }),
-            Some(RestorationResult::Unresolved(err)) => Err(CodexRpcError::Connect(err)),
+            Some(RestorationResult::Unresolved(err))
+            | Some(RestorationResult::TerminalFailure(err)) => Err(CodexRpcError::Connect(err)),
         }
     }
 
@@ -2245,10 +2248,14 @@ struct RestorationKey {
     thread_id: String,
 }
 
+const MAX_UNRESOLVED_RESTORATION_ATTEMPTS: u32 = 3;
+const MAX_UNRESOLVED_RESTORATION_WINDOW: Duration = Duration::from_secs(120);
+
 #[derive(Debug, Clone)]
 enum RestorationResult {
     /// Both `thread/archive` and `thread/unarchive` completed affirmatively (or a previously
-    /// archived thread was affirmatively unarchived); thread is cold and unarchived.
+    /// archived thread was affirmatively unarchived / proven live and non-archived); thread is
+    /// cold and unarchived.
     RestoredCold,
     /// `thread/archive` was definitely refused by the native server with a JSON-RPC error BEFORE
     /// mutating native state (for example active-turn exclusion at the idle-to-archive boundary).
@@ -2256,6 +2263,9 @@ enum RestorationResult {
     /// `thread/archive` succeeded or ended ambiguously (timeout/drop), and `thread/unarchive` has
     /// not yet affirmatively succeeded. The obligation stays retained in `ArchiveRestorationRegistry`.
     Unresolved(String),
+    /// Bounded retries or window elapsed without settling; the stale obligation was cleared so
+    /// subsequent attempts are not blocked forever (T-1285).
+    TerminalFailure(String),
 }
 
 enum RestorationEntry {
@@ -2263,7 +2273,19 @@ enum RestorationEntry {
     Unresolved {
         _last_error: String,
         captured_process: Option<CapturedProcessIncarnation>,
+        codex_home: Option<PathBuf>,
+        attempts: u32,
+        first_unresolved_at: Instant,
     },
+}
+
+enum RestorationAttemptError {
+    /// Captured server peer verification failed (missing identity or replaced endpoint).
+    /// Must ALWAYS fail closed and retain the obligation without counting against retry caps.
+    PeerVerification(CodexRpcError),
+    /// Peer verification passed, but `thread/unarchive` failed or timed out without proof of
+    /// restoration.
+    UnarchiveFailed(CodexRpcError),
 }
 
 /// Bridge-owned single-flight coordinator for `thread/archive -> thread/unarchive` and exact-thread
@@ -2298,42 +2320,125 @@ fn unarchive_error_proves_thread_already_active(err: &CodexRpcError) -> bool {
     )
 }
 
+/// Codex app-server (and `codex unarchive`) returns a JSON-RPC error when there is no archived
+/// rollout for `thread_id` (the rollout is already live / nothing is archived) (T-1285).
+fn unarchive_error_proves_not_archived(err: &CodexRpcError) -> bool {
+    let CodexRpcError::Rpc { code, message, .. } = err else {
+        return false;
+    };
+    if !matches!(*code, -32600 | -32602 | -32000) {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("not archived")
+        || lower.contains("no archived rollout")
+        || lower.contains("no archived session")
+        || lower.contains("no archived thread")
+        || lower.contains("nothing archived")
+        || lower.contains("not found in archived")
+        || (lower.contains("archived_sessions")
+            && (lower.contains("not found")
+                || lower.contains("no such file")
+                || lower.contains("missing")))
+}
+
+/// Check whether `thread_id` has an archived rollout file under `<codex_home>/archived_sessions`.
+fn rollout_is_archived_on_disk(codex_home: Option<&Path>, thread_id: &str) -> bool {
+    let Some(home) = codex_home else {
+        return false;
+    };
+    find_rollout_for_thread_bounded(
+        &home.join("archived_sessions"),
+        thread_id,
+        &RolloutScanBudget::default(),
+    )
+    .is_some()
+}
+
+/// Check whether `thread_id`'s rollout is already present in `<codex_home>/sessions` AND absent
+/// from `<codex_home>/archived_sessions` (proving it is live and not stranded in archive) (T-1285).
+fn rollout_live_and_not_archived(codex_home: Option<&Path>, thread_id: &str) -> bool {
+    let Some(home) = codex_home else {
+        return false;
+    };
+    let live = find_rollout_for_thread_bounded(
+        &home.join("sessions"),
+        thread_id,
+        &RolloutScanBudget::default(),
+    )
+    .is_some();
+    live && !rollout_is_archived_on_disk(Some(home), thread_id)
+}
+
+fn should_settle_unarchive_error(
+    err: &CodexRpcError,
+    codex_home: Option<&Path>,
+    thread_id: &str,
+) -> Option<&'static str> {
+    if unarchive_error_proves_thread_already_active(err) {
+        return Some("active_writer");
+    }
+    if unarchive_error_proves_not_archived(err)
+        && !rollout_is_archived_on_disk(codex_home, thread_id)
+    {
+        return Some("not_archived_rpc");
+    }
+    if matches!(err, CodexRpcError::Timeout) && rollout_live_and_not_archived(codex_home, thread_id)
+    {
+        return Some("timeout_but_rollout_live");
+    }
+    None
+}
+
 async fn restore_archived_thread_via_verified_reconnect(
     key: &RestorationKey,
     captured_process: Option<&CapturedProcessIncarnation>,
-) -> Result<(), CodexRpcError> {
+    codex_home: Option<&Path>,
+) -> Result<(), RestorationAttemptError> {
     let Some(expected) = captured_process else {
-        return Err(CodexRpcError::Connect(format!(
-            "refusing restoration reconnect for thread {}: no captured server process identity",
-            key.thread_id
-        )));
+        return Err(RestorationAttemptError::PeerVerification(
+            CodexRpcError::Connect(format!(
+                "refusing restoration reconnect for thread {}: no captured server process identity",
+                key.thread_id
+            )),
+        ));
     };
     #[cfg(unix)]
     {
-        let fresh =
-            CodexAppServerClient::connect_verified_unix_peer(&key.socket, "nexus-restore", expected)
-                .await?;
+        let fresh = CodexAppServerClient::connect_verified_unix_peer(
+            &key.socket,
+            "nexus-restore",
+            expected,
+        )
+        .await
+        .map_err(RestorationAttemptError::PeerVerification)?;
         match fresh.thread_unarchive(&key.thread_id).await {
             Ok(_) => Ok(()),
-            Err(err) if unarchive_error_proves_thread_already_active(&err) => {
-                tracing::warn!(
-                    target: "nexus::codex_bridge",
-                    thread_id = %key.thread_id,
-                    error = %err,
-                    "codex bridge: thread/unarchive reported active writer on verified reconnect; settling archive restoration obligation"
-                );
-                Ok(())
+            Err(err) => {
+                if let Some(reason) = should_settle_unarchive_error(&err, codex_home, &key.thread_id) {
+                    tracing::warn!(
+                        target: "nexus::codex_bridge",
+                        thread_id = %key.thread_id,
+                        reason,
+                        error = %err,
+                        "codex bridge: settling archive restoration obligation on verified reconnect"
+                    );
+                    Ok(())
+                } else {
+                    Err(RestorationAttemptError::UnarchiveFailed(err))
+                }
             }
-            Err(err) => Err(err),
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = expected;
-        Err(CodexRpcError::Connect(format!(
-            "refusing restoration reconnect for thread {}: peer process verification unsupported on this platform",
-            key.thread_id
-        )))
+        let _ = (expected, codex_home);
+        Err(RestorationAttemptError::PeerVerification(
+            CodexRpcError::Connect(format!(
+                "refusing restoration reconnect for thread {}: peer process verification unsupported on this platform",
+                key.thread_id
+            )),
+        ))
     }
 }
 
@@ -2391,30 +2496,38 @@ async fn restore_archived_thread(
     client: &Arc<CodexAppServerClient>,
     key: &RestorationKey,
     captured_process: Option<&CapturedProcessIncarnation>,
-) -> Result<(), CodexRpcError> {
+    codex_home: Option<&Path>,
+) -> Result<(), RestorationAttemptError> {
     let Some(expected) = captured_process else {
-        return Err(CodexRpcError::Connect(format!(
-            "refusing direct archive restoration for thread {}: no captured server process identity",
-            key.thread_id
-        )));
+        return Err(RestorationAttemptError::PeerVerification(
+            CodexRpcError::Connect(format!(
+                "refusing direct archive restoration for thread {}: no captured server process identity",
+                key.thread_id
+            )),
+        ));
     };
     #[cfg(unix)]
-    verify_client_peer_matches_captured(client, expected, &key.thread_id)?;
+    verify_client_peer_matches_captured(client, expected, &key.thread_id)
+        .map_err(RestorationAttemptError::PeerVerification)?;
     match client.thread_unarchive_restoration(&key.thread_id).await {
         Ok(_) => Ok(()),
-        Err(err) if unarchive_error_proves_thread_already_active(&err) => {
-            tracing::warn!(
-                target: "nexus::codex_bridge",
-                thread_id = %key.thread_id,
-                error = %err,
-                "codex bridge: thread/unarchive reported active writer; settling archive restoration obligation"
-            );
-            Ok(())
-        }
         Err(CodexRpcError::Closed) => {
-            restore_archived_thread_via_verified_reconnect(key, Some(expected)).await
+            restore_archived_thread_via_verified_reconnect(key, Some(expected), codex_home).await
         }
-        Err(err) => Err(err),
+        Err(err) => {
+            if let Some(reason) = should_settle_unarchive_error(&err, codex_home, &key.thread_id) {
+                tracing::warn!(
+                    target: "nexus::codex_bridge",
+                    thread_id = %key.thread_id,
+                    reason,
+                    error = %err,
+                    "codex bridge: settling archive restoration obligation"
+                );
+                Ok(())
+            } else {
+                Err(RestorationAttemptError::UnarchiveFailed(err))
+            }
+        }
     }
 }
 
@@ -2455,6 +2568,9 @@ impl ArchiveRestorationRegistry {
         key: &RestorationKey,
         client: Option<Arc<CodexAppServerClient>>,
         captured_process: Option<CapturedProcessIncarnation>,
+        codex_home: Option<PathBuf>,
+        prior_attempts: u32,
+        first_unresolved_at: Instant,
     ) -> watch::Receiver<Option<RestorationResult>> {
         let (tx, rx) = watch::channel(None);
         map.insert(key.clone(), RestorationEntry::InFlight(rx.clone()));
@@ -2463,12 +2579,19 @@ impl ArchiveRestorationRegistry {
         tokio::spawn(async move {
             let res = match &client {
                 Some(client) => {
-                    restore_archived_thread(client, &task_key, captured_process.as_ref()).await
+                    restore_archived_thread(
+                        client,
+                        &task_key,
+                        captured_process.as_ref(),
+                        codex_home.as_deref(),
+                    )
+                    .await
                 }
                 None => {
                     restore_archived_thread_via_verified_reconnect(
                         &task_key,
                         captured_process.as_ref(),
+                        codex_home.as_deref(),
                     )
                     .await
                 }
@@ -2478,16 +2601,53 @@ impl ArchiveRestorationRegistry {
                     registry.entries.lock().unwrap().remove(&task_key);
                     RestorationResult::RestoredCold
                 }
-                Err(err) => {
+                Err(RestorationAttemptError::PeerVerification(err)) => {
+                    // Peer verification refusal must NEVER clear or consume attempts on the
+                    // original server's restoration obligation (T-997 R3).
                     let msg = err.to_string();
                     registry.entries.lock().unwrap().insert(
                         task_key.clone(),
                         RestorationEntry::Unresolved {
                             _last_error: msg.clone(),
                             captured_process,
+                            codex_home,
+                            attempts: prior_attempts,
+                            first_unresolved_at,
                         },
                     );
                     RestorationResult::Unresolved(msg)
+                }
+                Err(RestorationAttemptError::UnarchiveFailed(err)) => {
+                    let msg = err.to_string();
+                    let next_attempts = prior_attempts.saturating_add(1);
+                    if next_attempts >= MAX_UNRESOLVED_RESTORATION_ATTEMPTS
+                        || first_unresolved_at.elapsed() >= MAX_UNRESOLVED_RESTORATION_WINDOW
+                    {
+                        tracing::error!(
+                            target: "nexus::codex_bridge",
+                            thread_id = %task_key.thread_id,
+                            attempts = next_attempts,
+                            error = %msg,
+                            "codex bridge: archive restoration failed terminally; clearing stale obligation"
+                        );
+                        registry.entries.lock().unwrap().remove(&task_key);
+                        RestorationResult::TerminalFailure(format!(
+                            "codex thread {} archive restoration failed terminally after {} attempts (stale obligation cleared): {}",
+                            task_key.thread_id, next_attempts, msg
+                        ))
+                    } else {
+                        registry.entries.lock().unwrap().insert(
+                            task_key.clone(),
+                            RestorationEntry::Unresolved {
+                                _last_error: msg.clone(),
+                                captured_process,
+                                codex_home,
+                                attempts: next_attempts,
+                                first_unresolved_at,
+                            },
+                        );
+                        RestorationResult::Unresolved(msg)
+                    }
                 }
             };
             let _ = tx.send(Some(outcome));
@@ -2505,10 +2665,25 @@ impl ArchiveRestorationRegistry {
                 None => return Ok(None),
                 Some(RestorationEntry::InFlight(rx)) => rx.clone(),
                 Some(RestorationEntry::Unresolved {
-                    captured_process, ..
+                    captured_process,
+                    codex_home,
+                    attempts,
+                    first_unresolved_at,
+                    ..
                 }) => {
                     let captured = captured_process.clone();
-                    self.spawn_unarchive_only(&mut map, key, None, captured)
+                    let home = codex_home.clone();
+                    let prior_attempts = *attempts;
+                    let started = *first_unresolved_at;
+                    self.spawn_unarchive_only(
+                        &mut map,
+                        key,
+                        None,
+                        captured,
+                        home,
+                        prior_attempts,
+                        started,
+                    )
                 }
             }
         };
@@ -2523,6 +2698,7 @@ impl ArchiveRestorationRegistry {
         &self,
         key: &RestorationKey,
         client: Arc<CodexAppServerClient>,
+        codex_home: Option<PathBuf>,
     ) -> Result<Option<RestorationResult>, CodexRpcError> {
         let rx = {
             let mut map = self.entries.lock().unwrap();
@@ -2531,10 +2707,24 @@ impl ArchiveRestorationRegistry {
                 Some(RestorationEntry::InFlight(rx)) => rx.clone(),
                 Some(RestorationEntry::Unresolved {
                     captured_process: prior_captured,
+                    codex_home: prior_home,
+                    attempts,
+                    first_unresolved_at,
                     ..
                 }) => {
                     let expected = prior_captured.clone();
-                    self.spawn_unarchive_only(&mut map, key, Some(client), expected)
+                    let home = prior_home.clone().or(codex_home);
+                    let prior_attempts = *attempts;
+                    let started = *first_unresolved_at;
+                    self.spawn_unarchive_only(
+                        &mut map,
+                        key,
+                        Some(client),
+                        expected,
+                        home,
+                        prior_attempts,
+                        started,
+                    )
                 }
             }
         };
@@ -2548,6 +2738,7 @@ impl ArchiveRestorationRegistry {
         key: RestorationKey,
         client: Arc<CodexAppServerClient>,
         captured_process: Option<CapturedProcessIncarnation>,
+        codex_home: Option<PathBuf>,
     ) -> Result<RestorationResult, CodexRpcError> {
         let rx = {
             let mut map = self.entries.lock().unwrap();
@@ -2555,11 +2746,25 @@ impl ArchiveRestorationRegistry {
                 rx.clone()
             } else if let Some(RestorationEntry::Unresolved {
                 captured_process: prior_captured,
+                codex_home: prior_home,
+                attempts,
+                first_unresolved_at,
                 ..
             }) = map.get(&key)
             {
                 let expected = prior_captured.clone();
-                self.spawn_unarchive_only(&mut map, &key, Some(client), expected)
+                let home = prior_home.clone().or(codex_home);
+                let prior_attempts = *attempts;
+                let started = *first_unresolved_at;
+                self.spawn_unarchive_only(
+                    &mut map,
+                    &key,
+                    Some(client),
+                    expected,
+                    home,
+                    prior_attempts,
+                    started,
+                )
             } else {
                 let (tx, rx) = watch::channel(None);
                 map.insert(key.clone(), RestorationEntry::InFlight(rx.clone()));
@@ -2571,6 +2776,7 @@ impl ArchiveRestorationRegistry {
                             &client,
                             &task_key,
                             captured_process.as_ref(),
+                            codex_home.as_deref(),
                         )
                         .await
                         {
@@ -2578,7 +2784,10 @@ impl ArchiveRestorationRegistry {
                                 registry.entries.lock().unwrap().remove(&task_key);
                                 RestorationResult::RestoredCold
                             }
-                            Err(err) => {
+                            Err(
+                                RestorationAttemptError::PeerVerification(err)
+                                | RestorationAttemptError::UnarchiveFailed(err),
+                            ) => {
                                 let msg = err.to_string();
                                 tracing::warn!(
                                     target: "nexus::codex_bridge",
@@ -2591,6 +2800,9 @@ impl ArchiveRestorationRegistry {
                                     RestorationEntry::Unresolved {
                                         _last_error: msg.clone(),
                                         captured_process,
+                                        codex_home,
+                                        attempts: 1,
+                                        first_unresolved_at: Instant::now(),
                                     },
                                 );
                                 RestorationResult::Unresolved(msg)
@@ -2625,6 +2837,9 @@ impl ArchiveRestorationRegistry {
                                 RestorationEntry::Unresolved {
                                     _last_error: msg.clone(),
                                     captured_process,
+                                    codex_home,
+                                    attempts: 1,
+                                    first_unresolved_at: Instant::now(),
                                 },
                             );
                             RestorationResult::Unresolved(msg)
@@ -2673,6 +2888,7 @@ struct DeferredConfigReconcile {
     transport: CodexAppServerTransport,
     client: Arc<CodexAppServerClient>,
     socket: PathBuf,
+    codex_home: Option<PathBuf>,
     thread_id: String,
     resume_cwd: Option<String>,
     policy: CodexPolicy,
@@ -2693,6 +2909,7 @@ impl DeferredConfigReconcile {
         transport: CodexAppServerTransport,
         client: Arc<CodexAppServerClient>,
         socket: PathBuf,
+        codex_home: Option<PathBuf>,
         thread_id: String,
         resume_cwd: Option<String>,
         policy: CodexPolicy,
@@ -2708,6 +2925,7 @@ impl DeferredConfigReconcile {
             transport,
             client,
             socket,
+            codex_home,
             thread_id,
             resume_cwd,
             policy,
@@ -2835,6 +3053,7 @@ impl ConfigReconcileGate for DeferredConfigReconcile {
             self.runtime_store.as_deref(),
             session.as_ref(),
             &self.socket,
+            self.codex_home.as_deref(),
             &self.thread_id,
             self.resume_cwd.as_deref(),
             self.policy,
@@ -2936,6 +3155,7 @@ async fn resume_with_config_reconciliation(
     runtime_store: Option<&Store>,
     session: Option<&SessionId>,
     socket: &Path,
+    codex_home: Option<&Path>,
     thread_id: &str,
     resume_cwd: Option<&str>,
     policy: CodexPolicy,
@@ -2959,7 +3179,7 @@ async fn resume_with_config_reconciliation(
     let thread_guard = restorations.lock_thread_reconcile(&restoration_key).await;
 
     if let Some(restored) = restorations
-        .finish_existing(&restoration_key, client.clone())
+        .finish_existing(&restoration_key, client.clone(), codex_home.map(Path::to_path_buf))
         .await?
     {
         match restored {
@@ -3009,6 +3229,9 @@ async fn resume_with_config_reconciliation(
                         "codex thread {thread_id} has unresolved archive restoration obligation: {err}"
                     )),
                 ));
+            }
+            RestorationResult::TerminalFailure(err) => {
+                return Err(CodexRpcError::Connect(err));
             }
         }
     }
@@ -3155,7 +3378,12 @@ async fn resume_with_config_reconciliation(
     )
     .await?;
     match restorations
-        .archive_and_unarchive_detached(restoration_key, client.clone(), captured_process)
+        .archive_and_unarchive_detached(
+            restoration_key,
+            client.clone(),
+            captured_process,
+            codex_home.map(Path::to_path_buf),
+        )
         .await?
     {
         RestorationResult::RestoredCold => {
@@ -3222,6 +3450,7 @@ async fn resume_with_config_reconciliation(
                 "codex thread {thread_id} archive restoration unresolved: {err}"
             )),
         )),
+        RestorationResult::TerminalFailure(err) => Err(CodexRpcError::Connect(err)),
     }
 }
 
@@ -3471,6 +3700,7 @@ async fn bind_thread(
     );
     let resume_timeout =
         adaptive_resume_timeout_for_rollout(ADAPTIVE_RESUME_BASE_TIMEOUT, rollout_path.as_deref());
+    let codex_home_for_reconcile = rollout_root.parent().map(Path::to_path_buf);
     let outcome = attempt
         .setup(resume_with_config_reconciliation(
             &transport,
@@ -3481,6 +3711,7 @@ async fn bind_thread(
             runtime_store.as_deref(),
             Some(&discovery_session),
             &discovery_sock,
+            codex_home_for_reconcile.as_deref(),
             &thread_id,
             resume_cwd.as_deref(),
             policy,
@@ -3512,6 +3743,7 @@ async fn bind_thread(
                 transport.clone(),
                 client.clone(),
                 discovery_sock.clone(),
+                codex_home_for_reconcile.clone(),
                 thread_id.clone(),
                 resume_cwd.clone(),
                 policy,

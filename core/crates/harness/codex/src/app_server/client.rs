@@ -661,6 +661,20 @@ impl CodexAppServerClient {
         .await
     }
 
+    /// Bounded timeout for archive restoration `thread/unarchive` (T-1285).
+    /// Defaults to 15s (half of `REQUEST_TIMEOUT`) so a hung unarchive for an already-live
+    /// rollout settles promptly instead of stalling resume indefinitely; tests may override via
+    /// `NEXUS_CODEX_RESTORATION_UNARCHIVE_TIMEOUT_MS` (clamped to 100ms..=60s).
+    pub(super) fn restoration_unarchive_timeout() -> Duration {
+        const DEFAULT_SECS: u64 = 15;
+        if let Ok(raw) = std::env::var("NEXUS_CODEX_RESTORATION_UNARCHIVE_TIMEOUT_MS") {
+            if let Ok(ms) = raw.trim().parse::<u64>() {
+                return Duration::from_millis(ms.clamp(100, 60_000));
+            }
+        }
+        Duration::from_secs(DEFAULT_SECS)
+    }
+
     /// Unarchive a thread (`thread/unarchive`) so it returns to active rollout history ready for a
     /// cold `thread/resume` that applies per-thread `config` overrides.
     pub async fn thread_unarchive(&self, thread_id: &str) -> Result<Value, CodexRpcError> {
@@ -668,7 +682,7 @@ impl CodexAppServerClient {
             Some(thread_id),
             method::THREAD_UNARCHIVE,
             thread_unarchive_params(thread_id),
-            REQUEST_TIMEOUT,
+            Self::restoration_unarchive_timeout(),
         )
         .await
     }
@@ -685,7 +699,7 @@ impl CodexAppServerClient {
             .request_with_timeout(
                 method::THREAD_UNARCHIVE,
                 thread_unarchive_params(thread_id),
-                REQUEST_TIMEOUT,
+                Self::restoration_unarchive_timeout(),
             )
             .await
     }

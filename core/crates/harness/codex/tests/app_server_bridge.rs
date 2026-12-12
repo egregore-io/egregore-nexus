@@ -6490,6 +6490,9 @@ async fn t1285_unarchive_timeout_with_live_rollout_settles_obligation_and_resume
 
     bridge2.finalize_for_shutdown().await;
     bridge1.finalize_for_shutdown().await;
+    unsafe {
+        std::env::remove_var("NEXUS_CODEX_RESTORATION_UNARCHIVE_TIMEOUT_MS");
+    }
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -6503,8 +6506,10 @@ async fn t1285_persistent_unarchive_failure_without_live_rollout_clears_with_ter
     std::fs::create_dir_all(codex_home.join("archived_sessions")).unwrap();
     std::fs::create_dir_all(&cwd).unwrap();
 
-    // Thread is STILL archived (rollout in archived_sessions/, NOT in sessions/).
+    // Thread has an archived rollout in archived_sessions/ (not cleared on disk), while
+    // sessions/ entry allows launch_with_options to enter reconciliation.
     let tid = "019f575c-t1285-archived";
+    write_rollout(&root, tid);
     std::fs::write(
         codex_home
             .join("archived_sessions")
