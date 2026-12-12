@@ -33,6 +33,7 @@ import {
   MAX_REQ_BODY_BYTES,
   MAX_STREAM_BUFFER_BYTES,
   MAX_TCP_TUNNEL_CHUNK_BYTES,
+  TCP_ACK_INTERVAL,
   MAX_TUNNEL_CHUNK_BYTES,
   MAX_TUNNEL_FRAME_BYTES,
   parseTunnelFrame,
@@ -89,6 +90,8 @@ interface PendingWsStream {
 }
 
 interface PendingTcpStream {
+  written: number;
+  reportClose(reason: string): void;
   kind: "tcp";
   streamId: string;
   socket: NetSocket;
@@ -1062,6 +1065,7 @@ export class TunnelRelay {
 
       const sendTcpCloseAndDestroy = (reason: string) => {
         if (stream.ended) return;
+        stream.reportClose(reason);
         stream.ended = true;
         stream.cleanupListeners();
         tunnel.streams.delete(streamId);
@@ -1122,7 +1126,18 @@ export class TunnelRelay {
         sendTcpCloseAndDestroy("client_socket_error");
       };
 
+      const opened = Date.now();
       const stream: PendingTcpStream = {
+        written: 0,
+        // Blind TLS: the relay knows only its random carrier ID, never the
+        // phone, endpoint or request. Suppress short, ordinary HTTP closes.
+        reportClose(reason) {
+          const ageMs = Date.now() - opened;
+          if (ageMs < 5000 && (reason === "client_closed" || reason === "upstream_end")) return;
+          try {
+            console.info(JSON.stringify({ tag: "tcp-close", hop: "relay", streamId, ageMs, reason }));
+          } catch { /* diagnostics only */ }
+        },
         kind: "tcp",
         streamId,
         socket,
@@ -1145,6 +1160,7 @@ export class TunnelRelay {
 
       sendTunnelFrame(tunnel.ws, {
         t: "tcp.open",
+        flow: 1,
         streamId,
         sni: parsed.sni,
         remoteIp,
@@ -1175,6 +1191,7 @@ export class TunnelRelay {
       const chunk = Buffer.from(frame.chunkB64, "base64");
       this.totalBytesOut += chunk.length;
       if (stream.socket.writableLength + chunk.length > MAX_STREAM_BUFFER_BYTES) {
+        stream.reportClose("tcp_buffer_overflow");
         stream.ended = true;
         stream.cleanupListeners();
         tunnel.streams.delete(stream.streamId);
@@ -1186,11 +1203,22 @@ export class TunnelRelay {
         stream.socket.destroy();
         return;
       }
-      stream.socket.write(chunk);
+      // Never grant credit on enqueue. A write callback covers all earlier
+      // chunks in this stream and only this stream. Legacy nodes omit flow.
+      const before = stream.written;
+      const through = stream.written += chunk.length;
+      if (frame.flow === 1 && Math.floor(before / TCP_ACK_INTERVAL) !== Math.floor(through / TCP_ACK_INTERVAL)) {
+        stream.socket.write(chunk, error => {
+          if (!error && !stream.ended && !tunnel.closed && tunnel.ws.readyState === WebSocket.OPEN) {
+            sendTunnelFrame(tunnel.ws, { t: "tcp.ack", streamId: stream.streamId, through });
+          }
+        });
+      } else stream.socket.write(chunk);
       return;
     }
 
     if (frame.t === "tcp.close") {
+      stream.reportClose(frame.reason === "upstream_end" ? "upstream_end" : "node_closed");
       stream.ended = true;
       stream.cleanupListeners();
       tunnel.streams.delete(stream.streamId);
@@ -1364,6 +1392,7 @@ export class TunnelRelay {
           stream.res.destroy();
         }
       } else if (stream.kind === "tcp") {
+        stream.reportClose(code === TUNNEL_CLOSE_TIMEOUT ? "tunnel_timeout" : "tunnel_closed");
         stream.cleanupListeners();
         if (!stream.socket.destroyed) {
           stream.socket.destroy();

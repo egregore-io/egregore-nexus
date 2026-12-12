@@ -742,6 +742,9 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
     await new Promise(resolve => setTimeout(resolve, 750));
     ws.resume();
     expect(await first).toBe(size);
+    const after = once(ws, "message");
+    lens.broadcast("still connected");
+    expect((await after)[0].toString()).toBe("still connected");
   }, 15000);
 
   it("T-1300 authenticates Lens inside blind TLS and disconnects on owner logout", async () => {

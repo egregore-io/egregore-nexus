@@ -13,7 +13,8 @@ import { lensLogo } from "../../shared/lensLogo";
 import { extractDeviceTokenFromRequest } from "../devices/auth";
 import { sharedDeviceSessionHub, type DeviceSessionHub } from "../devices/sessionHub";
 import { resolveActiveDeviceSession, type ResolvedDeviceSession } from "../devices/store";
-import { startLensHeartbeat } from "./lensHeartbeat";
+import { monitorLensConnection, type LensCloseCause } from "./lensConnection";
+import { currentLensTunnelTrace, type LensTunnelTrace } from "./lensTunnelTrace";
 import { inspectTunnelAuthHeaders } from "./tunnelProtocol";
 
 const login = "/login?mode=device&returnTo=%2Flens%2F";
@@ -154,12 +155,13 @@ export async function upgradeLens(
   reject: (status: number) => void,
 ) {
   if (!request.headers.has("origin")) return reject(403);
+  const tunnel = currentLensTunnelTrace();
   const prove = () => authorize(request, origin, options.canonicalDb);
   const session = await prove();
   if (typeof session === "number") return reject(session);
   accept((browser) => {
     const hub = options.deviceSessionHub ?? sharedDeviceSessionHub;
-    bridgeSocket(browser, session, hub, prove);
+    bridgeSocket(browser, session, hub, prove, tunnel);
   });
 }
 
@@ -170,7 +172,7 @@ function frameSize(data: RawData) {
 }
 
 // Lens writes these fields in order, before tapAt, socketAt and args. Match
-// only the fixed header of ws text messages, never JSON-parse a phone frame.
+// only the fixed header of ws text messages, never JSON-parse an invoke.
 const sendHeader = /^\{"type":"invoke","id":"\d{1,16}","command":"(?:sessions\.send_message|nexus\.(?:prompt|dm|dm_agent|post|steer|send_now|command))","traceId":"([0-9a-f]{32})"$/;
 const endOfSendHeader = Buffer.from(',"tapAt":');
 
@@ -195,21 +197,22 @@ function sendTrace(data: RawData, binary: boolean) {
 
 function bridgeSocket(
   browser: WebSocket, session: ResolvedDeviceSession, hub: DeviceSessionHub,
-  prove: () => ReturnType<typeof authorize>,
+  prove: () => ReturnType<typeof authorize>, tunnel?: LensTunnelTrace,
 ) {
   let lens: WebSocket | undefined;
   let closed = false;
-  const stop = (code = 1011, reason = "Lens disconnected") => {
+  const note = monitorLensConnection(browser, session.deviceId, tunnel);
+  const stop = (cause?: LensCloseCause, code = 1011, reason = "Lens disconnected") => {
     if (closed) return;
     closed = true;
+    if (cause) note(cause);
     unregister();
     lens?.terminate();
     browser.close(code, reason);
   };
-  const unregister = hub.register(session.deviceId, stop, session);
-  startLensHeartbeat(browser);
+  const unregister = hub.register(session.deviceId, (code, reason) => stop("owner_ended", code, reason), session);
   browser.once("close", () => stop());
-  browser.once("error", () => stop());
+  browser.once("error", () => stop("browser_error"));
 
   // Re-prove after hub registration to cover revocation during the upgrade.
   // Only client activity extends idle time. Never let a desktop event keep an
@@ -218,7 +221,7 @@ function bridgeSocket(
     const active = await prove().catch(() => null);
     if (!active || typeof active === "number" || active.sessionId !== session.sessionId ||
         active.deviceId !== session.deviceId || active.keyEpoch !== session.keyEpoch) {
-      stop(4403, "Owner session ended");
+      stop("owner_ended", 4403, "Owner session ended");
     }
     return !closed;
   }
@@ -231,11 +234,11 @@ function bridgeSocket(
       createConnection: () => connect({ path }),
       handshakeTimeout: 5000, maxPayload: MAX_BYTES, perMessageDeflate: false,
     });
-    lens.once("error", () => stop());
-    lens.once("close", () => stop());
+    lens.once("error", () => stop("lens_error"));
+    lens.once("close", () => stop("lens_close"));
     lens.on("message", (data, binary) => {
       if (closed) return;
-      if (browser.bufferedAmount + frameSize(data) > MAX_BYTES) return stop(1013, "Slow client");
+      if (browser.bufferedAmount + frameSize(data) > MAX_BYTES) return stop("slow_client", 1013, "Slow client");
       browser.send(data, { binary });
     });
     await once(lens, "open");
@@ -243,7 +246,7 @@ function bridgeSocket(
 
   // Preserve order across async credential checks, including frames that arrive
   // with the upgrade. Bound both the logical queue and transport buffers.
-  let pending = start().catch(() => stop());
+  let pending = start().catch(() => stop("lens_error"));
   let count = 0;
   let bytes = 0;
   browser.on("message", (data, binary) => {
@@ -253,13 +256,13 @@ function bridgeSocket(
     bytes += size;
     if (++count > 256 || bytes > MAX_BYTES) {
       trace?.(false);
-      return stop(1013, "Lens busy");
+      return stop("lens_busy", 1013, "Lens busy");
     }
     pending = pending.then(async () => {
       let forwarded = false;
       try {
         if (closed || !await stillOwner() || !lens) return;
-        if (lens.bufferedAmount + size > MAX_BYTES) return stop(1013, "Lens busy");
+        if (lens.bufferedAmount + size > MAX_BYTES) return stop("lens_busy", 1013, "Lens busy");
         unregister.touchActivity();
         lens.send(data, { binary });
         forwarded = true;
@@ -268,6 +271,6 @@ function bridgeSocket(
       } finally {
         trace?.(forwarded);
       }
-    }).catch(() => stop());
+    }).catch(() => stop("forward_error"));
   });
 }
