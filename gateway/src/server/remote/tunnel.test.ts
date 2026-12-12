@@ -341,6 +341,31 @@ async function startTwoServerTunnelHarness(options: {
 }
 
 describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
+  it("T-1304 negotiates a cache scope on the authenticated Lens pong and keeps it on reconnect", async () => {
+    const h = await startTwoServerTunnelHarness();
+    await h.nodeDispatch(new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+      method: "PUT", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: true, carrierMode: "relay", relayUrl: h.relayPublicUrl, relayConsentAccepted: true }),
+    }));
+    await vi.waitFor(() => expect(h.tunnelClient().getStatus().state).toBe("connected"), { timeout: 3000 });
+    const lens = await startLensFixture(h.nodeDb, h.nodeDir);
+    cleanups.push(lens.stop);
+    async function join() {
+      const ws = new WebSocket(`ws://127.0.0.1:${h.relayPort}/lens/socket`, {
+        headers: { host: h.subdomainHost, origin: h.expectedPublicUrl, cookie: lens.cookie },
+      });
+      cleanups.push(() => ws.terminate());
+      await once(ws, "open");
+      const reply = once(ws, "message");
+      ws.send(JSON.stringify({ type: "ping", replica: 1 }));
+      const pong = JSON.parse((await reply)[0].toString());
+      expect(pong.type).toBe("pong");
+      expect(typeof pong.cacheKey === "string" && /^[a-f0-9]{64}$/.test(pong.cacheKey)).toBe(true);
+      return pong.cacheKey;
+    }
+    const first = await join();
+    expect((await join()) === first).toBe(true);
+  });
   it("T-1300 traces Lens sends at the owning Gateway without logging payloads or changing frames", async () => {
     const h = await startTwoServerTunnelHarness();
     await h.nodeDispatch(new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {

@@ -37,7 +37,8 @@ export async function startLensFixture(db: Client, dir: string) {
   const sockets = new WebSocketServer({ server, path: "/lens/socket" });
   sockets.on("connection", (ws, req) => {
     requests.push(req);
-    ws.on("message", (data, binary) => ws.send(data, { binary }));
+    ws.on("message", (data, binary) => ws.send(
+      !binary && data.toString() === '{"type":"ping","replica":1}' ? '{"type":"pong"}' : data, { binary }));
   });
   const socket = join(dir, "lens.sock");
   server.listen(socket);
