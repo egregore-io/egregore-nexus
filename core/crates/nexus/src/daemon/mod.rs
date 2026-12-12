@@ -14,6 +14,7 @@ pub mod auto_reply;
 mod boot_readiness;
 mod bus_paste_recovery;
 pub mod claude_native_forwarder;
+pub mod delivery_timeline;
 pub mod claude_resume_harvest;
 pub mod command_worker;
 mod consumer_bus;

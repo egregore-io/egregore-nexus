@@ -1860,9 +1860,25 @@ async fn route_request_inner(
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
             if let Some((name, agent_id)) = dm_target {
+                let to_label = name
+                    .as_deref()
+                    .or_else(|| agent_id.as_ref().map(|id| id.0.as_str()))
+                    .unwrap_or("-");
+                crate::daemon::delivery_timeline::log_accepted(
+                    &out.message_id.0,
+                    &c.name,
+                    to_label,
+                    "dm",
+                );
                 state.wake_dm_agent(name, agent_id, c.project.clone(), out.message_id.clone());
             }
             if let Some(thread) = post_thread {
+                crate::daemon::delivery_timeline::log_accepted(
+                    &out.message_id.0,
+                    &c.name,
+                    &thread,
+                    "thread",
+                );
                 state
                     .wake_thread_agents_checked(
                         &thread,

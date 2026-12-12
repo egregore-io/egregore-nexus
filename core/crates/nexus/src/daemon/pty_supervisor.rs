@@ -4796,6 +4796,7 @@ async fn run_held_delivery<T: Send + 'static>(
     };
     let mut paste_rx_for_held = paste_rx.clone();
     let timing = crate::daemon::prompt_timing::current();
+    let delivery_trace = crate::daemon::delivery_timeline::current_delivery_trace();
     let delivery_fut = headed_delivery::with_delivery_scope(
         headed_delivery::DeliveryScope {
             prewrite_deadline: prewrite,
@@ -4808,13 +4809,23 @@ async fn run_held_delivery<T: Send + 'static>(
     );
     let mut background = BackgroundDelivery {
         task: Some(tokio::spawn(async move {
-            match timing {
-                Some(timing) => {
-                    crate::daemon::prompt_timing::ACTIVE_PROMPT_TIMING
-                        .scope(timing, delivery_fut)
+            let fut = async move {
+                match timing {
+                    Some(timing) => {
+                        crate::daemon::prompt_timing::ACTIVE_PROMPT_TIMING
+                            .scope(timing, delivery_fut)
+                            .await
+                    }
+                    None => delivery_fut.await,
+                }
+            };
+            match delivery_trace {
+                Some(trace) => {
+                    crate::daemon::delivery_timeline::ACTIVE_DELIVERY_TRACE
+                        .scope(trace, fut)
                         .await
                 }
-                None => delivery_fut.await,
+                None => fut.await,
             }
         })),
     };
