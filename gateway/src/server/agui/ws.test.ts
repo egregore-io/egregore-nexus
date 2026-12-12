@@ -84,6 +84,33 @@ async function loadWs(): Promise<WsModule> {
 }
 
 describe("AG-UI WebSocket server transport", () => {
+  it("T-1293 reads status and opaque user values through the same authenticated bus receive path", async () => {
+    const { handleWs } = await loadWs();
+    const socket = new FakeSocket();
+    const observed = new Set<string>();
+    const control = handleWs(socket, new Request("http://localhost/api/agui/ws", {
+      headers: { authorization: "Bearer test" },
+    }), {
+      fetchHandler: async req => {
+        if (new URL(req.url).pathname !== "/api/v1/bus/receive") return new Response(null, { status: 404 });
+        expect(req.headers.get("authorization")).toBe("Bearer test");
+        const { channel } = await req.json();
+        observed.add(channel);
+        return Response.json({ cursor: 1, deliveries: [{ payload: "AP+A", key: "k", sequence: 1, channel }] });
+      },
+    });
+    try {
+      for (const channel of ["sys.agent.status", "colors"]) {
+        socket.emit("message", JSON.stringify({ t: "bus.subscribe", channel }));
+      }
+      await vi.waitFor(() => {
+        expect(observed.size).toBe(2);
+        const frames = socket.sent.map(line => JSON.parse(line)).filter(frame => frame.t === "bus.delivery");
+        expect(frames.length).toBe(2);
+        for (const frame of frames) expect(frame.delivery.payload).toBe("AP+A");
+      });
+    } finally { control.close(); }
+  });
   it("canonical_runtime unsubscribe uses the shared bounded ID grammar without disturbing readers", async () => {
     const {handleWs}=await loadWs();
     const close=vi.fn();
