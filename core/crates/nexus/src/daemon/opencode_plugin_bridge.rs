@@ -218,6 +218,12 @@ impl OpenCodePluginBridge {
         let _ = self.state.hook_record_port.set(port);
     }
 
+    /// Attach a [`nexus_harness_core::HookDecisionPort`] so OpenCode `permission.ask` requests
+    /// are brokered through the unified Nexus permissions lane.
+    pub fn attach_decision_port(&self, port: Arc<dyn nexus_harness_core::HookDecisionPort>) {
+        let _ = self.state.decision_port.set(port);
+    }
+
     /// Builder variant of [`Self::attach_hook_record_port`].
     pub fn with_hook_record_port(self, port: Arc<dyn HookRecordPort>) -> Self {
         self.attach_hook_record_port(port);
@@ -376,6 +382,7 @@ impl OpenCodePluginBridge {
             acp_budget: Default::default(),
             acp_scopes: Default::default(),
             hook_record_port: OnceLock::new(),
+            decision_port: OnceLock::new(),
             hook_instance_id: nexus_common::new_binding_id(),
             hook_sequence: AtomicU64::new(0),
             hook_record_timeout_ms: AtomicU64::new(DEFAULT_HOOK_RECORD_APPEND_TIMEOUT_MS),
@@ -395,6 +402,7 @@ impl OpenCodePluginBridge {
             .route("/turn/:id/acp-result", post(acp::result))
             .route("/turn/:id/acp-error", post(acp::error))
             .route("/event", post(plugin_event))
+            .route("/permission", post(plugin_permission))
             .route("/child", post(plugin_child_event))
             .route("/model", post(plugin_model))
             .route("/model-catalog", post(plugin_model_catalog))
@@ -963,6 +971,7 @@ struct BridgeState {
     acp_budget: Arc<Mutex<acp::Budget>>,
     acp_scopes: Mutex<Vec<std::sync::Weak<acp::Scope>>>,
     hook_record_port: OnceLock<Arc<dyn HookRecordPort>>,
+    decision_port: OnceLock<Arc<dyn nexus_harness_core::HookDecisionPort>>,
     hook_instance_id: String,
     hook_sequence: AtomicU64,
     hook_record_timeout_ms: AtomicU64,
@@ -1676,6 +1685,80 @@ fn plugin_turn_error_message(body: PluginTurnError) -> String {
         );
     }
     message
+}
+
+async fn plugin_permission(
+    State(state): State<Arc<BridgeState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(port) = state.decision_port.get().cloned() else {
+        return (StatusCode::OK, Json(json!({ "status": "deny", "reason": "no_decision_port" })))
+            .into_response();
+    };
+    let req_id = body
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!("opencode:{}:{}", state.session_id.0, s))
+        .unwrap_or_else(|| format!("opencode:{}:{}", state.session_id.0, uuid::Uuid::new_v4().simple()));
+    let title = body
+        .get("title")
+        .and_then(Value::as_str)
+        .or_else(|| body.get("type").and_then(Value::as_str))
+        .map(|s| s.chars().take(160).collect::<String>());
+    let tool_call_id = body
+        .get("callID")
+        .or_else(|| body.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("opencode_permission")
+        .to_string();
+    let perm_req = nexus_harness_core::PermissionRequestRecord {
+        request_id: req_id,
+        session_id: state.session_id.0.clone(),
+        runtime_id: state.session_id.0.clone(),
+        harness: "opencode".to_string(),
+        mode: nexus_harness_core::HarnessMode::Headed,
+        tool_call_id,
+        tool_title: title,
+        options: vec![
+            nexus_harness_core::PermissionOptionSpec {
+                option_id: "allow_once".to_string(),
+                name: "Allow once".to_string(),
+                kind: nexus_harness_core::PermissionOptionKindSpec::AllowOnce,
+            },
+            nexus_harness_core::PermissionOptionSpec {
+                option_id: "allow_always".to_string(),
+                name: "Always allow".to_string(),
+                kind: nexus_harness_core::PermissionOptionKindSpec::AllowAlways,
+            },
+            nexus_harness_core::PermissionOptionSpec {
+                option_id: "reject_once".to_string(),
+                name: "Deny".to_string(),
+                kind: nexus_harness_core::PermissionOptionKindSpec::RejectOnce,
+            },
+        ],
+        deadline_ms: Some(300_000),
+        raw_input: Some(body),
+    };
+    match port.request_permission(perm_req).await {
+        Ok(nexus_harness_core::PermissionDecisionOutcome::Selected { option_id, .. })
+            if option_id == "allow_once" || option_id == "allow_always" =>
+        {
+            (StatusCode::OK, Json(json!({ "status": "allow", "optionId": option_id })))
+                .into_response()
+        }
+        Ok(nexus_harness_core::PermissionDecisionOutcome::Selected { option_id, .. }) => {
+            (StatusCode::OK, Json(json!({ "status": "deny", "optionId": option_id })))
+                .into_response()
+        }
+        Ok(nexus_harness_core::PermissionDecisionOutcome::Cancelled { .. }) | Err(_) => {
+            (StatusCode::OK, Json(json!({ "status": "deny" }))).into_response()
+        }
+    }
 }
 
 async fn plugin_event(

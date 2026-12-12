@@ -91,7 +91,11 @@ fn wire_agy_fixture_state(
         }),
     );
 
-    AppState::wire_with_registry(store, &Config::default(), registry).with_hook_decisions(broker)
+    let state = AppState::wire_with_registry(store, &Config::default(), registry)
+        .with_hook_decisions(broker.clone());
+    // T-663 specifically exercises manual pending offers for non-bus tools when auto-approve is off.
+    broker.set_auto_approve_default_on(false);
+    state
 }
 
 async fn wait_for_outcome_file(path: &PathBuf) -> Value {

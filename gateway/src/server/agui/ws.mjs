@@ -110,6 +110,7 @@ export function handleWs(socket, request, deps = {}) {
   const acpRequests = new SessionAcpRequests(socket, deps.hookDecisions, deps.peerLinkManager);
   const subscriptions = new DeveloperEventSubscriptions(socket, request, deps, sessionLane.expectedNode, pushEvents, sessionLane);
   const runtimeSubscriptions = new RuntimeSnapshotSubscriptions(socket, request, deps.runtimeSnapshots, deps, pushEvents);
+  const permissionsSubscriptions = new PermissionsSubscriptions(socket, request, deps.hookDecisions, deps);
   const sessionModelDedupe = new Map();
   let boundSessionInfo;
   const sendSessionModelDeduped = (frame) => {
@@ -151,6 +152,7 @@ export function handleWs(socket, request, deps = {}) {
     acpRequests.close();
     subscriptions.close();
     runtimeSubscriptions.close();
+    permissionsSubscriptions.close();
     commandQueue.close();
     resolveClosed?.();
   };
@@ -317,6 +319,7 @@ export function handleWs(socket, request, deps = {}) {
         interruptInput,
         subscriptions,
         runtimeSubscriptions,
+        permissionsSubscriptions,
         commands,
         commandQueue,
         sessionLane,
@@ -541,6 +544,101 @@ function validRuntimeSubscriptionId(value, limit = 128) {
   return typeof value === "string" && value.length > 0
     && !/^\p{White_Space}*$/u.test(value) && !/[\uD800-\uDFFF\p{Cc}]/u.test(value)
     && Buffer.byteLength(value,"utf8") <= limit;
+}
+
+class PermissionsSubscriptions {
+  #socket; #request; #hookDecisions; #deps;
+  #active = new Map(); #used = new Set(); #closed = false;
+  constructor(socket, request, hookDecisions, deps = {}) {
+    this.#socket = socket;
+    this.#request = request;
+    this.#hookDecisions = hookDecisions;
+    this.#deps = deps;
+  }
+  subscribe(frame, devicePrincipal) {
+    if (this.#closed) return;
+    const { subscriptionId, agentId } = frame;
+    if (!validRuntimeSubscriptionId(subscriptionId)
+      || (agentId !== undefined && !validRuntimeSubscriptionId(agentId, 1024))
+      || Object.keys(frame).some((key) => !["t", "subscriptionId", "agentId"].includes(key))) {
+      sendJson(this.#socket, { t: "input.err", error: "invalid permissions subscription" });
+      return;
+    }
+    if (devicePrincipal && agentId && agentId !== "*" && !isDeviceResourceAllowed(devicePrincipal, "agent", agentId)) {
+      sendJson(this.#socket, { t: "input.err", status: 403, code: "resource_not_granted", error: "agent resource is not granted to owner device" });
+      return;
+    }
+    if (this.#used.has(subscriptionId)) {
+      sendJson(this.#socket, { t: "input.err", error: "permissions subscription ID already used on this socket" });
+      return;
+    }
+    if (this.#active.size >= 8 || this.#used.size >= 64) {
+      sendJson(this.#socket, { t: "input.err", error: "permissions subscription limit reached" });
+      return;
+    }
+    this.#used.add(subscriptionId);
+    const client = this.#hookDecisions ?? getSharedHookDecisionsClient();
+    const filterAgent = agentId && agentId !== "*" ? agentId : undefined;
+    const allowed = async (targetAgentId) => {
+      if (filterAgent && targetAgentId !== filterAgent) return false;
+      if (devicePrincipal && targetAgentId && !isDeviceResourceAllowed(devicePrincipal, "agent", targetAgentId)) return false;
+      if (typeof this.#deps.authorizeObserve === "function" && targetAgentId) {
+        try {
+          return Boolean(await this.#deps.authorizeObserve(this.#request, { agentId: targetAgentId }));
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    };
+    const send = (value) => {
+      if (this.#closed || !this.#active.has(subscriptionId)) return false;
+      return sendJson(this.#socket, value);
+    };
+    const sub = client.subscribeGlobal({
+      onSnapshot: (snap) => {
+        void (async () => {
+          const items = [];
+          for (const item of snap.items ?? []) {
+            if (await allowed(item.agentId)) items.push(item);
+          }
+          send({ t: "permissions.snapshot", subscriptionId, seq: snap.seq ?? 0, items });
+        })();
+      },
+      onOpen: (ev) => {
+        void (async () => {
+          if (!(await allowed(ev.item?.agentId))) return;
+          send({ t: "permissions.open", subscriptionId, seq: ev.seq, item: ev.item });
+        })();
+      },
+      onSettled: (ev) => {
+        void (async () => {
+          if (!(await allowed(ev.agentId))) return;
+          const { t: _t, ...rest } = ev;
+          send({ t: "permissions.settled", subscriptionId, ...rest });
+        })();
+      },
+      onUnavailable: (ev) => {
+        send({ t: "permissions.unavailable", subscriptionId, reason: ev.reason });
+      },
+    });
+    this.#active.set(subscriptionId, sub);
+  }
+  unsubscribe(frame) {
+    const { subscriptionId } = frame ?? {};
+    const sub = this.#active.get(subscriptionId);
+    if (!sub) return;
+    this.#active.delete(subscriptionId);
+    sub.close?.();
+    sendJson(this.#socket, { t: "permissions.unsubscribed", subscriptionId });
+  }
+  close() {
+    this.#closed = true;
+    for (const sub of this.#active.values()) {
+      try { sub.close?.(); } catch {}
+    }
+    this.#active.clear();
+  }
 }
 
 class RuntimeSnapshotSubscriptions {
@@ -1158,6 +1256,7 @@ async function handleClientFrame(
     interruptInput,
     subscriptions,
     runtimeSubscriptions,
+    permissionsSubscriptions,
     commands,
     commandQueue,
     sessionLane,
@@ -1197,6 +1296,18 @@ async function handleClientFrame(
   }
   if (frame?.t === "runtime.unsubscribe") {
     runtimeSubscriptions.unsubscribe(frame);return;
+  }
+  if (frame?.t === "permissions.subscribe") {
+    if (devicePrincipal && !devicePrincipal.scopes.has("read")) {
+      sendJson(socket, { t: "input.err", status: 403, error: "owner device lacks required scope: read" });
+      return;
+    }
+    permissionsSubscriptions.subscribe(frame, devicePrincipal);
+    return;
+  }
+  if (frame?.t === "permissions.unsubscribe") {
+    permissionsSubscriptions.unsubscribe(frame);
+    return;
   }
   if (frame?.t === "subscribe") {
     if (devicePrincipal && !devicePrincipal.scopes.has("read")) {

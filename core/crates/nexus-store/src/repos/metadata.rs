@@ -107,6 +107,25 @@ const AGENT_AUTO_REPLY_CAMEL_KEY: &str = "autoReply";
 pub const AGENT_DEFAULT_MODE_METADATA_KEY: &str = "default_mode";
 const AGENT_DEFAULT_MODE_CAMEL_KEY: &str = "defaultMode";
 
+/// Canonical agent-metadata key holding the live per-agent auto-approve toggle (`bool`).
+/// Defaults to `true` (auto-accept ON) when unset. Human-operator-only; self-toggle is refused.
+pub const AGENT_AUTO_APPROVE_PERMISSIONS_METADATA_KEY: &str = "autoApprovePermissions";
+const AGENT_AUTO_APPROVE_PERMISSIONS_SNAKE_KEY: &str = "auto_approve_permissions";
+
+/// Parse an explicit `autoApprovePermissions` boolean from serialized agent `metadata_json`.
+pub fn parse_agent_auto_approve_permissions(metadata_json: Option<&str>) -> Option<bool> {
+    let parsed: serde_json::Value = serde_json::from_str(metadata_json?).ok()?;
+    let obj = parsed.as_object()?;
+    obj.get(AGENT_AUTO_APPROVE_PERMISSIONS_METADATA_KEY)
+        .or_else(|| obj.get(AGENT_AUTO_APPROVE_PERMISSIONS_SNAKE_KEY))
+        .and_then(serde_json::Value::as_bool)
+}
+
+/// Resolve the effective `autoApprovePermissions` toggle for an agent (default ON = `true`).
+pub fn resolve_agent_auto_approve_permissions(metadata_json: Option<&str>) -> bool {
+    parse_agent_auto_approve_permissions(metadata_json).unwrap_or(true)
+}
+
 /// The agent's stored default approval mode, if any, from serialized agent `metadata_json`.
 pub fn parse_agent_default_mode(metadata_json: Option<&str>) -> Option<ApprovalMode> {
     let parsed: serde_json::Value = serde_json::from_str(metadata_json?).ok()?;
@@ -815,6 +834,16 @@ fn guard_protected_agent_metadata(
         (
             AGENT_DEFAULT_MODE_METADATA_KEY,
             "default approval mode",
+            writer.human_operator,
+        ),
+        (
+            AGENT_AUTO_APPROVE_PERMISSIONS_METADATA_KEY,
+            "auto-approve permissions",
+            writer.human_operator,
+        ),
+        (
+            AGENT_AUTO_APPROVE_PERMISSIONS_SNAKE_KEY,
+            "auto-approve permissions",
             writer.human_operator,
         ),
     ] {

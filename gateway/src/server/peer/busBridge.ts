@@ -244,7 +244,9 @@ export class PeerBusBridge {
     // Only full owner links can access arbitrary application channels. Never
     // forward a consumer name, mailbox lease or caller-selected publisher.
     const channelName = optionalString(body.channel);
-    const status = method === "bus.receive" && channelName === "sys.agent.status";
+    const status =
+      method === "bus.receive" &&
+      (channelName === "sys.agent.status" || channelName === "sys.permissions");
     if (channelName && channelName === body.channel && !channelName.includes("@")
       && !channelName.startsWith("sys.") && body.to == null && body.name == null
       && link.mode === "owner" && link.visibility.mode === "all") {

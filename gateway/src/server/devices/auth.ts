@@ -242,12 +242,13 @@ export function deviceScopeFailureResponse(
 
 /**
  * Fail-closed HTTP route gate for `devicePrincipal` callers on `/api/v1/*`.
- * Enforces T-956/T-957 privilege boundaries:
- * - `acp-requests/respond` is ALWAYS `403 remote_permission_approval_disabled` (paul f8bf4ab2).
+ * Enforces privilege boundaries:
+ * - `acp-requests/respond` requires `operate` scope (phone `/lens` operator approval path).
+ * - `PUT /api/v1/agents/:agentId/permissions/auto-approve` requires `operate` scope.
  * - `/devices/*`, `/admin/*`, `/links/*`, `/relay/*`, `/mcp/*`, `/auth/*`, `/sources/*` are forbidden.
  * - `read` allows bounded read/observe endpoints only.
  * - `message` allows `POST /api/v1/messages`.
- * - `operate` allows non-permission ACP config (`POST /api/v1/sessions/:id/acp` for non-read methods).
+ * - `operate` allows ACP config (`POST /api/v1/sessions/:id/acp` for non-read methods) and permission answers.
  */
 export function checkDevicePrincipalApiRoute(
   caller: GatewayCallerIdentity | undefined,
@@ -264,11 +265,36 @@ export function checkDevicePrincipalApiRoute(
     upper === "POST" &&
     /^\/api\/v1\/sessions\/[^/]+\/acp-requests\/[^/]+\/respond$/.test(path)
   ) {
-    return {
-      status: 403,
-      code: "remote_permission_approval_disabled",
-      message: "remote permission approval is disabled until T-976 approval-proof contract ships",
-    };
+    if (!dp.scopes.has("operate")) {
+      const requestId = path.split("/").slice(-2, -1)[0] ?? "";
+      console.warn("[gateway.permissions] respond refused", {
+        status: 403,
+        code: "scope_not_granted",
+        path,
+        requestId,
+        deviceId: dp.deviceId,
+      });
+      return {
+        status: 403,
+        code: "scope_not_granted",
+        message: "owner device lacks required scope: operate",
+      };
+    }
+    return null;
+  }
+
+  if (
+    upper === "PUT" &&
+    /^\/api\/v1\/agents\/[^/]+\/permissions\/auto-approve$/.test(path)
+  ) {
+    if (!dp.scopes.has("operate")) {
+      return {
+        status: 403,
+        code: "scope_not_granted",
+        message: "owner device lacks required scope: operate",
+      };
+    }
+    return null;
   }
 
   if (

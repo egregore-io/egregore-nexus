@@ -6291,6 +6291,127 @@ async fn run_connection(
             },
             agent_client_protocol::on_receive_request!(),
         )
+        .on_receive_request(
+            {
+                let protocol = protocol.clone();
+                let harness_name = harness_name.clone();
+                let connection_owner = connection_owner.clone();
+                let effective_runtime_id = effective_runtime_id.clone();
+                let permission_port = permission_port.clone();
+                let perm_cancel_rx = perm_cancel_rx.clone();
+                let perm_tasks = perm_tasks.clone();
+                // Forward standard ACP v1 `elicitation/create` through the enrolled
+                // `HookDecisionPort`; fail closed to `cancel` when unattached or on error.
+                async move |request: agent_client_protocol::UntypedMessage, responder, _cx| {
+                    if request.method != "elicitation/create" {
+                        return Err(agent_client_protocol::Error::method_not_found());
+                    }
+                    let Some(port) = permission_port.clone() else {
+                        let _ = protocol.send_legacy_response(
+                            responder,
+                            Ok(serde_json::json!({ "action": "cancel" })),
+                        );
+                        return Ok(());
+                    };
+                    let protocol = protocol.clone();
+                    let harness_name = harness_name.clone();
+                    let connection_owner = connection_owner.clone();
+                    let effective_runtime_id = effective_runtime_id.clone();
+                    let mut perm_cancel_rx = perm_cancel_rx.clone();
+                    let raw_rpc_id = responder.id().to_string();
+                    let (request_id, session_id, runtime_id) = if has_hook_context_authority {
+                        (
+                            format!("acp-elicit:{effective_runtime_id}:{connection_owner}:{raw_rpc_id}"),
+                            effective_runtime_id.clone(),
+                            effective_runtime_id.clone(),
+                        )
+                    } else {
+                        let sid = request
+                            .params
+                            .get("sessionId")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(&connection_owner)
+                            .to_string();
+                        (format!("acp-elicit:{raw_rpc_id}"), sid, connection_owner.clone())
+                    };
+                    let hook_record = nexus_harness_core::HarnessHookRecord {
+                        schema_version: nexus_harness_core::HOOK_CONTRACT_SCHEMA_VERSION,
+                        occurrence_id: format!("elicit:{request_id}"),
+                        harness: harness_name.clone(),
+                        mode: nexus_harness_core::HarnessMode::HeadlessAcp,
+                        session_id: session_id.clone(),
+                        runtime_id: runtime_id.clone(),
+                        kind: nexus_harness_core::HookKind::Request,
+                        event: "elicitation/create".to_string(),
+                        acp_mapping: nexus_harness_core::AcpMapping::ElicitationCreate,
+                        recorded_at_ms: permission_now_ms(),
+                        payload: serde_json::json!({
+                            "requestId": request_id,
+                            "mode": request.params.get("mode").and_then(serde_json::Value::as_str).unwrap_or("form"),
+                        }),
+                    };
+                    let permission_record = nexus_harness_core::PermissionRequestRecord {
+                        request_id: request_id.clone(),
+                        session_id,
+                        runtime_id,
+                        harness: harness_name,
+                        mode: nexus_harness_core::HarnessMode::HeadlessAcp,
+                        tool_call_id: format!("elicitation_{request_id}"),
+                        tool_title: request
+                            .params
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .map(|s| s.chars().take(120).collect()),
+                        options: Vec::new(),
+                        deadline_ms: permission_deadline
+                            .map(|d| d.as_millis().min(u64::MAX as u128) as u64),
+                        raw_input: None,
+                    };
+                    let elicit_req = nexus_harness_core::ElicitationRequestRecord {
+                        hook_record,
+                        permission_record,
+                        acp_params: request.params,
+                        agent_id: String::new(),
+                    };
+                    let mut tasks = perm_tasks.lock().unwrap();
+                    while tasks.try_join_next().is_some() {}
+                    tasks.spawn(async move {
+                        let outcome = tokio::select! {
+                            res = port.request_elicitation(elicit_req) => res,
+                            _ = perm_cancel_rx.changed() => {
+                                let _ = port.retire_offer(&request_id);
+                                Err(nexus_harness_core::HookPortError::DecisionUnavailable(
+                                    "connection closed while awaiting elicitation".into(),
+                                ))
+                            }
+                        };
+                        let response_val = match outcome {
+                            Ok(nexus_harness_core::ElicitationDecisionOutcome::Answered {
+                                action,
+                                content,
+                                ..
+                            }) => {
+                                let mut obj = serde_json::json!({ "action": action });
+                                if let Some(c) = content {
+                                    obj["content"] = c;
+                                }
+                                obj
+                            }
+                            Ok(nexus_harness_core::ElicitationDecisionOutcome::Cancelled { .. })
+                            | Err(_) => serde_json::json!({ "action": "cancel" }),
+                        };
+                        if protocol
+                            .send_legacy_response(responder, Ok(response_val))
+                            .is_err()
+                        {
+                            protocol.native_failure("native ACP elicitation reply admission refused");
+                        }
+                    });
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
         .connect_with(transport, {
             let native_state = native_state.clone();
             let connection_owner = connection_owner.clone();

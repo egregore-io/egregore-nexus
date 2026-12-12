@@ -126,6 +126,8 @@ import { browserMutationCsrfFailure } from "@server/auth/browserMutationAuth.mjs
 import { DaemonIpcError } from "@server/daemon/ipc";
 import { callDaemonQuery, GATEWAY_SERVICE_IPC_CALLER } from "@server/daemon/ipcQuery.mjs";
 import { boundAcpGrants, canAccessAcpTarget } from "@server/acp/authority";
+import { isOperatorControlCaller } from "@server/permissions/authorize";
+import { gatewayChangeBus } from "@server/store/changeBus";
 import {
   QUEUE_MODEL_SWITCH,
   createSessionAcpBackend,
@@ -730,6 +732,129 @@ export function makeDispatch(deps: DispatchDeps) {
       }
     }
 
+    if (apiReq.path === "/api/v1/permissions" && apiReq.method.toUpperCase() === "GET") {
+      if (!apiReq.caller) {
+        return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
+      }
+      const query = new URL(request.url).searchParams;
+      const filterAgentId = query.get("agentId")?.trim() || undefined;
+      const filterSessionId = query.get("sessionId")?.trim() || undefined;
+      const hookDecisions = deps.hookDecisions ?? getSharedHookDecisionsClient();
+      const rawItems =
+        typeof (hookDecisions as any).listAllOpen === "function"
+          ? ((hookDecisions as any).listAllOpen() as Record<string, unknown>[])
+          : [];
+      const filtered = rawItems.filter((item) => {
+        if (filterAgentId && item.agentId !== filterAgentId) return false;
+        if (filterSessionId && item.sessionId !== filterSessionId) return false;
+        return true;
+      });
+      return json({
+        ok: true,
+        items: filtered,
+      });
+    }
+
+    const agentAutoApproveMatch = /^\/api\/v1\/agents\/([^/]+)\/permissions\/auto-approve$/.exec(apiReq.path);
+    if (agentAutoApproveMatch && (apiReq.method.toUpperCase() === "GET" || apiReq.method.toUpperCase() === "PUT")) {
+      if (!apiReq.caller) {
+        return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
+      }
+      let targetAgentId: string;
+      try {
+        targetAgentId = decodeURIComponent(agentAutoApproveMatch[1]!);
+      } catch {
+        return json({ error: { code: "bad_request", message: "invalid agentId encoding" } }, 400);
+      }
+      if (!targetAgentId.trim()) {
+        return json({ error: { code: "bad_request", message: "agentId is required" } }, 400);
+      }
+      if (apiReq.method.toUpperCase() === "GET") {
+        let enabled = true;
+        if (deps.canonicalDb) {
+          const canonicalDb = await Promise.resolve().then(() => deps.canonicalDb!());
+          const rows = await canonicalDb
+            .execute({
+              sql: "SELECT metadata_json FROM identities WHERE agent_id = ? LIMIT 1",
+              args: [targetAgentId],
+            })
+            .catch(() => ({ rows: [] as any[] }));
+          const rawMeta = rows.rows[0]?.metadata_json;
+          if (typeof rawMeta === "string") {
+            try {
+              const parsed = JSON.parse(rawMeta);
+              if (typeof parsed?.autoApprovePermissions === "boolean") {
+                enabled = parsed.autoApprovePermissions;
+              } else if (typeof parsed?.auto_approve_permissions === "boolean") {
+                enabled = parsed.auto_approve_permissions;
+              }
+            } catch {
+              // Keep default ON on malformed JSON.
+            }
+          }
+        }
+        return json({ ok: true, agentId: targetAgentId, autoApprovePermissions: enabled });
+      }
+      // PUT: operator-only; ANY agent caller (including self-toggle) is strictly refused 403.
+      const isAgentCaller =
+        Boolean(apiReq.caller.agentId) || apiReq.caller.credentialFacet === "agent";
+      const dp = apiReq.caller.devicePrincipal;
+      const operatorAllowed =
+        !isAgentCaller &&
+        (dp
+          ? dp.scopes.has("operate") && isDeviceResourceAllowed(dp, "agent", targetAgentId)
+          : isOperatorControlCaller(apiReq.caller));
+      if (!operatorAllowed) {
+        console.warn("[gateway.permissions] auto-approve toggle refused", {
+          status: 403,
+          targetAgentId,
+          callerAgentId: apiReq.caller.agentId ?? null,
+          credentialFacet: apiReq.caller.credentialFacet ?? null,
+        });
+        return json(
+          {
+            error: {
+              code: "forbidden",
+              message: "only operator may toggle auto-approve permissions",
+            },
+          },
+          403,
+        );
+      }
+      const bounded = await readBoundedUtf8Body(request, 4096);
+      if (bounded.tooLarge) {
+        return json({ error: { code: "payload_too_large", message: "payload too large" } }, 413);
+      }
+      let parsedBody: any;
+      try {
+        parsedBody = JSON.parse(bounded.text);
+      } catch {
+        return json({ error: { code: "bad_request", message: "invalid JSON body" } }, 400);
+      }
+      if (typeof parsedBody?.enabled !== "boolean") {
+        return json({ error: { code: "bad_request", message: "enabled must be a boolean" } }, 400);
+      }
+      if (!deps.daemonQuery) {
+        return json({ error: { code: "unavailable", message: "daemon query unavailable" } }, 503);
+      }
+      await deps.daemonQuery(
+        "metadata.set",
+        {
+          entity: "agent",
+          id: targetAgentId,
+          patch: { autoApprovePermissions: parsedBody.enabled },
+        },
+        apiReq.caller,
+      );
+      gatewayChangeBus.publish("permissions");
+      gatewayChangeBus.publish("fleet-roster");
+      return json({
+        ok: true,
+        agentId: targetAgentId,
+        autoApprovePermissions: parsedBody.enabled,
+      });
+    }
+
     const acpRequestsList = /^\/api\/v1\/sessions\/([^/]+)\/acp-requests$/.exec(apiReq.path);
     if (acpRequestsList && apiReq.method.toUpperCase() === "GET") {
       if (!apiReq.caller) {
@@ -979,10 +1104,45 @@ export function makeDispatch(deps: DispatchDeps) {
         if (observedRuntimeId !== peerAuth.target.runtimeId) {
           return json({ error: { code: "runtime_mismatch", message: "active home runtime changed" } }, 409);
         }
+      } else if (apiReq.caller.devicePrincipal) {
+        const dp = apiReq.caller.devicePrincipal;
+        if (!isDeviceResourceAllowed(dp, "agent", target.owner.agentId)) {
+          console.warn("[gateway.permissions] respond refused", {
+            status: 403,
+            code: "resource_not_granted",
+            sessionId,
+            requestId,
+            agentId: target.owner.agentId,
+          });
+          return json(
+            { error: { code: "resource_not_granted", message: "agent resource is not granted to owner device" } },
+            403,
+          );
+        }
+        if (!dp.scopes.has("operate")) {
+          console.warn("[gateway.permissions] respond refused", {
+            status: 403,
+            code: "scope_not_granted",
+            sessionId,
+            requestId,
+            agentId: target.owner.agentId,
+          });
+          return json(
+            { error: { code: "scope_not_granted", message: "owner device lacks required scope: operate" } },
+            403,
+          );
+        }
       } else {
         const grants = await canonicalAgentAccessGrantsByAgentId(canonicalDb, target.owner.agentId).catch(() => []);
         const writeGrants = boundAcpGrants(grants, apiReq.caller, true);
         if (!canAccessAcpTarget(target.owner, apiReq.caller, writeGrants, target.owner.ownerProject)) {
+          console.warn("[gateway.permissions] respond refused", {
+            status: 403,
+            code: "forbidden",
+            sessionId,
+            requestId,
+            agentId: target.owner.agentId,
+          });
           return json({ error: { code: "forbidden", message: "agent session control access required" } }, 403);
         }
       }
@@ -1007,6 +1167,15 @@ export function makeDispatch(deps: DispatchDeps) {
       const hookDecisions = deps.hookDecisions ?? getSharedHookDecisionsClient();
       try {
         const result = await hookDecisions.respond(sessionId, requestId, cleanBody);
+        if (result.status >= 400) {
+          console.warn("[gateway.permissions] respond refused by broker", {
+            status: result.status,
+            sessionId,
+            requestId,
+            agentId: target.owner.agentId,
+            body: result.body,
+          });
+        }
         return withAgentSessionBinding(json(result.body, result.status), target, bindingRuntimeId);
       } catch (error) {
         if (error instanceof HookDecisionsUnavailableError) {

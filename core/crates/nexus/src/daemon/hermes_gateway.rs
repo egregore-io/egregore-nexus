@@ -65,6 +65,7 @@ struct BridgeState {
     config: model_config::ModelConfiguration,
     adapter_owner: Option<uuid::Uuid>,
     model_state_publisher: Option<Arc<dyn Fn(Value) + Send + Sync>>,
+    decision_port: Option<Arc<dyn nexus_harness_core::HookDecisionPort>>,
 }
 
 /// Receipts and projections from the active adapter use the same FIFO, so a
@@ -699,6 +700,13 @@ impl HermesGatewayBridge {
         let _ = self.hooks.port.set(port);
     }
 
+    /// Attach a [`nexus_harness_core::HookDecisionPort`] so Hermes gateway approval requests
+    /// flow through the unified Nexus permissions lane.
+    pub fn attach_decision_port(&self, port: Arc<dyn nexus_harness_core::HookDecisionPort>) {
+        let mut guard = self.state.0.lock().unwrap();
+        guard.decision_port = Some(port);
+    }
+
     /// Override the bounded append timeout for [`HookRecordPort`] calls (used in hermetic tests).
     pub fn set_hook_record_timeout(&self, timeout: Duration) {
         let ms = timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
@@ -1203,6 +1211,66 @@ fn handle_client(
                         }
                         hooks.enqueue_record(handle.as_ref(), &session, "turn.delivered", payload);
                     }
+                }
+            }
+            Some("approval_request") => {
+                let req_id = frame
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("hermes:{}:{}", session.0, uuid::Uuid::new_v4().simple()));
+                let port = state.0.lock().unwrap().decision_port.clone();
+                let decision = if let Some(port) = port {
+                    let perm_req = nexus_harness_core::PermissionRequestRecord {
+                        request_id: req_id.clone(),
+                        session_id: session.0.clone(),
+                        runtime_id: session.0.clone(),
+                        harness: "hermes".to_string(),
+                        mode: nexus_harness_core::HarnessMode::Headed,
+                        tool_call_id: frame
+                            .get("tool_call_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("hermes_approval")
+                            .to_string(),
+                        tool_title: frame
+                            .get("title")
+                            .or_else(|| frame.get("command"))
+                            .and_then(Value::as_str)
+                            .map(|s| s.chars().take(160).collect()),
+                        options: vec![
+                            nexus_harness_core::PermissionOptionSpec {
+                                option_id: "allow_once".to_string(),
+                                name: "Allow once".to_string(),
+                                kind: nexus_harness_core::PermissionOptionKindSpec::AllowOnce,
+                            },
+                            nexus_harness_core::PermissionOptionSpec {
+                                option_id: "reject_once".to_string(),
+                                name: "Deny".to_string(),
+                                kind: nexus_harness_core::PermissionOptionKindSpec::RejectOnce,
+                            },
+                        ],
+                        deadline_ms: Some(300_000),
+                        raw_input: Some(frame.clone()),
+                    };
+                    match handle.as_ref().map(|h| h.block_on(port.request_permission(perm_req))) {
+                        Some(Ok(nexus_harness_core::PermissionDecisionOutcome::Selected {
+                            option_id,
+                            ..
+                        })) if option_id == "allow_once" || option_id == "allow_always" => "allow",
+                        _ => "deny",
+                    }
+                } else {
+                    "deny"
+                };
+                let reply = json!({
+                    "type": "approval_response",
+                    "request_id": req_id,
+                    "decision": decision,
+                });
+                let mut guard = state.0.lock().unwrap();
+                if let Some(adapter) = guard.adapter.as_mut() {
+                    let _ = writeln!(adapter, "{reply}");
+                    let _ = adapter.flush();
                 }
             }
             Some("agent_update") => {

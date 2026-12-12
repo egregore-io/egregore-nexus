@@ -961,6 +961,12 @@ export function useRespondPermission() {
         queryKey: [...qk.members("all"), "acp-requests", request.sessionId],
       });
     },
+    onError: (_err, { request }) => {
+      // Re-bind to the live request/runtime snapshot after WS reconnect or stale card 404/409.
+      void queryClient.invalidateQueries({
+        queryKey: [...qk.members("all"), "acp-requests", request.sessionId],
+      });
+    },
   });
 }
 

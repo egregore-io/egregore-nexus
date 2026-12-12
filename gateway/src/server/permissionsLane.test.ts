@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { HookDecisionsClient } from "./hookDecisionsClient.mjs";
 import { handleMemberEvents } from "./stream/memberEvents";
 import { GatewayChangeBus } from "./store/changeBus";
-import { handleApiRequest } from "./api/router";
+import { restCapabilityRoutes } from "./api/router";
 
 describe("Consolidated permissions lane (Gateway)", () => {
   it("HookDecisionsClient exposes global listAllOpen + subscribeGlobal across sessions even with zero per-session subscribers and notifies changeBus", () => {
@@ -95,19 +95,18 @@ describe("Consolidated permissions lane (Gateway)", () => {
     ac.abort();
   });
 
-  it("router discovery advertises GET /api/v1/permissions", async () => {
-    const res = await handleApiRequest(
-      {
-        method: "GET",
-        path: "/api/v1",
-        query: {},
-        headers: {},
-        caller: { name: "operator", sessionId: "s_op", locality: "local", role: "operator" } as any,
-      },
-      {} as any,
-    );
-    expect(res.status).toBe(200);
-    const routes = (res.body as any)?.routes ?? [];
-    expect(routes.some((r: any) => r.method === "GET" && r.pattern === "/permissions")).toBe(true);
+  it("router discovery advertises GET /api/v1/permissions and per-agent auto-approve toggle routes", () => {
+    const routes = restCapabilityRoutes();
+    expect(routes.some((r) => r.method === "GET" && r.path === "/api/v1/permissions")).toBe(true);
+    expect(
+      routes.some(
+        (r) => r.method === "GET" && r.path === "/api/v1/agents/{agentId}/permissions/auto-approve",
+      ),
+    ).toBe(true);
+    expect(
+      routes.some(
+        (r) => r.method === "PUT" && r.path === "/api/v1/agents/{agentId}/permissions/auto-approve",
+      ),
+    ).toBe(true);
   });
 });

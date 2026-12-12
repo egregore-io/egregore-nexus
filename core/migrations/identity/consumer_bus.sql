@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS bus_channels(
 INSERT OR IGNORE INTO bus_channels(channel,kind,owner) VALUES
  ('sys.delivery.expired','ephemeral','system'),
  ('sys.agent.status','ephemeral','system'), ('sys.agent.lifecycle','ephemeral','system'),
- ('sys.link.status','ephemeral','system'), ('sys.runtime.model','ephemeral','system');
+ ('sys.link.status','ephemeral','system'), ('sys.runtime.model','ephemeral','system'),
+ ('sys.permissions','ephemeral','system');
 CREATE TABLE IF NOT EXISTS bus_subscribers(
   channel TEXT NOT NULL, consumer TEXT NOT NULL, team TEXT, subscribed_at INTEGER,
   PRIMARY KEY(channel,consumer)

@@ -55,9 +55,7 @@ use nexus_harness_core::{
     resolve_opencode_executable_in_context, Harness as HarnessContract,
     HarnessIdentity as ContractHarnessIdentity, HeadedRuntimeKind, NativeProcessPlatform,
 };
-use nexus_harness_hermes::gateway_profile::{
-    write_hermes_gateway_profile_with_mcp_hub, write_hermes_gateway_profile_with_options,
-};
+use nexus_harness_hermes::gateway_profile::write_hermes_gateway_profile_with_approval_mode;
 use nexus_pty::command::{harness_command_with_identity, HarnessIdentity};
 use nexus_pty::{
     bracketed_paste, HarnessInput, MuxHarness, PtyError, RepaintWitness, ScreenModelBackend,
@@ -7702,11 +7700,16 @@ impl PtySupervisor {
                 .ok_or_else(|| PtyError::Spawn("hermes gateway launch requires a bell".into()))?;
             let profile = hermes_gateway_profile(t.session, launch_label)?;
             let hermes_proxy = self.hermes_proxy_route_config(t.session);
-            write_hermes_gateway_profile_with_options(
+            let approval_mode = match self.hook_decisions.get() {
+                Some(broker) => broker.approval_mode_for_agent(t.agent_id).await,
+                None => None,
+            };
+            write_hermes_gateway_profile_with_approval_mode(
                 &profile,
                 mcp_hub.as_ref(),
                 Some(nexus_exe),
                 hermes_proxy.as_ref().map(|(base, _)| base.as_str()),
+                approval_mode,
             )
             .map_err(|e| PtyError::Spawn(format!("write Hermes gateway profile: {e}")))?;
             if let Some((_, proxy_env)) = hermes_proxy {
@@ -7739,8 +7742,12 @@ impl PtySupervisor {
             }
             .map_err(|e| PtyError::Spawn(format!("start native gateway bridge: {e}")))?;
             if let Some(broker) = self.hook_decisions.get().cloned() {
-                bridge
-                    .attach_hook_record_port(broker as Arc<dyn nexus_harness_core::HookRecordPort>);
+                bridge.attach_hook_record_port(
+                    broker.clone() as Arc<dyn nexus_harness_core::HookRecordPort>,
+                );
+                bridge.attach_decision_port(Arc::new(
+                    crate::daemon::hook_decisions::AgentDecisionPort::new(broker, t.agent_id),
+                ));
             }
             if let Some(publisher) = self.gateway_stream.clone() {
                 let session_id = t.session.0.clone();
@@ -11508,7 +11515,12 @@ impl PtySupervisor {
             .map_err(|e| PtyError::Spawn(format!("opencode plugin bridge failed: {e}")))?,
         );
         if let Some(broker) = self.hook_decisions.get().cloned() {
-            bridge.attach_hook_record_port(broker as Arc<dyn nexus_harness_core::HookRecordPort>);
+            bridge.attach_hook_record_port(
+                broker.clone() as Arc<dyn nexus_harness_core::HookRecordPort>,
+            );
+            bridge.attach_decision_port(Arc::new(
+                crate::daemon::hook_decisions::AgentDecisionPort::new(broker, t.agent_id),
+            ));
         }
         bridge.attach_subagent_registry(Some(t.agent_id.to_owned()), self.subagents.clone());
         if let Some(publisher) = self.gateway_stream.clone() {

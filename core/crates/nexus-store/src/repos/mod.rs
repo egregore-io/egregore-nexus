@@ -85,8 +85,10 @@ pub use live_sessions::{LiveSessionRow, LiveSessions, NewLiveSession};
 pub use messages::Messages;
 pub use metadata::{
     agent_acl_audit_with_event, agent_metadata_is_system_identity, json_merge_patch, message_metadata_is_auto_reply,
-    parse_agent_auto_reply, parse_agent_default_mode, resolve_agent_auto_reply,
-    try_resolve_agent_auto_reply, AGENT_DEFAULT_MODE_METADATA_KEY,
+    parse_agent_auto_approve_permissions, parse_agent_auto_reply, parse_agent_default_mode,
+    resolve_agent_auto_approve_permissions, resolve_agent_auto_reply,
+    try_resolve_agent_auto_reply, AGENT_AUTO_APPROVE_PERMISSIONS_METADATA_KEY,
+    AGENT_DEFAULT_MODE_METADATA_KEY,
     AgentMetadataWriter, EntityMetadataRow, Metadata, MetadataEntity, AGENT_ACL_AUDIT_MAX_EVENTS,
     AGENT_ACL_AUDIT_METADATA_KEY, AGENT_AUTO_REPLY_METADATA_KEY, AGENT_ROLE_METADATA_KEY,
     AGENT_SYSTEM_IDENTITY_METADATA_KEY, AGENT_SYSTEM_ROLE,

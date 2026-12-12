@@ -56,9 +56,7 @@ pub fn opencode_hook_capabilities(mode: HarnessMode) -> HarnessHookCapabilities 
                 HookCapabilityEntry {
                     kind: HookKind::Request,
                     event: "permission.asked".to_string(),
-                    support: CapabilitySupport::Unavailable {
-                        reason: "OpenCode plugin bridge does not intercept native permission requests; native UI/policy remains the approval owner".to_string(),
-                    },
+                    support: CapabilitySupport::Native,
                     acp_mapping: AcpMapping::SessionRequestPermission,
                 },
                 HookCapabilityEntry {
@@ -146,10 +144,7 @@ pub fn opencode_hook_capabilities(mode: HarnessMode) -> HarnessHookCapabilities 
                 HookCapabilityEntry {
                     kind: HookKind::Request,
                     event: "elicitation/create".to_string(),
-                    support: CapabilitySupport::Unavailable {
-                        reason: "headless ACP engine does not wire elicitation/create yet"
-                            .to_string(),
-                    },
+                    support: CapabilitySupport::Native,
                     acp_mapping: AcpMapping::ElicitationCreate,
                 },
                 HookCapabilityEntry {

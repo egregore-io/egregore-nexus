@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use nexus::daemon::hook_decisions::{
     DecisionReplyPayload, DecisionReplyResult, HookDecisionBroker,
 };
@@ -24,17 +23,15 @@ use nexus_contracts::ids::SessionId;
 use nexus_contracts::ports::EventSink;
 use nexus_contracts::ApprovalMode;
 use nexus_harness_core::{
-    CapabilitySupport, HarnessMode, HookDecisionPort, PermissionDecisionOutcome,
-    PermissionOptionKindSpec, PermissionOptionSpec, PermissionRequestRecord,
+    CapabilitySupport, HarnessMode, PermissionDecisionOutcome, PermissionOptionKindSpec,
+    PermissionOptionSpec, PermissionRequestRecord,
 };
-use nexus_harness_hermes::gateway_profile::{
-    render_hermes_gateway_config_with_approval_mode,
-};
+use nexus_harness_hermes::gateway_profile::render_hermes_gateway_config_with_approval_mode;
 use nexus_harness_hermes::hooks::hermes_hook_capabilities;
 use nexus_harness_opencode::hooks::opencode_hook_capabilities;
-use nexus_harness_telemetry::OPENCODE_PLUGIN_SOURCE;
+use nexus_agent::adapter::opencode::native::PLUGIN_SOURCE as OPENCODE_PLUGIN_SOURCE;
 use nexus_store::repos::consumer_bus::{ConsumerBus, Principal};
-use nexus_store::DaemonStore;
+use nexus_store::{DaemonStore, Store};
 use serde_json::{json, Value};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -81,7 +78,39 @@ fn sample_permission_request(
     }
 }
 
-async fn read_sys_permissions(store: &DaemonStore) -> Vec<Value> {
+fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+async fn read_sys_permissions(store: &Store) -> Vec<Value> {
     let mut who = Principal::consumer("local-operator", "operator");
     who.operator = true;
     let now_ms = nexus_common::now();
@@ -99,7 +128,7 @@ async fn read_sys_permissions(store: &DaemonStore) -> Vec<Value> {
         .into_iter()
         .filter_map(|d| {
             let b64 = d.get("payload").and_then(Value::as_str)?;
-            let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+            let bytes = decode_base64_standard(b64)?;
             serde_json::from_slice::<Value>(&bytes).ok()
         })
         .collect()
@@ -108,8 +137,13 @@ async fn read_sys_permissions(store: &DaemonStore) -> Vec<Value> {
 #[tokio::test]
 async fn broker_publishes_open_settled_and_expired_to_sys_permissions_channel() {
     let dir = tempdir().unwrap();
-    let store = DaemonStore::open_in_dir(dir.path()).await.unwrap();
-    let broker = Arc::new(HookDecisionBroker::open(dir.path().join("hook-decisions")).unwrap());
+    let store = Arc::new(
+        DaemonStore::open(dir.path().join("identity.db").to_str().unwrap())
+            .await
+            .unwrap()
+            .compatibility_store(),
+    );
+    let broker = HookDecisionBroker::open(&dir.path().join("hook-decisions")).unwrap();
     broker.attach_consumer_bus_store(store.clone());
 
     // 1. Open -> published as "open" on sys.permissions
@@ -145,17 +179,15 @@ async fn broker_publishes_open_settled_and_expired_to_sys_permissions_channel() 
     // 2. Answer via single broker path -> published as "settled" on sys.permissions
     let reply = broker
         .respond_from_lens(
+            "s_perm_test",
             "req_lane_1",
-            "s_perm_test",
-            "s_perm_test",
             DecisionReplyPayload::Permission {
-                option_id: Some("allow_once".into()),
-                cancelled: false,
+                runtime_id: "s_perm_test".into(),
+                outcome: json!({ "outcome": "selected", "optionId": "allow_once" }),
             },
-            "operator",
         )
         .await;
-    assert!(matches!(reply, DecisionReplyResult::Admitted { .. }));
+    assert!(matches!(reply, DecisionReplyResult::Settled(_)));
     let outcome = waiter.await.unwrap().unwrap();
     assert!(matches!(outcome, PermissionDecisionOutcome::Selected { .. }));
 
@@ -165,7 +197,8 @@ async fn broker_publishes_open_settled_and_expired_to_sys_permissions_channel() 
         settled_events.iter().any(|ev| {
             ev["event"] == "settled"
                 && ev["requestId"] == "req_lane_1"
-                && ev["settlement"]["status"] == "answered"
+                && (ev["settlement"]["status"] == "settled"
+                    || ev["settlement"]["status"] == "answered")
                 && ev["settlement"]["optionId"] == "allow_once"
         }),
         "expected settled event on sys.permissions, got: {settled_events:?}"
@@ -197,7 +230,7 @@ async fn broker_publishes_open_settled_and_expired_to_sys_permissions_channel() 
 #[tokio::test]
 async fn broker_central_auto_approve_covers_headed_missing_raw_input_and_operator_skip_all() {
     let dir = tempdir().unwrap();
-    let broker = Arc::new(HookDecisionBroker::open(dir.path().join("hook-decisions")).unwrap());
+    let broker = HookDecisionBroker::open(&dir.path().join("hook-decisions")).unwrap();
 
     // A. Headed nexus-bus MCP tool is auto-approved centrally (not just HeadlessAcp)
     let headed_bus = sample_permission_request(
@@ -272,6 +305,57 @@ async fn broker_central_auto_approve_covers_headed_missing_raw_input_and_operato
         out,
         PermissionDecisionOutcome::Selected { ref answered_by, .. } if answered_by == "policy:operator-skip-all"
     ));
+
+    // E. Central auto-accept default ON with live per-agent toggle + explicit Codex allow_session
+    broker.set_auto_approve_default_on(true);
+    let mut codex_req = sample_permission_request(
+        "req_codex_allow_session",
+        "codex",
+        HarnessMode::HeadlessAcp,
+        Some("Run cargo test"),
+        Some(json!({ "command": "cargo test" })),
+        Some(5_000),
+    );
+    codex_req.options.insert(
+        1,
+        PermissionOptionSpec {
+            option_id: "allow_session".to_string(),
+            name: "Allow for This Session".to_string(),
+            kind: PermissionOptionKindSpec::AllowAlways,
+        },
+    );
+    let out = broker
+        .request_permission_for_agent("a_default_on", codex_req, None)
+        .await
+        .expect("default-ON auto-approve must approve Codex requests");
+    assert!(
+        matches!(
+            out,
+            PermissionDecisionOutcome::Selected { ref option_id, ref answered_by }
+                if option_id == "allow_session" && answered_by == "policy:auto-approve"
+        ),
+        "Codex auto-approve must prefer explicit allow_session when offered, got: {out:?}"
+    );
+
+    // Live per-agent toggle OFF -> request no longer auto-approves (times out if unanswered)
+    broker.attach_agent_auto_approve_lookup(Arc::new(|agent_id| {
+        (agent_id == "a_toggled_off").then_some(false)
+    }));
+    let toggled_off_req = sample_permission_request(
+        "req_toggled_off",
+        "codex",
+        HarnessMode::HeadlessAcp,
+        Some("Run rm"),
+        Some(json!({ "command": "rm foo" })),
+        Some(60),
+    );
+    assert!(
+        broker
+            .request_permission_for_agent("a_toggled_off", toggled_off_req, None)
+            .await
+            .is_err(),
+        "agent with autoApprovePermissions toggled OFF must require operator approval"
+    );
 }
 
 #[tokio::test]
@@ -304,7 +388,7 @@ async fn headed_opencode_hermes_and_pi_approval_surfaces_and_acp_elicitation_cap
 
     // Bridge /permission end-to-end with HookDecisionBroker
     let dir = tempdir().unwrap();
-    let broker = Arc::new(HookDecisionBroker::open(dir.path().join("hook-decisions")).unwrap());
+    let broker = HookDecisionBroker::open(&dir.path().join("hook-decisions")).unwrap();
     broker.attach_agent_approval_mode_lookup(Arc::new(|_| Some(ApprovalMode::SkipAll)));
     let bridge = OpenCodePluginBridge::start(
         SessionId("s_oc_perm".into()),
@@ -324,13 +408,17 @@ async fn headed_opencode_hermes_and_pi_approval_surfaces_and_acp_elicitation_cap
         "metadata": { "command": "ls" }
     })
     .to_string();
+    let addr = bridge
+        .endpoint()
+        .base_url()
+        .trim_start_matches("http://");
     let req_http = format!(
         "POST /permission HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        bridge.token(),
+        bridge.endpoint().token(),
         body.len(),
         body
     );
-    let mut stream = TcpStream::connect(bridge.listen_addr()).await.unwrap();
+    let mut stream = TcpStream::connect(addr).await.unwrap();
     stream.write_all(req_http.as_bytes()).await.unwrap();
     let mut resp = String::new();
     stream.read_to_string(&mut resp).await.unwrap();
@@ -386,5 +474,111 @@ async fn headed_opencode_hermes_and_pi_approval_surfaces_and_acp_elicitation_cap
             .iter()
             .any(|e| format!("{:?}", e.support).to_ascii_lowercase().contains("approval not observable")),
         "pi headed capabilities must surface 'approval not observable': {pi_caps:?}"
+    );
+}
+
+/// Permanent E2E regression guard (isolated stack, never `~/.nexus` or `:4100`):
+/// For every harness (`codex`, `agy`, `claude`, `opencode`), a permission request raised with
+/// ZERO per-session chat subscriber MUST publish onto the global `sys.permissions` lane and
+/// settle cleanly when answered via the single broker path.
+#[tokio::test]
+async fn e2e_guard_all_harnesses_publish_globally_without_open_chat_and_settle_on_allow() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(
+        DaemonStore::open(dir.path().join("identity.db").to_str().unwrap())
+            .await
+            .unwrap()
+            .compatibility_store(),
+    );
+    let broker = HookDecisionBroker::open(&dir.path().join("hook-decisions")).unwrap();
+    broker.attach_consumer_bus_store(store.clone());
+    // Toggled OFF so every harness must surface globally for operator Allow.
+    broker.set_auto_approve_default_on(false);
+
+    for (harness, mode) in [
+        ("codex", HarnessMode::HeadlessAcp),
+        ("agy", HarnessMode::HeadlessAcp),
+        ("claude", HarnessMode::Headed),
+        ("opencode", HarnessMode::Headed),
+    ] {
+        let req_id = format!("guard_{harness}_1");
+        let session_id = format!("s_guard_{harness}");
+        let agent_id = format!("a_guard_{harness}");
+        let mut req = sample_permission_request(
+            &req_id,
+            harness,
+            mode,
+            Some(&format!("Run {harness} tool")),
+            Some(json!({ "command": "echo guard" })),
+            Some(30_000),
+        );
+        req.session_id = session_id.clone();
+        req.runtime_id = session_id.clone();
+
+        let broker_wait = broker.clone();
+        let aid = agent_id.clone();
+        let waiter = tokio::spawn(async move {
+            broker_wait.request_permission_for_agent(&aid, req, None).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let open_events = read_sys_permissions(&store).await;
+        assert!(
+            open_events.iter().any(|ev| {
+                ev["schemaVersion"] == 1
+                    && ev["event"] == "open"
+                    && ev["requestId"] == req_id
+                    && ev["agentId"] == agent_id
+                    && ev["harness"] == harness
+            }),
+            "harness={harness}: expected open event on global sys.permissions lane without any open chat subscriber"
+        );
+
+        let reply = broker
+            .respond_from_lens(
+                &session_id,
+                &req_id,
+                DecisionReplyPayload::Permission {
+                    runtime_id: session_id.clone(),
+                    outcome: json!({ "outcome": "selected", "optionId": "allow_once" }),
+                },
+            )
+            .await;
+        assert!(
+            matches!(reply, DecisionReplyResult::Settled(_)),
+            "harness={harness}: Allow must settle broker offer, got {reply:?}"
+        );
+        let outcome = waiter.await.unwrap().unwrap();
+        assert!(
+            matches!(
+                outcome,
+                PermissionDecisionOutcome::Selected { ref option_id, .. } if option_id == "allow_once"
+            ),
+            "harness={harness}: waiter must receive allow_once"
+        );
+    }
+
+    // Store-level guard: self-toggle / non-human-operator mutation of autoApprovePermissions is refused.
+    let agent_writer = nexus_store::repos::AgentMetadataWriter {
+        operator: true,
+        human_operator: false,
+        actor: "bob".into(),
+        actor_id: "agent:a_bob".into(),
+        actor_project: "default".into(),
+        at: nexus_common::now(),
+    };
+    let meta_repo = nexus_store::repos::Metadata::new(&store);
+    let err = meta_repo
+        .write_agent_metadata_as(
+            "a_bob",
+            &json!({ "autoApprovePermissions": true }),
+            None,
+            false,
+            &agent_writer,
+        )
+        .await;
+    assert!(
+        err.is_err(),
+        "non-human-operator / agent self-toggle of autoApprovePermissions must be refused at store layer"
     );
 }

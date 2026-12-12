@@ -608,6 +608,8 @@ impl AppState {
         if let Some(slot) = &self.headed_acp_requests {
             let _ = slot.set(broker.clone() as Arc<dyn super::headed_acp::HeadedRequestPort>);
         }
+        broker.attach_consumer_bus_store(self.store.clone());
+        broker.set_auto_approve_default_on(true);
         let _ = self.shared_hook_decisions.set(broker.clone());
         self.hook_decisions = Some(broker);
         self

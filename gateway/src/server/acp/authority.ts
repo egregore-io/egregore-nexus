@@ -61,7 +61,13 @@ export function makeAcpAuthorizer(deps: AcpAuthorityDeps) {
       const post = new Request(request.url, { method: "POST", headers: request.headers });
       if (browserMutationCsrfFailure(post, { enforce: !isLocalOperatorWebAuthMode(mode) })) throw new AcpAuthorityError(403);
     }
-    if (caller.devicePrincipal && operation === "respond") throw new AcpAuthorityError(403);
+    if (
+      caller.devicePrincipal &&
+      operation === "respond" &&
+      !caller.devicePrincipal.scopes.has("operate")
+    ) {
+      throw new AcpAuthorityError(403);
+    }
     if (operation === "operator-control" && !isOperatorControlCaller(caller)) throw new AcpAuthorityError(403);
     if (!scopes[operation].every(scope => principalHasScope(caller, scope))) throw new AcpAuthorityError(403);
     if ((operation === "bootstrap" || operation === "bootstrap-create") && caller.tier !== Tier.Admin) throw new AcpAuthorityError(403);

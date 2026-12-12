@@ -584,6 +584,16 @@ pub trait HookDecisionPort: Send + Sync {
     fn retire_offer(&self, _request_id: &str) -> bool {
         false
     }
+
+    /// Forward an ACP v1 `elicitation/create` request through the same brokered decision port.
+    async fn request_elicitation(
+        &self,
+        _request: ElicitationRequestRecord,
+    ) -> Result<ElicitationDecisionOutcome, HookPortError> {
+        Err(HookPortError::DecisionUnavailable(
+            "elicitation decision port unsupported".into(),
+        ))
+    }
 }
 
 /// Harness-agnostic representation of a live approval prompt detected on a headed terminal screen.
