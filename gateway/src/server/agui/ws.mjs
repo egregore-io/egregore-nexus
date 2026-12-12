@@ -3133,8 +3133,8 @@ function legacyStatusAdapter(deps, request) {
         const data = JSON.parse(Buffer.from(delivery.payload, "base64").toString("utf8"));
         handlers.onEvent({
           kind: "agent_lifecycle", topic, seq: delivery.sequence,
-          lifecycle: data.removed ? "removed" : "presence", sessionId: data.sessionId,
-          ts: delivery.createdAt, data,
+          lifecycle: data.removed ? "removed" : "status", sessionId: data.sessionId,
+          agent: data.name, ts: delivery.acceptedAt, data,
         });
         return true;
       }, handlers.onError, seq => handlers.onEvent({

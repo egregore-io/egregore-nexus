@@ -241,19 +241,37 @@ export class PeerBusBridge {
     const principal = await daemonIpcCallerFor(this.delegatedPeerSenderCaller(
       ctx.peerNode, from, params?.kind === "human" ? "human" : "agent", link.linkId,
     ));
-    if (method === "bus.receive") {
-      if (body.channel !== "sys.agent.status") {
-        throw new PeerLinkError("forbidden", "channel is not exported", 403);
+    // Only full owner links can access arbitrary application channels. Never
+    // forward a consumer name, mailbox lease or caller-selected publisher.
+    const channelName = optionalString(body.channel);
+    const status = method === "bus.receive" && channelName === "sys.agent.status";
+    if (channelName && channelName === body.channel && !channelName.includes("@")
+      && !channelName.startsWith("sys.") && body.to == null && body.name == null
+      && link.mode === "owner" && link.visibility.mode === "all") {
+      if (this.manager.currentLinkGeneration(ctx.peerNode) !== ctx.linkGeneration) {
+        throw new PeerLinkError("link_generation_mismatch", "peer link changed", 409);
       }
+      const { channel, cursor, limit, key, payload, headers, contentType, ttlMs, idempotencyKey } = body;
+      return this.consumerQuery(method, method === "bus.receive" ? { channel, cursor, limit }
+        : { channel, key, payload, headers, contentType, ttlMs, idempotencyKey }, principal);
+    }
+    if (status && body.channel === channelName && body.name == null && body.to == null) {
       const { channel, cursor, limit } = body;
       const page = await this.consumerQuery<{ cursor: number; deliveries: Array<{ key: string; expiresAt: number }> }>(
         method, { channel, cursor, limit }, principal,
       );
       const visible = await this.manager.visibleAgentIds(ctx.peerNode);
+      if (this.manager.currentLinkGeneration(ctx.peerNode) !== ctx.linkGeneration) {
+        throw new PeerLinkError("link_generation_mismatch", "peer link changed", 409);
+      }
       return {
         cursor: page.cursor,
-        deliveries: page.deliveries.filter(row => visible.has(row.key) && row.expiresAt > this.now()),
+        deliveries: page.deliveries.filter(row => visible.has(row.key) && row.expiresAt > this.now())
+          .map(row => ({ ...row, origin: "nexus@" + this.manager.localNodeName })),
       };
+    }
+    if (method === "bus.receive" || body.channel != null) {
+      throw new PeerLinkError("forbidden", "channel is not exported", 403);
     }
     const to = optionalString(body.to);
     if (!to || to.includes("@") || to !== body.to || body.channel != null) {

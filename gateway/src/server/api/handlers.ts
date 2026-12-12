@@ -25,7 +25,7 @@ import {
   type PeerMessageStamp,
   type ResolvedRemoteMember,
 } from "@server/peer/busBridge";
-import { PeerLinkError } from "@server/peer/manager";
+import { PeerLinkError, resolveLocalNodeName } from "@server/peer/manager";
 import { isValidNodeName, parseQualifiedRemoteAddress } from "@server/peer/protocol";
 import { emptyPeerRelayStats } from "@server/peer/relay";
 import { gatewayPeerBusBridge, gatewayPeerLinkManager, gatewayPeerRelay } from "@server/peer/registry";
@@ -2634,7 +2634,9 @@ export function consumerOperation(operation: string): Handler {
       throw new ValidationError("transport identity is not an application field");
     }
     const links = deps.peerLinks?.() ?? gatewayPeerLinkManager();
-    const routeField = operation === "send" ? "to" : operation === "receive" ? "channel" : undefined;
+    const localNode = links?.localNodeName ?? resolveLocalNodeName();
+    const routeField = operation === "send" && body.to != null ? "to"
+      : operation === "receive" || operation === "send" ? "channel" : undefined;
     const address = routeField && body[routeField];
     if (operation === "send" && body.to != null && body.channel != null) {
       throw new ValidationError("choose one destination");
@@ -2644,10 +2646,12 @@ export function consumerOperation(operation: string): Handler {
       const target = parseQualifiedRemoteAddress(address);
       if (!target || address !== address.trim()) throw new ValidationError("invalid qualified destination");
       body = { ...body, [routeField]: target.name };
-      if (target.node !== links?.localNodeName) remote = target.node;
+      if (target.node !== localNode) remote = target.node;
     }
     const status = operation === "receive" && body.channel === "sys.agent.status";
-    if (remote && operation !== "send" && !status) throw new GatewayError(403, "channel is not exported");
+    if (remote && routeField === "channel" && !status && String(body.channel).startsWith("sys.")) {
+      throw new GatewayError(403, "channel is not exported");
+    }
     let result: unknown;
     if (remote) {
       if (!links) throw new GatewayError(503, "peer transport unavailable");
@@ -2671,10 +2675,12 @@ export function consumerOperation(operation: string): Handler {
       const page = result as { deliveries: { key: string; expiresAt: number }[] };
       if (!Array.isArray(page?.deliveries)) throw new GatewayError(502, "invalid status response");
       const now = Date.now();
-      const deliveries = page.deliveries.filter(row => typeof row.key === "string" && row.expiresAt > now
-        && deps.nowStore?.canObserveTopicPayloadSync(caller, "now.agent.status", {
-          agentId: row.key, remote: Boolean(remote),
-        }));
+      const deliveries = page.deliveries
+        .filter(row => typeof row.key === "string" && row.expiresAt > now
+          && deps.nowStore?.canObserveTopicPayloadSync(caller, "now.agent.status", {
+            agentId: row.key, remote: Boolean(remote),
+          }))
+        .map(row => ({ ...row, origin: "nexus@" + (remote ?? localNode) }));
       return ok({ ...page, deliveries });
     }
     return ok(result);

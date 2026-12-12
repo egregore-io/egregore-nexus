@@ -473,7 +473,32 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     }), expect.objectContaining({ name: "alice@desk", access: "peer", tier: "agent" }));
     await expect(post("send", { ...envelope, to: "hidden" })).rejects.toMatchObject({ status: 404 });
     await expect(post("receive", { name: "worker" })).rejects.toMatchObject({ status: 403 });
-    expect(await post("receive", { channel: "sys.agent.status" })).toEqual({ deliveries: [visible], cursor: 9 });
+    expect(await post("receive", { channel: "sys.agent.status" })).toEqual({
+      deliveries: [{ ...visible, origin: "nexus@box2" }], cursor: 9,
+    });
+    await expect(post("send", { channel: "shared", payload: "YQ==" })).rejects.toMatchObject({ status: 403 });
+    await expect(post("receive", { channel: "shared" })).rejects.toMatchObject({ status: 403 });
+    expect(consumerQuery).toHaveBeenCalledTimes(2);
+  });
+
+  it("T-1293 forwards opaque channel traffic on unrestricted owner links only", async () => {
+    const consumerQuery = vi.fn(async (method: string) => method === "bus.send"
+      ? { id: "accepted" } : { cursor: 4, deliveries: [] });
+    const desk = await createBusNode("desk", "earl");
+    const box2 = await createBusNode("box2", "operator", {
+      consumerQuery: consumerQuery as unknown as typeof callDaemonQuery,
+    });
+    await connectPair(desk, box2);
+    const post = (op: string, body: unknown) => desk.manager.callRpc("box2", "bus." + op, {
+      from: "alice", kind: "agent", body,
+    });
+    const envelope = { channel: "shared", key: "k", payload: "AP+A", headers: { x: "opaque" } };
+    expect(await post("send", envelope)).toEqual({ id: "accepted" });
+    expect(consumerQuery).toHaveBeenCalledWith("bus.send", expect.objectContaining(envelope),
+      expect.objectContaining({ name: "alice@desk", access: "peer" }));
+    expect(await post("receive", { channel: "shared", cursor: 4 })).toEqual({ cursor: 4, deliveries: [] });
+    await expect(post("send", { ...envelope, channel: "sys.agent.status" })).rejects.toMatchObject({ status: 403 });
+    await expect(post("receive", { name: "alice" })).rejects.toMatchObject({ status: 403 });
     expect(consumerQuery).toHaveBeenCalledTimes(2);
   });
 

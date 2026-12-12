@@ -2040,7 +2040,27 @@ describe("AG-UI WebSocket server transport", () => {
     expect(unsubscribe).toHaveBeenCalled();
   });
 
-  it("tails ephemeral sys.fleet.status events from the daemon push lane without a session param", async () => {
+  it("T-1293 reconciles a legacy fleet subscriber on the ordinary bus without a pseudo-session", async () => {
+    const { handleWs } = await loadWs();
+    const socket = new FakeSocket();
+    const status = { agentId: "a_one", sessionId: "s_one", name: "one", presence: "online" };
+    const payload = Buffer.from(JSON.stringify(status)).toString("base64");
+    const control = handleWs(socket, new Request("http://localhost/api/agui/ws"), {
+      fetchHandler: async req => {
+        expect(new URL(req.url).pathname).toBe("/api/v1/bus/receive");
+        expect(await req.json()).toMatchObject({ channel: "sys.agent.status", cursor: 0 });
+        return Response.json({ cursor: 3, deliveries: [{ payload, sequence: 3, acceptedAt: 42 }] });
+      },
+    });
+    try {
+      socket.emit("message", JSON.stringify({ t: "subscribe", topic: "sys.fleet.status", afterSeq: 0 }));
+      await vi.waitFor(() => expect(developerEvents(socket)).toMatchObject([
+        { seq: 3, lifecycle: "status", agent: "one", ts: 42, data: status },
+        { seq: 3, lifecycle: "resync" },
+      ]));
+    } finally { control.close(); }
+  });
+  it("tails ephemeral sys.fleet.status events from the compatibility adapter without a session param", async () => {
     const { handleWs } = await loadWs();
     const socket = new FakeSocket();
     const source = controlledTextStream();

@@ -66,6 +66,25 @@ describe("T-1293 consumer bus", () => {
     expect((await handle(req, deps)).status).toBe(503);
     expect(daemonQuery).not.toHaveBeenCalled();
   });
+  it("routes channel traffic by node and scopes system status to the authenticated node", async () => {
+    const { deps, daemonQuery, callRpc } = fixture();
+    const channel = { channel: "shared@away", payload: "AP+A", key: "k" };
+    await handle(request("send", channel), deps);
+    expect(callRpc).toHaveBeenCalledWith("away", "bus.send", expect.objectContaining({
+      body: { ...channel, channel: "shared" },
+    }));
+    const store = createGatewayNowStore();
+    store.upsertIdentity({ agentId: "a_alice", name: "alice" });
+    store.markHydrated(true);
+    deps.nowStore = store;
+    const row = { key: "a_alice", origin: "nexus@other", expiresAt: Date.now() + 1000, sequence: 8 };
+    const page = { cursor: 9, deliveries: [row, { ...row, key: "a_private" }, { ...row, expiresAt: 0 }] };
+    callRpc.mockResolvedValueOnce(page as unknown as { id: string });
+    expect((await handle(request("receive", { channel: "sys.agent.status@away" }), deps)).body).toEqual({
+      cursor: 9, deliveries: [{ ...row, origin: "nexus@away" }],
+    });
+    expect(daemonQuery).not.toHaveBeenCalled();
+  });
   it("does not resolve malformed multi-hop addresses or accept producer-supplied origins", async () => {
     const { deps, daemonQuery, callRpc } = fixture();
     for (const body of [{ ...envelope, to: "worker@a@b" }, { ...envelope, origin: "nexus@here" }]) {
