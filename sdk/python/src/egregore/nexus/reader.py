@@ -251,6 +251,11 @@ class Client:
         self.sessions = _Sessions(self)
         self.agents = _Agents(self)
 
+    @property
+    def bus(self):
+        from .bus import Bus
+        return Bus(self)
+
     async def __aenter__(self):
         if self._closed:
             raise RuntimeError("client is closed")

@@ -348,6 +348,24 @@ impl GatewayReadClient {
             .await
     }
 
+    pub(crate) async fn bus(
+        &self,
+        operation: super::commands::bus::Operation,
+        body: &serde_json::Value,
+        auth: &GatewayLocalAuth,
+    ) -> Result<serde_json::Value, ContractError> {
+        let headers = self.local_auth_headers(auth).await?;
+        self.request_json_with_headers(
+            Method::POST,
+            &format!("/api/v1/bus/{}", operation.token()),
+            &[],
+            Some(body),
+            &headers,
+            true,
+        )
+        .await
+    }
+
     pub(crate) async fn send_message(
         &self,
         req: &SendRequest,

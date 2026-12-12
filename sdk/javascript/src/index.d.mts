@@ -15,10 +15,32 @@ export class Client {
   readonly agents: Agents;
   /** Typed bus calls through `/api/v1`; `close()` aborts calls in flight. */
   readonly messaging: Messaging;
+  readonly bus: Bus;
   /** MCP through the Gateway: call tools (/api/mcp) and provide tools (/api/v1/mcp/providers). */
   readonly mcp: Mcp;
   /** Fences synchronously, aborts HTTP waits, and joins owned duplex transports. Never rejects. */
   close(): Promise<void>;
+}
+
+export interface BusSendOptions extends RequestOptions {
+  ttlMs?: number; contentType?: string; idempotencyKey?: string; headers?: Record<string, Json>;
+}
+export type BusResponse = Record<string, Json>;
+/** Opaque bus. A successful send is admission, not a consumer acknowledgement. */
+export class Bus {
+  private constructor();
+  register(name: string, options?: RequestOptions & { ttlMs?: number }): Promise<BusResponse>;
+  create(channel: string, channelType: 'normal' | 'ephemeral', options?: RequestOptions): Promise<BusResponse>;
+  subscribe(name: string, channel: string, options?: RequestOptions & { group?: string }): Promise<BusResponse>;
+  send(to: string, payload: Uint8Array, options?: BusSendOptions): Promise<BusResponse>;
+  publish(channel: string, payload: Uint8Array, options?: BusSendOptions & { key?: string }): Promise<BusResponse>;
+  receive(name: string | undefined, options?: RequestOptions & {
+    leaseMs?: number; limit?: number; channel?: string; cursor?: number;
+  }): Promise<BusResponse & { deliveries: BusResponse[] }>;
+  ack(name: string, options: RequestOptions & ({ ids: string[]; cursor?: never } | { cursor: number; ids?: never })): Promise<BusResponse>;
+  nack(name: string, ids: string[], options?: RequestOptions): Promise<BusResponse>;
+  dlq(name: string, action: 'list' | 'peek' | 'requeue' | 'discard' | 'expire',
+      options?: RequestOptions & { ids?: string[]; all?: boolean; limit?: number; cursor?: number }): Promise<BusResponse>;
 }
 
 /** Every decoded protocol number retains its original token; no implicit Number coercion. */

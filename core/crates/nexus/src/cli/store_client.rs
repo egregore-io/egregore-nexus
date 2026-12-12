@@ -322,6 +322,33 @@ impl StoreClient {
             .map_err(serde_err)
     }
 
+    pub(crate) async fn bus(
+        &self,
+        operation: super::commands::bus::Operation,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, ContractError> {
+        if !body.is_object() {
+            return Err(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "bus request must be a JSON object".into(),
+            });
+        }
+        let StoreClientBackend::Daemon(home) = &self.backend else {
+            return Err(ContractError {
+                code: codes::INTERNAL_ERROR,
+                message: "bus operations require the local Gateway".into(),
+            });
+        };
+        let gateway = GatewayReadClient::discover(home)?;
+        let auth = self.gateway_local_auth()?;
+        tokio::time::timeout(self.timeout, gateway.bus(operation, body, &auth))
+            .await
+            .map_err(|_| ContractError {
+                code: codes::INTERNAL_ERROR,
+                message: "bus request timed out; outcome unknown, not retried".into(),
+            })?
+    }
+
     async fn send_remote_dm_via_gateway(
         &self,
         home: &std::path::Path,

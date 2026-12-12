@@ -23,6 +23,31 @@ value raises `NexusConfigError` naming the variable. `nexus.client` is the share
 `egregore/nexus/` and no `egregore/__init__.py`. The import name was `egregore_nexus` and the
 distribution `egregore-nexus-sdk` before this change; there is no compatibility alias.
 
+## Consumer bus
+
+`nexus.bus` and `client.bus` use the Gateway. A successful send admits bytes; it does
+not mean the consumer has accepted them. No operation is automatically retried.
+
+```python
+from base64 import b64decode
+
+await nexus.bus.register("worker", ttl_ms=1_800_000)
+await nexus.bus.send("worker", b"\xff\x00", idempotency_key="job-42")
+page = await nexus.bus.receive("worker", lease_ms=30_000)
+for row in page["deliveries"]:
+    await accept(b64decode(row["payload"]))  # application-defined; tolerate redelivery
+    await nexus.bus.ack("worker", [row["id"]])
+```
+
+Use `worker@east` for a linked destination. To release a lease, call
+`nack("worker", [delivery_id])`. Create channels with `create(channel, "normal")`
+or `create(channel, "ephemeral")`; use `subscribe(name, channel)` for fan-out and
+`publish(channel, payload, key="sensor")` to publish a keyed value. Read current
+status with `receive(channel="sys.agent.status")`. Ephemeral values need no ACK.
+Use `dlq(name, "list", limit=20)`, `dlq(name, "peek", ids=[delivery_id])` or
+`dlq(name, action, ids=[delivery_id])` for `requeue`, `discard` or `expire`.
+Only an explicit `all=True` selects the entire dead-letter queue for mutation.
+
 ## Automatic local agent hook
 
 Install this SDK into the Python environment selected by Gateway and configure

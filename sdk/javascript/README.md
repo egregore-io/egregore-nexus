@@ -4,6 +4,32 @@ Node.js 20+. This private, repository-local package is not a published stable
 release. It provides existing HTTP configuration conveniences and a separate owned
 duplex connection to the Gateway. Neither opens a second provider connection.
 
+## Consumer bus
+
+The Gateway admits opaque bytes, not proof of processing. Calls are not retried.
+Use a stable idempotency key when retrying a send, and make acceptance idempotent:
+an expired lease can be delivered again.
+
+```js
+const { bus } = client;
+await bus.register('worker', { ttlMs: 1_800_000 });
+await bus.send('worker', Uint8Array.of(255, 0), { idempotencyKey: 'job-42' });
+const { deliveries } = await bus.receive('worker', { leaseMs: 30_000 });
+for (const row of deliveries) {
+  await accept(Buffer.from(row.payload, 'base64')); // application-defined
+  await bus.ack('worker', { ids: [row.id] });
+}
+```
+
+Use `worker@east` for a linked destination. Release a lease with
+`nack('worker', [deliveryId])`. Create channels with `create(channel, 'normal')`
+or `create(channel, 'ephemeral')`; use `subscribe(name, channel)` for fan-out and
+`publish(channel, payload, { key: 'sensor' })` for a keyed value. Read current
+status with `receive(undefined, { channel: 'sys.agent.status' })`. Ephemeral values
+need no ACK. Use `dlq(name, 'list', { limit: 20 })`, `dlq(name, 'peek', { ids: [id] })`
+or `dlq(name, action, { ids: [id] })` for `requeue`, `discard` or `expire`.
+Only an explicit `{ all: true }` selects the entire dead-letter queue for mutation.
+
 ## Owned live primary channel
 
 ```js

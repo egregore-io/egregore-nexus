@@ -12,6 +12,7 @@ pub mod admin;
 pub mod admin_scripts;
 pub mod agents;
 pub mod attach;
+pub mod bus;
 pub mod desktop;
 pub mod device;
 pub mod discover;
