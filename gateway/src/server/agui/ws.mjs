@@ -5261,7 +5261,14 @@ function hasTunneledWsCswshViolation(request, expectedOriginSource) {
 
 function writeUpgradeRejection(socket, status, reason) {
   try {
-    socket.write(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    const response = `HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`;
+    // On the blind relay the TLS stream must finish encrypting the denial
+    // before we tear down its underlying duplex.
+    if (socket.encrypted) {
+      socket.write(response, () => socket.destroy());
+      return;
+    }
+    socket.write(response);
   } catch {
     // Ignore write failure on already-closed socket.
   }

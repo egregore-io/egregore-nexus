@@ -48,7 +48,7 @@ describe("T-1300 Lens return from Nexus", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Continue with passkey" }));
     fireEvent.click(await screen.findByRole("button", { name: "Pair again" }));
     fireEvent.click(screen.getByRole("button", { name: "Request pairing" }));
-    expect(screen.getByText("Sign in with passkey")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Pair this browser" })).toBeInTheDocument();
     expect(done).not.toHaveBeenCalled();
   });
 });
