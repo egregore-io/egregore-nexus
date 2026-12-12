@@ -17,6 +17,14 @@ pub const PERSISTENT_CONTINUITY_TABLES: &[&str] = &[
     "agent_credentials",
     "agent_runtimes",
     "agents",
+    "bus_consumers",
+    "bus_channels",
+    "bus_subscribers",
+    "bus_positions",
+    "bus_latest",
+    "bus_receipts",
+    "bus_audit",
+    "bus_dead",
     "command_intent_events",
     "command_intents",
     "command_queue_mutations",
@@ -87,6 +95,13 @@ impl DaemonStore {
         identity
             .conn
             .execute_batch(IDENTITY_SCHEMA)
+            .await
+            .map_err(store_error)?;
+        identity
+            .conn
+            .execute_batch(include_str!(
+                "../../../migrations/identity/consumer_bus.sql"
+            ))
             .await
             .map_err(store_error)?;
         identity

@@ -15,6 +15,7 @@ pub mod bus_paste_recovery;
 pub mod child_stream_events;
 pub mod command_intents;
 pub mod command_queue;
+pub mod consumer_bus;
 pub mod daemon_state;
 pub mod delivery_obligations;
 pub mod developer_events;

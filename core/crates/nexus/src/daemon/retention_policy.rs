@@ -728,6 +728,7 @@ async fn dead_letter_delivery_timeouts(
     ts: i64,
     ttl_ms: i64,
 ) -> Result<DeadLetterMutation, NexusError> {
+    nexus_store::repos::consumer_bus::ConsumerBus::new(store).sweep(ts).await?;
     let mutation = Inbox::new(store)
         .dead_letter_expired_deliveries(ts, ttl_ms)
         .await?;

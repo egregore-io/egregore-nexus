@@ -1641,7 +1641,7 @@ impl<'a> Inbox<'a> {
                 Ok((updated, recipients)) => {
                     if self.store.has_split_authority() {
                         if let Err(error) = DeliveryObligations::new(self.store)
-                            .settle_expired_recipients(&recipients)
+                            .settle_expired_recipients(&recipients,now_ms)
                             .await
                         {
                             txn.rollback(&error).await?;

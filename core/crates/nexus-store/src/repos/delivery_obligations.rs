@@ -175,7 +175,7 @@ impl<'a> DeliveryObligations<'a> {
                 "SELECT message_id, recipient_agent_id, recipient_runtime_id, payload_json,
                         dedupe_key, attempt, state, created_at, updated_at
                  FROM delivery_obligations
-                 WHERE state NOT IN ('delivered', 'rejected')
+                 WHERE state NOT IN ('delivered', 'rejected', 'queued')
                  ORDER BY created_at, message_id, recipient_agent_id",
                 (),
             )
@@ -279,6 +279,7 @@ impl<'a> DeliveryObligations<'a> {
     pub(crate) async fn settle_expired_recipients(
         &self,
         recipients: &[(String, Option<String>, Option<String>)],
+        now_ms: i64,
     ) -> Result<(), NexusError> {
         if recipients.is_empty() {
             return Ok(());
@@ -288,7 +289,19 @@ impl<'a> DeliveryObligations<'a> {
             .execute_identity_write_batch(
                 "inbox_expiry_settlement",
                 &format!(
-                    "DELETE FROM delivery_obligations WHERE EXISTS (
+                    "INSERT INTO bus_dead
+                    SELECT b.seq,b.id,d.message_id,b.consumer,d.recipient_runtime_id,d.payload_json,
+                           d.dedupe_key,d.attempt,d.state,{now_ms},'timeout'
+                    FROM delivery_obligations d JOIN bus_positions b
+                      ON d.message_id=b.message_id AND d.recipient_agent_id=b.consumer
+                    WHERE d.state!='queued' AND EXISTS (
+                      SELECT 1 FROM json_each({recipients_json}) AS recipient
+                      WHERE d.message_id=json_extract(recipient.value,'$[0]') AND
+                        CASE WHEN json_extract(recipient.value,'$[1]') IS NOT NULL
+                          THEN d.recipient_agent_id=json_extract(recipient.value,'$[1]')
+                          ELSE d.recipient_runtime_id=json_extract(recipient.value,'$[2]') END
+                    );
+                    DELETE FROM delivery_obligations WHERE state!='queued' AND EXISTS (
                    SELECT 1 FROM json_each({recipients_json}) AS recipient
                    WHERE message_id = json_extract(recipient.value, '$[0]') AND (
                      (json_extract(recipient.value, '$[1]') IS NOT NULL AND
