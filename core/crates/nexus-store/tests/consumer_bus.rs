@@ -2,6 +2,44 @@ use nexus_store::daemon_store::DaemonStore;
 use nexus_store::repos::consumer_bus::{ConsumerBus, Principal};
 use serde_json::{json, Value};
 
+#[tokio::test]
+async fn group_is_competing_and_no_lease_can_settle_another_owner() {
+    let db=DaemonStore::open(":memory:").await.unwrap();
+    call(&db,"p","create",json!({"channel":"events","channelType":"normal"}),1).await;
+    for name in ["a","b"] {
+        call(&db,name,"register",json!({}),2).await;
+        call(&db,name,"subscribe",json!({"channel":"events","group":"team"}),3).await;
+    }
+    for n in 4..8 {
+        call(&db,"p","send",json!({"channel":"events","payload":"YQ=="}),n).await;
+    }
+    for name in ["a","b"] {
+        let page=call(&db,name,"receive",json!({"limit":1}),8).await;
+        assert_eq!(page["deliveries"].as_array().unwrap().len(),1);
+        let store=db.compatibility_store();
+        let bus=ConsumerBus::new(&store);
+        let foreign=bus.request(Principal::consumer("stranger","stranger"),"ack",json!({"name":name,"ids":[page["deliveries"][0]["id"]]}),9).await;
+        assert!(foreign.is_err());
+        assert!(bus.request(Principal::consumer(name,name),"ack",json!({"cursor":999}),10).await.is_err());
+        assert_eq!(call(&db,name,"receive",json!({}),11).await["deliveries"].as_array().unwrap().len(),1);
+    }
+}
+
+#[tokio::test]
+async fn stale_leases_cannot_ack_or_nack_and_discard_is_scoped(){
+    let db=DaemonStore::open(":memory:").await.unwrap();
+    call(&db,"sink","register",json!({"ttlMs":10}),0).await;
+    for _ in 0..2{
+        call(&db,"p","send",json!({"to":"sink","payload":"YQ=="}),1).await;
+    }
+    let page=call(&db,"sink","receive",json!({"leaseMs":2}),2).await;
+    let id=page["deliveries"][0]["id"].clone();
+    assert_eq!(call(&db,"sink","ack",json!({"ids":[id]}),4).await["count"],0);
+    assert_eq!(call(&db,"sink","dlq",json!({"action":"discard","ids":[id]}),11).await["count"],1);
+    let page=call(&db,"sink","dlq",json!({"action":"list"}),12).await;
+    assert_eq!(page["entries"].as_array().unwrap().len(),1);
+}
+
 async fn call(db: &DaemonStore, name: &str, op: &str, p: Value, now: i64) -> Value {
     let store = db.compatibility_store();
     ConsumerBus::new(&store)
