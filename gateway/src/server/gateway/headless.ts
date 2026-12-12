@@ -31,6 +31,7 @@ import {
   type SessionModelSource,
 } from "../agui/sessionModels";
 import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
+import { startStatusPublisher } from "../projection/statusPublisher";
 import { gatewayNowStore, hasDeviceReadScope, type GatewayNowStore, type NowStoreCaller } from "../now/index";
 import {
   canonicalAgentAccessGrantsByAgentId,
@@ -254,6 +255,7 @@ export interface HeadlessGatewayWsOptions {
 }
 
 let pendingDefaultShutdown: Promise<void> | undefined;
+let stopStatusPublisher: (() => void) | undefined;
 
 const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
   startHotCache: async () => {
@@ -264,8 +266,11 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
     const hotCache = await startGatewayHotCache();
     await startGatewayOutboundFanout(await startGatewayHookService(), hotCache);
     releaseGatewayHotCacheBootstrap();
+    stopStatusPublisher = startStatusPublisher(gatewayNowStore);
   },
   stopHotCache: async () => {
+    stopStatusPublisher?.();
+    stopStatusPublisher = undefined;
     try {
       await sessionFanout.detachOutboundGate();
     } finally {

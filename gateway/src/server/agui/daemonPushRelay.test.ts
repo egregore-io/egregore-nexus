@@ -292,29 +292,25 @@ describe("daemon push relay", () => {
     const previousHome = process.env.NEXUS_HOME;
     const hellos: Array<Record<string, unknown>> = [];
     const events: Array<Record<string, unknown>> = [];
-    const secondSubscriberEvents: Array<Record<string, unknown>> = [];
-    let upstreamSubscribeCount = 0;
     let first: Awaited<ReturnType<typeof startPushFixture>> | undefined;
     let second: Awaited<ReturnType<typeof startPushFixture>> | undefined;
 
     try {
       process.env.NEXUS_HOME = dir;
       first = await startPushFixture(socketA, (frame, socket) => {
-        if (frame.t === "subscribe") upstreamSubscribeCount += 1;
         if (frame.t !== "hello") return;
         hellos.push(frame);
         writeFramedJson(socket, { t: "ready", version: 1, daemonBootId: "boot-a", resume: "store" });
         writeFramedJson(socket, {
           t: "developer.event",
-          sessionId: "fleet",
+          sessionId: "s_demoa",
           event: {
-            kind: "agent_lifecycle",
-            topic: "sys.fleet.status",
+            kind: "tool_call",
+            topic: "sys.agent.demoa.tool_call",
             seq: 1,
             ts: 1,
-            sessionId: "fleet",
-            lifecycle: "resync",
-            data: { reason: "subscribe", source: "members", boot: "a" },
+            sessionId: "s_demoa",
+            data: { boot: "a" },
           },
         });
         // Leave an incomplete old-socket header behind. Reconnect must discard it before parsing
@@ -326,24 +322,15 @@ describe("daemon push relay", () => {
         JSON.stringify({ path: socketA, token: "token-a", daemonBootId: "boot-a" }),
       );
       resetSharedDaemonPushConnectorForTests();
-      const source = createDaemonPushDeveloperEventSource("fleet");
+      const source = createDaemonPushDeveloperEventSource("s_demoa");
       expect(source).toBeDefined();
-      source?.subscribe("sys.fleet.status", 0, {
+      source?.subscribe("sys.agent.demoa.tool_call", 0, {
         onEvent(event) {
           events.push(event as unknown as Record<string, unknown>);
         },
       });
-      await waitFor(() => events.some((event) => event.lifecycle === "resync"), 1_000);
-      const firstSubscriberCount = events.length;
-      source?.subscribe("sys.fleet.status", 999, {
-        onEvent(event) {
-          secondSubscriberEvents.push(event as unknown as Record<string, unknown>);
-        },
-      });
-      await waitFor(() => secondSubscriberEvents.length === 1, 1_000);
-      expect(secondSubscriberEvents[0]).toMatchObject({ lifecycle: "resync", seq: 1 });
-      expect(events).toHaveLength(firstSubscriberCount);
-      expect(upstreamSubscribeCount).toBe(0);
+      await waitFor(() => events.length === 1, 1_000);
+      expect(events[0]).toMatchObject({ seq: 1, data: { boot: "a" } });
 
       second = await startPushFixture(socketB, (frame, socket) => {
         if (frame.t !== "hello") return;
@@ -351,28 +338,14 @@ describe("daemon push relay", () => {
         writeFramedJson(socket, { t: "ready", version: 1, daemonBootId: "boot-b", resume: "store" });
         writeFramedJson(socket, {
           t: "developer.event",
-          sessionId: "fleet",
+          sessionId: "s_demoa",
           event: {
-            kind: "agent_lifecycle",
-            topic: "sys.fleet.status",
+            kind: "tool_call",
+            topic: "sys.agent.demoa.tool_call",
             seq: 1,
             ts: 2,
-            sessionId: "fleet",
-            lifecycle: "resync",
-            data: { reason: "subscribe", source: "members", boot: "b" },
-          },
-        });
-        writeFramedJson(socket, {
-          t: "developer.event",
-          sessionId: "fleet",
-          event: {
-            kind: "agent_lifecycle",
-            topic: "sys.fleet.status",
-            seq: 2,
-            ts: 3,
             sessionId: "s_demoa",
-            lifecycle: "status",
-            data: { presence: "online", paused: false },
+            data: { boot: "b" },
           },
         });
       });
@@ -391,12 +364,12 @@ describe("daemon push relay", () => {
       expect(hellos[1]).toMatchObject({
         t: "hello",
         token: "token-b",
-        subscriptions: [{ lane: "developer_event", sessionId: "fleet", afterId: 1 }],
+        subscriptions: [{ lane: "developer_event", sessionId: "s_demoa", afterId: 0 }],
       });
       expect(events.at(-1)).toMatchObject({
-        lifecycle: "status",
+        seq: 1,
         sessionId: "s_demoa",
-        data: { presence: "online", paused: false },
+        data: { boot: "b" },
       });
     } finally {
       resetSharedDaemonPushConnectorForTests();

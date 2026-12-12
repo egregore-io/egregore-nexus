@@ -80,6 +80,10 @@ type ProjectedRoute = Omit<Route, "handler">;
 // disjoint by design (static segments distinguish e.g. `/agents/:id` from
 // `/agents/:id/metadata`, longest-static wins via specificity sort below).
 const ROUTES: Route[] = [
+  ...["register", "send", "receive", "ack", "nack", "create", "subscribe", "dlq"].map(operation => ({
+    method: "POST", pattern: "/bus/" + operation,
+    projection: { command: "bus." + operation }, handler: h.consumerOperation(operation),
+  })),
   { method: "GET", pattern: "/health/live", auth: false, projection: { read: "health.live" },
     handler: async () => ok({ status: "ok" }) },
   // health (unauthenticated probe)

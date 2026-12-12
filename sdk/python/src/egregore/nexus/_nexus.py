@@ -57,6 +57,12 @@ class Nexus:
         return self._client
 
     @property
+    def bus(self):
+        """Opaque consumer deliveries and typed channels; resolved on first call."""
+        from .bus import Bus
+        return Bus(lambda: self.client)
+
+    @property
     def messaging(self):
         """Typed bus calls (post, DM, history, threads, membership, presence).
 

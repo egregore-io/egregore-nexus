@@ -36,6 +36,77 @@ use tokio_tungstenite::tungstenite::Message;
 
 const RULE: &str = "────────────────────────────────────────────────────────────";
 
+#[path = "support/t1293_delivery.rs"]
+mod t1293_delivery;
+
+#[tokio::test]
+async fn t1293_agent_bus_headed_claude_receipt() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::wire_pty(store, &Config::default());
+    state.wait_for_runtime_identity_ready().await.unwrap();
+    let sid = SessionId("s_claude".into());
+    t1293_delivery::seed(&state, "claude", "a_claude", &sid).await;
+    let terminal = FakeClaudeTerminal::new();
+    let (screen, completion) = state
+        .pty_supervisor()
+        .unwrap()
+        .bind_claude_test_terminal(&sid, terminal.clone(), Arc::new(AliveHarnessInput))
+        .unwrap();
+    terminal.set_completion(completion);
+    terminal.paint_composer("");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !screen.contents().contains("bypass permissions on") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let message = t1293_delivery::deliver(&state, "a_claude", &sid).await;
+    t1293_delivery::check(&terminal.submitted_order.lock().unwrap(), &message);
+    state
+        .freeze_background_presence_writers_for_shutdown()
+        .await;
+}
+
+#[tokio::test]
+async fn t1293_agent_bus_headed_codex_app_server_receipt() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::wire_pty(store, &Config::default());
+    state.wait_for_runtime_identity_ready().await.unwrap();
+    let sid = SessionId("s_codex".into());
+    t1293_delivery::seed(&state, "codex", "a_codex", &sid).await;
+    let supervisor = state.pty_supervisor().unwrap();
+    let thread = "thread-codex-bus";
+    let peer = FakeCodexAppServerPeer::start(thread).await;
+    let transport = supervisor.codex_transport();
+    transport.bind(sid.clone(), peer.client.clone(), thread.into());
+    let tracker = transport.bound_tracker(&sid).unwrap();
+    tracker.set_rollout_source(thread, Some(peer.rollout_root()), None);
+    let forwarder = spawn_codex_forwarder_scoped(
+        sid.clone(),
+        peer.client.clone(),
+        Arc::new(state.ws.clone()),
+        Arc::new(AutoApprove),
+        tracker,
+        None,
+        CodexThreadScope::bound(thread, Some(peer.rollout_root())),
+    );
+    let terminal = FakeCodexTerminal::new();
+    let _screen = supervisor
+        .bind_codex_test_terminal(&sid, terminal.clone())
+        .unwrap();
+    terminal.paint_screen(CODEX_READY_SCREEN);
+    let message = t1293_delivery::deliver(&state, "a_codex", &sid).await;
+    t1293_delivery::check(&peer.turn_start_texts(), &message);
+    assert!(terminal.raw_writes.lock().unwrap().is_empty());
+    forwarder.abort();
+    state
+        .freeze_background_presence_writers_for_shutdown()
+        .await;
+}
+
 const CLAUDE_THEME_PICKER: &str = "\x1b[2J\x1b[H\
 Welcome to Claude Code v2.1.328\r\n\
 \r\n\

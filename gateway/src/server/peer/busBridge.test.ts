@@ -13,6 +13,7 @@ import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
 import { handle } from "@server/api/router";
 import { GatewayError, type CommandIntentSender, type GatewayCallerIdentity } from "@server/api/http";
 import { COMMAND_KINDS } from "@server/command/ingress";
+import type { callDaemonQuery } from "@server/daemon/ipc";
 import { applyCanonicalProjection, type CanonicalProjectionEvent } from "@server/projection/apply";
 import {
   canonicalDmHistory,
@@ -77,7 +78,7 @@ afterEach(async () => {
 async function createBusNode(
   name: string,
   operatorName: string,
-  options: { allowTalkMode?: boolean } = {},
+  options: { allowTalkMode?: boolean; consumerQuery?: typeof callDaemonQuery } = {},
 ): Promise<BusNodeHarness> {
   const folder = await mkdtemp(join(tmpdir(), `nexus-peer-bus-${name}-`));
   const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
@@ -299,6 +300,7 @@ async function createBusNode(
 
   bridge = new PeerBusBridge({
     manager,
+    consumerQuery: options.consumerQuery,
     db: () => db,
     commands,
     changeBus: bus,
@@ -446,6 +448,60 @@ async function connectPair(
 }
 
 describe("PeerBusBridge (two-node shared channels, membership sync, and name@node DMs)", () => {
+  it("T-1293 delivers opaque bytes to the peer and exposes only unexpired visible status keys", async () => {
+    const future = Date.now() + 60000;
+    const visible = { key: "a_ok", payload: "AA==", expiresAt: future, sequence: 7 };
+    const consumerQuery = vi.fn(async (method: string) => method === "bus.send" ? { id: "accepted" } : {
+      cursor: 9, deliveries: [visible, { ...visible, key: "a_hidden", sequence: 8 },
+        { ...visible, expiresAt: 1, sequence: 9 }],
+    });
+    const desk = await createBusNode("desk", "earl");
+    const box2 = await createBusNode("box2", "operator", {
+      consumerQuery: consumerQuery as unknown as typeof callDaemonQuery,
+    });
+    await seedLocalAgent(box2.db, { agentId: "a_ok", name: "worker" });
+    await seedLocalAgent(box2.db, { agentId: "a_hidden", name: "hidden" });
+    await connectPair(desk, box2);
+    await box2.manager.setVisibility("desk", "a_ok");
+    const post = (op: string, body: unknown) => desk.manager.callRpc("box2", "bus." + op, {
+      from: "alice", kind: "agent", body,
+    });
+    const envelope = { to: "worker", payload: "AP+A", headers: { k: "opaque" } };
+    expect(await post("send", envelope)).toEqual({ id: "accepted" });
+    expect(consumerQuery).toHaveBeenCalledWith("bus.send", expect.objectContaining({
+      ...envelope, targetAgentId: "a_ok",
+    }), expect.objectContaining({ name: "alice@desk", access: "peer", tier: "agent" }));
+    await expect(post("send", { ...envelope, to: "hidden" })).rejects.toMatchObject({ status: 404 });
+    await expect(post("receive", { name: "worker" })).rejects.toMatchObject({ status: 403 });
+    expect(await post("receive", { channel: "sys.agent.status" })).toEqual({
+      deliveries: [{ ...visible, origin: "nexus@box2" }], cursor: 9,
+    });
+    await expect(post("send", { channel: "shared", payload: "YQ==" })).rejects.toMatchObject({ status: 403 });
+    await expect(post("receive", { channel: "shared" })).rejects.toMatchObject({ status: 403 });
+    expect(consumerQuery).toHaveBeenCalledTimes(2);
+  });
+
+  it("T-1293 forwards opaque channel traffic on unrestricted owner links only", async () => {
+    const consumerQuery = vi.fn(async (method: string) => method === "bus.send"
+      ? { id: "accepted" } : { cursor: 4, deliveries: [] });
+    const desk = await createBusNode("desk", "earl");
+    const box2 = await createBusNode("box2", "operator", {
+      consumerQuery: consumerQuery as unknown as typeof callDaemonQuery,
+    });
+    await connectPair(desk, box2);
+    const post = (op: string, body: unknown) => desk.manager.callRpc("box2", "bus." + op, {
+      from: "alice", kind: "agent", body,
+    });
+    const envelope = { channel: "shared", key: "k", payload: "AP+A", headers: { x: "opaque" } };
+    expect(await post("send", envelope)).toEqual({ id: "accepted" });
+    expect(consumerQuery).toHaveBeenCalledWith("bus.send", expect.objectContaining(envelope),
+      expect.objectContaining({ name: "alice@desk", access: "peer" }));
+    expect(await post("receive", { channel: "shared", cursor: 4 })).toEqual({ cursor: 4, deliveries: [] });
+    await expect(post("send", { ...envelope, channel: "sys.agent.status" })).rejects.toMatchObject({ status: 403 });
+    await expect(post("receive", { name: "alice" })).rejects.toMatchObject({ status: 403 });
+    expect(consumerQuery).toHaveBeenCalledTimes(2);
+  });
+
   it("T1032: a committed two-node DM keeps its receipt while a later terminal error returns a separate exact-sender notification", async () => {
     const desk = await createBusNode("desk", "earl", { allowTalkMode: true });
     const box2 = await createBusNode("box2", "operator", { allowTalkMode: true });

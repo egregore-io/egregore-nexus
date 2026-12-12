@@ -12,6 +12,10 @@ struct DeliveryObligationPayload {
     message: Message,
     #[serde(default)]
     delivery_timing: nexus_contracts::DeliveryTiming,
+    #[serde(default)]
+    bus_envelope: Option<serde_json::Value>,
+    #[serde(default)]
+    retry_at: Option<i64>,
 }
 
 fn decode_delivery_obligation(
@@ -21,6 +25,8 @@ fn decode_delivery_obligation(
         serde_json::from_str::<Message>(payload).map(|message| DeliveryObligationPayload {
             message,
             delivery_timing: nexus_contracts::DeliveryTiming::default(),
+            bus_envelope: None,
+            retry_at: None,
         })
     })
 }
@@ -67,7 +73,10 @@ impl AppState {
     pub(crate) async fn project_delivery_settlements_for_recipient(&self, session: &SessionId) {
         let inbox = Inbox::new(&self.store);
         match inbox.gateway_delivery_effects_for_recipient(session).await {
-            Ok(effects) => self.project_delivery_effects_and_discard(&inbox, effects).await,
+            Ok(effects) => {
+                self.project_delivery_effects_and_discard(&inbox, effects)
+                    .await
+            }
             Err(error) => tracing::error!(
                 target: "nexus::delivery",
                 %error,
@@ -84,7 +93,10 @@ impl AppState {
         }
         let inbox = Inbox::new(&self.store);
         match inbox.gateway_delivery_effects_for_ids(in_flight_ids).await {
-            Ok(effects) => self.project_delivery_effects_and_discard(&inbox, effects).await,
+            Ok(effects) => {
+                self.project_delivery_effects_and_discard(&inbox, effects)
+                    .await
+            }
             Err(error) => tracing::error!(
                 target: "nexus::delivery",
                 %error,
@@ -201,8 +213,6 @@ impl AppState {
             return Ok(0);
         }
         let obligations = DeliveryObligations::new(&self.store).pending().await?;
-        let messages = nexus_store::repos::Messages::new(&self.store);
-        let inbox = Inbox::new(&self.store);
         let sessions = Sessions::new(&self.store);
         let mut restored = 0;
 
@@ -299,8 +309,7 @@ impl AppState {
                     continue;
                 }
             };
-            let message = payload.message;
-            if message.id.0 != obligation.message_id {
+            if payload.message.id.0 != obligation.message_id {
                 tracing::error!(
                     target: "nexus::delivery",
                     message_id = %obligation.message_id,
@@ -308,35 +317,160 @@ impl AppState {
                 );
                 continue;
             }
-            if messages
-                .get(&message.project.0, &message.id)
-                .await?
-                .is_none()
-            {
-                messages
-                    .insert_with_agents(
-                        &message,
-                        None,
-                        stable_agent.then_some(obligation.recipient_agent_id.as_str()),
-                    )
-                    .await?;
-            }
-            if let Some(runtime) = verified_runtime {
-                inbox
-                    .enqueue_with_timing(&message.id, &runtime, payload.delivery_timing)
-                    .await?;
-            } else if stable_agent {
-                inbox
-                    .enqueue_for_agent_with_timing(
-                        &message.id,
-                        &obligation.recipient_agent_id,
-                        payload.delivery_timing,
-                    )
-                    .await?;
-            }
+            self.restore_agent_input(
+                payload,
+                &obligation.recipient_agent_id,
+                stable_agent,
+                verified_runtime,
+                obligation.created_at,
+                false,
+            )
+            .await?;
             restored += 1;
         }
         Ok(restored)
+    }
+
+    /// Materialize just the requeued consumer's fresh position, never a second copy
+    /// of an unrelated live delivery. The durable journal is already committed.
+    pub(crate) async fn rehydrate_requeued_agent(
+        &self,
+        message_id: &str,
+        agent_id: &str,
+    ) -> Result<(), NexusError> {
+        let store_err = |e: libsql::Error| NexusError::Store(e.to_string());
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                "SELECT payload_json, created_at, recipient_runtime_id FROM delivery_obligations
+             WHERE message_id = ?1 AND recipient_agent_id = ?2 AND state = 'pending'",
+                libsql::params![message_id, agent_id],
+            )
+            .await
+            .map_err(store_err)?;
+        let Some(row) = rows.next().await.map_err(store_err)? else {
+            // A replay of the requeue callback cannot reopen an already settled attempt.
+            return Ok(());
+        };
+        let raw = row.get::<String>(0).map_err(store_err)?;
+        let created_at = row.get::<i64>(1).map_err(store_err)?;
+        let runtime = row.get::<Option<String>>(2).map_err(store_err)?;
+        drop(rows);
+        let payload = decode_delivery_obligation(&raw)
+            .map_err(|error| NexusError::Store(error.to_string()))?;
+        if payload.message.id.0 != message_id {
+            return Err(NexusError::Invalid(
+                "requeued delivery does not match agent".into(),
+            ));
+        }
+        if Agents::new(&self.store)
+            .find_by_id(agent_id)
+            .await?
+            .is_none()
+        {
+            // Legacy session-only recipients have no durable agent to follow. A
+            // replacement identity must never inherit a prior session's delivery.
+            let session = SessionId(agent_id.into());
+            if runtime.as_deref() != Some(agent_id)
+                || !Sessions::new(&self.store)
+                    .find_by_session_id(&session)
+                    .await?
+                    .is_some_and(|row| row.agent_id.is_none() && row.is_agent())
+            {
+                return Err(NexusError::Invalid(
+                    "requeued delivery does not match session".into(),
+                ));
+            }
+            self.restore_agent_input(
+                payload,
+                agent_id,
+                false,
+                Some(session.clone()),
+                created_at,
+                true,
+            )
+            .await?;
+            if let Some(wiring) = &self.loop_wiring {
+                wiring.ring(&session);
+            }
+            return Ok(());
+        }
+        let agent = AgentId(agent_id.into());
+        let project = payload.message.project.0.clone();
+        self.hold_cold_dm_target(None, Some(&agent)).await;
+        self.restore_agent_input(payload, agent_id, true, None, created_at, true)
+            .await?;
+        self.wake_dm_agent(None, Some(agent), project, MessageId(message_id.into()));
+        Ok(())
+    }
+
+    async fn restore_agent_input(
+        &self,
+        payload: DeliveryObligationPayload,
+        recipient: &str,
+        stable_agent: bool,
+        verified_runtime: Option<SessionId>,
+        admitted_at: i64,
+        requeued: bool,
+    ) -> Result<(), NexusError> {
+        let message = payload.message;
+        let messages = nexus_store::repos::Messages::new(&self.store);
+        let inbox = Inbox::new(&self.store);
+        if messages
+            .get(&message.project.0, &message.id)
+            .await?
+            .is_none()
+        {
+            messages
+                .insert_with_agents(&message, None, stable_agent.then_some(recipient))
+                .await?;
+        }
+        if let Some(mut envelope) = payload.bus_envelope {
+            if !envelope.is_object() {
+                return Err(NexusError::Invalid("invalid persisted bus envelope".into()));
+            }
+            envelope["acceptedAt"] = admitted_at.into();
+            self.store.conn.execute(
+                    "UPDATE messages SET metadata_json = json_set(COALESCE(metadata_json,'{}'), '$.busEnvelope', json(?2))
+                     WHERE message_id = ?1",
+                    libsql::params![message.id.0.clone(), envelope.to_string()],
+                ).await.map_err(|e| NexusError::Store(e.to_string()))?;
+        }
+        if requeued {
+            self.store
+                .conn
+                .execute(
+                    "DELETE FROM in_flight WHERE message_id = ?1
+                       AND (recipient_agent_id = ?2 OR
+                            (recipient_agent_id IS NULL AND recipient_session = ?2 AND ?3 = 0))
+                       AND state = 'error' AND error_code IS NOT 'delivery_outcome_unknown'",
+                    libsql::params![message.id.0.clone(), recipient, stable_agent as i64],
+                )
+                .await
+                .map_err(|e| NexusError::Store(e.to_string()))?;
+        }
+        if let Some(runtime) = verified_runtime {
+            inbox
+                .enqueue_with_timing(&message.id, &runtime, payload.delivery_timing)
+                .await?;
+        } else if stable_agent {
+            inbox
+                .enqueue_for_agent_with_timing(&message.id, recipient, payload.delivery_timing)
+                .await?;
+        }
+        if let Some(at) = payload.retry_at.or(requeued.then_some(admitted_at)) {
+            self.store
+                .conn
+                .execute(
+                    "UPDATE in_flight SET bus_requeued_at=?3 WHERE message_id=?1
+                 AND coalesce(recipient_agent_id,recipient_session)=?2",
+                    libsql::params![message.id.0.clone(), recipient, at],
+                )
+                .await
+                .map_err(|e| NexusError::Store(e.to_string()))?;
+        }
+        Ok(())
     }
 
     /// Return an active pending-respawn backoff entry for integration verification.

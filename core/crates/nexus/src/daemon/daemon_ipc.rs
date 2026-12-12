@@ -1261,6 +1261,10 @@ async fn handle_query(
             .unwrap_or(Value::Null),
         );
     }
+    let peer_kind = caller
+        .as_ref()
+        .filter(|c| method == "bus.send" && is_gateway_delegated_peer_principal(&method, c))
+        .map(|c| c.kind);
     let (caller, registered) = match caller {
         None => (None, None),
         Some(caller) if is_local_operator(&caller) => (
@@ -1354,7 +1358,7 @@ async fn handle_query(
             }
         }
     };
-    let route = crate::daemon::routing::route_request(
+    let route = crate::daemon::routing::route_request_with_sender_kind(
         state,
         caller,
         Request {
@@ -1363,6 +1367,8 @@ async fn handle_query(
             method,
             params: Some(params),
         },
+        None,
+        peer_kind,
     );
     let response = REGISTERED_QUERY_CREDENTIAL.scope(registered, route).await;
     match (response.result, response.error) {
@@ -3073,6 +3079,7 @@ pub const GATEWAY_SERVICE_SESSION_ID: &str = "gateway-service";
 /// T-1234: generic RPCs the Gateway service principal may call. Everything else is refused: the
 /// service is never the operator and never acts for a human.
 const GATEWAY_SERVICE_RPC_METHODS: &[&str] = &[
+    "bus.publishStatus",
     "hook.metadata.merge",
     "source.list",
     "source.show",

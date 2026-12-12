@@ -3,9 +3,9 @@
 //! Presence truth for daemon-owned harnesses is the live transport registry. The durable
 //! `sessions.presence` and `agent_runtimes.presence` columns are materialized projections written
 //! through [`PresenceWriter`]. Every effective online/offline transition emits one `agent.status`
-//! fact after the store converges; [`WsSink`](crate::daemon::app::WsSink) orders those facts on the
-//! ephemeral `sys.fleet.status` lane. CLI/MCP peers remain heartbeat-derived because they have no
-//! daemon transport handle.
+//! fact after the store converges; [`WsSink`](crate::daemon::app::WsSink) orders those facts for
+//! the Gateway's ephemeral `sys.agent.status` producer. CLI/MCP peers remain heartbeat-derived
+//! because they have no daemon transport handle.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};

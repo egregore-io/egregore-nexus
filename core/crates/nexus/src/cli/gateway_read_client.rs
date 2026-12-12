@@ -348,6 +348,38 @@ impl GatewayReadClient {
             .await
     }
 
+    pub(crate) async fn bus(
+        &self,
+        operation: super::commands::bus::Operation,
+        body: &serde_json::Value,
+        auth: &GatewayLocalAuth,
+    ) -> Result<serde_json::Value, ContractError> {
+        // The Gateway rejects mixed IPC and operator credentials. Keep agents
+        // on their existing IPC path; a missing operator proof must fail closed.
+        let headers = match auth {
+            GatewayLocalAuth::Agent { .. } => self.local_auth_headers(auth).await?,
+            GatewayLocalAuth::LocalOperator => {
+                let headers = self.local_admin_headers().await;
+                if headers.is_empty() {
+                    return Err(ContractError {
+                        code: codes::UNAUTHORIZED,
+                        message: "bus requires a verified local operator or registered agent".into(),
+                    });
+                }
+                headers
+            }
+        };
+        self.request_json_with_headers(
+            Method::POST,
+            &format!("/api/v1/bus/{}", operation.token()),
+            &[],
+            Some(body),
+            &headers,
+            true,
+        )
+        .await
+    }
+
     pub(crate) async fn send_message(
         &self,
         req: &SendRequest,
@@ -879,6 +911,7 @@ mod tests {
             .route("/api/v1/admin/transport/secrets", any(record_handler))
             .route("/api/v1/admin/transport/secrets/:key", any(record_handler))
             .route("/api/v1/members", any(record_handler))
+            .route("/api/v1/bus/send", any(record_handler))
             .with_state(recorded.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -955,6 +988,14 @@ mod tests {
                             .remote_members(false, &GatewayLocalAuth::LocalOperator)
                             .await
                             .unwrap();
+                        client
+                            .bus(
+                                crate::cli::commands::bus::Operation::Send,
+                                &json!({"to":"worker","payload":"aGk="}),
+                                &GatewayLocalAuth::LocalOperator,
+                            )
+                            .await
+                            .unwrap();
                         tok
                     })
                 },
@@ -964,7 +1005,7 @@ mod tests {
         .unwrap();
 
         let entries = recorded.entries.lock().unwrap();
-        assert_eq!(entries.len(), 10);
+        assert_eq!(entries.len(), 11);
         for (method, op_tok, _ipc_tok) in entries.iter() {
             assert_eq!(
                 op_tok.as_deref(),
@@ -973,6 +1014,7 @@ mod tests {
             );
         }
         assert_eq!(entries[9].2.as_deref(), Some("bus-tok-unit"));
+        assert!(entries[10].2.is_none(), "bus must use one auth mode");
 
         server.abort();
         ipc.shutdown().await;

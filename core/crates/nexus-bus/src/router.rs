@@ -48,6 +48,12 @@ impl Recipient {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TopicTargets {
+    pub native: Vec<Recipient>,
+    pub pull: Vec<String>,
+}
+
 /// A resolved delivery set — the output of the pure `to` lookup. Carries the durable scope plus
 /// the concrete recipient sessions the fan-out will enqueue against.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +69,7 @@ pub(crate) enum Resolved {
     /// A thread fan-out: the thread id (hidden from agents) + every member session.
     Thread(ThreadId, Vec<Recipient>),
     /// A topic publish: the topic id + every current subscriber session.
-    Topic(TopicId, Vec<Recipient>),
+    Topic(TopicId, TopicTargets),
     /// A one-shot group notification. The label is display metadata; recipients are resolved once.
     Group(String, Vec<Recipient>),
 }
@@ -635,15 +641,21 @@ impl Router {
 
     async fn topic_subscriber_recipients(
         &self,
-        _caller: &Caller,
+        caller: &Caller,
         topic: &str,
-    ) -> Result<Vec<Recipient>, NexusError> {
+    ) -> Result<TopicTargets, NexusError> {
         if self.store.has_split_authority() {
             let topics = Topics::new(&self.store);
             if !topics.exists(topic).await? {
                 return Err(NexusError::NotFound(format!("topic:{topic}")));
             }
-            let subscribers = topics.subscriber_refs(topic).await?;
+            let (subscribers, pull) = topics
+                .delivery_targets(
+                    topic,
+                    Some(&caller.session.0),
+                    caller.agent_id.as_ref().map(|id| id.0.as_str()),
+                )
+                .await?;
             let mut recipients = Vec::with_capacity(subscribers.len());
             for subscriber in subscribers {
                 if let Some(agent_id) = subscriber.subscriber_agent_id.as_deref() {
@@ -667,7 +679,10 @@ impl Router {
                     name: fallback.and_then(|session| session.name),
                 });
             }
-            return Ok(recipients);
+            return Ok(TopicTargets {
+                native: recipients,
+                pull,
+            });
         }
 
         // The LEFT JOIN makes topic existence and every subscriber resolution one query. A topic
@@ -728,7 +743,10 @@ impl Router {
         if !topic_exists {
             return Err(NexusError::NotFound(format!("topic:{topic}")));
         }
-        Ok(recipients)
+        Ok(TopicTargets {
+            native: recipients,
+            pull: Vec::new(),
+        })
     }
 
     /// Compose one stable identity edge across the persistent identity authority and the

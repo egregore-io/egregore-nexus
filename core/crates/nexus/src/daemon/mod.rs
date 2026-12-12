@@ -16,6 +16,7 @@ mod bus_paste_recovery;
 pub mod claude_native_forwarder;
 pub mod claude_resume_harvest;
 pub mod command_worker;
+mod consumer_bus;
 pub mod daemon_ipc;
 pub(crate) mod device_authority;
 mod elicitation_content;

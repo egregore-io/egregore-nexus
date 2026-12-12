@@ -605,12 +605,6 @@ async fn committed_lifecycle_events_project_identity_runtime_and_presence() {
     })
     .await;
 
-    match rx.recv().await.unwrap() {
-        GatewayStreamFrame::DeveloperEvent { event, .. } => {
-            assert_eq!(event.lifecycle.as_deref(), Some("spawned"));
-        }
-        other => panic!("expected established fleet-status wake first, got {other:?}"),
-    }
     let first = rx.recv().await.unwrap();
     let second = rx.recv().await.unwrap();
     let projections = [first, second]
@@ -642,12 +636,6 @@ async fn committed_lifecycle_events_project_identity_runtime_and_presence() {
         paused: false,
     })
     .await;
-    match rx.recv().await.unwrap() {
-        GatewayStreamFrame::DeveloperEvent { event, .. } => {
-            assert_eq!(event.lifecycle.as_deref(), Some("status"));
-        }
-        other => panic!("expected established fleet-status wake first, got {other:?}"),
-    }
     match rx.recv().await.unwrap() {
         GatewayStreamFrame::Projection { event } => {
             assert_eq!(event.kind, GatewayProjectionKind::PresenceChanged)

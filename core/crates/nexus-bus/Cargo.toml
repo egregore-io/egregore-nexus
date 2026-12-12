@@ -10,6 +10,7 @@ publish = ["crates-io"]
 description = "Nexus bus (backend spec §3): the one `to` routing contract (DM | thread | topic), pure-lookup resolution, single-transaction fan-out, and the BusPort service. No orchestrator."
 
 [dependencies]
+base64 = "0.22"
 nexus-contracts = { workspace = true }
 nexus-common = { workspace = true }
 nexus-store = { workspace = true }

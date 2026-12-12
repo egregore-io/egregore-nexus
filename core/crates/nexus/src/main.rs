@@ -196,6 +196,7 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     // Opening the daemon store applies the identity/continuity schema and creates a fresh anonymous
     // transport database. No second process opens either authority directly.
     let store = Arc::new(nexus::daemon::lifecycle::open_daemon_owned_store(&config).await?);
+    nexus_store::repos::Topics::new(&store).restore_projection().await?;
     let ledger_sweep = nexus::daemon::process_ledger::reap_runtime_process_ledger(&store).await?;
     if ledger_sweep.candidates > 0 || ledger_sweep.failures > 0 {
         tracing::warn!(

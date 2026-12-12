@@ -23,7 +23,9 @@
 //! | `history`      | store read view                | `HistoryRequest`       |
 //! | `search`       | store read view                | `SearchRequest`        |
 //! | `inbox`        | `inbox.consume` intent         | `ConsumeRequest`       |
+//! | `bus`          | Gateway /api/v1/bus/:operation | bus request object     |
 
+use clap::ValueEnum;
 use serde_json::{json, Value};
 
 use nexus_contracts::{
@@ -32,6 +34,7 @@ use nexus_contracts::{
     SearchRequest, SearchResponse, SendRequest, SendTarget, ThreadListResponse,
 };
 
+use crate::cli::commands::bus::Operation;
 use crate::cli::read_client::ReadClient;
 use crate::cli::store_client::StoreClient;
 
@@ -255,6 +258,21 @@ pub fn registry() -> Vec<ToolDef> {
                 }
             }),
         },
+        ToolDef {
+            name: "bus",
+            description: "Use the consumer bus. Send base64 payload to name@node or channel. Receive by name, ack or nack delivery ids; dlq actions list/peek/requeue/discard/expire require explicit selection for mutations.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["operation", "request"],
+                "properties": {
+                    "operation": {"type":"string", "enum":Operation::value_variants().iter().map(Operation::token).collect::<Vec<_>>()},
+                    "request": {
+                        "type": "object",
+                        "description": "Gateway bus JSON: name, to, payload, headers, contentType, ttlMs, idempotencyKey, channel, channelType (normal/ephemeral), key, limit, leaseMs, ids, cursor, action, all."
+                    }
+                }
+            }),
+        },
     ]
 }
 
@@ -304,6 +322,26 @@ pub async fn dispatch_with_idempotency(
     };
 
     match name {
+        "bus" => {
+            let op = get_str("operation").ok_or_else(|| missing("operation"))?;
+            let operation = Operation::from_str(&op, false).map_err(|message| ContractError {
+                code: nexus_contracts::codes::INVALID_PARAMS,
+                message,
+            })?;
+            let mut body = args
+                .get("request")
+                .and_then(Value::as_object)
+                .ok_or_else(|| missing("request"))?
+                .clone();
+            if operation == Operation::Send {
+                if let Some(key) = idempotency_key {
+                    body.entry("idempotencyKey").or_insert_with(|| json!(key));
+                }
+            }
+            message_post_client(store_client)?
+                .bus(operation, &Value::Object(body))
+                .await
+        }
         "dm" => {
             let req = SendRequest {
                 to: SendTarget::dm_name(get_str("to").ok_or_else(|| missing("to"))?),

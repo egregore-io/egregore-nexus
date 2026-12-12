@@ -245,6 +245,9 @@ Nexus until the [turn ends and any pending archive restoration clears](docs/cont
 
 ## Core Concepts
 
+Use the [consumer bus](docs/consumer-bus.md) to send bytes to a named consumer or
+channel, lease and acknowledge deliveries, inspect dead letters or follow live presence.
+
 - **Daemon** — the lightweight local transport authority: identity, routing, delivery.
 - **Gateway** — the API backend used by the browser console; the console never talks to the daemon directly.
 - **Webconsole** — the browser interface for conversations and agent activity.

@@ -249,15 +249,7 @@ class DaemonPushConnection {
       this.#subscriptions.set(key, entry);
     }
     entry.handlers.add(handlers);
-    const fleet = subscription.lane === "developer_event" && subscription.sessionId === "fleet";
-    if (alreadySubscribed && fleet) {
-      // The upstream fleet lane is shared. A browser-local subscribe must reconcile only that new
-      // handler; asking the daemon to replay would fan its resync out to every existing browser.
-      const cursor = entry.subscription.afterId ?? 0;
-      queueMicrotask(() => {
-        if (entry?.handlers.has(handlers)) handlers.onFrame(fleetResyncFrame(cursor));
-      });
-    } else if (this.#connected &&
+    if (this.#connected &&
         (subscription.lane !== "turn_observation" || this.#turnObservationSupported) &&
         !(alreadySubscribed && subscription.lane === "turn_observation")) {
       this.#writeFrame({ t: "subscribe", ...subscription });
@@ -434,11 +426,8 @@ class DaemonPushConnection {
         const previousBoot = this.#manifest?.daemonBootId;
         if (previousBoot && nextManifest.daemonBootId && previousBoot !== nextManifest.daemonBootId) {
           for (const entry of this.#subscriptions.values()) {
-            // Fleet has an explicit connection-local resync boundary that resets an ahead cursor.
-            // Other boot-scoped developer rings and the replaced agent stream store restart at zero.
-            if (entry.subscription.lane !== "developer_event" || entry.subscription.sessionId !== "fleet") {
-              entry.subscription.afterId = 0;
-            }
+            // Boot-scoped developer rings and the agent store restart at zero.
+            entry.subscription.afterId = 0;
           }
         }
         this.#manifest = nextManifest;
@@ -744,12 +733,7 @@ class DaemonPushConnection {
     else if (frame.t === "raw") cursor = frame.streamRawId;
     else if (frame.t === "developer.event") cursor = frame.event?.seq;
     if (!Number.isInteger(cursor) || cursor < 0) return;
-    const fleetResync = frame.t === "developer.event"
-      && frame.sessionId === "fleet"
-      && frame.event?.lifecycle === "resync";
-    entry.subscription.afterId = fleetResync
-      ? cursor
-      : Math.max(entry.subscription.afterId ?? 0, cursor);
+    entry.subscription.afterId = Math.max(entry.subscription.afterId ?? 0, cursor);
   }
 
   #writeFrame(frame) {
@@ -807,20 +791,4 @@ function normalizeData(data) {
 
 function subscriptionKey(subscription) {
   return `${subscription.lane}:${subscription.sessionId}`;
-}
-
-function fleetResyncFrame(seq) {
-  return {
-    t: "developer.event",
-    sessionId: "fleet",
-    event: {
-      kind: "agent_lifecycle",
-      topic: "sys.fleet.status",
-      seq,
-      ts: Date.now(),
-      sessionId: "fleet",
-      lifecycle: "resync",
-      data: { reason: "subscribe", source: "members" },
-    },
-  };
 }

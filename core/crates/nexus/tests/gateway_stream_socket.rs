@@ -6,7 +6,6 @@ use nexus::daemon::gateway_stream_socket::{
     GatewayStreamClientFrame, GatewayStreamFrame, GatewayStreamLane, GatewayStreamPublisher,
     GatewayStreamSubscription,
 };
-use nexus::daemon::services::fleet_events::{FleetStatusObservation, FLEET_SESSION_KEY};
 use nexus::daemon::WsSink;
 use nexus_common::{GatewayProjectionBacklogConfig, GatewayProjectionDeliveryMode};
 use nexus_contracts::{
@@ -803,183 +802,7 @@ async fn gateway_stream_drains_catchup_then_live_developer_tool_call_event() {
 }
 
 #[tokio::test]
-async fn fleet_subscribe_resets_an_ahead_cursor_with_ordered_resync_then_live_status() {
-    let store = Arc::new(Store::open(":memory:").await.unwrap());
-    store.migrate().await.unwrap();
-    let publisher = GatewayStreamPublisher::new(16);
-    publisher.publish_fleet_status(FleetStatusObservation {
-        lifecycle: "status",
-        agent: Some("old".to_string()),
-        session_id: SessionId("s_old".to_string()),
-        current_work: None,
-        data: Some(json!({"presence": "offline", "paused": false})),
-    });
-
-    let (client, server) = duplex(8192);
-    let (mut client_read, mut client_write) = tokio::io::split(client);
-    let server_task = tokio::spawn(serve_gateway_stream_connection(
-        server,
-        store.clone(),
-        publisher.clone(),
-        "expected-token".to_string(),
-        "boot_new".to_string(),
-    ));
-
-    write_gateway_client_frame(
-        &mut client_write,
-        &GatewayStreamClientFrame::Hello {
-            version: 1,
-            token: "expected-token".to_string(),
-            subscriptions: vec![GatewayStreamSubscription {
-                lane: GatewayStreamLane::DeveloperEvent,
-                session_id: FLEET_SESSION_KEY.to_string(),
-                // Simulate a cursor retained from an older daemon boot.
-                after_id: 999,
-            }],
-            hooks: None,
-        },
-    )
-    .await
-    .unwrap();
-
-    assert!(matches!(
-        read_gateway_stream_frame_named(&mut client_read, "ready").await,
-        GatewayStreamFrame::Ready { .. }
-    ));
-    let resync_seq = match read_gateway_stream_frame_named(&mut client_read, "fleet resync").await {
-        GatewayStreamFrame::DeveloperEvent { session_id, event } => {
-            assert_eq!(session_id, FLEET_SESSION_KEY);
-            assert_eq!(event.lifecycle.as_deref(), Some("resync"));
-            assert_eq!(
-                event.data,
-                Some(json!({"reason": "subscribe", "source": "members"}))
-            );
-            event.seq
-        }
-        other => panic!("expected fleet resync, got {other:?}"),
-    };
-
-    let live = publisher.publish_fleet_status(FleetStatusObservation {
-        lifecycle: "status",
-        agent: Some("demoa".to_string()),
-        session_id: SessionId("s_demoa".to_string()),
-        current_work: Some("shipping".to_string()),
-        data: Some(json!({"presence": "online", "paused": false})),
-    });
-    assert!(live.seq > resync_seq);
-    assert_eq!(
-        read_gateway_stream_frame_named(&mut client_read, "fleet live status").await,
-        GatewayStreamFrame::DeveloperEvent {
-            session_id: FLEET_SESSION_KEY.to_string(),
-            event: live,
-        }
-    );
-
-    drop(client_write);
-    drop(client_read);
-    server_task.await.unwrap().unwrap();
-}
-
-#[tokio::test]
-async fn fleet_resync_is_connection_local_and_does_not_refresh_existing_subscribers() {
-    let store = Arc::new(Store::open(":memory:").await.unwrap());
-    store.migrate().await.unwrap();
-    let publisher = GatewayStreamPublisher::new(16);
-
-    let (client_a, server_a) = duplex(8192);
-    let (mut read_a, mut write_a) = tokio::io::split(client_a);
-    let task_a = tokio::spawn(serve_gateway_stream_connection(
-        server_a,
-        store.clone(),
-        publisher.clone(),
-        "token-a".to_string(),
-        "boot_test".to_string(),
-    ));
-    write_gateway_client_frame(
-        &mut write_a,
-        &GatewayStreamClientFrame::Hello {
-            version: 1,
-            token: "token-a".to_string(),
-            subscriptions: vec![GatewayStreamSubscription {
-                lane: GatewayStreamLane::DeveloperEvent,
-                session_id: FLEET_SESSION_KEY.to_string(),
-                after_id: 0,
-            }],
-            hooks: None,
-        },
-    )
-    .await
-    .unwrap();
-    let _ = read_gateway_stream_frame_named(&mut read_a, "A ready").await;
-    let a_resync = read_gateway_stream_frame_named(&mut read_a, "A resync").await;
-    assert!(matches!(
-        a_resync,
-        GatewayStreamFrame::DeveloperEvent { event, .. }
-            if event.lifecycle.as_deref() == Some("resync")
-    ));
-
-    let (client_b, server_b) = duplex(8192);
-    let (mut read_b, mut write_b) = tokio::io::split(client_b);
-    let task_b = tokio::spawn(serve_gateway_stream_connection(
-        server_b,
-        store,
-        publisher.clone(),
-        "token-b".to_string(),
-        "boot_test".to_string(),
-    ));
-    write_gateway_client_frame(
-        &mut write_b,
-        &GatewayStreamClientFrame::Hello {
-            version: 1,
-            token: "token-b".to_string(),
-            subscriptions: vec![GatewayStreamSubscription {
-                lane: GatewayStreamLane::DeveloperEvent,
-                session_id: FLEET_SESSION_KEY.to_string(),
-                after_id: 0,
-            }],
-            hooks: None,
-        },
-    )
-    .await
-    .unwrap();
-    let _ = read_gateway_stream_frame_named(&mut read_b, "B ready").await;
-    let b_resync = read_gateway_stream_frame_named(&mut read_b, "B resync").await;
-    assert!(matches!(
-        b_resync,
-        GatewayStreamFrame::DeveloperEvent { event, .. }
-            if event.lifecycle.as_deref() == Some("resync")
-    ));
-
-    let live = publisher.publish_fleet_status(FleetStatusObservation {
-        lifecycle: "status",
-        agent: Some("demoa".to_string()),
-        session_id: SessionId("s_demoa".to_string()),
-        current_work: None,
-        data: Some(json!({"presence": "online", "paused": false})),
-    });
-    let expected = GatewayStreamFrame::DeveloperEvent {
-        session_id: FLEET_SESSION_KEY.to_string(),
-        event: live,
-    };
-    assert_eq!(
-        read_gateway_stream_frame_named(&mut read_a, "A live status after B subscribe").await,
-        expected.clone()
-    );
-    assert_eq!(
-        read_gateway_stream_frame_named(&mut read_b, "B live status").await,
-        expected
-    );
-
-    drop(write_a);
-    drop(read_a);
-    drop(write_b);
-    drop(read_b);
-    task_a.await.unwrap().unwrap();
-    task_b.await.unwrap().unwrap();
-}
-
-#[tokio::test]
-async fn ws_sink_enriches_ordered_fleet_status_with_authoritative_activity() {
+async fn ws_sink_projects_presence_without_a_duplicate_fleet_lane() {
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
     let session = SessionId("s_demoa".to_string());
@@ -1045,24 +868,6 @@ async fn ws_sink_enriches_ordered_fleet_status_with_authoritative_activity() {
 
     let frame = timeout(Duration::from_secs(1), frames.recv())
         .await
-        .expect("fleet status timeout")
-        .expect("fleet status channel");
-    match frame {
-        GatewayStreamFrame::DeveloperEvent { session_id, event } => {
-            assert_eq!(session_id, FLEET_SESSION_KEY);
-            assert_eq!(event.agent.as_deref(), Some("demoa"));
-            assert_eq!(event.current_work.as_deref(), Some("shipping presence"));
-            assert_eq!(event.lifecycle.as_deref(), Some("status"));
-            assert_eq!(
-                event.data,
-                Some(json!({"presence": "busy", "paused": false}))
-            );
-        }
-        other => panic!("expected fleet status, got {other:?}"),
-    }
-
-    let frame = timeout(Duration::from_secs(1), frames.recv())
-        .await
         .expect("presence projection timeout")
         .expect("presence projection channel");
     match frame {
@@ -1074,7 +879,7 @@ async fn ws_sink_enriches_ordered_fleet_status_with_authoritative_activity() {
             assert_eq!(event.payload["runtimeId"], session.0);
             assert_eq!(event.payload["presence"], "busy");
         }
-        other => panic!("expected presence projection after fleet status, got {other:?}"),
+        other => panic!("expected presence projection, got {other:?}"),
     }
 }
 
@@ -1359,7 +1164,7 @@ async fn gateway_stream_forwards_session_model_state_without_session_lane_subscr
 }
 
 #[tokio::test]
-async fn ws_sink_enriches_spawned_and_removed_fleet_events_with_single_member_row() {
+async fn ws_sink_projects_spawn_and_removal_without_a_duplicate_fleet_lane() {
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
     let session = SessionId("s_patch".to_string());
@@ -1417,28 +1222,18 @@ async fn ws_sink_enriches_spawned_and_removed_fleet_events_with_single_member_ro
     })
     .await;
 
-    let frame = timeout(Duration::from_secs(1), frames.recv())
-        .await
-        .expect("spawned fleet timeout")
-        .expect("spawned channel");
-    match frame {
-        GatewayStreamFrame::DeveloperEvent { session_id, event } => {
-            assert_eq!(session_id, FLEET_SESSION_KEY);
-            assert_eq!(event.lifecycle.as_deref(), Some("spawned"));
-            assert_eq!(
-                event.data.as_ref().and_then(|d| d.get("member")),
-                Some(&json!({
-                    "name": "patcher",
-                    "sessionId": "s_patch",
-                    "agentId": "a_patch",
-                    "agent": "claude",
-                    "kind": "local.agent",
-                    "tier": "agent",
-                    "presence": "online",
-                }))
-            );
+    for expected in [
+        nexus_contracts::GatewayProjectionKind::IdentityUpserted,
+        nexus_contracts::GatewayProjectionKind::RuntimeUpserted,
+    ] {
+        let frame = timeout(Duration::from_secs(1), frames.recv())
+            .await
+            .expect("spawn projection timeout")
+            .expect("spawn projection channel");
+        match frame {
+            GatewayStreamFrame::Projection { event } => assert_eq!(event.kind, expected),
+            other => panic!("expected a lifecycle projection, got {other:?}"),
         }
-        other => panic!("expected fleet developer.event, got {other:?}"),
     }
 
     sink.emit(WsEvent::AgentRemoved {
@@ -1447,32 +1242,22 @@ async fn ws_sink_enriches_spawned_and_removed_fleet_events_with_single_member_ro
     })
     .await;
 
-    let frame = loop {
-        let next = timeout(Duration::from_secs(1), frames.recv())
-            .await
-            .expect("removed fleet timeout")
-            .expect("removed channel");
-        if matches!(next, GatewayStreamFrame::DeveloperEvent { .. }) {
-            break next;
-        }
-    };
+    let frame = timeout(Duration::from_secs(1), frames.recv())
+        .await
+        .expect("removal projection timeout")
+        .expect("removal projection channel");
     match frame {
-        GatewayStreamFrame::DeveloperEvent { session_id, event } => {
-            assert_eq!(session_id, FLEET_SESSION_KEY);
-            assert_eq!(event.lifecycle.as_deref(), Some("removed"));
+        GatewayStreamFrame::Projection { event } => {
             assert_eq!(
-                event.data,
-                Some(json!({
-                    "removed": true,
-                    "agentId": "a_patch",
-                    "sessionId": "s_patch",
-                    "name": "patcher",
-                    "member": null,
-                }))
+                event.kind,
+                nexus_contracts::GatewayProjectionKind::RuntimeStopped
             );
+            assert_eq!(event.payload["runtimeId"], session.0);
+            assert_eq!(event.payload["stopped"], true);
         }
-        other => panic!("expected removed fleet developer.event, got {other:?}"),
+        other => panic!("expected a removal projection, got {other:?}"),
     }
+    assert!(frames.try_recv().is_err());
 }
 
 #[path = "unit/gateway_stream_observation.rs"]

@@ -26,8 +26,8 @@ import {
   type PeerMessageStamp,
   type ResolvedRemoteMember,
 } from "@server/peer/busBridge";
-import { PeerLinkError } from "@server/peer/manager";
-import { isValidNodeName } from "@server/peer/protocol";
+import { PeerLinkError, resolveLocalNodeName } from "@server/peer/manager";
+import { isValidNodeName, parseQualifiedRemoteAddress } from "@server/peer/protocol";
 import { emptyPeerRelayStats } from "@server/peer/relay";
 import { gatewayPeerBusBridge, gatewayPeerLinkManager, gatewayPeerRelay } from "@server/peer/registry";
 import { gatewayTunnelRelay } from "@server/remote/registry";
@@ -2628,6 +2628,75 @@ export const deleteTransportSecret: Handler = async ({ deps, params }) => {
   if (!deps.canonicalDb) throw new GatewayError(503, "canonical Gateway store is unavailable");
   return ok(await removeTransportSecret(await deps.canonicalDb(), params.key ?? ""));
 };
+
+/** HTTP and socket subscriptions share this handler. Only the destination resolves a name. */
+export function consumerOperation(operation: string): Handler {
+  return async ({ req, deps }) => {
+    const caller = req.caller;
+    if (!caller) throw new GatewayError(401, "bus caller required");
+    if (caller.devicePrincipal || caller.access === "peer") {
+      throw new GatewayError(403, "consumer authority required");
+    }
+    if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+      throw new ValidationError("bus request requires a JSON object");
+    }
+    let body = req.body as Record<string, unknown>;
+    if (["origin", "from", "caller", "targetAgentId"].some(field => Object.hasOwn(body, field))) {
+      throw new ValidationError("transport identity is not an application field");
+    }
+    const links = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+    const localNode = links?.localNodeName ?? resolveLocalNodeName();
+    const routeField = operation === "send" && body.to != null ? "to"
+      : operation === "receive" || operation === "send" ? "channel" : undefined;
+    const address = routeField && body[routeField];
+    if (operation === "send" && body.to != null && body.channel != null) {
+      throw new ValidationError("choose one destination");
+    }
+    let remote: string | undefined;
+    if (routeField && typeof address === "string" && address.includes("@")) {
+      const target = parseQualifiedRemoteAddress(address);
+      if (!target || address !== address.trim()) throw new ValidationError("invalid qualified destination");
+      body = { ...body, [routeField]: target.name };
+      if (target.node !== localNode) remote = target.node;
+    }
+    const status = operation === "receive" && body.channel === "sys.agent.status";
+    if (remote && routeField === "channel" && !status && String(body.channel).startsWith("sys.")) {
+      throw new GatewayError(403, "channel is not exported");
+    }
+    let result: unknown;
+    if (remote) {
+      if (!links) throw new GatewayError(503, "peer transport unavailable");
+      try {
+        result = await links.callRpc(remote, "bus." + operation, {
+          from: caller.name, kind: caller.kind, body,
+        });
+      } catch (err) {
+        if (err instanceof PeerLinkError) throw new GatewayError(err.status, err.message);
+        throw new GatewayError(503, "peer transport unavailable");
+      }
+    } else {
+      if (!deps.daemonQuery) throw new GatewayError(503, "daemon IPC query is unavailable");
+      try {
+        result = await deps.daemonQuery("bus." + operation, body, caller);
+      } catch (error) {
+        throw mapDaemonQueryError(error);
+      }
+    }
+    if (status) {
+      const page = result as { deliveries: { key: string; expiresAt: number }[] };
+      if (!Array.isArray(page?.deliveries)) throw new GatewayError(502, "invalid status response");
+      const now = Date.now();
+      const deliveries = page.deliveries
+        .filter(row => typeof row.key === "string" && row.expiresAt > now
+          && deps.nowStore?.canObserveTopicPayloadSync(caller, "now.agent.status", {
+            agentId: row.key, remote: Boolean(remote),
+          }))
+        .map(row => ({ ...row, origin: "nexus@" + (remote ?? localNode) }));
+      return ok({ ...page, deliveries });
+    }
+    return ok(result);
+  };
+}
 
 function mapDaemonQueryError(err: unknown): GatewayError {
   if (err instanceof GatewayError) return err;

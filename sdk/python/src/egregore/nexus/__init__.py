@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ._nexus import Nexus, NexusConfigError, nexus
     from .messaging import Messaging
+    from .bus import Bus
     from .agents import Agents
     from .acp_client import AcpAuth, AcpClient
     from .acp_json import AcpFrame, JsonNumber, AcpProtocolError
@@ -20,7 +21,7 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
-    "Nexus", "NexusConfigError", "nexus", "Messaging", "Agents",
+    "Nexus", "NexusConfigError", "nexus", "Messaging", "Bus", "Agents",
     "AcpAuth", "AcpClient",
     "AcpChannel", "AcpFrame", "JsonNumber", "AcpProtocolError", "AcpRemoteError",
     "AcpClosedError", "AcpCapacityError", "AcpIncompleteCloseError", "AcpCloseError", "AcpFeatureError",
@@ -41,6 +42,9 @@ def __getattr__(name):
     if name in ("Nexus", "NexusConfigError", "nexus"):
         from . import _nexus
         value = getattr(_nexus, name)
+    elif name == "Bus":
+        from .bus import Bus
+        value = Bus
     elif name == "Messaging":
         from .messaging import Messaging
         value = Messaging

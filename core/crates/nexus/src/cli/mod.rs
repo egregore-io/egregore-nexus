@@ -78,6 +78,8 @@ pub enum Command {
     /// Messaging: send, read, search, listen, and topic subscriptions (`nexus msg <command>`).
     #[command(subcommand)]
     Msg(MsgCmd),
+    /// Register consumers, send opaque bytes, lease/ack deliveries and manage dead letters.
+    Bus(commands::bus::BusArgs),
     // Pre-1.0 flat messaging commands. Hidden aliases of `nexus msg <command>` (and
     // `nexus thread list` for `threads`) so existing skills, hooks, scripts, and Lens keep working.
     #[command(hide = true)]
@@ -259,6 +261,7 @@ pub async fn run(cli: Cli) -> ExitCode {
             commands::pty_attach::pty_attach(&store, &read, a).await
         }
         Command::Msg(c) => run_msg(c, json).await,
+        Command::Bus(args) => render::finish(args.run().await, json),
         Command::Members(a) => match resolve_read_client().await {
             Ok(read) => commands::discover::members(&read, a, json).await,
             Err(e) => render::finish::<serde_json::Value>(Err(e), json),

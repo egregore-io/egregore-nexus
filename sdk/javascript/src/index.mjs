@@ -6,6 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { AcpChannel } from './acp-channel.mjs';
 import { Messaging, DEADLINE_MS, readGatewayJson } from './messaging.mjs';
 export { Messaging } from './messaging.mjs';
+import { Bus } from './bus.mjs';
+export { Bus } from './bus.mjs';
 import { Agents } from './agents.mjs';
 export { Agents, AUTO_REPLY_MODES } from './agents.mjs';
 import { Mcp } from './mcp.mjs';
@@ -104,6 +106,7 @@ export class Client {
       provider: Object.freeze({ request: (method, path, options) => this.#providerRequest(method, path, options), own: () => this.#own() }) });
     // Typed bus calls; the request closure keeps the token private to this Client.
     this.messaging = new Messaging((method, path, options) => this.#request(method, path, options));
+    this.bus = new Bus((method, path, options) => this.#request(method, path, options));
   }
   /** One `/api/v1` request for Messaging and Agents: bearer only, no cookies or redirects, 8 MiB cap, 35 s deadline, never retried. */
   async #request(method, path, { query, body, headers, signal } = {}) {

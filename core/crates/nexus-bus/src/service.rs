@@ -622,6 +622,7 @@ impl Bus {
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
+                        &[],
                         dm::spec(&recipients),
                         req.summary.clone(),
                         req.body.clone(),
@@ -677,6 +678,7 @@ impl Bus {
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
+                        &[],
                         dm::local_operator_spec(operator_name, operator_agent_id, &recipients),
                         req.summary.clone(),
                         req.body.clone(),
@@ -730,6 +732,7 @@ impl Bus {
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
+                        &[],
                         thread::spec_checked(
                             &thread_id,
                             thread_name,
@@ -773,7 +776,8 @@ impl Bus {
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
-                        topic::spec(&topic_id, &subscribers),
+                        &subscribers.pull,
+                        topic::spec(&topic_id, &subscribers.native),
                         req.summary.clone(),
                         req.body.clone(),
                         req.metadata.clone(),
@@ -807,6 +811,7 @@ impl Bus {
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
+                        &[],
                         dm::group_spec(group, &members),
                         req.summary.clone(),
                         req.body.clone(),
@@ -855,6 +860,7 @@ impl Bus {
     async fn broadcast_idempotent(
         &self,
         caller: &Caller,
+        pull_consumers: &[String],
         spec: WriteSpec<'_>,
         summary: Option<String>,
         body: String,
@@ -889,6 +895,7 @@ impl Bus {
             &self.realtime,
             Some(&self.events),
             caller,
+            pull_consumers,
             spec,
             summary,
             body,
@@ -936,13 +943,15 @@ impl Bus {
                 "metadata._nexus is reserved for Nexus provenance".into(),
             ));
         }
+        let timing = crate::agent::timing(req.metadata.as_ref());
         let Some(hooks) = &self.message_hooks else {
             return Ok(EvaluatedSend {
                 request: req,
-                timing: DeliveryTiming::default(),
+                timing,
             });
         };
 
+        let bus_envelope = crate::agent::envelope(req.metadata.as_ref()).cloned();
         let evaluation_id = hook_evaluation_id(caller, req.idempotency_key.as_deref());
         let original_sender = HookSender {
             agent_id: caller.agent_id.clone(),
@@ -986,6 +995,10 @@ impl Bus {
             .map_err(|error| NexusError::Invalid(error.message))?;
 
         let mut metadata = result.message.metadata;
+        // Hooks may transform the rendered text, but not the opaque transport envelope.
+        if let Some(envelope) = bus_envelope {
+            metadata.insert("busEnvelope".into(), envelope);
+        }
         if !result.executed_by.is_empty() {
             metadata.insert(
                 "_nexus".into(),
@@ -1006,7 +1019,7 @@ impl Bus {
                 idempotency_key: req.idempotency_key,
                 auto_reply: req.auto_reply,
             },
-            timing: result.timing.unwrap_or_default(),
+            timing: result.timing.unwrap_or(timing),
         })
     }
 
@@ -1059,6 +1072,27 @@ impl Bus {
         caller: &Caller,
         key: &str,
     ) -> Result<Option<Ack>, NexusError> {
+        if self.store.has_split_authority() && key.starts_with("bus:") {
+            let mut rows = self
+                .store
+                .identity_conn()
+                .query(
+                    "SELECT result FROM bus_receipts WHERE owner=?1 AND k=?2 AND expires>?3",
+                    params![
+                        crate::agent::receipt_owner(caller),
+                        key,
+                        nexus_common::now()
+                    ],
+                )
+                .await
+                .map_err(store_row_err)?;
+            if let Some(row) = rows.next().await.map_err(store_row_err)? {
+                return Ok(Some(Ack {
+                    message_id: MessageId(row.get(0).map_err(store_row_err)?),
+                    fanout: Some(1),
+                }));
+            }
+        }
         let mut rows = self
             .store
             .conn
@@ -1963,7 +1997,7 @@ impl BusPort for Bus {
             let topics = Topics::new(&self.store);
             let mut out = Vec::new();
             for t in topics.list(&caller.project).await? {
-                let subscribers = topics.subscribers(&t).await?.len() as u32;
+                let subscribers = topics.subscriber_count(&t).await?;
                 out.push(TopicSummary {
                     topic: t,
                     subscribers,

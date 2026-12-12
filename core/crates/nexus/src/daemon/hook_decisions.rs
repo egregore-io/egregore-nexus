@@ -3683,7 +3683,7 @@ impl HookDecisionPort for AgentDecisionPort {
 
 /// Static allowlist of Nexus bus MCP tools auto-allowed for daemon-owned headless ACP sessions.
 ///
-/// Must stay in exact sync with `crate::cli::commands::mcp::tools::registry()`.
+/// The general bus tool includes destructive DLQ operations and is deliberately excluded.
 pub(crate) const NEXUS_BUS_MCP_AUTO_ALLOW_TOOLS: &[&str] = &[
     "dm", "post", "reply", "publish", "members", "rename", "threads", "history", "read", "search",
     "inbox",

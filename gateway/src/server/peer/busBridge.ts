@@ -3,6 +3,7 @@ import type { Client } from "@libsql/client";
 
 import type { CommandIntentSender, GatewayCallerIdentity } from "@server/api/http";
 import { GatewayError } from "@server/api/http";
+import { daemonIpcCallerFor } from "@server/api/daemonQueryCaller";
 import { resolveLocalOperatorName } from "@server/auth/webAuthMode";
 import { COMMAND_KINDS } from "@server/command/ingress";
 import { callDaemonQuery, type DaemonIpcCallOptions, type DaemonIpcCaller } from "@server/daemon/ipc";
@@ -105,6 +106,7 @@ export interface DaemonThreadLookupResult {
 }
 
 export interface PeerBusBridgeDeps {
+  consumerQuery?: typeof callDaemonQuery;
   manager: PeerLinkManager;
   db: () => Promise<Client> | Client;
   commands: CommandIntentSender;
@@ -152,6 +154,7 @@ class SeenDeliveryCache {
  * - `originNode`/`via` loop prevention and sender+target-scoped idempotent deduplication.
  */
 export class PeerBusBridge {
+  private readonly consumerQuery: typeof callDaemonQuery;
   private readonly manager: PeerLinkManager;
   private readonly getDb: () => Promise<Client> | Client;
   private readonly commands: CommandIntentSender;
@@ -173,6 +176,7 @@ export class PeerBusBridge {
   }> = [];
 
   constructor(deps: PeerBusBridgeDeps) {
+    this.consumerQuery = deps.consumerQuery ?? callDaemonQuery;
     this.manager = deps.manager;
     this.getDb = deps.db;
     this.commands = deps.commands;
@@ -193,6 +197,10 @@ export class PeerBusBridge {
   /** Register allowlisted border RPC and `bus.deliver` hooks on the peer link manager. */
   register(): void {
     this.deliveryFailures.start();
+    for (const method of ["bus.send", "bus.receive"]) {
+      this.manager.registerRpcHandler(method, (params, ctx) =>
+        this.receiveConsumerRpc(method, params, ctx));
+    }
     this.manager.registerRpcHandler(PEER_BUS_RPC_METHODS.threadShare, async (params, ctx) =>
       this.handleInboundThreadShareRpc(params, ctx),
     );
@@ -217,6 +225,72 @@ export class PeerBusBridge {
   }
 
   stop(): void { this.deliveryFailures.stop(); }
+
+  /** One authenticated hop. Never relay a caller-selected origin, second hop or private mailbox read. */
+  private async receiveConsumerRpc(method: string, input: unknown, ctx: PeerLinkRequestContext) {
+    const params = asPlainObject(input);
+    const body = asPlainObject(params?.body);
+    const from = optionalString(params?.from);
+    if (!from || from.includes("@") || !body) {
+      throw new PeerLinkError("bad_request", "invalid consumer address", 400);
+    }
+    const db = await this.getDb();
+    const link = await getPeerLink(db, ctx.peerNode);
+    if (!link || link.generation !== ctx.linkGeneration || link.approvalState !== "approved"
+      || link.mode !== ctx.linkMode) throw new PeerLinkError("forbidden", "inactive peer link", 403);
+    const principal = await daemonIpcCallerFor(this.delegatedPeerSenderCaller(
+      ctx.peerNode, from, params?.kind === "human" ? "human" : "agent", link.linkId,
+    ));
+    // Only full owner links can access arbitrary application channels. Never
+    // forward a consumer name, mailbox lease or caller-selected publisher.
+    const channelName = optionalString(body.channel);
+    const status = method === "bus.receive" && channelName === "sys.agent.status";
+    if (channelName && channelName === body.channel && !channelName.includes("@")
+      && !channelName.startsWith("sys.") && body.to == null && body.name == null
+      && link.mode === "owner" && link.visibility.mode === "all") {
+      if (this.manager.currentLinkGeneration(ctx.peerNode) !== ctx.linkGeneration) {
+        throw new PeerLinkError("link_generation_mismatch", "peer link changed", 409);
+      }
+      const { channel, cursor, limit, key, payload, headers, contentType, ttlMs, idempotencyKey } = body;
+      return this.consumerQuery(method, method === "bus.receive" ? { channel, cursor, limit }
+        : { channel, key, payload, headers, contentType, ttlMs, idempotencyKey }, principal);
+    }
+    if (status && body.channel === channelName && body.name == null && body.to == null) {
+      const { channel, cursor, limit } = body;
+      const page = await this.consumerQuery<{ cursor: number; deliveries: Array<{ key: string; expiresAt: number }> }>(
+        method, { channel, cursor, limit }, principal,
+      );
+      const visible = await this.manager.visibleAgentIds(ctx.peerNode);
+      if (this.manager.currentLinkGeneration(ctx.peerNode) !== ctx.linkGeneration) {
+        throw new PeerLinkError("link_generation_mismatch", "peer link changed", 409);
+      }
+      return {
+        cursor: page.cursor,
+        deliveries: page.deliveries.filter(row => visible.has(row.key) && row.expiresAt > this.now())
+          .map(row => ({ ...row, origin: "nexus@" + this.manager.localNodeName })),
+      };
+    }
+    if (method === "bus.receive" || body.channel != null) {
+      throw new PeerLinkError("forbidden", "channel is not exported", 403);
+    }
+    const to = optionalString(body.to);
+    if (!to || to.includes("@") || to !== body.to || body.channel != null) {
+      throw new PeerLinkError("bad_request", "local consumer required", 400);
+    }
+    const local = await this.resolveLocalMember(db, to, undefined);
+    if (local.found ? !await this.manager.isAgentVisibleToPeer(ctx.peerNode, local.agentId)
+      : link.mode !== "owner" || link.visibility.mode !== "all") {
+      throw new PeerLinkError("not_found", "recipient not found", 404);
+    }
+    if (this.manager.currentLinkGeneration(ctx.peerNode) !== ctx.linkGeneration) {
+      throw new PeerLinkError("link_generation_mismatch", "peer link changed", 409);
+    }
+    const { payload, headers, contentType, ttlMs, idempotencyKey } = body;
+    return this.consumerQuery(method, {
+      to, payload, headers, contentType, ttlMs, idempotencyKey,
+      ...(local.found ? { targetAgentId: local.agentId } : {}),
+    }, principal);
+  }
 
   /** Reconcile persisted immutable thread mappings and offline unshares on reconnect. */
   async syncSharedThreadsForPeer(node: string): Promise<void> {
