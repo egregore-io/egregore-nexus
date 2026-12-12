@@ -4,6 +4,7 @@ pub mod agy_route;
 pub mod claude_route;
 pub mod client;
 pub mod codex_route;
+pub mod hermes_route;
 pub mod opencode_route;
 pub mod discovery;
 pub mod hmac_v1;

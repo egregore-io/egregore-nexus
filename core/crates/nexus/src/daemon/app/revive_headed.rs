@@ -2044,6 +2044,7 @@ impl AppState {
                 let supervisor = sup()?;
                 let mut claude_proxy_attached = false;
                 let mut agy_proxy_attached = false;
+                let mut hermes_proxy_attached = false;
                 if m.kind.as_str() == "claude"
                     && crate::daemon::proxy_control::claude_route::proxy_claude_enabled()
                 {
@@ -2086,6 +2087,27 @@ impl AppState {
                         }
                     }
                 }
+                if m.kind.as_str() == "hermes"
+                    && crate::daemon::proxy_control::hermes_route::proxy_hermes_enabled()
+                {
+                    match crate::daemon::proxy_control::hermes_route::prepare_hermes_proxy_route(
+                        self,
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        &m.row.session_id.0,
+                    )
+                    .await
+                    {
+                        Ok(route) => {
+                            supervisor.attach_hermes_proxy_route(m.row.session_id.clone(), route);
+                            hermes_proxy_attached = true;
+                        }
+                        Err(error) => {
+                            m.revoke_mcp_hub_now().await;
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                }
                 match supervisor
                     .spawn_unpublished_mux_with_mcp_hub(
                         m.target(m.agent_id(), size),
@@ -2115,6 +2137,13 @@ impl AppState {
                                 let _ = route.retire().await;
                             }
                         }
+                        if hermes_proxy_attached {
+                            if let Some(route) =
+                                supervisor.detach_hermes_proxy_route(&m.row.session_id)
+                            {
+                                let _ = route.retire().await;
+                            }
+                        }
                         m.revoke_mcp_hub_now().await;
                         Err(map_pty_spawn_error(err))
                     }
@@ -2124,6 +2153,7 @@ impl AppState {
                 let supervisor = sup()?;
                 let mut claude_proxy_attached = false;
                 let mut agy_proxy_attached = false;
+                let mut hermes_proxy_attached = false;
                 if m.kind.as_str() == "claude"
                     && crate::daemon::proxy_control::claude_route::proxy_claude_enabled()
                 {
@@ -2164,6 +2194,26 @@ impl AppState {
                         }
                     }
                 }
+                if m.kind.as_str() == "hermes"
+                    && crate::daemon::proxy_control::hermes_route::proxy_hermes_enabled()
+                {
+                    match crate::daemon::proxy_control::hermes_route::restore_hermes_proxy_route(
+                        self,
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        &m.row.session_id.0,
+                    )
+                    .await
+                    {
+                        Ok(route) => {
+                            supervisor.attach_hermes_proxy_route(m.row.session_id.clone(), route);
+                            hermes_proxy_attached = true;
+                        }
+                        Err(error) => {
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                }
                 match supervisor
                     .prepare_adopted_mux(&m.row.session_id, headed_runtime_kind(&m.kind))
                     .await
@@ -2175,6 +2225,9 @@ impl AppState {
                         }
                         if agy_proxy_attached {
                             let _ = supervisor.detach_agy_proxy_route(&m.row.session_id);
+                        }
+                        if hermes_proxy_attached {
+                            let _ = supervisor.detach_hermes_proxy_route(&m.row.session_id);
                         }
                         Err(map_pty_spawn_error(err))
                     }

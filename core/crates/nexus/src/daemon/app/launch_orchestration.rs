@@ -1214,6 +1214,7 @@ impl AppState {
             hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
             let mut claude_proxy_attached = false;
             let mut agy_proxy_attached = false;
+            let mut hermes_proxy_attached = false;
             if req.kind.as_str() == "claude"
                 && crate::daemon::proxy_control::claude_route::proxy_claude_enabled()
             {
@@ -1266,6 +1267,32 @@ impl AppState {
                     }
                 }
             }
+            if req.kind.as_str() == "hermes"
+                && crate::daemon::proxy_control::hermes_route::proxy_hermes_enabled()
+            {
+                match crate::daemon::proxy_control::hermes_route::prepare_hermes_proxy_route(
+                    self,
+                    &identity.agent_id,
+                    &session.0,
+                    &session.0,
+                )
+                .await
+                {
+                    Ok(route) => {
+                        supervisor.attach_hermes_proxy_route(session.clone(), route);
+                        hermes_proxy_attached = true;
+                    }
+                    Err(error) => {
+                        hub_guard.revoke_now().await;
+                        if let Some((registered, _)) = &registered {
+                            self.mark_initial_prompt_failed(registered, &error.message)
+                                .await;
+                            self.fail_initial_prompt_runtime(registered).await;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
             let launch_result = supervisor
                 .launch_headed_pty_observed_with_mcp_hub(
                     &session,
@@ -1297,6 +1324,11 @@ impl AppState {
             }
             if launch_result.is_err() && agy_proxy_attached {
                 if let Some(route) = supervisor.detach_agy_proxy_route(&session) {
+                    let _ = route.retire().await;
+                }
+            }
+            if launch_result.is_err() && hermes_proxy_attached {
+                if let Some(route) = supervisor.detach_hermes_proxy_route(&session) {
                     let _ = route.retire().await;
                 }
             }
