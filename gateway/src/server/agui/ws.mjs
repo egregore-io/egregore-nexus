@@ -72,9 +72,7 @@ const TOOL_CALL_TOPIC_SUFFIX = ".tool_call";
 const AGENT_LIFECYCLE_TOPIC = "sys.agent.lifecycle";
 const TRANSCRIPT_TOPIC_PREFIX = "sys.session.";
 const TRANSCRIPT_TOPIC_SUFFIX = ".transcript";
-// Fleet-wide agent status (presence/spawned/removed) — ephemeral daemon push events
-// published under the pseudo session id "fleet". Any WS client may subscribe; fleet
-// status is discovery-level data.
+// Temporary client-side spelling for the standard ephemeral agent status channel.
 const FLEET_STATUS_TOPIC = "sys.fleet.status";
 const FLEET_SESSION_KEY = "fleet";
 const TOOL_CALL_RING_LIMIT = 256;
@@ -1169,6 +1167,10 @@ async function handleClientFrame(
   }
   if (frame?.t === "ping") {
     sendJson(socket, { t: "pong" });
+    return;
+  }
+  if (frame?.t === "bus.subscribe" || frame?.t === "bus.unsubscribe") {
+    subscriptions.busFrame(frame);
     return;
   }
   if (frame?.t === "runtime.subscribe") {
@@ -3082,6 +3084,67 @@ function commandCodeForStatus(status) {
   return status === 401 || status === 403 ? "unauthorized" : "upstream_error";
 }
 
+// Both mailbox and latest-value subscriptions go through authenticated REST receive.
+// The socket owns no durable cursor or ACK: a client settles leases with bus/ack or bus/nack.
+function receiveBusPages(deps, request, selector, onDelivery, onError, onSnapshot) {
+  let stopped = false;
+  let timer;
+  let cursor = selector.cursor ?? 0;
+  let initial = true;
+  const limit = 32;
+  const poll = async () => {
+    try {
+      const response = await routeThroughFetchHandler(deps, requestWithJson(request, "/api/v1/bus/receive", {
+        ...selector, limit, ...(selector.channel ? { cursor } : {}),
+      }));
+      if (stopped) return;
+      if (!response.ok) return onError(await errorReason(response), response.status);
+      const page = await response.json();
+      if (stopped) return;
+      if (!Array.isArray(page?.deliveries) || page.deliveries.length > limit) throw new Error("invalid delivery page");
+      for (const delivery of page.deliveries) {
+        if (stopped) return;
+        if (delivery.expiresAt != null && delivery.expiresAt <= Date.now()) continue;
+        if (selector.channel && delivery.sequence <= cursor) continue;
+        if (!onDelivery(delivery)) return;
+        if (selector.channel) cursor = delivery.sequence;
+      }
+      if (selector.channel && Number.isSafeInteger(page.cursor)) cursor = Math.max(cursor, page.cursor);
+      if (initial) onSnapshot?.(cursor);
+      initial = false;
+      if (!stopped) {
+        timer = setTimeout(poll, page.deliveries.length === limit ? 10 : 1000);
+        timer.unref?.();
+      }
+    } catch {
+      if (!stopped) onError("bus receive unavailable", 503);
+    }
+  };
+  void poll();
+  return () => { stopped = true; clearTimeout(timer); };
+}
+
+// Old Lens clients expect enriched developer events and a boot reconciliation
+// boundary. Translate at the edge only; do not open a pseudo-session push lane.
+function legacyStatusAdapter(deps, request) {
+  return {
+    subscribe(topic, _afterSeq, handlers) {
+      return receiveBusPages(deps, request, { channel: "sys.agent.status" }, delivery => {
+        const data = JSON.parse(Buffer.from(delivery.payload, "base64").toString("utf8"));
+        handlers.onEvent({
+          kind: "agent_lifecycle", topic, seq: delivery.sequence,
+          lifecycle: data.removed ? "removed" : "presence", sessionId: data.sessionId,
+          ts: delivery.createdAt, data,
+        });
+        return true;
+      }, handlers.onError, seq => handlers.onEvent({
+        kind: "agent_lifecycle", topic, seq, lifecycle: "resync", sessionId: FLEET_SESSION_KEY,
+        ts: Date.now(), data: { source: "members" },
+      }));
+    },
+  };
+}
+
 class DeveloperEventSubscriptions {
   #socket;
   #request;
@@ -3120,7 +3183,7 @@ class DeveloperEventSubscriptions {
         : undefined;
     this.#daemonFleetSource = Object.prototype.hasOwnProperty.call(deps, "daemonFleetStatusEvents")
       ? deps.daemonFleetStatusEvents
-      : createDaemonPushDeveloperEventSource(FLEET_SESSION_KEY);
+      : legacyStatusAdapter(deps, request);
   }
 
   bindSession(name, remoteNode, boundTarget) {
@@ -3133,6 +3196,44 @@ class DeveloperEventSubscriptions {
         ? undefined
         : createDaemonPushDeveloperEventSource(canonicalName);
     }
+  }
+
+  busFrame(frame) {
+    if (this.#closed) return;
+    const name = stringField(frame.name);
+    const channel = stringField(frame.channel);
+    const cursor = nonNegativeInteger(frame.cursor);
+    if (Boolean(name) === Boolean(channel) || !Number.isSafeInteger(cursor)
+      || (name ?? channel).length > 256) {
+      sendJson(this.#socket, { t: "bus.err", error: "specify one name or channel and a valid cursor" });
+      return;
+    }
+    const selector = channel ? { channel } : { name };
+    const topic = "bus:" + JSON.stringify(selector);
+    this.#stopTopic(topic, false);
+    if (frame.t === "bus.unsubscribe") {
+      sendJson(this.#socket, { t: "bus.unsubscribed", ...selector });
+      return;
+    }
+    if (this.#topics.size >= 32) {
+      sendJson(this.#socket, { t: "bus.err", ...selector, error: "subscription limit reached" });
+      return;
+    }
+    const state = { active: true };
+    this.#topics.set(topic, state);
+    state.daemonUnsubscribe = receiveBusPages(this.#deps, this.#request,
+      channel ? { channel, cursor } : { name, leaseMs: frame.leaseMs }, delivery => {
+        if (!state.active || this.#closed) return false;
+        if (this.#socket.bufferedAmount > MAX_BUFFERED_AMOUNT) {
+          this.#socket.close(1013, "bus.backpressure");
+          return false;
+        }
+        return sendJson(this.#socket, { t: "bus.delivery", ...selector, delivery });
+      }, (error, status) => {
+        if (!state.active || this.#closed) return;
+        this.#stopTopic(topic, false);
+        sendJson(this.#socket, { t: "bus.err", ...selector, error, status });
+      });
   }
 
   subscribe(frame, devicePrincipal, boundAgentId) {
@@ -3374,10 +3475,7 @@ class DeveloperEventSubscriptions {
     }
   }
 
-  // Fleet status rides the daemon push socket only — there is no socket-local AG-UI
-  // derivation fallback (unlike tool calls), because the events originate in the daemon,
-  // not in this connection's own stream. The daemon terminates every replay with an ordered
-  // lifecycle=resync event; forwarding it verbatim is the current-state reconciliation contract.
+  // Compatibility projection for clients still using the old spelling.
   #subscribeFleetStatus(topic, afterSeq) {
     if (!this.#daemonFleetSource) {
       sendJson(this.#socket, {
@@ -3474,9 +3572,11 @@ class DeveloperEventSubscriptions {
           retry: typeof retry === "string" ? retry : "ephemeral",
         });
       },
-      onError: () => {
-        // The daemon push connection reports errors per-subscription; the client's
-        // reconnect loop re-subscribes with its cursor, so nothing to do here.
+      onError: (error, status) => {
+        if (!state.active || this.#closed) return;
+        this.#stopTopic(topic, false);
+        sendJson(this.#socket, { t: "subscribe.err", topic, error: String(error), status });
+        this.#socket.close?.(1013, "bus.receive");
       },
     });
     state.daemonUnsubscribe = () => { unsubscribeIdentityRemoved(); unsubscribePeerRoster(); unsubscribeDaemon(); };

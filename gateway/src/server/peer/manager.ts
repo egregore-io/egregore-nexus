@@ -1487,12 +1487,17 @@ export class PeerLinkManager {
 
   /** Hidden agents are indistinguishable from missing recipients to the requesting peer. */
   async isAgentVisibleToPeer(node: string, agentId: string): Promise<boolean> {
+    return (await this.visibleAgentIds(node)).has(agentId);
+  }
+
+  /** Take a single visibility snapshot for a bounded page of status values. */
+  async visibleAgentIds(node: string): Promise<Set<string>> {
     const db = await this.getDb();
-    const link = await getPeerLink(db, node);
-    if (!link || !isCompatibleLinkProtocol(link.protocolVersion) || link.approvalState !== "approved") return false;
     const revision = this.visibilityRevision;
+    const link = await getPeerLink(db, node);
+    if (!link || !isCompatibleLinkProtocol(link.protocolVersion) || link.approvalState !== "approved") return new Set();
     const visible = await filterVisiblePeerAgents(await getPeerVisibility(db, node), await collectLocalAgentSnapshots(db));
-    return revision === this.visibilityRevision && visible.some(agent => agent.agentId === agentId);
+    return new Set(revision === this.visibilityRevision ? visible.map(agent => agent.agentId) : []);
   }
 
   async revokeInvite(inviteId: string): Promise<boolean> {

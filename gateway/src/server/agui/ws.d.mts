@@ -98,8 +98,8 @@ export interface AguiWsDeps {
   developerEvents?: AguiWsDeveloperEventSource;
   daemonToolCallEvents?: AguiWsDaemonToolCallEventSource | null;
   /** Ephemeral `sys.fleet.status` push source (agent presence/activity/spawned/removed plus the
-   *  ordered `resync` reconciliation boundary on every subscribe/reconnect). Defaults to the
-   *  daemon push socket under the pseudo session id `fleet`. */
+   *  ordered `resync` reconciliation boundary on every subscribe/reconnect). Defaults to a
+   *  compatibility view of the shared sys.agent.status consumer channel. */
   daemonFleetStatusEvents?: AguiWsDaemonToolCallEventSource | null;
   /** One gateway-wide poll cadence for the daemon-owned transition projection. */
   commandQueueEventPollMs?: number;

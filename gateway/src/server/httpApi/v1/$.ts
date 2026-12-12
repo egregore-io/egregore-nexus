@@ -2128,6 +2128,7 @@ function isLocalIpcBusRoute(apiReq: ApiRequest): boolean {
   const method = apiReq.method.toUpperCase();
   const path = apiReq.path.replace(/\/+$/, "") || "/";
   if (method === "POST" && path === "/api/v1/messages") return true;
+  if (method === "POST" && /^\/api\/v1\/bus\/(register|send|receive|ack|nack|create|subscribe|dlq)$/.test(path)) return true;
   if (
     method === "GET" &&
     (path === "/api/v1/members" || path === "/api/v1/search" || path === "/api/v1/history")
@@ -2224,6 +2225,11 @@ function isLocalLinkAdminRequest(
 function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
   const method = apiReq.method.toUpperCase();
   const path = apiReq.path.replace(/\/+$/, "") || "/";
+
+  if (method === "POST" && path.startsWith("/api/v1/bus/")) {
+    // Consumer registration binds a queue, not a process or runtime.
+    return { action: /\/(receive|subscribe|ack|nack|dlq)$/.test(path) ? "message.read" : "message.send" };
+  }
 
   if (method === "GET" && /^\/api\/v1\/sessions\/[^/]+\/(config|models|acp-requests|hitl-status)$/.test(path)) return { action: "agent.read" };
   if (method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/acp-requests\/[^/]+\/respond$/.test(path)) return { action: "agent.configure" };

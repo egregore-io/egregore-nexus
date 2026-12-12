@@ -1,6 +1,9 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
 import { Kind, Tier } from "@shared/types";
+import { createGatewayNowStore } from "../now/nowStore.mjs";
+import { startStatusPublisher } from "../projection/statusPublisher";
+import { GATEWAY_SERVICE_IPC_CALLER, type callDaemonQuery } from "../daemon/ipc";
 import { handle, type ApiDeps, type ApiRequest } from "./router";
 
 const caller = { name: "alice", project: "default", kind: Kind.Agent, tier: Tier.Agent, agentId: "a_alice" };
@@ -16,6 +19,29 @@ const fixture = () => {
 };
 
 describe("T-1293 consumer bus", () => {
+  it("publishes a bounded local presence snapshot and matching removal without private runtime data", async () => {
+    const store = createGatewayNowStore();
+    store.upsertIdentity({ agentId: "a_one", name: "one" });
+    store.upsertRuntime({ agentId: "a_one", runtimeId: "r_one", sessionId: "s_one",
+      mode: "headless", harness: "claude", active: true, presence: "online", cwd: "private" });
+    store.markHydrated(true);
+    const values: Record<string, unknown>[] = [];
+    const query = vi.fn(async (_method: string, body: { payload: string }) => {
+      values.push(JSON.parse(Buffer.from(body.payload, "base64").toString("utf8")));
+    });
+    const stop = startStatusPublisher(store, query as unknown as typeof callDaemonQuery);
+    try {
+      await vi.waitFor(() => expect(values).toHaveLength(1));
+      expect(values[0]).toMatchObject({ agentId: "a_one", name: "one", presence: "online" });
+      expect(JSON.stringify(values)).not.toContain("private");
+      expect(query).toHaveBeenCalledWith("bus.publishStatus", expect.objectContaining({
+        channel: "sys.agent.status", key: "a_one", ttlMs: 60000,
+      }), GATEWAY_SERVICE_IPC_CALLER, expect.anything());
+      store.removeIdentity("a_one");
+      await vi.waitFor(() => expect(values.at(-1)).toEqual({ agentId: "a_one", removed: true }));
+    } finally { stop(); }
+  });
+
   it.each(["register", "receive", "ack", "nack", "create", "subscribe", "dlq"])(
     "passes the authenticated principal to bus.%s", async operation => {
       const { deps, daemonQuery } = fixture();
