@@ -1420,6 +1420,7 @@ impl UnreadableHoldState {
             if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
                 crate::daemon::delivery_timeline::log_gate_decision(
                     &trace.session_id,
+                    target.label,
                     &trace.message_ids,
                     "hold",
                     "composer_unreadable_after_paste",
@@ -2411,7 +2412,7 @@ async fn submit_with_operator_text(
                 // unreadable or unavailable composer: show the notice and bound the wait cleanly.
                 removed_since = None;
                 unseen_since = None;
-                unreadable_hold.step(target, timing, now)?;
+                unreadable_hold.step(target, timing, now, full_pane.as_deref())?;
             }
             ComposerInk::Hidden | ComposerInk::Unclear => {
                 removed_since = None;
