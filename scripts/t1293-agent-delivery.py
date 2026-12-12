@@ -126,9 +126,12 @@ def matrix_case(runtime, harness, mode, root, children):
     if record["pid"] != server.pid or record["url"] != f"http://127.0.0.1:{port}":
         raise GateFailure("wrong gateway endpoint")
     flags = ["--tui", "--backend", "mux"] if mode == "headed" else ["--headless"]
+    # The receipt test needs no tool privileges. Use Claude's ordinary approval
+    # policy rather than asking the operator to consent to bypassing permissions.
+    tail = ["--permission-mode", "default"] if (harness, mode) == ("claude", "headed") else []
     name = f"worker-{secrets.token_hex(4)}"
     sid = cli("launch", *flags, "--detach", "--fresh", "--name", name,
-              "--project", "default", "--cwd", str(work), harness)["sessionId"]
+              "--project", "default", "--cwd", str(work), harness, *tail)["sessionId"]
 
     def read(sql, *params):
         with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
