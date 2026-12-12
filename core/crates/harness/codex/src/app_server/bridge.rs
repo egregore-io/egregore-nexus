@@ -1394,6 +1394,14 @@ impl CodexBridge {
             opts.codex_home = Some(home.clone());
             // Validate policy before spawning any app-server subprocess.
             let policy = refuse_unsupported(resolve_home_policy(&home, &options.launch_args))?;
+            // Thread is stopped (exclusive cold spawn); trim oversized rollouts at the last
+            // compaction point before starting the app-server so thread/resume stays fast.
+            if let Some(rollout_path) = rollout_with_thread_id(&home.join("sessions"), &tid) {
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::rollout_trim::try_auto_trim_codex_rollout(&rollout_path)
+                })
+                .await;
+            }
             let server = CodexAppServer::start_with_memory_limits_and_launch_config(
                 opts,
                 &options.memory_limits,
@@ -3195,6 +3203,16 @@ async fn resume_with_config_reconciliation(
                 )
                 .await?;
                 owner.clear_active_turn(thread_id);
+                if let Some(home) = codex_home {
+                    if let Some(rollout_path) =
+                        rollout_with_thread_id(&home.join("sessions"), thread_id)
+                    {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::rollout_trim::try_auto_trim_codex_rollout(&rollout_path)
+                        })
+                        .await;
+                    }
+                }
                 let before_resume = owner.native_revision();
                 let fresh_resume = client
                     .thread_resume_with_config_timeout(
@@ -3275,13 +3293,16 @@ async fn resume_with_config_reconciliation(
     .await;
     let matches_stored = expected_digest.is_some() && stored_digest == expected_digest;
     let inventory = client.thread_loaded_list().await?;
-    let already_loaded = match inventory {
-        LoadedThreadInventory::Complete(ids) => ids.iter().any(|id| id == thread_id),
+    let (already_loaded, proven_not_loaded) = match inventory {
+        LoadedThreadInventory::Complete(ids) => {
+            let loaded = ids.iter().any(|id| id == thread_id);
+            (loaded, !loaded)
+        }
         LoadedThreadInventory::Incomplete { observed, reason } => {
             if observed.iter().any(|id| id == thread_id) {
-                true
+                (true, false)
             } else if matches_stored {
-                false
+                (false, false)
             } else {
                 tracing::warn!(
                     target: "nexus::codex_bridge",
@@ -3311,6 +3332,18 @@ async fn resume_with_config_reconciliation(
         }
         if !already_loaded {
             owner.clear_active_turn(thread_id);
+            if proven_not_loaded {
+                if let Some(home) = codex_home {
+                    if let Some(rollout_path) =
+                        rollout_with_thread_id(&home.join("sessions"), thread_id)
+                    {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::rollout_trim::try_auto_trim_codex_rollout(&rollout_path)
+                        })
+                        .await;
+                    }
+                }
+            }
         }
         let before_resume = owner.native_revision();
         let resume = client

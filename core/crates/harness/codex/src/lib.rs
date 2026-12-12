@@ -11,6 +11,7 @@ pub mod executable;
 pub mod harness;
 pub mod headed;
 pub mod remote;
+pub mod rollout_trim;
 pub mod setup_screen;
 pub mod skill;
 pub mod storage;

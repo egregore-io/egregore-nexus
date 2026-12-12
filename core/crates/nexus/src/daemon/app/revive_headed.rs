@@ -114,6 +114,46 @@ fn retained_acp_resume_model(
     profile: &nexus_agent::adapter::AdapterModelReportingProfile,
     allow_row_only_transport: bool,
 ) -> Result<Option<nexus_agent::adapter::ResumeConfiguredModel>, ContractError> {
+    retained_acp_resume_model_with_codex_homes(
+        row,
+        stored,
+        native_root,
+        profile,
+        allow_row_only_transport,
+        &[],
+    )
+}
+
+fn confirm_codex_model_from_rollout(
+    native_root: &str,
+    codex_rollout_homes: &[std::path::PathBuf],
+) -> Option<nexus_agent::adapter::ResumeConfiguredModel> {
+    for home in codex_rollout_homes {
+        if let Some(rollout_path) =
+            nexus_harness_codex::rollout_trim::find_codex_rollout_path(home, native_root)
+        {
+            if let Some(model_id) =
+                nexus_harness_codex::rollout_trim::latest_rollout_turn_context_model(&rollout_path)
+            {
+                if let Ok(model) =
+                    nexus_agent::adapter::ResumeConfiguredModel::new(native_root.into(), model_id)
+                {
+                    return Some(model);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn retained_acp_resume_model_with_codex_homes(
+    row: &SessionRow,
+    stored: &nexus_store::types::AgentRuntimeRow,
+    native_root: &str,
+    profile: &nexus_agent::adapter::AdapterModelReportingProfile,
+    allow_row_only_transport: bool,
+    codex_rollout_homes: &[std::path::PathBuf],
+) -> Result<Option<nexus_agent::adapter::ResumeConfiguredModel>, ContractError> {
     use nexus_agent::adapter::AcpModelMetadataDialect;
     use nexus_contracts::{ModelEvidenceCapability, ModelEvidenceSlot, ModelUnknownReason};
     let refused =
@@ -149,9 +189,25 @@ fn retained_acp_resume_model(
     if no_history {
         return Ok(None); // Genuine no-history runtime, not an erased replacement claim.
     }
-    let report = stored.model_report.as_ref().ok_or_else(refused)?;
+    let is_codex_acp =
+        stored.harness == "codex" && profile.backend().as_str() == "codex.acp";
+    let report = match stored.model_report.as_ref() {
+        Some(report) => report,
+        None => {
+            if is_codex_acp {
+                if let Some(model) =
+                    confirm_codex_model_from_rollout(native_root, codex_rollout_homes)
+                {
+                    return Ok(Some(model));
+                }
+            }
+            return Err(refused());
+        }
+    };
+    let is_headed_codex_report =
+        is_codex_acp && report.backend.as_str() == "codex.appserver";
     if report.validate().is_err()
-        || &report.backend != profile.backend()
+        || (&report.backend != profile.backend() && !is_headed_codex_report)
         || stored.model_report_revision <= 0
         || report.report_revision != stored.model_report_revision as u64
         || report.observer_active != stored.model_observer_token.is_some()
@@ -171,7 +227,18 @@ fn retained_acp_resume_model(
         } => return Ok(None),
         // ObserverReplaced marks a claimed but unconfirmed restore. Claim/revoke
         // cannot silently turn a previously selected model into "no history".
-        _ => return Err(refused()),
+        // For Codex, we may still confirm the exact model from the native rollout's
+        // latest turn_context when a matching rollout file is present.
+        _ => {
+            if is_codex_acp {
+                if let Some(model) =
+                    confirm_codex_model_from_rollout(native_root, codex_rollout_homes)
+                {
+                    return Ok(Some(model));
+                }
+            }
+            return Err(refused());
+        }
     };
     let expected_source = match profile.dialect() {
         AcpModelMetadataDialect::ConfigOptions { source } => source,
@@ -180,7 +247,10 @@ fn retained_acp_resume_model(
             ..
         } => config_options_source,
     };
-    if &observation.source != expected_source
+    let source_matches = &observation.source == expected_source
+        || (is_headed_codex_report
+            && observation.source.as_str() == "codex.appserver.thread");
+    if !source_matches
         || observation.native_session_id.as_deref() != Some(native_root)
     {
         return Err(refused());
@@ -1141,17 +1211,46 @@ impl AppState {
                 } else {
                     None
                 };
+                let codex_rollout_homes: Vec<std::path::PathBuf> =
+                    if fresh_kind.as_str() == "codex" && native_root.is_some() {
+                        let mut homes = Vec::new();
+                        if let Ok(Some(sc)) =
+                            nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&self.store)
+                                .find_by_runtime_id(&fresh_row.session_id)
+                                .await
+                        {
+                            if let Some(h) = sc.codex_home {
+                                homes.push(h);
+                            }
+                        }
+                        if let Ok(env_home) = std::env::var("CODEX_HOME") {
+                            let p = std::path::PathBuf::from(env_home.trim());
+                            if !p.as_os_str().is_empty() && !homes.contains(&p) {
+                                homes.push(p);
+                            }
+                        }
+                        if let Ok(user_home) = std::env::var("HOME") {
+                            let default_home = std::path::PathBuf::from(user_home).join(".codex");
+                            if !homes.contains(&default_home) {
+                                homes.push(default_home);
+                            }
+                        }
+                        homes
+                    } else {
+                        Vec::new()
+                    };
                 let resume_model = if let Some(native_root) = native_root.as_deref() {
                     let mut selected_row = fresh_row.clone();
                     selected_row.harness_session_id = Some(native_root.into());
                     match (prep.profile(), stored.as_ref()) {
                         (Some(profile), Some(stored)) if profile.restores_configured_model() => {
-                            retained_acp_resume_model(
+                            retained_acp_resume_model_with_codex_homes(
                                 &selected_row,
                                 stored,
                                 native_root,
                                 profile,
                                 !self.store.has_split_authority(),
+                                &codex_rollout_homes,
                             )
                             .map_err(PlanRejection::Ineligible)?
                         }
@@ -1165,6 +1264,25 @@ impl AppState {
                     }
                     None
                 };
+                if fresh_kind.as_str() == "codex" {
+                    if let Some(tid) = native_root.as_deref() {
+                        for home in &codex_rollout_homes {
+                            if let Some(rollout_path) =
+                                nexus_harness_codex::rollout_trim::find_codex_rollout_path(
+                                    home, tid,
+                                )
+                            {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    nexus_harness_codex::rollout_trim::try_auto_trim_codex_rollout(
+                                        &rollout_path,
+                                    )
+                                })
+                                .await;
+                                break;
+                            }
+                        }
+                    }
+                }
                 let rep = self
                     .capture_adapter_reporting_agent(&fresh_row, prep.profile())
                     .await
