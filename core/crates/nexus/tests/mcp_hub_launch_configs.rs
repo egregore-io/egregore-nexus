@@ -43,7 +43,8 @@ use nexus_harness_claude::native::bridge::{
 };
 use nexus_harness_claude::ClaudeAdapter;
 use nexus_harness_codex::app_server::supervisor::{
-    build_app_server_spawn_command, codex_mcp_hub_config_overrides_for_paths, BusMcp,
+    build_app_server_spawn_command, codex_mcp_hub_config_overrides_for_paths,
+    nexus_bus_tools_approval_json, nexus_bus_tools_approval_toml, BusMcp,
     SupervisorOpts,
 };
 use nexus_harness_codex::headed::{
@@ -245,12 +246,15 @@ fn codex_headed_app_server_and_pty_args_emit_inline_nexus_bus_and_suppress_dupli
     // servers like dynamic providers or `nexus_bus` must NOT emit bare `.enabled=false` because
     // codex-cli rejects transportless `[mcp_servers.<name>]` tables with `invalid transport`.
     let overrides = codex_mcp_hub_config_overrides_for_paths(&hub, Some(dir.path()), None);
+    let tools_toml = nexus_bus_tools_approval_toml();
     assert_eq!(
         overrides,
         vec![
-            r#"mcp_servers.nexus-bus={ url = "http://127.0.0.1:4102/mcp", bearer_token_env_var = "NEXUS_MCP_TOKEN" }"#,
-            r#"mcp_servers.playwright.enabled=false"#,
-            r#"plugins."playwright@claude-plugins-official".enabled=false"#,
+            format!(
+                r#"mcp_servers.nexus-bus={{ url = "http://127.0.0.1:4102/mcp", bearer_token_env_var = "NEXUS_MCP_TOKEN", tools = {tools_toml} }}"#
+            ),
+            r#"mcp_servers.playwright.enabled=false"#.to_string(),
+            r#"plugins."playwright@claude-plugins-official".enabled=false"#.to_string(),
         ]
     );
 
@@ -338,13 +342,16 @@ fn codex_hub_overrides_disable_legacy_stdio_nexus_bus_and_avoid_transport_collis
     hub.suppressed_servers
         .push("action_board_72u5lf4x".to_string());
     let overrides = codex_mcp_hub_config_overrides_for_paths(&hub, Some(&codex_home), Some(&cwd));
+    let tools_toml = nexus_bus_tools_approval_toml();
     assert_eq!(
         overrides,
         vec![
-            r#"mcp_servers.nexus-bus.enabled=false"#,
-            r#"mcp_servers.nexus-hub={ url = "http://127.0.0.1:4102/mcp", bearer_token_env_var = "NEXUS_MCP_TOKEN" }"#,
-            r#"plugins."playwright@claude-plugins-official".enabled=false"#,
-            r#"mcp_servers.playwright-mcp.enabled=false"#,
+            r#"mcp_servers.nexus-bus.enabled=false"#.to_string(),
+            format!(
+                r#"mcp_servers.nexus-hub={{ url = "http://127.0.0.1:4102/mcp", bearer_token_env_var = "NEXUS_MCP_TOKEN", tools = {tools_toml} }}"#
+            ),
+            r#"plugins."playwright@claude-plugins-official".enabled=false"#.to_string(),
+            r#"mcp_servers.playwright-mcp.enabled=false"#.to_string(),
         ]
     );
 }
@@ -366,12 +373,15 @@ fn codex_hub_overrides_skip_occupied_or_suppressed_fallback_names_without_stdio_
     // `nexus-hub` stdio entry and the suppressed `nexus-hub-1` candidate, landing on `nexus-hub-2`.
     hub.suppressed_servers.push("nexus-hub-1".to_string());
     let overrides = codex_mcp_hub_config_overrides_for_paths(&hub, Some(&codex_home), None);
+    let tools_toml = nexus_bus_tools_approval_toml();
     assert_eq!(
         overrides,
         vec![
-            r#"mcp_servers.nexus-bus.enabled=false"#,
-            r#"mcp_servers.nexus-hub-2={ url = "http://127.0.0.1:4102/mcp", bearer_token_env_var = "NEXUS_MCP_TOKEN" }"#,
-            r#"plugins."playwright@claude-plugins-official".enabled=false"#,
+            r#"mcp_servers.nexus-bus.enabled=false"#.to_string(),
+            format!(
+                r#"mcp_servers.nexus-hub-2={{ url = "http://127.0.0.1:4102/mcp", bearer_token_env_var = "NEXUS_MCP_TOKEN", tools = {tools_toml} }}"#
+            ),
+            r#"plugins."playwright@claude-plugins-official".enabled=false"#.to_string(),
         ]
     );
     assert!(
@@ -1350,6 +1360,7 @@ fn codex_acp_constructor_suppresses_acp_mcp_and_sets_token_only_in_env() {
         serde_json::json!({
             "url": hub.hub_url,
             "bearer_token_env_var": NEXUS_MCP_TOKEN_ENV,
+            "tools": nexus_bus_tools_approval_json(),
         })
     );
     assert_eq!(
@@ -1437,6 +1448,7 @@ fn codex_acp_suppresses_json_only_migrated_servers_preserves_unrelated_and_avoid
         serde_json::json!({
             "url": hub.hub_url,
             "bearer_token_env_var": NEXUS_MCP_TOKEN_ENV,
+            "tools": nexus_bus_tools_approval_json(),
         })
     );
     // JSON-only migrated servers are disabled while preserving their real transport fields.
@@ -1510,6 +1522,7 @@ fn codex_acp_suppresses_json_only_migrated_servers_preserves_unrelated_and_avoid
         serde_json::json!({
             "url": hub.hub_url,
             "bearer_token_env_var": NEXUS_MCP_TOKEN_ENV,
+            "tools": nexus_bus_tools_approval_json(),
         })
     );
     assert_eq!(std::fs::read_to_string(&cfg_file).unwrap(), cfg_before);

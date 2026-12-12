@@ -51,9 +51,10 @@ pub fn headed_pty_args_with_identity(
     let args_refs = mcp_args.iter().map(String::as_str).collect::<Vec<_>>();
     let args_toml = toml_str_array(&args_refs);
     let inline = format!(
-        "mcp_servers.nexus-bus={{ command = {}, args = {} }}",
+        "mcp_servers.nexus-bus={{ command = {}, args = {}, tools = {} }}",
         toml_quote(nexus_exe),
         args_toml,
+        crate::app_server::supervisor::nexus_bus_tools_approval_toml(),
     );
     vec![
         "-c".into(),
@@ -296,6 +297,11 @@ pub fn headed_cli_args_with_identity(
         format!(r#"mcp_servers.nexus-bus.command="{nexus_exe}""#),
         "-c".into(),
         format!("mcp_servers.nexus-bus.args={args_toml}"),
+        "-c".into(),
+        format!(
+            "mcp_servers.nexus-bus.tools={}",
+            crate::app_server::supervisor::nexus_bus_tools_approval_toml()
+        ),
     ]
 }
 

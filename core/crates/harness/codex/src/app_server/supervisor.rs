@@ -2447,6 +2447,10 @@ pub fn config_overrides(
             "mcp_servers.nexus-bus.args={}",
             toml_string_array(&bus.args)
         ));
+        args.push(format!(
+            "mcp_servers.nexus-bus.tools={}",
+            nexus_bus_tools_approval_toml()
+        ));
     }
     if let Some(project) = trusted_project {
         args.push(format!(
@@ -2596,6 +2600,7 @@ pub fn thread_launch_config_from_opts(opts: &SupervisorOpts) -> ThreadLaunchConf
         if !mcp_env.is_empty() {
             bus_obj.insert("env".into(), serde_json::Value::Object(mcp_env));
         }
+        bus_obj.insert("tools".into(), nexus_bus_tools_approval_json());
         let mut servers = serde_json::Map::new();
         servers.insert("nexus-bus".into(), serde_json::Value::Object(bus_obj));
         config.insert("mcp_servers".into(), serde_json::Value::Object(servers));
@@ -2746,6 +2751,39 @@ pub fn select_codex_hub_entry_name(
     unreachable!("unbounded candidate sequence always yields a free name")
 }
 
+/// Built-in `nexus-bus` MCP tools that Nexus auto-approves on its OWN bus server for Codex
+/// (`tools.<tool>.approval_mode = "approve"`). Mirrors the built-in tool list in
+/// `nexus-mcp-hub/src/builtin_bus.rs` and `antigravity/src/native/bridge.rs`.
+/// NEVER applied to any non-Nexus MCP server.
+pub const NEXUS_BUS_AUTO_APPROVE_TOOLS: &[&str] = &[
+    "dm", "post", "reply", "publish", "members", "rename", "threads", "history", "read", "search",
+    "inbox",
+];
+
+/// JSON `tools` table for Codex `CODEX_CONFIG` / `thread/start` config that auto-approves ONLY
+/// Nexus's 11 built-in `nexus-bus` MCP tools.
+pub fn nexus_bus_tools_approval_json() -> serde_json::Value {
+    let mut map = serde_json::Map::with_capacity(NEXUS_BUS_AUTO_APPROVE_TOOLS.len());
+    for tool in NEXUS_BUS_AUTO_APPROVE_TOOLS {
+        map.insert(
+            (*tool).to_string(),
+            serde_json::json!({ "approval_mode": "approve" }),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
+/// Inline TOML `tools` table for Codex `-c` overrides that auto-approves ONLY Nexus's 11 built-in
+/// `nexus-bus` MCP tools.
+pub fn nexus_bus_tools_approval_toml() -> String {
+    let entries = NEXUS_BUS_AUTO_APPROVE_TOOLS
+        .iter()
+        .map(|tool| format!("{tool} = {{ approval_mode = \"approve\" }}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{{ {entries} }}")
+}
+
 /// Build Codex `-c` TOML overrides for the MCP Hub entry and launch-local suppression against an
 /// inspected set of configured Codex MCP servers (zero tokens in `argv`).
 ///
@@ -2770,10 +2808,11 @@ pub fn codex_mcp_hub_config_overrides_for_config(
         ));
     }
     overrides.push(format!(
-        "mcp_servers.{}={{ url = {}, bearer_token_env_var = {} }}",
+        "mcp_servers.{}={{ url = {}, bearer_token_env_var = {}, tools = {} }}",
         codex_toml_key_segment(&hub_entry_name),
         toml_string(&hub.hub_url),
         toml_string(nexus_common::NEXUS_MCP_TOKEN_ENV),
+        nexus_bus_tools_approval_toml(),
     ));
     let mut playwright_plugin_suppressed = false;
     for server in suppressed {
