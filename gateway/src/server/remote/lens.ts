@@ -1,3 +1,4 @@
+import { createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { lstat, realpath } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
@@ -195,11 +196,16 @@ function sendTrace(data: RawData, binary: boolean) {
   };
 }
 
+// Projection encryption only. No stored secret or authorization capability.
+// Restarting the Gateway invalidates old replicas, as does a session change.
+const cacheSeed = randomBytes(32);
 function bridgeSocket(
   browser: WebSocket, session: ResolvedDeviceSession, hub: DeviceSessionHub,
   prove: () => ReturnType<typeof authorize>, tunnel?: LensTunnelTrace,
 ) {
   let lens: WebSocket | undefined;
+  let negotiateCache = false;
+  let firstFrame = true;
   let closed = false;
   const note = monitorLensConnection(browser, session.deviceId, tunnel);
   const stop = (cause?: LensCloseCause, code = 1011, reason = "Lens disconnected") => {
@@ -239,6 +245,14 @@ function bridgeSocket(
     lens.on("message", (data, binary) => {
       if (closed) return;
       if (browser.bufferedAmount + frameSize(data) > MAX_BYTES) return stop("slow_client", 1013, "Slow client");
+      if (negotiateCache && !binary && frameSize(data) < 64 && data.toString() === '{"type":"pong"}') {
+        negotiateCache = false;
+        const cacheKey = createHmac("sha256", cacheSeed)
+          .update(JSON.stringify(["lens-cache-v1", session.deviceId, session.sessionId, session.keyEpoch]))
+          .digest("hex");
+        browser.send(JSON.stringify({ type: "pong", cacheKey }));
+        return;
+      }
       browser.send(data, { binary });
     });
     await once(lens, "open");
@@ -252,6 +266,8 @@ function bridgeSocket(
   browser.on("message", (data, binary) => {
     if (closed) return;
     const trace = sendTrace(data, binary);
+    const initial = firstFrame;
+    firstFrame = false;
     const size = frameSize(data);
     bytes += size;
     if (++count > 256 || bytes > MAX_BYTES) {
@@ -264,6 +280,12 @@ function bridgeSocket(
         if (closed || !await stillOwner() || !lens) return;
         if (lens.bufferedAmount + size > MAX_BYTES) return stop("lens_busy", 1013, "Lens busy");
         unregister.touchActivity();
+        if (initial && !binary && size <= 1024) {
+          try {
+            const ping = JSON.parse(data.toString());
+            negotiateCache = ping?.type === "ping" && ping.replica === 1;
+          } catch { /* The Lens peer handles malformed frames. */ }
+        }
         lens.send(data, { binary });
         forwarded = true;
         count--;
