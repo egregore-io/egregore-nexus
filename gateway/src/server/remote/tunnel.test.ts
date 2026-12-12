@@ -362,6 +362,9 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
       const pong = JSON.parse((await reply)[0].toString());
       expect(pong.type).toBe("pong");
       expect(typeof pong.cacheKey === "string" && /^[a-f0-9]{64}$/.test(pong.cacheKey)).toBe(true);
+      const heartbeat = once(ws, "message");
+      ws.send(JSON.stringify({ type: "ping", replica: 1 }));
+      expect(JSON.parse((await heartbeat)[0].toString())).toEqual({ type: "pong" });
       return pong.cacheKey;
     }
     const first = await join();
