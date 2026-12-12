@@ -237,8 +237,9 @@ async fn retires_uncertain_prompt_when_later_agent_session_turn_exists() {
     store
         .conn
         .execute(
-            "INSERT INTO agent_session_turns (id, session_id, status, started_at, updated_at, finalized_at) \
-             VALUES ('turn_later', 's_trisha', 'finalized', ?1, ?1, ?1)",
+            "INSERT INTO agent_session_turns \
+             (id, session_id, status, first_stream_event_id, last_stream_event_id, started_at, updated_at, finalized_at) \
+             VALUES ('turn_later', 's_trisha', 'finalized', 1, 2, ?1, ?1, ?1)",
             libsql::params![turn_ts],
         )
         .await
