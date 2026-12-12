@@ -36,7 +36,8 @@ describe("T-1300 Lens return from Nexus", () => {
     expect(createHash("sha256").update(svg).digest("hex")).toBe(
       "c6fa703a6c4c0df752f21fb09e3f3a0d33ef79ccc523b93db3539002ab37e53d",
     );
-    expect(document.querySelector("img")).toHaveAttribute("src", icon);
+    expect(document.querySelector("img")).toHaveAttribute("src", "/lens-1c-i.png");
+    expect(document.head.querySelector('link[rel="apple-touch-icon"]')).toHaveAttribute("href", "/lens-1c-i.png");
   }
 
   it("uses the existing owner passkey ceremony and a fixed return path", async () => {

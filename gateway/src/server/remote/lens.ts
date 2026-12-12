@@ -9,6 +9,7 @@ import { Readable } from "node:stream";
 import type { Client } from "@libsql/client";
 import WebSocket, { type RawData } from "ws";
 
+import { lensLogo } from "../../shared/lensLogo";
 import { extractDeviceTokenFromRequest } from "../devices/auth";
 import { sharedDeviceSessionHub, type DeviceSessionHub } from "../devices/sessionHub";
 import { resolveActiveDeviceSession, type ResolvedDeviceSession } from "../devices/store";
@@ -23,6 +24,33 @@ const privateHeaders = {
   "cross-origin-resource-policy": "same-origin",
 };
 type Store = () => Client | undefined | Promise<Client | undefined>;
+
+function acceptsGzip(request: Request): boolean {
+  return (request.headers.get("accept-encoding") ?? "").split(",").some((item) => {
+    const gzip = /^gzip(?:\s*;\s*q=(0\.\d{1,3}|1(?:\.0{1,3})?))?$/i.exec(item.trim());
+    return gzip !== null && Number(gzip[1] ?? 1) > 0;
+  });
+}
+
+function lensUnavailable(status: 403 | 503): Response {
+  const offline = status === 503;
+  const title = offline ? "Lens offline" : "Owner passkey required";
+  const message = offline
+    ? "Open Lens on your desktop and enable mobile access."
+    : "Sign in with a paired Nexus owner passkey to open this workspace.";
+  return new Response(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark"><title>${title}</title>
+    <link rel="icon" href="${lensLogo}" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="/lens-1c-i.png">
+    <style>
+      body{margin:0;background:black;color:white;font:1rem/1.5 system-ui;display:grid;place-items:center;min-height:100dvh}
+      main{padding:24px;text-align:center;max-width:320px}h1{font-size:1.875rem;letter-spacing:-.03em}
+      a{display:block;background:white;color:black;border-radius:12px;padding:12px;font-weight:600;text-decoration:none}
+    </style>
+    <main><img src="/lens-1c-i.png" width="88" height="88" alt="Lens"><h1>${title}</h1>
+    <p>${message}</p><a href="${offline ? "/lens/" : login}">${offline ? "Try again" : "Sign in"}</a></main>`,
+    { status, headers: { ...privateHeaders, "content-type": "text/html; charset=utf-8" } });
+}
 
 // Same-user, opt-in Lens service. Never fall back to a TCP host or a relative path.
 async function lensSocket(env: NodeJS.ProcessEnv): Promise<string> {
@@ -60,7 +88,9 @@ export async function serveLens(
 ): Promise<Response> {
   const { pathname } = new URL(request.url);
   const session = await authorize(request, origin, store);
-  if (session === 401 && (pathname === "/lens/" || pathname === "/lens")) {
+  const entry = pathname === "/lens/" || pathname === "/lens";
+  if (entry && session === 403) return lensUnavailable(403);
+  if (entry && session === 401) {
     return new Response(null, { status: 303, headers: { ...privateHeaders, location: login } });
   }
   if (typeof session === "number") {
@@ -87,7 +117,18 @@ export async function serveLens(
         for (const key of ["content-type", "content-length"]) {
           if (res.headers[key]) headers.set(key, res.headers[key]);
         }
-        const body = request.method === "HEAD" ? null : Readable.toWeb(res) as ReadableStream<Uint8Array>;
+        let body = request.method === "HEAD" ? null : Readable.toWeb(res) as ReadableStream<Uint8Array<ArrayBuffer>>;
+        // The relay chunks HTTP but caps its outstanding bytes. Compress large
+        // Vite assets in flight, without buffering a whole bundle or lifting limits.
+        if (/\.(?:[cm]?js|css|html|json|svg|wasm)$/i.test(pathname) &&
+            Number(res.headers["content-length"] ?? Infinity) >= 1024) {
+          headers.set("vary", "Accept-Encoding");
+          if (acceptsGzip(request)) {
+            headers.delete("content-length");
+            headers.set("content-encoding", "gzip");
+            if (body) body = body.pipeThrough(new CompressionStream("gzip"));
+          }
+        }
         resolve(new Response(body, { headers }));
       });
       upstream.once("timeout", () => upstream.destroy(Error("Lens timeout")));
@@ -95,11 +136,7 @@ export async function serveLens(
       upstream.end();
     });
   } catch {
-    return new Response(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
-      <meta name="color-scheme" content="dark"><title>Lens offline</title>
-      <main style="font:1rem system-ui;padding:2rem"><h1>Lens offline</h1>
-      <p>Open Lens on your desktop and enable mobile access.</p><a href="/lens/">Try again</a></main>`,
-      { status: 503, headers: { ...privateHeaders, "content-type": "text/html; charset=utf-8" } });
+    return entry ? lensUnavailable(503) : new Response(null, { status: 503, headers: privateHeaders });
   }
 }
 

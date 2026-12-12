@@ -399,7 +399,7 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
     const offline = await get("/lens/", { cookie });
     expect(offline.status).toBe(503);
     expect(offline.body).toContain('<link rel="icon" href="data:image/svg+xml,');
-    expect(offline.body).toContain('<img src="data:image/svg+xml,');
+    expect(offline.body).toContain('<img src="/lens-1c-i.png"');
     expect((await fetch(`http://127.0.0.1:${h.nodePort}/lens/`, { headers: { cookie } })).status).toBe(404);
   });
 

@@ -27,6 +27,7 @@ import {
   type DeviceRole,
 } from "@shared/devicePolicy";
 import { qk } from "@shared/queryKeys";
+import { lensLogo } from "@shared/lensLogo";
 import { cn } from "@shared/ui";
 
 export type LoginTab = "device";
@@ -35,6 +36,16 @@ export type LoginTab = "device";
 export function isLensLogin() {
   return typeof window !== "undefined" &&
     new URLSearchParams(window.location.search).get("returnTo") === "/lens/";
+}
+
+function LensBrand() {
+  return (
+    <div className="flex min-h-[60px] items-center gap-2 self-start text-[23px] font-semibold tracking-tight">
+      <link rel="icon" href={lensLogo} type="image/svg+xml" />
+      <link rel="apple-touch-icon" href="/lens-1c-i.png" />
+      <img src="/lens-1c-i.png" width={34} height={34} alt="" /> Lens
+    </div>
+  );
 }
 
 export interface LoginPageProps {
@@ -383,28 +394,26 @@ export function LoginPage({
     return (
       <main className="fixed inset-0 overflow-auto bg-bg-primary text-text-normal">
         <div className="mx-auto flex min-h-full max-w-[460px] flex-col items-center px-6 pt-[calc(env(safe-area-inset-top)+8px)] pb-[calc(env(safe-area-inset-bottom)+28px)]">
-          <div className="flex min-h-[60px] items-center gap-2 self-start text-[23px] font-semibold tracking-tight">
-            <img src="/egregore-sigil.svg" width={34} alt="" /> Lens
-          </div>
+          <LensBrand />
           <section className="my-auto flex max-w-[290px] flex-col items-center py-6 text-center">
             {revoked ? <ShieldX size={44} /> : unpaired ? <ScanLine size={44} /> :
-              <img src="/egregore-sigil.svg" width={88} alt="" />}
-            <h1 className="mt-5 mb-2 text-[30px] font-semibold tracking-tight">
+              <img src="/lens-1c-i.png" width={88} height={88} alt="" />}
+            <h1 className="mt-5 mb-2 text-[30px] font-semibold tracking-[-0.035em]">
               {revoked ? "Access revoked" : unpaired ? "Pair this phone" : "Open Lens"}
             </h1>
-            <p className="text-base text-text-read">
+            <p className="text-base text-text-normal/65 text-pretty">
               {revoked ? "This passkey is no longer active. Pair this phone again to continue."
                 : unpaired ? "In Nexus, open Devices on your desktop and approve this phone as an owner."
                 : "Use your passkey to open this workspace on your phone."}
             </p>
           </section>
-          <div className="flex w-full items-center gap-3 px-1 py-4 text-[13px]">
+          <div className="flex w-full items-center gap-2.5 px-1 py-4 text-[13px]">
             <Monitor size={22} />
             <div className="min-w-0 flex-1">
               <p className="truncate text-base font-medium">{ownerNameMeta ? `${ownerNameMeta}’s desktop` : "Your desktop"}</p>
-              <p className="text-text-muted">Nexus relay</p>
+              <p className="text-text-normal/65">Nexus relay</p>
             </div>
-            {ownerEnrolled !== null && <><span className="size-2 rounded-full bg-online" />Online</>}
+            {ownerEnrolled !== null && <><span className="size-[7px] rounded-full bg-online" />Online</>}
           </div>
           {(!webAuthnAvailable || deviceError) && (
             <p role="alert" className="mb-4 text-sm text-alert">
@@ -446,6 +455,7 @@ export function LoginPage({
         data-login-card=""
         className="w-[440px] max-w-[calc(100vw-2rem)] rounded-btn border border-border-subtle bg-bg-secondary p-7 shadow-[var(--lens-shadow-elevated)] max-sm:max-w-full max-sm:border-0 max-sm:bg-transparent max-sm:px-1 max-sm:shadow-none"
       >
+        {isLensLogin() && <LensBrand />}
         <h1 className="mb-4 text-[15px] font-semibold text-text-normal">
           {isOwnerIntent ? "Claim ownership with a passkey" : "Sign in with passkey"}
         </h1>
