@@ -263,7 +263,13 @@ async fn execute(
         return send(tx, &who, &p, channel, ephemeral, now, ttl).await;
     }
     if ephemeral && op == "receive" {
-        let mut rows=tx.query("SELECT seq,envelope,expires FROM bus_latest WHERE channel=?1 AND seq>?2 ORDER BY seq LIMIT ?3",params![channel,cursor,limit]).await?;
+        let mut rows = tx
+            .query(
+                "SELECT seq,envelope,expires FROM bus_latest WHERE channel=?1 AND seq>?2
+             AND (audience IS NULL OR audience=?4) ORDER BY seq LIMIT ?3",
+                params![channel, cursor, limit, who.owner],
+            )
+            .await?;
         let mut values = vec![];
         let mut last = cursor;
         let mut bytes = 0;
@@ -409,7 +415,7 @@ async fn send(
             retain = retain.max(effective);
             v["ttlMs"] = json!(effective);
             // Compatibility messages have per-recipient metadata, the envelope ID stays shared.
-            let (local, state, capsule) = if runtime.is_some() {
+            let (local, state, mut capsule) = if runtime.is_some() {
                 let local = new_message_id().0;
                 let adapter = who
                     .adapter
@@ -420,6 +426,7 @@ async fn send(
             } else {
                 (id.clone(), "queued", json!({"busEnvelope":v}))
             };
+            capsule["producer"] = json!(who.owner);
             tx.execute(
                 "INSERT INTO delivery_obligations
              (message_id,recipient_agent_id,payload_json,dedupe_key,state,created_at,updated_at,recipient_runtime_id)

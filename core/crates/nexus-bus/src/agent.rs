@@ -19,14 +19,17 @@ fn invalid(message: &str) -> ContractError {
     }
 }
 
-pub(crate) fn receipt_owner(caller: &Caller) -> String {
-    let id = caller
+pub(crate) fn producer(caller: &Caller) -> &str {
+    caller
         .agent_id
         .as_ref()
         .map(|a| a.0.as_str())
         .or(caller.principal_id.as_deref())
-        .unwrap_or(&caller.session.0);
-    format!("native:{id}")
+        .unwrap_or(&caller.session.0)
+}
+
+pub(crate) fn receipt_owner(caller: &Caller) -> String {
+    format!("native:{}", producer(caller))
 }
 
 /// Render an opaque agent payload only at the native consumer boundary.

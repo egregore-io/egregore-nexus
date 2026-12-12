@@ -90,3 +90,7 @@ a new delivery ID, position and expiry. Discard removes entries immediately.
 Retention expires dead letters after 24 hours. Use `action:"expire"` for an
 explicitly audited early expiry. Mutations require IDs or explicit `"all":true`,
 never both. An old ACK cannot remove a requeued delivery.
+
+Registered local publishers can read `sys.delivery.expired` for their own
+timeout notices. Each carries the original message ID, destination and reason,
+not the application payload or headers. These values expire after 24 hours.

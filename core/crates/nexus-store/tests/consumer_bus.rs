@@ -8,19 +8,32 @@ async fn t1293_timeout_notice_is_private_and_never_contains_application_bytes() 
     for name in ["publisher", "worker", "other"] {
         call(&db, name, "register", json!({}), 1).await;
     }
-    let sent = call(&db,"publisher","send",json!({
-        "to":"worker","payload":"AP+A","headers":{"custom":"private"},"ttlMs":5
-    }),2).await;
-    let selector=json!({"channel":"sys.delivery.expired"});
-    let notice=call(&db,"publisher","receive",selector.clone(),7).await;
-    let row=&notice["deliveries"][0];
-    assert_eq!(row["messageId"],sent["id"]);
-    assert_eq!(row["destination"],"worker");
-    assert_eq!(row["reason"],"timeout");
-    assert_eq!(row["payload"],"");
+    let sent = call(
+        &db,
+        "publisher",
+        "send",
+        json!({
+            "to":"worker","payload":"AP+A","headers":{"custom":"private"},"ttlMs":5
+        }),
+        2,
+    )
+    .await;
+    let selector = json!({"channel":"sys.delivery.expired"});
+    let notice = call(&db, "publisher", "receive", selector.clone(), 7).await;
+    let row = &notice["deliveries"][0];
+    assert_eq!(row["messageId"], sent["id"]);
+    assert_eq!(row["destination"], "worker");
+    assert_eq!(row["reason"], "timeout");
+    assert_eq!(row["payload"], "");
     assert!(row.get("headers").is_none());
-    assert_eq!(call(&db,"other","receive",selector.clone(),7).await["deliveries"],json!([]));
-    assert_eq!(call(&db,"publisher","receive",selector,7+86_400_000).await["deliveries"],json!([]));
+    assert_eq!(
+        call(&db, "other", "receive", selector.clone(), 7).await["deliveries"],
+        json!([])
+    );
+    assert_eq!(
+        call(&db, "publisher", "receive", selector, 7 + 86_400_000).await["deliveries"],
+        json!([])
+    );
 }
 
 #[tokio::test]

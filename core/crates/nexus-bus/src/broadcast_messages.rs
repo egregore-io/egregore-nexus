@@ -185,6 +185,7 @@ pub(crate) async fn broadcast_messages(
         let mut capsule = serde_json::json!({
             "message": msg,
             "deliveryTiming": delivery_timing,
+            "producer": crate::agent::producer(caller),
         });
         if let Some(envelope) = bus_envelope {
             if let Some(key) = idempotency_key.filter(|k| k.starts_with("bus:")) {
@@ -230,13 +231,14 @@ pub(crate) async fn broadcast_messages(
             // A legacy publish has a text body. Convert it at the producer boundary;
             // the durable bus treats the envelope as opaque from here on. The
             // allocation trigger applies each consumer's own default TTL.
-            let payload = serde_json::json!({"busEnvelope":{
-                "id": msg.id.0, "messageId": msg.id.0, "origin": msg.from,
-                "channel": spec.topic_name, "acceptedAt": created_at,
-                "contentType": "text/plain; charset=utf-8",
-                "payload": STANDARD.encode(msg.body.as_bytes()),
-            }})
-            .to_string();
+            let payload =
+                serde_json::json!({"producer":crate::agent::producer(caller),"busEnvelope":{
+                    "id": msg.id.0, "messageId": msg.id.0, "origin": msg.from,
+                    "channel": spec.topic_name, "acceptedAt": created_at,
+                    "contentType": "text/plain; charset=utf-8",
+                    "payload": STANDARD.encode(msg.body.as_bytes()),
+                }})
+                .to_string();
             batch.extend(pull_consumers.iter().map(|id| NewDeliveryObligation {
                 message_id: msg.id.0.clone(),
                 recipient_agent_id: id.clone(),

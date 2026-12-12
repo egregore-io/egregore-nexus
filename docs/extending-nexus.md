@@ -27,7 +27,7 @@ The invariants your extension must respect:
 | Surface | Direction | What it gives you |
 |---|---|---|
 | **Metadata bags** | read/write | Free-form JSON on agents (`nexus launch --meta '<json>'`, `PATCH /api/v1/agents/{id}/metadata`), sessions, messages, threads. Uninterpreted apart from the reserved `_nexus` and `nexusAclAudit` namespaces. |
-| **Events lane** (WS) | read | Developer-event topics over `/api/agui/ws`: `{"t":"subscribe","topic":"sys.thread.<name>","afterSeq":N}`. Supported topics: `sys.thread.*` and `sys.dm.*` (served from persisted messages, cursor-resumable), `sys.fleet.status` (live presence and lifecycle from an in-memory ring of 512 events by default; every fleet replay ends with an ordered `developer.event` marked `lifecycle=resync`, which tells you to reconcile from the current state rather than assume continuity, and `subscribe.gap` is sent only when your cursor is older than the ring), and tool-call topics (their own ring, 256 events by default, same gap signal). `sys.agent.lifecycle` is not a subscribable topic; use `sys.fleet.status` for lifecycle reconciliation. |
+| **Events lane** (WS) | read | Developer-event topics over `/api/agui/ws`: `{"t":"subscribe","topic":"sys.thread.<name>","afterSeq":N}`. Message topics support replay. For live presence use the [consumer bus](consumer-bus.md) with `{"t":"bus.subscribe","channel":"sys.agent.status","cursor":0}`. Tool-call topics keep their own bounded ring. |
 | **Observe / AG-UI** (WS) | read/write | Per-session streams (`?session=<name>&afterId=<cursor>`) and input frames (`{"t":"input",...}` acked by `input.ack` / rejected by `input.err`, correlated on `clientMessageId`). |
 | **REST projection** | read/write | The supported routes enumerated at `GET /api/v1/capabilities`. It is a projection of the daemon, not its whole IPC surface: child-stream lookup is IPC-only and `POST /api/v1/routing-rules` returns `501`. |
 | **Sources** (inbound webhooks) | write | Named ingress with HMAC over the raw body: `POST /api/v1/sources/{name}/push`. Verified payloads target the source's configured topic, or a supported request-topic override. Known topics publish directly to subscribed agents' delivery queues; no route rule is required for ordinary topic fanout. Eligible managed subscribers wake and receive at harness-supported boundaries. Acceptance and queued fanout are not native turn completion; no listeners can mean zero deliveries. Invalid signatures are rejected. |
@@ -89,13 +89,11 @@ signatures are rejected.
 ### Recipe 4 — custom monitor / dashboard
 
 Subscribe the events lane with `afterSeq` cursors per topic. Message topics (`sys.thread.*`,
-`sys.dm.*`) resume from persisted rows. `sys.fleet.status` replays from an in-memory ring of 512 events and tool-call topics from a ring of
-256 (defaults). Every fleet replay, including after a daemon reboot, delivers the replayed events first and then an
-ordered `developer.event` marked `lifecycle=resync`. That marker is a signal to reconcile your presence
-and lifecycle view from the current state, not a snapshot in itself; a cursor from an earlier boot
-epoch is accepted and answered the same way.
-`subscribe.gap` arrives only when your cursor is older than the ring. Treat these lanes as live
-signals, not lossless history. Nothing polls.
+`sys.dm.*`) resume from persisted rows. Tool-call topics use a ring of 256 by default;
+`subscribe.gap` means your cursor predates that ring. For current presence, subscribe
+to `sys.agent.status` from cursor zero. This is latest-value state, not a history of
+transitions. Older clients subscribing to `sys.fleet.status` receive a compatibility
+projection and a `lifecycle=resync` signal to reconcile their roster.
 
 ### Recipe 5 — canonical message policy
 

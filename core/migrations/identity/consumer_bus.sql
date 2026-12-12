@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS bus_channels(
   owner TEXT NOT NULL, project TEXT, created_at INTEGER
 );
 INSERT OR IGNORE INTO bus_channels(channel,kind,owner) VALUES
+ ('sys.delivery.expired','ephemeral','system'),
  ('sys.agent.status','ephemeral','system'), ('sys.agent.lifecycle','ephemeral','system'),
  ('sys.link.status','ephemeral','system'), ('sys.runtime.model','ephemeral','system');
 CREATE TABLE IF NOT EXISTS bus_subscribers(
@@ -39,9 +40,23 @@ CREATE INDEX IF NOT EXISTS bus_dead_by_owner ON bus_dead(consumer,seq);
 CREATE INDEX IF NOT EXISTS bus_dead_by_time ON bus_dead(expired);
 CREATE TABLE IF NOT EXISTS bus_latest(
   seq INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, k TEXT NOT NULL,
-  envelope TEXT NOT NULL, expires INTEGER NOT NULL, UNIQUE(channel,k)
+  envelope TEXT NOT NULL, expires INTEGER NOT NULL, audience TEXT, UNIQUE(channel,k)
 );
 CREATE INDEX IF NOT EXISTS bus_latest_expire ON bus_latest(expires);
+CREATE INDEX IF NOT EXISTS bus_latest_channel ON bus_latest(channel,seq);
+-- The producer identity belongs to the admission capsule, never to a client header.
+-- A timeout notice carries no application content and cannot itself dead-letter.
+CREATE TRIGGER IF NOT EXISTS bus_expiry_notice AFTER INSERT ON bus_dead
+BEGIN
+  INSERT INTO bus_latest(channel,k,envelope,expires,audience)
+  SELECT 'sys.delivery.expired', NEW.id,
+    json_object('channel','sys.delivery.expired','key',NEW.id,'origin','nexus',
+       'payload','','acceptedAt',NEW.expired,'messageId',NEW.envelope_id,
+       'destination',coalesce(json_extract(NEW.capsule,'$.busEnvelope.to'),
+         (SELECT name FROM bus_consumers WHERE consumer=NEW.consumer),NEW.consumer),
+       'reason',NEW.reason),NEW.expired+86400000,json_extract(NEW.capsule,'$.producer')
+  WHERE EXISTS (SELECT 1 FROM bus_consumers WHERE owner=json_extract(NEW.capsule,'$.producer'));
+END;
 CREATE TABLE IF NOT EXISTS bus_receipts(
   owner TEXT NOT NULL, k TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL,
   expires INTEGER NOT NULL, PRIMARY KEY(owner,k)
