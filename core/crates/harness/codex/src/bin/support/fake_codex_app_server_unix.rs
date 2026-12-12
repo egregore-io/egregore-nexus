@@ -532,7 +532,15 @@ where
                 let active_writer = std::env::var("FAKE_CODEX_UNARCHIVE_ACTIVE_WRITER_FILE")
                     .ok()
                     .is_some_and(|p| std::path::Path::new(&p).exists());
-                if fail {
+                let not_archived = std::env::var("FAKE_CODEX_UNARCHIVE_NOT_ARCHIVED_FILE")
+                    .ok()
+                    .is_some_and(|p| std::path::Path::new(&p).exists());
+                let stall = std::env::var("FAKE_CODEX_UNARCHIVE_STALL_FILE")
+                    .ok()
+                    .is_some_and(|p| std::path::Path::new(&p).exists());
+                if stall {
+                    // Simulate a hung thread/unarchive (T-1285: request timed out).
+                } else if fail {
                     let _ = out_tx.send(error_frame_with_code(
                         &id,
                         -32001,
@@ -544,6 +552,13 @@ where
                         &id,
                         -32600,
                         &format!("thread {thread_id} already has an active writer"),
+                        None,
+                    ));
+                } else if not_archived {
+                    let _ = out_tx.send(error_frame_with_code(
+                        &id,
+                        -32600,
+                        &format!("no archived rollout found for thread {thread_id}"),
                         None,
                     ));
                 } else {

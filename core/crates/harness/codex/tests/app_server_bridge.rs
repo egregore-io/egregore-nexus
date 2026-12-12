@@ -6223,3 +6223,378 @@ async fn t1273_active_writer_on_unarchive_settles_restoration_obligation_and_del
     bridge1.finalize_for_shutdown().await;
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn t1285_unarchive_not_archived_error_settles_obligation_and_resumes_bob() {
+    let root = tempdir("t1285-not-archived");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("cwd");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    std::fs::create_dir_all(codex_home.join("sessions/2026/07/13")).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    // Exact Bob thread id and live rollout layout under codex_home/sessions/ (NOT archived).
+    let tid = "019f575c-727f-77c0-a93d-65d4c1181537";
+    let live_rollout = codex_home
+        .join("sessions/2026/07/13")
+        .join(format!("rollout-2026-07-13T01-25-04-{tid}.jsonl"));
+    std::fs::write(
+        &live_rollout,
+        format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid}\"}}}}\n"),
+    )
+    .unwrap();
+
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let unarchive_fail = root.join("unarchive-fail");
+    let not_archived_file = root.join("unarchive-not-archived");
+    std::fs::write(&unarchive_fail, b"fail").unwrap();
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let bridge1 = CodexBridge::new();
+    let s_anchor = SessionId("s_t1285_anchor".into());
+    bridge1
+        .launch_with_options(
+            s_anchor.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[
+                    ("FAKE_CODEX_UNARCHIVE_FAIL_FILE", unarchive_fail.to_str().unwrap()),
+                    ("FAKE_CODEX_UNARCHIVE_NOT_ARCHIVED_FILE", not_archived_file.to_str().unwrap()),
+                ],
+                "anchor",
+                &s_anchor.0,
+                "key-anchor",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch anchor");
+    let server_pid = bridge1.process_ledger(&s_anchor).unwrap().os_pid;
+
+    let bare = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "bare-t1285")
+        .await
+        .unwrap();
+    bare.thread_resume(tid).await.unwrap();
+    drop(bare);
+
+    // Step 1: seed an unresolved archive restoration obligation.
+    let bridge2 = CodexBridge::new();
+    let s_bob = SessionId("s_t1285_bob".into());
+    let _ = bridge2
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-bob-t1285",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("initial unarchive failure must retain obligation");
+    assert!(bridge2.has_pending_archive_restoration(
+        Some(server_pid),
+        &shared_dir.join("codex.sock"),
+        tid
+    ));
+
+    // Step 2: switch to "no archived rollout found" -> must settle stale obligation and resume Bob!
+    std::fs::remove_file(&unarchive_fail).unwrap();
+    std::fs::write(&not_archived_file, b"1").unwrap();
+    bridge2
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-bob-t1285",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("T-1285: not-archived error with live rollout must settle obligation and resume Bob");
+
+    assert!(
+        !bridge2.has_pending_archive_restoration(
+            Some(server_pid),
+            &shared_dir.join("codex.sock"),
+            tid
+        ),
+        "settled obligation must be cleared"
+    );
+
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn t1285_unarchive_timeout_with_live_rollout_settles_obligation_and_resumes_bob() {
+    let root = tempdir("t1285-timeout-live");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("cwd");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    std::fs::create_dir_all(codex_home.join("sessions/2026/07/13")).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let tid = "019f575c-727f-77c0-a93d-65d4c1181537";
+    let live_rollout = codex_home
+        .join("sessions/2026/07/13")
+        .join(format!("rollout-2026-07-13T01-25-04-{tid}.jsonl"));
+    std::fs::write(
+        &live_rollout,
+        format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid}\"}}}}\n"),
+    )
+    .unwrap();
+
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let unarchive_fail = root.join("unarchive-fail");
+    let unarchive_stall = root.join("unarchive-stall");
+    std::fs::write(&unarchive_fail, b"fail").unwrap();
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    // Shorten restoration unarchive timeout for fast deterministic test.
+    unsafe {
+        std::env::set_var("NEXUS_CODEX_RESTORATION_UNARCHIVE_TIMEOUT_MS", "500");
+    }
+
+    let bridge1 = CodexBridge::new();
+    let s_anchor = SessionId("s_t1285_to_anchor".into());
+    bridge1
+        .launch_with_options(
+            s_anchor.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[
+                    ("FAKE_CODEX_UNARCHIVE_FAIL_FILE", unarchive_fail.to_str().unwrap()),
+                    ("FAKE_CODEX_UNARCHIVE_STALL_FILE", unarchive_stall.to_str().unwrap()),
+                ],
+                "anchor",
+                &s_anchor.0,
+                "key-anchor-to",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch anchor");
+    let server_pid = bridge1.process_ledger(&s_anchor).unwrap().os_pid;
+
+    let bare = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "bare-t1285-to")
+        .await
+        .unwrap();
+    bare.thread_resume(tid).await.unwrap();
+    drop(bare);
+
+    let bridge2 = CodexBridge::new();
+    let s_bob = SessionId("s_t1285_to_bob".into());
+    let _ = bridge2
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-bob-t1285-to",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("initial unarchive failure must retain obligation");
+
+    // Now thread/unarchive hangs/times out while rollout is live in sessions/ and NOT archived.
+    std::fs::remove_file(&unarchive_fail).unwrap();
+    std::fs::write(&unarchive_stall, b"1").unwrap();
+    bridge2
+        .launch_with_options(
+            s_bob.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[],
+                "bob",
+                &s_bob.0,
+                "key-bob-t1285-to",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(tid.into()),
+                runtime_store: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("T-1285: unarchive timeout with live non-archived rollout must settle obligation and resume Bob");
+
+    assert!(!bridge2.has_pending_archive_restoration(
+        Some(server_pid),
+        &shared_dir.join("codex.sock"),
+        tid
+    ));
+
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn t1285_persistent_unarchive_failure_without_live_rollout_clears_with_terminal_error() {
+    let root = tempdir("t1285-terminal-cap");
+    let shared_dir = root.join("codex-app-server");
+    let codex_home = root.join("codex-home");
+    let cwd = root.join("cwd");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    std::fs::create_dir_all(codex_home.join("archived_sessions")).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    // Thread is STILL archived (rollout in archived_sessions/, NOT in sessions/).
+    let tid = "019f575c-t1285-archived";
+    std::fs::write(
+        codex_home
+            .join("archived_sessions")
+            .join(format!("rollout-2026-07-13T01-25-04-{tid}.jsonl")),
+        format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid}\"}}}}\n"),
+    )
+    .unwrap();
+
+    let req_log = root.join("requests.jsonl");
+    let effective_probe = root.join("effective.json");
+    let unarchive_fail = root.join("unarchive-fail");
+    std::fs::write(&unarchive_fail, b"fail").unwrap();
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let bridge1 = CodexBridge::new();
+    let s_anchor = SessionId("s_t1285_cap_anchor".into());
+    bridge1
+        .launch_with_options(
+            s_anchor.clone(),
+            t997_agent_opts(
+                &shared_dir,
+                &codex_home,
+                &cwd,
+                &req_log,
+                &effective_probe,
+                &[("FAKE_CODEX_UNARCHIVE_FAIL_FILE", unarchive_fail.to_str().unwrap())],
+                "anchor",
+                &s_anchor.0,
+                "key-anchor-cap",
+            ),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch anchor");
+    let server_pid = bridge1.process_ledger(&s_anchor).unwrap().os_pid;
+
+    let bare = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "bare-t1285-cap")
+        .await
+        .unwrap();
+    bare.thread_resume(tid).await.unwrap();
+    drop(bare);
+
+    let bridge2 = CodexBridge::new();
+    let s_bob = SessionId("s_t1285_cap_bob".into());
+    let mut last_err = String::new();
+    for _attempt in 1..=3 {
+        let err = bridge2
+            .launch_with_options(
+                s_bob.clone(),
+                t997_agent_opts(
+                    &shared_dir,
+                    &codex_home,
+                    &cwd,
+                    &req_log,
+                    &effective_probe,
+                    &[],
+                    "bob",
+                    &s_bob.0,
+                    "key-bob-t1285-cap",
+                ),
+                Arc::new(RecSink::default()),
+                BridgeLaunchOptions {
+                    known_thread_id: Some(tid.into()),
+                    runtime_store: Some(store.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("persistent unarchive failure must fail");
+        last_err = err.to_string();
+    }
+    assert!(
+        last_err.contains("terminally") && last_err.contains("cleared"),
+        "bounded retry cap must return clear terminal error and clear stale obligation; got: {last_err}"
+    );
+    assert!(
+        !bridge2.has_pending_archive_restoration(
+            Some(server_pid),
+            &shared_dir.join("codex.sock"),
+            tid
+        ),
+        "after terminal failure, stale obligation must be cleared instead of blocking forever"
+    );
+
+    bridge2.finalize_for_shutdown().await;
+    bridge1.finalize_for_shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
