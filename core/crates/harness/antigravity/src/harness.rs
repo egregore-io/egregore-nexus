@@ -276,6 +276,22 @@ impl AntigravityAdapter {
         &self.command
     }
 
+    async fn start_checked(&self) -> Result<(), NexusError> {
+        if let Some(error) = &self.preparation_error {
+            return Err(NexusError::Adapter(error.clone()));
+        }
+        // Invalid is terminal during revival: never fall back to a new session on refusal.
+        crate::check_account(
+            &self.command.program,
+            self.command.cwd.as_deref().map(Path::new),
+            &self.command.env,
+            &self.stripped_env,
+        )
+        .await
+        .map_err(NexusError::Invalid)?;
+        self.engine.spawn_and_initialize(&self.command).await
+    }
+
     /// Ambient environment variable names stripped before applying [`HarnessCommand::env`].
     pub fn stripped_env(&self) -> &[String] {
         &self.stripped_env
@@ -453,10 +469,7 @@ impl Adapter for AntigravityAdapter {
     }
 
     async fn open_session(&self) -> Result<(), NexusError> {
-        if let Some(error) = &self.preparation_error {
-            return Err(NexusError::Adapter(error.clone()));
-        }
-        self.engine.spawn_and_initialize(&self.command).await?;
+        self.start_checked().await?;
         self.engine
             .new_session(self.ctx.cwd.as_deref(), &self.ctx)
             .await?;
@@ -465,10 +478,7 @@ impl Adapter for AntigravityAdapter {
     }
 
     async fn resume(&self, resume_key: &str) -> Result<(), NexusError> {
-        if let Some(error) = &self.preparation_error {
-            return Err(NexusError::Adapter(error.clone()));
-        }
-        self.engine.spawn_and_initialize(&self.command).await?;
+        self.start_checked().await?;
         // Use `session/resume` exclusively: `agy acp` advertises
         // `agentCapabilities.sessionCapabilities.resume` and reopens the conversation silently
         // without replaying prior history turns. If the spawned server does not advertise

@@ -6,6 +6,8 @@
 //! native hooks/transcript bridge ([`native`]), runtime sidecar storage ([`storage`]), and
 //! registry installer ([`register`]).
 
+mod account;
+pub use account::check_account;
 pub mod harness;
 pub mod headed;
 pub mod native;

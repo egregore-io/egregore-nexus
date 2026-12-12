@@ -35,8 +35,9 @@ async fn t1291_check_before_headed_and_headless_launch_and_resume() {
         r#"#!/bin/sh
 if [ "$*" != "login --status" ]; then
     touch launched
-    exit 1
+    exec "$FAKE_AGY_ACP"
 fi
+test -z "$NEXUS_CLIENT_KEY" || exit 2
 echo probe >> probes
 cat status
 test ! -f fail
@@ -52,10 +53,21 @@ test ! -f fail
     env::set_var("NEXUS_AGY_EXPECTED_ACCOUNT", "work@example.com");
     let status = root.join("status");
     fs::write(&status, "Signed in as personal@example.com (consumer).\n").unwrap();
-    let adapter = AntigravityAdapter::new(LaunchCtx {
-        cwd: Some(root.to_str().unwrap().into()),
-        ..Default::default()
-    });
+    let make_adapter = || {
+        AntigravityAdapter::new(LaunchCtx {
+            cwd: Some(root.to_str().unwrap().into()),
+            env: vec![
+                (
+                    "FAKE_AGY_ACP".into(),
+                    env!("CARGO_BIN_EXE_nexus_model_fixture_acp").into(),
+                ),
+                ("FAKE_ACP_ADVERTISE_RESUME".into(), "1".into()),
+                ("NEXUS_CLIENT_KEY".into(), "fixture-marker".into()),
+            ],
+            ..Default::default()
+        })
+    };
+    let adapter = make_adapter();
     let message = "agy is signed in as personal@example.com, expected work@example.com: sign in as work@example.com";
     assert!(headed(root).await.unwrap_err().contains(message));
     for result in [
@@ -90,6 +102,12 @@ test ! -f fail
     assert!(headed(root).await.unwrap_err().contains("work@example.com"));
     fs::remove_file(root.join("fail")).unwrap();
     headed(root).await.unwrap();
+    adapter.open_session().await.unwrap();
+    adapter.kill().await;
+    let resumed = make_adapter();
+    resumed.resume("existing").await.unwrap();
+    resumed.kill().await;
+    assert!(root.join("launched").exists());
     env::set_var("NEXUS_AGY_EXPECTED_ACCOUNT", "");
     assert!(headed(root).await.is_err());
     env::remove_var("NEXUS_AGY_EXPECTED_ACCOUNT");

@@ -7276,6 +7276,26 @@ impl PtySupervisor {
             harness.agent_token(),
             harness.headed_runtime_kind(),
         );
+        let command = harness
+            .headed_pty_command(
+                &ContractHarnessIdentity {
+                    name: launch_label,
+                    project: t.project,
+                    client_key: t.client_key,
+                    agent,
+                },
+                nexus_exe,
+                harness_args,
+            )
+            .map_err(|e| PtyError::Spawn(format!("resolve {program} headed command: {e}")))?;
+        let (prog, mut args) = (command.program, command.args);
+        let prog = resolve_headed_harness_program(agent, program, &prog, Path::new(t.cwd))?;
+        // Check before capture_antigravity_binding can invalidate an existing turn owner.
+        if runtime == HeadedRuntimeKind::AntigravityNative {
+            nexus_harness_antigravity::check_account(&prog, Some(Path::new(t.cwd)), &[], &[])
+                .await
+                .map_err(PtyError::Spawn)?;
+        }
         let (claude_completion, antigravity_completion) = if register_completions {
             (
                 self.capture_claude_binding(t.session, runtime, harness_args),
@@ -7306,22 +7326,6 @@ impl PtySupervisor {
         };
         if runtime == HeadedRuntimeKind::ClaudeNative {
             seed_claude_trust(t.cwd);
-        }
-        let command = harness
-            .headed_pty_command(
-                &ContractHarnessIdentity {
-                    name: launch_label,
-                    project: t.project,
-                    client_key: t.client_key,
-                    agent,
-                },
-                nexus_exe,
-                harness_args,
-            )
-            .map_err(|e| PtyError::Spawn(format!("resolve {program} headed command: {e}")))?;
-        let (prog, mut args) = (command.program, command.args);
-        let prog = resolve_headed_harness_program(agent, program, &prog, Path::new(t.cwd))?;
-        if runtime == HeadedRuntimeKind::ClaudeNative {
             let paths = self
                 .prepare_claude_native_runtime_with_mcp_hub(
                     t.session,
