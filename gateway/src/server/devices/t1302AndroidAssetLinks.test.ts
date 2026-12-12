@@ -145,10 +145,7 @@ describe("T-1302 data-driven Gateway/Relay DAL and Android WebAuthn origin", () 
     }>;
     expect(gwBody).toEqual([
       {
-        relation: [
-          "delegate_permission/common.get_login_creds",
-          "delegate_permission/common.handle_all_urls",
-        ],
+        relation: ["delegate_permission/common.get_login_creds"],
         target: {
           namespace: "android_app",
           package_name: SAMPLE_PACKAGE,
@@ -224,7 +221,11 @@ describe("T-1302 data-driven Gateway/Relay DAL and Android WebAuthn origin", () 
 
     const entries = resolveConfiguredAndroidAppLinks({ env: {}, nexusHome });
     expect(entries).toEqual([
-      { packageName: SAMPLE_PACKAGE, sha256CertFingerprint: SAMPLE_FINGERPRINT },
+      {
+        packageName: SAMPLE_PACKAGE,
+        sha256CertFingerprint: SAMPLE_FINGERPRINT,
+        relations: ["delegate_permission/common.get_login_creds"],
+      },
     ]);
 
     const res = await serveWebconsoleStatic(
@@ -256,13 +257,34 @@ describe("T-1302 data-driven Gateway/Relay DAL and Android WebAuthn origin", () 
           { packageName: "com.example.*", sha256CertFingerprint: SAMPLE_FINGERPRINT },
           { packageName: SAMPLE_PACKAGE, sha256CertFingerprint: "*" },
           { packageName: "bad pkg", sha256CertFingerprint: SAMPLE_FINGERPRINT },
-          { packageName: SAMPLE_PACKAGE, sha256CertFingerprint: OTHER_FINGERPRINT },
+          { packageName: SAMPLE_PACKAGE, sha256CertFingerprint: SAMPLE_FINGERPRINT, relations: [] },
+          { packageName: SAMPLE_PACKAGE, sha256CertFingerprint: SAMPLE_FINGERPRINT, relations: ["*"] },
+          {
+            packageName: SAMPLE_PACKAGE,
+            sha256CertFingerprint: SAMPLE_FINGERPRINT,
+            relations: ["delegate_permission/common.arbitrary"],
+          },
+          {
+            packageName: SAMPLE_PACKAGE,
+            sha256CertFingerprint: OTHER_FINGERPRINT,
+            relations: [
+              "delegate_permission/common.get_login_creds",
+              "delegate_permission/common.handle_all_urls",
+            ],
+          },
         ]),
       },
       nexusHome,
     });
     expect(parsed).toEqual([
-      { packageName: SAMPLE_PACKAGE, sha256CertFingerprint: OTHER_FINGERPRINT },
+      {
+        packageName: SAMPLE_PACKAGE,
+        sha256CertFingerprint: OTHER_FINGERPRINT,
+        relations: [
+          "delegate_permission/common.get_login_creds",
+          "delegate_permission/common.handle_all_urls",
+        ],
+      },
     ]);
   });
 

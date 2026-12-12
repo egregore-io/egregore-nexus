@@ -5,6 +5,7 @@ import { isAbsolute, join } from "node:path";
 export interface AndroidAppLinkEntry {
   readonly packageName: string;
   readonly sha256CertFingerprint: string;
+  readonly relations?: readonly string[];
 }
 
 export interface AndroidAssetLinksStatement {
@@ -27,7 +28,11 @@ export const ANDROID_APP_LINKS_ENV = "NEXUS_ANDROID_APP_LINKS";
 export const ANDROID_APP_LINKS_DIR_ENV = "NEXUS_ANDROID_APP_LINKS_DIR";
 export const ANDROID_APP_LINKS_SUBDIR = "android-app-links.d";
 
-export const ANDROID_ASSET_LINK_RELATIONS: readonly string[] = Object.freeze([
+export const DEFAULT_ANDROID_ASSET_LINK_RELATIONS: readonly string[] = Object.freeze([
+  "delegate_permission/common.get_login_creds",
+]);
+
+export const ALLOWED_ANDROID_ASSET_LINK_RELATIONS: ReadonlySet<string> = new Set([
   "delegate_permission/common.get_login_creds",
   "delegate_permission/common.handle_all_urls",
 ]);
@@ -67,9 +72,28 @@ export function isValidAndroidApkKeyHashOrigin(origin: string): boolean {
   return typeof origin === "string" && ANDROID_APK_KEY_HASH_ORIGIN_RE.test(origin);
 }
 
+function normalizeAndroidAssetLinkRelations(raw: unknown): readonly string[] | null {
+  if (raw === undefined) {
+    return DEFAULT_ANDROID_ASSET_LINK_RELATIONS;
+  }
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const deduped = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string" || !ALLOWED_ANDROID_ASSET_LINK_RELATIONS.has(item)) {
+      return null;
+    }
+    deduped.add(item);
+  }
+  return [...deduped];
+}
+
 function normalizeAndroidAppLinkEntry(raw: unknown): AndroidAppLinkEntry | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const candidate = raw as { packageName?: unknown; sha256CertFingerprint?: unknown };
+  const candidate = raw as {
+    packageName?: unknown;
+    sha256CertFingerprint?: unknown;
+    relations?: unknown;
+  };
   if (typeof candidate.packageName !== "string" || !isValidAndroidPackageName(candidate.packageName)) {
     return null;
   }
@@ -78,9 +102,12 @@ function normalizeAndroidAppLinkEntry(raw: unknown): AndroidAppLinkEntry | null 
   }
   const normalizedFingerprint = normalizeSha256CertFingerprint(candidate.sha256CertFingerprint);
   if (!normalizedFingerprint) return null;
+  const normalizedRelations = normalizeAndroidAssetLinkRelations(candidate.relations);
+  if (!normalizedRelations) return null;
   return {
     packageName: candidate.packageName,
     sha256CertFingerprint: normalizedFingerprint,
+    relations: normalizedRelations,
   };
 }
 
@@ -104,10 +131,15 @@ function dedupeEntries(entries: readonly AndroidAppLinkEntry[]): readonly Androi
   const seen = new Set<string>();
   const out: AndroidAppLinkEntry[] = [];
   for (const entry of entries) {
-    const key = `${entry.packageName}\0${entry.sha256CertFingerprint}`;
+    const relations = entry.relations ?? DEFAULT_ANDROID_ASSET_LINK_RELATIONS;
+    const key = `${entry.packageName}\0${entry.sha256CertFingerprint}\0${relations.join(",")}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push(entry);
+    out.push({
+      packageName: entry.packageName,
+      sha256CertFingerprint: entry.sha256CertFingerprint,
+      relations,
+    });
   }
   return out;
 }
@@ -226,7 +258,7 @@ export function buildAndroidAssetLinksDocument(
   entries: readonly AndroidAppLinkEntry[],
 ): readonly AndroidAssetLinksStatement[] {
   return entries.map((entry) => ({
-    relation: [...ANDROID_ASSET_LINK_RELATIONS],
+    relation: [...(entry.relations ?? DEFAULT_ANDROID_ASSET_LINK_RELATIONS)],
     target: {
       namespace: "android_app",
       package_name: entry.packageName,
