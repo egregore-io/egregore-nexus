@@ -1,14 +1,46 @@
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use nexus_harness_codex::rollout_trim::{
     find_codex_rollout_path, latest_rollout_turn_context_model, trim_rollout_at_last_compaction,
     TrimOutcome,
 };
 
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "nexus-codex-rollout-trim-{tag}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create test dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn trims_at_last_compaction_archives_losslessly_and_reads_latest_model() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = TestDir::new("multi-compact");
     let sessions = dir.path().join("sessions/2026/07/13");
     fs::create_dir_all(&sessions).expect("create sessions dir");
 
@@ -85,7 +117,7 @@ fn trims_at_last_compaction_archives_losslessly_and_reads_latest_model() {
 
 #[test]
 fn below_threshold_and_missing_compaction_are_noops() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = TestDir::new("noops");
     let rollout_path = dir.path().join("rollout-small.jsonl");
     let content = concat!(
         "{\"type\":\"session_meta\",\"payload\":{\"id\":\"t1\"}}\n",
