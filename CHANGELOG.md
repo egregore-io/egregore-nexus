@@ -4,6 +4,10 @@
 
 ### Added
 
+- Share a durable consumer ledger across pull clients, legacy topics and native
+  harness adapters. Add node-addressed byte envelopes, expiring leases, per-consumer
+  dead letters and keyed ephemeral status subscriptions through the Gateway (T-1293).
+
 - Add an optional operator harness-readiness integration with per-agent retry windows,
   persistent uncertain-command keys and existing memory settings. Expose neutral exact-runtime
   intent snapshots and conditional recovery that respects newer Stop/replacement intent.
