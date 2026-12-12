@@ -75,8 +75,12 @@ def shutdown(children):
 
 def matrix_case(runtime, harness, mode, root, children):
     home, work = root / "nexus", root / "work"
+    # The operator can complete first-run setup for this exact path. Always
+    # create it empty on the disposable container's tmpfs, never reuse content.
+    if harness == "claude" and mode == "headed":
+        work = Path("/tmp/t1293-claude-work")
     home.mkdir()
-    work.mkdir()
+    work.mkdir(mode=0o700)
     executable = runtime / "bin/nexus"
     gateway = runtime / "gateway"
     db = home / "gateway.db"
