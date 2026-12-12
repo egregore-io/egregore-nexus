@@ -336,7 +336,7 @@ pub async fn prepare_codex_proxy_route(
                 },
                 "routeToken": route_token,
                 "protocol": "openai.responses",
-                "routeSuffix": "codex",
+                "routeSuffix": "codex/v1",
                 "ownershipRevision": 1,
                 "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
                 "nativeInstanceDigest": null,
