@@ -64,30 +64,36 @@ class RuntimeChecks(unittest.TestCase):
 class ReplyChecks(unittest.TestCase):
     prompt = "Reply only abcdef"
 
-    def test_private_materialized_receipt(self):
+    def test_private_retained_reply(self):
         with sqlite3.connect(":memory:") as db:
-            db.executescript("""
-                CREATE TABLE agent_session_turns(id, session_id, status, last_stream_event_id);
-                CREATE TABLE agent_session_messages(turn_id, session_id, status, role, content_json, ordinal);
-                INSERT INTO agent_session_turns VALUES ('turn', 's_test', 'streaming', 5);
-            """)
-            def add(role, blocks, ordinal):
-                db.execute("INSERT INTO agent_session_messages VALUES ('turn','s_test','final',?,?,?)",
-                           (role, json.dumps({"blocks":blocks}), ordinal))
-            add("user", [{"type":"text","source":"initial_prompt","text":self.prompt}], 0)
-            add("assistant", [{"type":"thinking","text":"skip"}, {"type":"text","text":"abcdef"}], 1)
-            def read(sid="s_test", expected="abcdef"):
-                return gate.final_reply(db, sid, self.prompt, expected)
+            db.execute("CREATE TABLE stream_events(id INTEGER PRIMARY KEY, session_id, kind, data)")
+            def emit(kind, sid="s_test", **data):
+                db.execute("INSERT INTO stream_events(session_id,kind,data) VALUES (?,?,?)",
+                           (sid, kind, json.dumps(data)))
+            def read():
+                return gate.final_reply(db, "s_test", self.prompt, "abcdef")
+            emit("user_input", source="initial_prompt", text=self.prompt)
+            emit("thinking", text="not a reply")
+            emit("text", text="abc")
+            emit("text", text="ignored", sid="s_other")
+            emit("text", text="def")
             self.assertIsNone(read())
-            db.execute("UPDATE agent_session_turns SET status='final'")
-            self.assertIsNone(read("s_other"))
-            self.assertEqual(read(), 5)
-            with self.assertRaises(gate.GateFailure):
-                read(expected="incorrect")
-            db.execute("DELETE FROM agent_session_messages WHERE role='assistant'")
-            add("assistant", [{"type":"text","text":"abcdef"}, {"type":"turn_error"}], 1)
-            with self.assertRaises(gate.GateFailure):
-                read()
+            emit("turn_end", stopReason="end_turn")
+            self.assertEqual(read(), 6)
+            for kind, data in [
+                ("turn_end", {"outcome":"error"}),
+                ("turn_end", {"stopReason":"cancelled"}),
+                ("user_input", {"source":"initial_prompt", "text":"other"}),
+                ("user_input", {"source":"other", "text":self.prompt}),
+                ("text", {"text":"wrong"}),
+            ]:
+                with self.subTest(kind=kind, data=data):
+                    db.execute("SAVEPOINT mismatch")
+                    db.execute("UPDATE stream_events SET data=? WHERE kind=?", (json.dumps(data),kind))
+                    with self.assertRaises(gate.GateFailure):
+                        read()
+                    db.execute("ROLLBACK TO mismatch")
+                    db.execute("RELEASE mismatch")
 
     def test_missing_turn_times_out(self):
         with patch.object(gate.time, "monotonic", side_effect=[0, 95]):
