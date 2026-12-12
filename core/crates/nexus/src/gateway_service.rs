@@ -471,6 +471,7 @@ pub fn uninstall_gateway_service_with<B: GatewayServiceBackend>(
 pub async fn install_gateway_service() -> Result<GatewayServiceReport, GatewayLifecycleError> {
     lifecycle::ensure_operator_supervision()?;
     let mut backend = SystemGatewayServiceBackend::new();
+    lifecycle::ensure_default_nexus_home_for_service(&backend.paths.home, "install")?;
     let mut report = install_gateway_service_with(&mut backend)
         .await
         .map_err(GatewayLifecycleError::lifecycle)?;
@@ -480,11 +481,12 @@ pub async fn install_gateway_service() -> Result<GatewayServiceReport, GatewayLi
 
 pub fn uninstall_gateway_service() -> Result<GatewayServiceReport, GatewayLifecycleError> {
     lifecycle::ensure_operator_supervision()?;
+    let mut backend = SystemGatewayServiceBackend::new();
+    lifecycle::ensure_default_nexus_home_for_service(&backend.paths.home, "uninstall")?;
     // Remove the dependent supervisor first (especially launchd's KeepAlive job).
     if crate::webconsole_service::installed() {
         crate::webconsole_service::uninstall().map_err(GatewayLifecycleError::lifecycle)?;
     }
-    let mut backend = SystemGatewayServiceBackend::new();
     let mut report =
         uninstall_gateway_service_with(&mut backend).map_err(GatewayLifecycleError::lifecycle)?;
     report.definition = Some(backend.definition_path());
@@ -519,6 +521,10 @@ pub(crate) fn gateway_service_installed() -> bool {
 pub(crate) async fn start_registered_gateway(restart: bool) -> Result<(), GatewayLifecycleError> {
     lifecycle::ensure_operator_supervision()?;
     let mut backend = SystemGatewayServiceBackend::new();
+    lifecycle::ensure_default_nexus_home_for_service(
+        &backend.paths.home,
+        if restart { "restart" } else { "start" },
+    )?;
     if !backend.installed() {
         return Err(GatewayLifecycleError::lifecycle(
             "Gateway service is not installed",
@@ -551,7 +557,9 @@ pub(crate) async fn start_registered_gateway(restart: bool) -> Result<(), Gatewa
 
 pub(crate) fn stop_registered_gateway() -> Result<(), GatewayLifecycleError> {
     lifecycle::ensure_operator_supervision()?;
-    SystemGatewayServiceBackend::new()
+    let backend = SystemGatewayServiceBackend::new();
+    lifecycle::ensure_default_nexus_home_for_service(&backend.paths.home, "stop")?;
+    backend
         .stop_checked()
         .map_err(GatewayLifecycleError::lifecycle)
 }
@@ -610,6 +618,8 @@ impl SystemGatewayServiceBackend {
 
     // Explicit lifecycle commands must not use install/uninstall's best-effort cleanup.
     fn stop_checked(&self) -> Result<(), String> {
+        lifecycle::ensure_default_nexus_home_for_service(&self.paths.home, "stop")
+            .map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
         return self.command_checked(
             "systemctl",
@@ -671,6 +681,8 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
     }
 
     fn write_definition(&mut self, spec: &GatewayServiceSpec) -> Result<(), String> {
+        lifecycle::ensure_default_nexus_home_for_service(&self.paths.home, "write")
+            .map_err(|error| error.to_string())?;
         let path = self.definition_path();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -701,6 +713,8 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
     }
 
     fn reload(&mut self) -> Result<(), String> {
+        lifecycle::ensure_default_nexus_home_for_service(&self.paths.home, "reload")
+            .map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
         return self.command_checked("systemctl", &["--user".into(), "daemon-reload".into()]);
         #[cfg(not(target_os = "linux"))]
@@ -708,6 +722,8 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
     }
 
     fn enable(&mut self) -> Result<(), String> {
+        lifecycle::ensure_default_nexus_home_for_service(&self.paths.home, "enable")
+            .map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
         {
             self.reload()?;
@@ -727,6 +743,8 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
     }
 
     fn start(&mut self) -> Result<(), String> {
+        lifecycle::ensure_default_nexus_home_for_service(&self.paths.home, "start")
+            .map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
         return self.command_checked(
             "systemctl",
@@ -750,6 +768,8 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
     }
 
     fn restart(&mut self) -> Result<(), String> {
+        lifecycle::ensure_default_nexus_home_for_service(&self.paths.home, "restart")
+            .map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
         {
             // Also cover a definition-only rewrite performed by an earlier coordinator call.
@@ -795,6 +815,8 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
     }
 
     fn disable(&mut self) -> Result<(), String> {
+        lifecycle::ensure_default_nexus_home_for_service(&self.paths.home, "disable")
+            .map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
         return ignore_absent(self.command_checked(
             "systemctl",
@@ -815,6 +837,8 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
     }
 
     fn remove_definition(&mut self) -> Result<(), String> {
+        lifecycle::ensure_default_nexus_home_for_service(&self.paths.home, "uninstall")
+            .map_err(|error| error.to_string())?;
         match fs::remove_file(self.definition_path()) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -826,6 +850,9 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
     }
 
     fn installed(&self) -> bool {
+        if !lifecycle::is_default_nexus_home(&self.paths.home) {
+            return false;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return match fs::symlink_metadata(self.definition_path()) {
             Ok(_) => true,

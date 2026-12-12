@@ -725,8 +725,8 @@ fn installed_edited_definition_is_repaired_from_current_custom_prefix_without_st
         .collect(),
     );
     let temp = tempfile::TempDir::new().unwrap();
-    let home = temp.path().join("runtime");
     let user = temp.path().join("user");
+    let home = user.join(".nexus");
     let config = temp.path().join("config");
     let bin = temp.path().join("custom npm prefix/bin");
     let node_dir = temp.path().join("current node/bin");

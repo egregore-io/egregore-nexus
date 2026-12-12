@@ -182,7 +182,7 @@ pub fn definition_path() -> PathBuf {
 
 /// Detect service registration only; not proof of current runtime health.
 pub fn installed() -> bool {
-    definition_path().is_file()
+    lifecycle::is_default_nexus_home(&lifecycle::nexus_home()) && definition_path().is_file()
 }
 
 /// Inspect current installation and runtime health for `nexus_home` (or default `$NEXUS_HOME`).
@@ -192,7 +192,7 @@ pub fn status(nexus_home: Option<&Path>) -> McpHubServiceStatus {
         .unwrap_or_else(lifecycle::nexus_home);
     let discovery_path = home.join("mcp-hub").join("hub.json");
     let def_path = definition_path();
-    let is_installed = def_path.is_file();
+    let is_installed = lifecycle::is_default_nexus_home(&home) && def_path.is_file();
 
     let mut report = McpHubServiceStatus {
         installed: is_installed,
@@ -226,8 +226,10 @@ pub fn status(nexus_home: Option<&Path>) -> McpHubServiceStatus {
 /// Install and start an independent MCP Hub service bound to a fixed loopback port.
 pub async fn install(opts: McpHubServiceInstallOptions) -> Result<McpHubServiceStatus, String> {
     lifecycle::ensure_operator_supervision().map_err(|e| e.to_string())?;
-    let bind = validate_service_bind(&opts.bind)?;
     let home = opts.nexus_home.unwrap_or_else(lifecycle::nexus_home);
+    lifecycle::ensure_default_nexus_home_for_service(&home, "install")
+        .map_err(|e| e.to_string())?;
+    let bind = validate_service_bind(&opts.bind)?;
     let executable = match opts.binary {
         Some(path) => path,
         None => std::env::current_exe()
@@ -264,6 +266,8 @@ pub async fn install(opts: McpHubServiceInstallOptions) -> Result<McpHubServiceS
 /// Stop, disable, and remove the installed MCP Hub service.
 pub fn uninstall() -> Result<(), String> {
     lifecycle::ensure_operator_supervision().map_err(|e| e.to_string())?;
+    lifecycle::ensure_default_nexus_home_for_service(&lifecycle::nexus_home(), "uninstall")
+        .map_err(|e| e.to_string())?;
     let def_path = definition_path();
     #[cfg(target_os = "linux")]
     {
@@ -299,19 +303,23 @@ pub fn uninstall() -> Result<(), String> {
 /// Start the registered MCP Hub service.
 pub async fn start(nexus_home: Option<&Path>) -> Result<McpHubServiceStatus, String> {
     lifecycle::ensure_operator_supervision().map_err(|e| e.to_string())?;
+    let home = nexus_home
+        .map(Path::to_path_buf)
+        .unwrap_or_else(lifecycle::nexus_home);
+    lifecycle::ensure_default_nexus_home_for_service(&home, "start")
+        .map_err(|e| e.to_string())?;
     if !installed() {
         return Err("MCP hub service is not installed; run `nexus mcp-hub install` first".into());
     }
     start_registered_unit(false)?;
-    let home = nexus_home
-        .map(Path::to_path_buf)
-        .unwrap_or_else(lifecycle::nexus_home);
     wait_ready(&home, None, None, READY_TIMEOUT).await
 }
 
 /// Stop the registered MCP Hub service without removing its definition.
 pub fn stop() -> Result<(), String> {
     lifecycle::ensure_operator_supervision().map_err(|e| e.to_string())?;
+    lifecycle::ensure_default_nexus_home_for_service(&lifecycle::nexus_home(), "stop")
+        .map_err(|e| e.to_string())?;
     if !installed() {
         return Err("MCP hub service is not installed".into());
     }
@@ -321,12 +329,14 @@ pub fn stop() -> Result<(), String> {
 /// Restart the registered MCP Hub service on its saved fixed loopback port.
 pub async fn restart(nexus_home: Option<&Path>) -> Result<McpHubServiceStatus, String> {
     lifecycle::ensure_operator_supervision().map_err(|e| e.to_string())?;
-    if !installed() {
-        return Err("MCP hub service is not installed; run `nexus mcp-hub install` first".into());
-    }
     let home = nexus_home
         .map(Path::to_path_buf)
         .unwrap_or_else(lifecycle::nexus_home);
+    lifecycle::ensure_default_nexus_home_for_service(&home, "restart")
+        .map_err(|e| e.to_string())?;
+    if !installed() {
+        return Err("MCP hub service is not installed; run `nexus mcp-hub install` first".into());
+    }
     let previous_pid = status(Some(&home)).pid;
     start_registered_unit(true)?;
     wait_ready(&home, None, previous_pid, READY_TIMEOUT).await

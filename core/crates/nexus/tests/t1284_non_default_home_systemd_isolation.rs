@@ -38,7 +38,10 @@ struct IsolatedStack {
 
 impl IsolatedStack {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        // Prefer /dev/shm (real tmpfs, short path well under SUN_LEN, and never overlayfs where
+        // /proc/locks dev IDs can diverge from stat()); fall back to system temp dir otherwise.
+        let root = tempfile::tempdir_in("/dev/shm")
+            .unwrap_or_else(|_| tempfile::tempdir().unwrap());
         let home = root.path().join("home");
         let default_nexus_home = home.join(".nexus");
         let isolated_nexus_home = root.path().join("soak-nexus-home");
@@ -180,10 +183,11 @@ fn non_default_nexus_home_npm_command_never_rewrites_or_restarts_default_systemd
     let daemon_before = sha256_file(&stack.daemon_unit);
     let gateway_before = sha256_file(&stack.gateway_unit);
 
-    // Exact 12-11 soak trigger: an npm-managed CLI invocation with a non-default NEXUS_HOME
-    // while default ~/.config/systemd/user/nexus-{daemon,gateway}.service exist.
+    // Exact 12-11 soak trigger: an npm-managed CLI invocation (`nexus members`, which runs
+    // `service_upgrade::repair_npm_services()`) with a non-default NEXUS_HOME while default
+    // ~/.config/systemd/user/nexus-{daemon,gateway}.service exist.
     let _output = stack
-        .base_cmd(&["daemon", "status"], &stack.isolated_nexus_home, true)
+        .base_cmd(&["members"], &stack.isolated_nexus_home, true)
         .output()
         .unwrap();
 
@@ -330,5 +334,28 @@ fn non_default_nexus_home_refuses_service_install_and_uninstall_for_default_unit
     assert!(
         calls.trim().is_empty(),
         "refused install/uninstall commands must never invoke systemctl; got:\n{calls}"
+    );
+}
+
+#[test]
+fn default_nexus_home_helper_normalizes_default_variants_and_rejects_isolated_homes() {
+    let default_home = nexus::daemon::lifecycle::default_nexus_home();
+    assert!(nexus::daemon::lifecycle::is_default_nexus_home(&default_home));
+    assert!(nexus::daemon::lifecycle::is_default_nexus_home(
+        &default_home.join(".")
+    ));
+    let with_trailing_slash = PathBuf::from(format!("{}/", default_home.display()));
+    assert!(nexus::daemon::lifecycle::is_default_nexus_home(
+        &with_trailing_slash
+    ));
+
+    let isolated = default_home
+        .parent()
+        .unwrap_or_else(|| Path::new("/tmp"))
+        .join("isolated-soak-nexus-home");
+    assert!(!nexus::daemon::lifecycle::is_default_nexus_home(&isolated));
+    assert!(
+        nexus::daemon::lifecycle::ensure_default_nexus_home_for_service(&isolated, "restart")
+            .is_err()
     );
 }

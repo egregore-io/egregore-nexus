@@ -232,6 +232,7 @@ pub async fn repair_npm_services() -> Result<bool, String> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         if lifecycle::ensure_operator_supervision().is_err()
+            || !lifecycle::is_default_nexus_home(&lifecycle::nexus_home())
             || std::env::var_os("NEXUS_AGENT_ID").is_some_and(|v| !v.is_empty())
             || std::env::var("NEXUS_KIND").is_ok_and(|v| v == "agent")
             || std::env::var_os("NEXUS_NO_AUTOSTART")

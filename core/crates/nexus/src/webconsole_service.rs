@@ -40,12 +40,14 @@ impl Spec {
 
 /// Detect service registration only; this is not proof of enablement or current health.
 pub fn installed() -> bool {
-    definition_path().is_file()
+    lifecycle::is_default_nexus_home(&lifecycle::nexus_home()) && definition_path().is_file()
 }
 
 /// Enable the installed Webconsole server at login, and verify it is running now.
 pub async fn install() -> Result<(), String> {
     lifecycle::ensure_operator_supervision().map_err(|e| e.to_string())?;
+    lifecycle::ensure_default_nexus_home_for_service(&lifecycle::nexus_home(), "install")
+        .map_err(|e| e.to_string())?;
     let executable = webconsole_lifecycle::resolve_installed_webconsole()
         .map_err(|e| e.to_string())?
         .executable;
@@ -114,6 +116,8 @@ async fn wait_healthy() -> Result<(), String> {
 /// Start the registered supervisor, retaining its saved URL, PATH and bind settings.
 pub async fn start() -> Result<(), String> {
     lifecycle::ensure_operator_supervision().map_err(|e| e.to_string())?;
+    lifecycle::ensure_default_nexus_home_for_service(&lifecycle::nexus_home(), "start")
+        .map_err(|e| e.to_string())?;
     if !installed() {
         return Err("Webconsole service is not installed".into());
     }
@@ -147,6 +151,8 @@ pub fn stop() -> Result<(), String> {
 /// Stop and remove only the Webconsole's per-user service.
 pub fn uninstall() -> Result<(), String> {
     lifecycle::ensure_operator_supervision().map_err(|e| e.to_string())?;
+    lifecycle::ensure_default_nexus_home_for_service(&lifecycle::nexus_home(), "uninstall")
+        .map_err(|e| e.to_string())?;
     if !installed() {
         return Ok(());
     }
