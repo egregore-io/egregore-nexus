@@ -251,7 +251,7 @@ impl AppState {
     /// heartbeat makes a raw `online`/`busy` row effectively offline. The durable pass also stops
     /// active runtime rows whose corresponding session has gone stale so rosters and runtime admin
     /// views converge after daemon restarts. Each stale row is applied through [`PresenceWriter`]
-    /// so the durable transition and its ordered `sys.fleet.status` fact cannot diverge.
+    /// so the durable transition and its ordered presence projection cannot diverge.
     pub async fn reconcile_stale_presence_once(&self) -> Result<(), NexusError> {
         if self.is_startup_revive_degraded() || self.presence.is_background_offline_fenced() {
             return Ok(());

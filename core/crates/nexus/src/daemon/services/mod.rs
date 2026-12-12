@@ -2,7 +2,6 @@
 pub mod acp_channel;
 pub mod acp_session;
 pub mod child_streams;
-pub mod fleet_events;
 pub mod identity_admin;
 pub mod loop_wiring;
 pub mod presence;
