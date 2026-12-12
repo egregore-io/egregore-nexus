@@ -121,6 +121,31 @@ async fn complete_empty_batch(store: Arc<Store>, count: usize) {
 }
 
 #[test]
+fn t1293_cli_and_mcp_share_the_bus_operation_set() {
+    use clap::Parser;
+    use nexus::cli::Cli;
+    let bus = registry()
+        .into_iter()
+        .find(|tool| tool.name == "bus")
+        .unwrap();
+    let operations = &bus.input_schema["properties"]["operation"]["enum"];
+    for op in [
+        "register",
+        "send",
+        "receive",
+        "ack",
+        "nack",
+        "create",
+        "subscribe",
+        "dlq",
+    ] {
+        assert!(operations.as_array().unwrap().contains(&json!(op)));
+        Cli::try_parse_from(["nexus", "bus", op, "{}"]).unwrap();
+    }
+    assert!(Cli::try_parse_from(["nexus", "bus", "../admin", "{}"]).is_err());
+}
+
+#[test]
 fn registry_has_expected_tools() {
     let tools = registry();
     let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
@@ -135,10 +160,11 @@ fn registry_has_expected_tools() {
     assert!(names.contains(&"history"), "missing history");
     assert!(names.contains(&"search"), "missing search");
     assert!(names.contains(&"inbox"), "missing inbox");
+    assert!(names.contains(&"bus"), "missing consumer bus");
     assert_eq!(
         names.len(),
-        11,
-        "expected exactly 11 tools, got {}",
+        12,
+        "expected exactly 12 tools, got {}",
         names.len()
     );
 }
