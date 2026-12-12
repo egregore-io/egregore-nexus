@@ -487,6 +487,58 @@ async fn t539_enter_retry_stops_when_the_receipt_arrives() {
 }
 
 #[tokio::test]
+async fn t1298_dropped_enter_retries_without_repasting_then_delivers_next() {
+    let rig = make_rig(OnEnter::AcceptOnSecond, false, &[]).await;
+    for text in ["the canary needs approval for the paid runtime", "next message"] {
+        rig.fake.accepted.store(false, Ordering::SeqCst);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), deliver(&rig, text, fast()))
+                .await
+                .expect("stalled after an ignored Enter"),
+            Ok(Delivered::Accepted)
+        );
+    }
+    assert_eq!(rig.fake.snapshot(|s| (s.pastes, s.enters)), (2, 3));
+}
+
+#[tokio::test]
+async fn t1298_idle_after_stop_reply_prose_is_not_an_open_permission_dialog() {
+    let rig = make_rig(OnEnter::Accept, false, &[]).await;
+    // A narrow viewport: the prompt and closing rule are still visible but the
+    // opening rule has a clipped right cap. Claude's own mode strip remains.
+    let idle = format!(
+        "\x1b[2J\x1b[H● The permission request was handled.\r\n{RULE} trisha ─\r\n❯ \r\n{RULE}\r\n  ⏵⏵ bypass permissions on (shift+tab to cycle)"
+    );
+    rig.fake.output.send(idle.into_bytes()).unwrap();
+    wait_for("idle frame", || rig.screen.contents().contains("trisha")).await;
+    assert_eq!(
+        deliver(&rig, "next message", fast()).await,
+        Ok(Delivered::Accepted)
+    );
+    assert_eq!(rig.fake.snapshot(|s| (s.pastes, s.enters)), (1, 1));
+}
+
+#[tokio::test]
+async fn t1298_pasted_dialog_words_do_not_park_an_owned_submit_after_stop() {
+    let rig = make_rig(OnEnter::AcceptOnSecond, false, &[]).await;
+    let text = "the canary needs approval for the paid runtime";
+    let output = rig.fake.output.clone();
+    *rig.fake.on_paste.lock().unwrap() = Some(Box::new(move || {
+        let frame = format!(
+            "\x1b[2J\x1b[H{RULE} trisha ─\r\n❯ {text}\r\n{RULE}\r\n  ⏵⏵ bypass permissions on (shift+tab to cycle)"
+        );
+        output.send(frame.into_bytes()).unwrap();
+    }));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), deliver(&rig, text, fast()))
+            .await
+            .expect("the pasted words must not swallow Enter"),
+        Ok(Delivered::Accepted)
+    );
+    assert_eq!(rig.fake.snapshot(|s| (s.pastes, s.enters)), (1, 2));
+}
+
+#[tokio::test]
 async fn t539_cleared_composer_without_a_receipt_is_uncertain_not_replayed() {
     let rig = make_rig(OnEnter::ClearOnly, false, &[]).await;
     let error = deliver(&rig, "where did it go", fast()).await.unwrap_err();
