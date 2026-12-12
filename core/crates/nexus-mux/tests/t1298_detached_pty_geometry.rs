@@ -19,28 +19,25 @@ async fn t1298_viewers_never_shrink_pty_below_safe_floor_and_detach_restores_200
     assert_eq!(detached_pty_size(), (200, 50));
 
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("mux.sock");
-    let manifest = dir.path().join("mux.json");
+    let sock = nexus_mux::mux_socket_path(dir.path(), "s_t1298_geom");
 
-    let cfg = MuxHostConfig {
-        session_id: "s_t1298_geom".into(),
-        command: "/bin/sh".into(),
-        args: vec!["-c".into(), "stty -echo; sleep 30".into()],
-        cwd: dir.path().to_path_buf(),
-        env: vec![("TERM".into(), "xterm-256color".into())],
-        cols: DEFAULT_COLS,
-        rows: DEFAULT_ROWS,
-        scrollback_lines: 2000,
-        socket_path: sock.clone(),
-        manifest_path: manifest.clone(),
-        token: "tok-t1298-geom".into(),
-        scope_unit: None,
-    };
+    let mut cfg = MuxHostConfig::new(
+        "s_t1298_geom",
+        dir.path(),
+        &sock,
+        "tok-t1298-geom",
+        "/bin/sh",
+    );
+    cfg.args = vec!["-c".into(), "stty -echo; sleep 30".into()];
+    cfg.cwd = Some(dir.path().to_path_buf());
+    cfg.env = vec![("TERM".into(), "xterm-256color".into())];
+    assert_eq!((cfg.cols, cfg.rows), (200, 50));
 
     let host_handle = tokio::spawn(async move { run_mux_host(cfg).await });
 
+    let sock_path = std::path::PathBuf::from(&sock);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !sock.exists() {
+    while !sock_path.exists() {
         assert!(tokio::time::Instant::now() < deadline, "mux socket timed out");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

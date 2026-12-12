@@ -115,7 +115,7 @@ mod unix_host_tests {
         observer.resize(60, 15).await.unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
         let st_after_obs = observer.query_screen().await.unwrap();
-        assert_eq!((st_after_obs.cols, st_after_obs.rows), (200, 50));
+        assert_eq!((st_after_obs.cols, st_after_obs.rows), (120, 40));
 
         // Active Driver resize must update PTY and broadcast Resize to both Driver & Observer.
         driver.resize(120, 36).await.unwrap();
