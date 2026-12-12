@@ -354,7 +354,21 @@ impl GatewayReadClient {
         body: &serde_json::Value,
         auth: &GatewayLocalAuth,
     ) -> Result<serde_json::Value, ContractError> {
-        let headers = self.local_auth_headers(auth).await?;
+        // The Gateway rejects mixed IPC and operator credentials. Keep agents
+        // on their existing IPC path; a missing operator proof must fail closed.
+        let headers = match auth {
+            GatewayLocalAuth::Agent { .. } => self.local_auth_headers(auth).await?,
+            GatewayLocalAuth::LocalOperator => {
+                let headers = self.local_admin_headers().await;
+                if headers.is_empty() {
+                    return Err(ContractError {
+                        code: codes::UNAUTHORIZED,
+                        message: "bus requires a verified local operator or registered agent".into(),
+                    });
+                }
+                headers
+            }
+        };
         self.request_json_with_headers(
             Method::POST,
             &format!("/api/v1/bus/{}", operation.token()),
