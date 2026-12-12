@@ -279,6 +279,13 @@ pub fn blocking_dialog(screen: &str) -> Option<&'static str> {
     if option_list(&lines) {
         return Some("a native dialog is asking for a choice");
     }
+    // A clipped named-session rule can lose its last cell. The PTY still sees
+    // the composer, but scanning the whole tail here would treat reply prose
+    // or the paste itself as approval UI and hold Enter indefinitely. Require
+    // independent evidence before narrowing the scan on this weaker frame.
+    if let Some(end) = clipped_composer_end(&lines) {
+        return dialog_marker(&lines[end + 1..].join("\n"));
+    }
     dialog_marker(&lines[lines.len().saturating_sub(DIALOG_TAIL_ROWS)..].join("\n"))
 }
 
@@ -352,18 +359,33 @@ fn is_rule(line: &str) -> bool {
     line.chars().count() >= 8 && line.chars().all(|ch| ch == '─')
 }
 
+fn clipped_composer_end(lines: &[&str]) -> Option<usize> {
+    let prompt = lines.iter().rposition(|row| row.starts_with('❯'))?;
+    let opening = lines[prompt.checked_sub(1)?].trim();
+    if !is_titled_rule(opening, "─") {
+        return None;
+    }
+    let end = composer_closing_border(lines, prompt + 1)?;
+    let witnessed = lines[end + 1..]
+        .iter()
+        .take(4)
+        .any(|row| is_permission_mode_advice(row) || row.trim() == "? for shortcuts");
+    (is_rule(lines[end]) && witnessed).then_some(end)
+}
+
 /// Top border row of Claude's live composer: either a pure horizontal rule (`────────...`) or
 /// Claude Code 2.1.334+'s named-session titled top border (`────────... <session title> ──`).
 /// Excludes overflow borders (`─── ↑ N more ───`), boxed frames, prompt glyphs, and titled
 /// dialog markers.
 pub fn is_composer_top_border(line: &str) -> bool {
     let trimmed = line.trim();
-    if is_rule(trimmed) {
-        return true;
-    }
+    is_rule(trimmed) || is_titled_rule(trimmed, "──")
+}
+
+fn is_titled_rule(trimmed: &str, right_cap: &str) -> bool {
     if is_overflow_top_border(trimmed)
         || !trimmed.starts_with("───")
-        || !trimmed.ends_with("──")
+        || !trimmed.ends_with(right_cap)
         || trimmed.chars().filter(|&ch| ch == '─').count() < 8
     {
         return false;

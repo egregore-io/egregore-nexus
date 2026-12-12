@@ -489,7 +489,10 @@ async fn t539_enter_retry_stops_when_the_receipt_arrives() {
 #[tokio::test]
 async fn t1298_dropped_enter_retries_without_repasting_then_delivers_next() {
     let rig = make_rig(OnEnter::AcceptOnSecond, false, &[]).await;
-    for text in ["the canary needs approval for the paid runtime", "next message"] {
+    for text in [
+        "the canary needs approval for the paid runtime",
+        "next message",
+    ] {
         rig.fake.accepted.store(false, Ordering::SeqCst);
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(2), deliver(&rig, text, fast()))
@@ -516,6 +519,23 @@ async fn t1298_idle_after_stop_reply_prose_is_not_an_open_permission_dialog() {
         Ok(Delivered::Accepted)
     );
     assert_eq!(rig.fake.snapshot(|s| (s.pastes, s.enters)), (1, 1));
+}
+
+#[test]
+fn t1298_partial_title_must_not_hide_a_real_dialog() {
+    use nexus_harness_claude::native::input_recovery::blocking_dialog;
+    let idle = format!("● permission request\n{RULE} trisha ─\n❯ \n{RULE}");
+    assert!(blocking_dialog(&idle).is_some(), "no mode footer");
+    let live = format!("{idle}\n  ? for shortcuts");
+    assert!(blocking_dialog(&live).is_none());
+    for dialog in [
+        format!("{live}\nEnter to select"),
+        live.replace("❯ ", "❯ 1. Yes\n  2. No"),
+        live.replace("trisha", "Permission request"),
+        live.replace(&format!("\n{RULE}\n"), "\n"),
+    ] {
+        assert!(blocking_dialog(&dialog).is_some());
+    }
 }
 
 #[tokio::test]

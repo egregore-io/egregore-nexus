@@ -37,6 +37,9 @@
 
 ### Fixed
 
+- Keep headed Claude mail moving when a clipped session title makes approval
+  wording in an earlier reply or the paste look like an open dialog (T-1298).
+
 - Settle headed Antigravity ACP prompts when the first native input receipt has
   second-precision timing or arrives after its own Stop was projected (T-1216).
 

@@ -2,8 +2,9 @@
 """Prove agent bus delivery inside a disposable Linux validator with provisioned harnesses.
 
 python3 scripts/t1293-agent-delivery.py --runtime /staged/runtime
-Use --harness and/or --mode to repeat only a failed case. Output is JSONL with
-receipt identifiers only. Never start a service, use a live home, or install providers.
+Use --harness and/or --mode to repeat only a failed case. Headed Claude also
+checks a second DM immediately after Stop. Report only receipt metadata and
+timings. Never start a service, use a live home, or install providers.
 """
 
 import argparse
@@ -41,6 +42,56 @@ def wait_for(check, children, stage, timeout):
             return result
         time.sleep(0.2)
     raise GateFailure(f"timeout: {stage}")
+
+
+def claude_hook(path, body, mid, *, after=None):
+    # The bridge appends the raw hook payload inside an envelope. A newline
+    # before its closing brace is legal, as is a partial final write while polling.
+    limit = 1024 * 1024
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(limit + 1)
+    except FileNotFoundError:
+        return None
+    if len(data) > limit:
+        raise GateFailure("unexpectedly large private Claude hook log")
+    text = data.decode("utf-8", errors="replace")
+    decoder = json.JSONDecoder()
+    submitted = None
+    pos = 0
+    while pos < len(text):
+        if text[pos].isspace():
+            pos += 1
+            continue
+        try:
+            event, pos = decoder.raw_decode(text, pos)
+        except json.JSONDecodeError:
+            return None
+        payload = event["payload"]
+        if not isinstance(payload, dict) or not isinstance(event.get("at"), int):
+            continue
+        if payload.get("agent_id") or payload.get("agent_transcript_path"):
+            continue
+        native = payload.get("session_id")
+        prompt = payload.get("prompt_id")
+        if not native or not prompt:
+            continue
+        if event["event"] == "UserPromptSubmit":
+            # Plain operator DMs can omit the envelope. The body carries a
+            # fresh random marker, and the receipt below independently checks mid.
+            raw = (payload.get("prompt") or "").strip()
+            if raw != body and not (body in raw and f'id="{mid}"' in raw):
+                continue
+            if after is not None:
+                if native == after[0] and pos > after[1] and event["at"] >= after[2]:
+                    return event["at"]
+            else:
+                submitted = (native, prompt)
+        elif event["event"] == "Stop" and submitted == (native, prompt):
+            if "permission request" not in (payload.get("last_assistant_message") or "").lower():
+                raise GateFailure("missing dialog-word control in Claude reply")
+            return native, pos, event["at"]
+    return None
 
 
 def shutdown(children):
@@ -105,10 +156,10 @@ def matrix_case(runtime, harness, mode, root, children):
         children.append(child)
         return child
 
-    def cli(op, *args):
+    def cli(op, *args, timeout=120):
         try:
             result = subprocess.run([executable, "--json", op, *args], env=env, cwd=work,
-                                    timeout=120, check=True, stdin=subprocess.DEVNULL,
+                                    timeout=timeout, check=True, stdin=subprocess.DEVNULL,
                                     capture_output=True)
             return json.loads(result.stdout)
         except (subprocess.SubprocessError, json.JSONDecodeError) as error:
@@ -144,23 +195,53 @@ def matrix_case(runtime, harness, mode, root, children):
     expected = "acp" if mode == "headless" else ("codex-appserver" if harness == "codex" else "pty")
     if backend != expected:
         raise GateFailure(f"expected {expected} transport")
+
+    def send(body, token, timeout=120):
+        request = {"to": name, "payload": base64.b64encode(body.encode()).decode(),
+                   "headers": {"priority": "normal"}, "idempotencyKey": token}
+        ack = cli("bus", "send", json.dumps(request), timeout=timeout)
+        if ack.get("admitted") is not True:
+            raise GateFailure("message not admitted")
+        return ack["messageId"]
+
+    def receipt(mid, body, timeout):
+        state, = wait_for(lambda: read(
+            """SELECT d.state FROM delivery_outcomes d JOIN bus_messages m
+                 ON d.message_id=m.message_id AND d.recipient_agent_id=m.to_agent_id
+               WHERE d.message_id=? AND m.body=? AND d.recipient_agent_id=?
+                 AND d.recipient_session_id=? AND d.state IN ('acked','delivered','unknown','error')""",
+            mid, body, agent_id, sid), children, "matching delivery receipt", timeout)
+        if state not in ("acked", "delivered"):
+            raise GateFailure(f"terminal state: {state}")
+        return state
+
     token = secrets.token_hex(10)
-    body = f"Reply with only {token}. Do not use tools."
-    request = {"to": name, "payload": base64.b64encode(body.encode()).decode(),
-               "headers": {"priority": "normal"}, "idempotencyKey": token}
-    ack = cli("bus", "send", json.dumps(request))
-    if ack.get("admitted") is not True:
-        raise GateFailure("message not admitted")
-    mid = ack["messageId"]
-    state, = wait_for(lambda: read(
-        """SELECT d.state FROM delivery_outcomes d JOIN bus_messages m
-             ON d.message_id=m.message_id AND d.recipient_agent_id=m.to_agent_id
-           WHERE d.message_id=? AND m.body=? AND d.recipient_agent_id=?
-             AND d.recipient_session_id=? AND d.state IN ('acked','delivered','unknown','error')""",
-        mid, body, agent_id, sid), children, "matching delivery receipt", 180)
-    if state not in ("acked", "delivered"):
-        raise GateFailure(f"terminal state: {state}")
-    return dict(sessionId=sid, messageId=mid, backend=backend, state=state)
+    headed_claude = (harness, mode) == ("claude", "headed")
+    reply = f"permission request {token}" if headed_claude else token
+    body = f"Reply with only {reply}. Do not use tools."
+    mid = send(body, token)
+    result = dict(sessionId=sid, messageId=mid, backend=backend)
+    if headed_claude:
+        # Do not wait for Gateway projection before sending the next DM.
+        hooks = home / "claude-sessions" / sid / "bridge" / "hooks.jsonl"
+        stop = wait_for(lambda: claude_hook(hooks, body, mid), children, "Claude root Stop", 180)
+        remaining = 6 - max(0, time.time() - stop[2] / 1000)
+        if remaining <= 0:
+            raise GateFailure("Claude Stop already older than six seconds")
+        deadline = time.monotonic() + remaining
+        second = secrets.token_hex(10)
+        followup = f"The canary needs approval for {second}. Reply only OK. Do not use tools."
+        next_id = send(followup, second, timeout=remaining)
+        if next_id == mid:
+            raise GateFailure("reused message ID")
+        submitted = wait_for(lambda: claude_hook(hooks, followup, next_id, after=stop),
+                             children, "post-Stop submit", deadline - time.monotonic())
+        state = receipt(next_id, followup, deadline - time.monotonic())
+        if time.monotonic() > deadline or submitted - stop[2] > 6000:
+            raise GateFailure("post-Stop delivery exceeded six seconds")
+        result.update(followupId=next_id, followupState=state, stopToSubmitMs=submitted - stop[2])
+    result["state"] = receipt(mid, body, 180)
+    return result
 
 
 def main():
