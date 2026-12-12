@@ -36,6 +36,21 @@ pub fn write_hermes_gateway_profile_with_mcp_hub(
     mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
     nexus_exe: Option<&str>,
 ) -> Result<(), NexusError> {
+    write_hermes_gateway_profile_with_options(profile, mcp_hub, nexus_exe, None)
+}
+
+/// Write an isolated Hermes profile with optional MCP hub and optional Nexus Proxy route base URL
+/// (`http://127.0.0.1:<port>/a/<token>/hermes`, T-1308). When `proxy_base_url` is `Some`, any
+/// inherited `model.provider` in `source_home/config.yaml` is checked against the closed supported
+/// provider set and `model.base_url` is rewritten in the launch-local profile (leaving
+/// `source_home/config.yaml` untouched); unsupported providers or custom `model.base_url` under
+/// `auto` fail closed with `proxy_route_unenforceable`.
+pub fn write_hermes_gateway_profile_with_options(
+    profile: &HermesGatewayProfile,
+    mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
+    nexus_exe: Option<&str>,
+    proxy_base_url: Option<&str>,
+) -> Result<(), NexusError> {
     if let Some(hub) = mcp_hub {
         hub.validate().map_err(NexusError::Invalid)?;
     }
@@ -44,7 +59,7 @@ pub fn write_hermes_gateway_profile_with_mcp_hub(
         .map_err(|e| NexusError::Store(format!("create Hermes plugin dir: {e}")))?;
     fs::write(
         profile.home.join("config.yaml"),
-        hermes_config_yaml_with_mcp_hub(&profile.source_home, mcp_hub, nexus_exe)?,
+        hermes_config_yaml_with_options(&profile.source_home, mcp_hub, nexus_exe, proxy_base_url)?,
     )
     .map_err(|e| NexusError::Store(format!("write Hermes config.yaml: {e}")))?;
     install_bus_skill_in_home(&profile.home)
@@ -70,12 +85,13 @@ pub fn write_hermes_gateway_profile_with_mcp_hub(
     Ok(())
 }
 
-fn hermes_config_yaml_with_mcp_hub(
+fn hermes_config_yaml_with_options(
     source_home: &Path,
     mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
     nexus_exe: Option<&str>,
+    proxy_base_url: Option<&str>,
 ) -> Result<String, NexusError> {
-    let (inherited, mut mcp_servers) = load_source_hermes_config(source_home)?;
+    let (inherited, mut mcp_servers) = load_source_hermes_config(source_home, proxy_base_url)?;
     if let Some(hub) = mcp_hub {
         let exe = nexus_exe
             .map(str::trim)
@@ -135,8 +151,73 @@ approvals:
     ))
 }
 
+fn canonical_hermes_proxy_provider(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "openrouter" => Some("openrouter"),
+        "openai" => Some("openai"),
+        "openai-codex" | "codex" => Some("openai-codex"),
+        "anthropic" | "claude" => Some("anthropic"),
+        "zai" | "glm" | "z.ai" => Some("zai"),
+        "kimi-coding" | "kimi" => Some("kimi-coding"),
+        "deepseek" => Some("deepseek"),
+        "minimax" => Some("minimax"),
+        "xai" => Some("xai"),
+        "opencode-zen" => Some("opencode-zen"),
+        "opencode-go" => Some("opencode-go"),
+        _ => None,
+    }
+}
+
+fn apply_hermes_proxy_base_url(
+    inherited: &mut serde_yaml::Mapping,
+    proxy_base_url: &str,
+) -> Result<(), NexusError> {
+    let base = proxy_base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(NexusError::Invalid(
+            "proxy_route_unenforceable: empty Hermes proxy base URL".into(),
+        ));
+    }
+    let model_key = serde_yaml::Value::String("model".to_string());
+    let Some(model_val) = inherited.get_mut(&model_key) else {
+        return Ok(());
+    };
+    let Some(model_map) = model_val.as_mapping_mut() else {
+        return Ok(());
+    };
+    let provider_key = serde_yaml::Value::String("provider".to_string());
+    let base_url_key = serde_yaml::Value::String("base_url".to_string());
+    let raw_provider = model_map
+        .get(&provider_key)
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !raw_provider.is_empty() && !raw_provider.eq_ignore_ascii_case("auto") {
+        let canonical = canonical_hermes_proxy_provider(raw_provider).ok_or_else(|| {
+            NexusError::Invalid(format!(
+                "proxy_route_unenforceable: Hermes provider '{raw_provider}' is not supported by Nexus Proxy"
+            ))
+        })?;
+        model_map.insert(
+            base_url_key,
+            serde_yaml::Value::String(format!("{base}/{canonical}")),
+        );
+    } else if let Some(existing_url) = model_map
+        .get(&base_url_key)
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Err(NexusError::Invalid(format!(
+            "proxy_route_unenforceable: custom Hermes model.base_url '{existing_url}' cannot be routed through Nexus Proxy without a supported model.provider"
+        )));
+    }
+    Ok(())
+}
+
 fn load_source_hermes_config(
     source_home: &Path,
+    proxy_base_url: Option<&str>,
 ) -> Result<(String, serde_yaml::Mapping), NexusError> {
     let source_config = source_home.join("config.yaml");
     if !source_config.is_file() {
@@ -162,6 +243,9 @@ fn load_source_hermes_config(
         if let Some(value) = mapping.get(&yaml_key) {
             inherited.insert(yaml_key, value.clone());
         }
+    }
+    if let Some(base) = proxy_base_url {
+        apply_hermes_proxy_base_url(&mut inherited, base)?;
     }
     let inherited_yaml = if inherited.is_empty() {
         String::new()
@@ -640,3 +724,66 @@ def get_client() -> BridgeClient:
         _client = BridgeClient(endpoint, token)
     return _client
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_base_url_rewrites_supported_provider_and_leaves_source_untouched() {
+        let tmp = std::env::temp_dir().join(format!(
+            "t1308-hermes-profile-{}",
+            std::process::id()
+        ));
+        let source = tmp.join("source");
+        let dest = tmp.join("dest");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&source).unwrap();
+        let original = "model:\n  provider: anthropic\n  default: claude-sonnet-4-6\n  base_url: https://api.anthropic.com\n";
+        fs::write(source.join("config.yaml"), original).unwrap();
+        let profile = HermesGatewayProfile {
+            home: dest.clone(),
+            source_home: source.clone(),
+            bridge_socket: tmp.join("bridge.sock"),
+            bridge_token: "tok".into(),
+            nexus_name: "hermes-test".into(),
+            session_id: SessionId("s_test".into()),
+        };
+        write_hermes_gateway_profile_with_options(
+            &profile,
+            None,
+            None,
+            Some("http://127.0.0.1:41999/a/aaaa/hermes"),
+        )
+        .unwrap();
+        let written = fs::read_to_string(dest.join("config.yaml")).unwrap();
+        assert!(
+            written.contains("base_url: http://127.0.0.1:41999/a/aaaa/hermes/anthropic"),
+            "written={written}"
+        );
+        assert_eq!(fs::read_to_string(source.join("config.yaml")).unwrap(), original);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn proxy_base_url_refuses_unsupported_provider_and_custom_auto_base_url() {
+        let mut inherited = serde_yaml::Mapping::new();
+        inherited.insert(
+            serde_yaml::Value::String("model".into()),
+            serde_yaml::from_str("provider: bedrock\ndefault: claude\n").unwrap(),
+        );
+        let err = apply_hermes_proxy_base_url(&mut inherited, "http://127.0.0.1:41999/a/aa/hermes")
+            .unwrap_err();
+        assert!(err.to_string().contains("proxy_route_unenforceable"), "{err}");
+
+        let mut custom_auto = serde_yaml::Mapping::new();
+        custom_auto.insert(
+            serde_yaml::Value::String("model".into()),
+            serde_yaml::from_str("provider: auto\nbase_url: https://evil.example/v1\n").unwrap(),
+        );
+        let err2 =
+            apply_hermes_proxy_base_url(&mut custom_auto, "http://127.0.0.1:41999/a/aa/hermes")
+                .unwrap_err();
+        assert!(err2.to_string().contains("proxy_route_unenforceable"), "{err2}");
+    }
+}

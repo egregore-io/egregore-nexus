@@ -55,7 +55,9 @@ use nexus_harness_core::{
     resolve_opencode_executable_in_context, Harness as HarnessContract,
     HarnessIdentity as ContractHarnessIdentity, HeadedRuntimeKind, NativeProcessPlatform,
 };
-use nexus_harness_hermes::gateway_profile::write_hermes_gateway_profile_with_mcp_hub;
+use nexus_harness_hermes::gateway_profile::{
+    write_hermes_gateway_profile_with_mcp_hub, write_hermes_gateway_profile_with_options,
+};
 use nexus_pty::command::{harness_command_with_identity, HarnessIdentity};
 use nexus_pty::{
     bracketed_paste, HarnessInput, MuxHarness, PtyError, RepaintWitness, ScreenModelBackend,
@@ -348,6 +350,18 @@ pub struct PtySupervisor {
     >,
     codex_proxy_routes: Arc<
         Mutex<HashMap<SessionId, crate::daemon::proxy_control::codex_route::CodexProxyRoute>>,
+    >,
+    agy_proxy_routes: Arc<
+        Mutex<HashMap<SessionId, crate::daemon::proxy_control::agy_route::AgyProxyRoute>>,
+    >,
+    opencode_proxy_routes: Arc<
+        Mutex<HashMap<SessionId, crate::daemon::proxy_control::opencode_route::OpenCodeProxyRoute>>,
+    >,
+    hermes_proxy_routes: Arc<
+        Mutex<HashMap<SessionId, crate::daemon::proxy_control::hermes_route::HermesProxyRoute>>,
+    >,
+    pi_proxy_routes: Arc<
+        Mutex<HashMap<SessionId, crate::daemon::proxy_control::pi_route::PiProxyRoute>>,
     >,
     antigravity_completions: Arc<Mutex<HashMap<SessionId, Arc<AntigravityTurnCompletion>>>>,
     terminal: TerminalSocketRegistry,
@@ -6710,6 +6724,10 @@ impl Default for PtySupervisor {
             claude_completions: Arc::new(Mutex::new(HashMap::new())),
             claude_proxy_routes: Arc::new(Mutex::new(HashMap::new())),
             codex_proxy_routes: Arc::new(Mutex::new(HashMap::new())),
+            agy_proxy_routes: Arc::new(Mutex::new(HashMap::new())),
+            opencode_proxy_routes: Arc::new(Mutex::new(HashMap::new())),
+            hermes_proxy_routes: Arc::new(Mutex::new(HashMap::new())),
+            pi_proxy_routes: Arc::new(Mutex::new(HashMap::new())),
             antigravity_completions: Arc::new(Mutex::new(HashMap::new())),
             terminal: TerminalSocketRegistry::default(),
             ctrl_c_guard,
@@ -7071,6 +7089,107 @@ impl PtySupervisor {
         session: &SessionId,
     ) -> Option<crate::daemon::proxy_control::codex_route::CodexProxyRoute> {
         self.codex_proxy_routes.lock().unwrap().remove(session)
+    }
+
+    pub fn attach_agy_proxy_route(
+        &self,
+        session: SessionId,
+        route: crate::daemon::proxy_control::agy_route::AgyProxyRoute,
+    ) {
+        self.agy_proxy_routes.lock().unwrap().insert(session, route);
+    }
+
+    pub fn agy_proxy_base_url(&self, session: &SessionId) -> Option<String> {
+        self.agy_proxy_routes
+            .lock()
+            .unwrap()
+            .get(session)
+            .map(|r| r.base_url.clone())
+    }
+
+    pub fn detach_agy_proxy_route(
+        &self,
+        session: &SessionId,
+    ) -> Option<crate::daemon::proxy_control::agy_route::AgyProxyRoute> {
+        self.agy_proxy_routes.lock().unwrap().remove(session)
+    }
+
+    pub fn attach_opencode_proxy_route(
+        &self,
+        session: SessionId,
+        route: crate::daemon::proxy_control::opencode_route::OpenCodeProxyRoute,
+    ) {
+        self.opencode_proxy_routes
+            .lock()
+            .unwrap()
+            .insert(session, route);
+    }
+
+    pub fn opencode_proxy_base_url(&self, session: &SessionId) -> Option<String> {
+        self.opencode_proxy_routes
+            .lock()
+            .unwrap()
+            .get(session)
+            .map(|r| r.base_url.clone())
+    }
+
+    pub fn detach_opencode_proxy_route(
+        &self,
+        session: &SessionId,
+    ) -> Option<crate::daemon::proxy_control::opencode_route::OpenCodeProxyRoute> {
+        self.opencode_proxy_routes.lock().unwrap().remove(session)
+    }
+
+    pub fn attach_hermes_proxy_route(
+        &self,
+        session: SessionId,
+        route: crate::daemon::proxy_control::hermes_route::HermesProxyRoute,
+    ) {
+        self.hermes_proxy_routes
+            .lock()
+            .unwrap()
+            .insert(session, route);
+    }
+
+    pub fn hermes_proxy_route_config(
+        &self,
+        session: &SessionId,
+    ) -> Option<(String, Vec<(String, String)>)> {
+        self.hermes_proxy_routes
+            .lock()
+            .unwrap()
+            .get(session)
+            .map(|r| (r.base_url.clone(), r.env_overrides()))
+    }
+
+    pub fn detach_hermes_proxy_route(
+        &self,
+        session: &SessionId,
+    ) -> Option<crate::daemon::proxy_control::hermes_route::HermesProxyRoute> {
+        self.hermes_proxy_routes.lock().unwrap().remove(session)
+    }
+
+    pub fn attach_pi_proxy_route(
+        &self,
+        session: SessionId,
+        route: crate::daemon::proxy_control::pi_route::PiProxyRoute,
+    ) {
+        self.pi_proxy_routes.lock().unwrap().insert(session, route);
+    }
+
+    pub fn pi_proxy_env_overrides(&self, session: &SessionId) -> Option<Vec<(String, String)>> {
+        self.pi_proxy_routes
+            .lock()
+            .unwrap()
+            .get(session)
+            .map(|r| r.env_overrides())
+    }
+
+    pub fn detach_pi_proxy_route(
+        &self,
+        session: &SessionId,
+    ) -> Option<crate::daemon::proxy_control::pi_route::PiProxyRoute> {
+        self.pi_proxy_routes.lock().unwrap().remove(session)
     }
 
     pub fn new() -> Self {
@@ -7544,6 +7663,13 @@ impl PtySupervisor {
                 env.push((NEXUS_MCP_URL_ENV.into(), hub.hub_url.clone()));
                 env.push((NEXUS_MCP_TOKEN_ENV.into(), hub.token.clone()));
             }
+            if let Some(base_url) = self.agy_proxy_base_url(t.session) {
+                env.push(("CLOUD_CODE_URL".into(), base_url));
+            } else if crate::daemon::proxy_control::agy_route::proxy_agy_enabled() {
+                return Err(PtyError::Spawn(
+                    "proxy_unavailable: headed Antigravity requires an active proxy route when NEXUS_PROXY_AGY_ENABLED=1".into(),
+                ));
+            }
         }
         if agent == "claude" {
             if let Some(base_url) = self.claude_proxy_base_url(t.session) {
@@ -7559,6 +7685,15 @@ impl PtySupervisor {
                 env.push((NEXUS_MCP_TOKEN_ENV.into(), hub.token.clone()));
             }
         }
+        if agent == "pi" {
+            if let Some(proxy_env) = self.pi_proxy_env_overrides(t.session) {
+                env.extend(proxy_env);
+            } else if crate::daemon::proxy_control::pi_route::proxy_pi_enabled() {
+                return Err(PtyError::Spawn(
+                    "proxy_unavailable: headed Pi requires an active proxy route when NEXUS_PROXY_PI_ENABLED=1".into(),
+                ));
+            }
+        }
         let hermes_bridge = if runtime == HeadedRuntimeKind::HermesGateway {
             let events = events.ok_or_else(|| {
                 PtyError::Spawn("hermes gateway launch requires an event sink".into())
@@ -7566,8 +7701,17 @@ impl PtySupervisor {
             let bell = bell
                 .ok_or_else(|| PtyError::Spawn("hermes gateway launch requires a bell".into()))?;
             let profile = hermes_gateway_profile(t.session, launch_label)?;
-            write_hermes_gateway_profile_with_mcp_hub(&profile, mcp_hub.as_ref(), Some(nexus_exe))
-                .map_err(|e| PtyError::Spawn(format!("write Hermes gateway profile: {e}")))?;
+            let hermes_proxy = self.hermes_proxy_route_config(t.session);
+            write_hermes_gateway_profile_with_options(
+                &profile,
+                mcp_hub.as_ref(),
+                Some(nexus_exe),
+                hermes_proxy.as_ref().map(|(base, _)| base.as_str()),
+            )
+            .map_err(|e| PtyError::Spawn(format!("write Hermes gateway profile: {e}")))?;
+            if let Some((_, proxy_env)) = hermes_proxy {
+                env.extend(proxy_env);
+            }
             if let Some(hub) = &mcp_hub {
                 env.push((NEXUS_MCP_URL_ENV.into(), hub.hub_url.clone()));
                 env.push((NEXUS_MCP_TOKEN_ENV.into(), hub.token.clone()));
@@ -9889,6 +10033,10 @@ impl PtySupervisor {
         }
         let detached_claude_route = self.detach_claude_proxy_route(id);
         let _detached_codex_route = self.detach_codex_proxy_route(id);
+        let detached_agy_route = self.detach_agy_proxy_route(id);
+        let detached_opencode_route = self.detach_opencode_proxy_route(id);
+        let detached_hermes_route = self.detach_hermes_proxy_route(id);
+        let detached_pi_route = self.detach_pi_proxy_route(id);
         if let Some(owner) = self.antigravity_completions.lock().unwrap().remove(id) {
             owner.invalidate();
         }
@@ -9910,6 +10058,34 @@ impl PtySupervisor {
             || (codex_had_session && !codex_detached)
             || self.opencode_plugins.lock().unwrap().contains_key(id);
         if let Some(route) = detached_claude_route {
+            if kill_viewer {
+                let _ = route.retire().await;
+            } else {
+                drop(route);
+            }
+        }
+        if let Some(route) = detached_agy_route {
+            if kill_viewer {
+                let _ = route.retire().await;
+            } else {
+                drop(route);
+            }
+        }
+        if let Some(route) = detached_opencode_route {
+            if kill_viewer {
+                let _ = route.retire().await;
+            } else {
+                drop(route);
+            }
+        }
+        if let Some(route) = detached_hermes_route {
+            if kill_viewer {
+                let _ = route.retire().await;
+            } else {
+                drop(route);
+            }
+        }
+        if let Some(route) = detached_pi_route {
             if kill_viewer {
                 let _ = route.retire().await;
             } else {
@@ -11422,6 +11598,13 @@ impl PtySupervisor {
             ),
             ("NEXUS_OPENCODE_BIN".into(), opencode_bin),
         ]);
+        if let Some(base_url) = self.opencode_proxy_base_url(t.session) {
+            env.push(("NEXUS_PROXY_OPENCODE_BASE_URL".into(), base_url));
+        } else if crate::daemon::proxy_control::opencode_route::proxy_opencode_enabled() {
+            return Err(PtyError::Spawn(
+                "proxy_unavailable: headed OpenCode requires an active proxy route when NEXUS_PROXY_OPENCODE_ENABLED=1".into(),
+            ));
+        }
         let stored_db_path = if resume_isolated_store {
             match &self.runtime_store {
                 Some(store) => OpenCodeRuntimeStateRepo::new(store)
