@@ -1,5 +1,6 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { isIP } from "node:net";
+import { androidBinding, androidExchange, bindingId, consumePhoneCode, issuePhoneCode, requirePhoneOrigin } from "./androidLogin";
 import {
   resolveAllowedAndroidWebAuthnOrigins,
   type AndroidAppLinkEntry,
@@ -56,6 +57,7 @@ import {
   REMOTE_ACCESS_CARRIER_MODES,
   REQUIRE_SIGNUP_BEFORE_PAIRING,
   resolveDefaultRemoteRelayUrl,
+  resolveActiveDeviceSession,
   revokeAllOwnerPasskeys,
   revokeDevice,
   updateDeviceGrants,
@@ -157,6 +159,7 @@ const claimEnrollmentSchema = z
 
 const challengeSchema = z
   .object({
+    android: androidBinding.optional(),
     deviceId: z.string().min(1).optional(),
     role: z.enum(["device", "owner"]).optional(),
   })
@@ -167,6 +170,7 @@ const challengeSchema = z
 
 const verifySchema = z
   .object({
+    android: androidBinding.optional(),
     deviceId: z.string().min(1).optional(),
     credentialId: z.string().min(1).max(512).optional(),
     challengeId: z.string().min(1),
@@ -236,7 +240,8 @@ export function isDeviceAuthPublicRoute(method: string, path: string): boolean {
     clean === "/api/v1/device-auth/enroll/claim" ||
     clean === "/api/v1/device-auth/enroll/status" ||
     clean === "/api/v1/device-auth/challenge" ||
-    clean === "/api/v1/device-auth/verify"
+    clean === "/api/v1/device-auth/verify" ||
+    clean === "/api/v1/device-auth/android/exchange"
   );
 }
 
@@ -825,9 +830,31 @@ async function dispatchRemoteDeviceAuth(
     return json(result, 200);
   }
 
+  const phoneOrigin = () => requirePhoneOrigin(request, signing.nodeId, {
+    nexusHome: deps.nexusHome, explicitEntries: deps.androidAppLinks,
+  });
+  if (path === "/api/v1/device-auth/android/exchange" && method === "POST") {
+    const origin = phoneOrigin();
+    const body = parseZod(rawBody ?? {}, androidExchange);
+    const grant = consumePhoneCode(origin, body, now);
+    const active = grant && await resolveActiveDeviceSession(db, { token: grant.token, now });
+    if (!grant || !active?.ok || grant.keyEpoch !== signing.keyEpoch ||
+        active.session.deviceId !== grant.deviceId || active.session.role !== "owner" ||
+        active.session.authKind !== "webauthn_es256") {
+      return json({ error: { code: "invalid_grant", message: "Sign in again." } }, 401);
+    }
+    return new Response(null, { status: 204, headers: {
+      "cache-control": "no-store",
+      "set-cookie": `${DEVICE_SESSION_COOKIE}=${grant.token}; HttpOnly; SameSite=Lax; Path=/; Secure`,
+    } });
+  }
   if (path === "/api/v1/device-auth/challenge" && method === "POST") {
     const body = parseZod(rawBody ?? {}, challengeSchema);
+    if (body.android && (body.role !== "owner" || body.deviceId)) {
+      return json({ error: { code: "owner_required", message: "Owner passkey required." } }, 403);
+    }
     const result = await issueDeviceAuthChallenge(db, {
+      androidBindingId: body.android && bindingId(phoneOrigin(), body.android),
       deviceId: body.deviceId,
       role: body.role,
       nodeId: signing.nodeId,
@@ -839,6 +866,13 @@ async function dispatchRemoteDeviceAuth(
 
   if (path === "/api/v1/device-auth/verify" && method === "POST") {
     const body = parseZod(rawBody ?? {}, verifySchema);
+    const appOrigin = body.android && phoneOrigin();
+    if (appOrigin && body.android
+      ? !body.assertion || !body.credentialId || body.deviceId || body.signatureB64 ||
+        !body.challengeId.startsWith(`dchg_android_${bindingId(appOrigin, body.android)}_`)
+      : body.challengeId.startsWith("dchg_android_")) {
+      return json({ error: { code: "invalid_binding", message: "Restart phone sign-in." } }, 403);
+    }
     const result = await verifyDeviceAuthChallenge(db, {
       deviceId: body.deviceId,
       credentialId: body.credentialId,
@@ -848,10 +882,16 @@ async function dispatchRemoteDeviceAuth(
       keyEpoch: body.keyEpoch,
       signatureB64: body.signatureB64,
       assertion: body.assertion as WebAuthnAssertionInput | undefined,
-      allowedOrigins,
+      allowedOrigins: appOrigin ? [appOrigin] : allowedOrigins,
       allowedRpIds,
       now,
     });
+    if (appOrigin && body.android) {
+      if (result.role !== "owner") throw new DeviceStoreError(403, "owner_required", "Owner passkey required.");
+      return Response.json(issuePhoneCode(appOrigin, body.android, result, now), {
+        headers: { "cache-control": "no-store" },
+      });
+    }
     const isHttps = new URL(request.url).protocol === "https:" || isForwardedHttps(request.headers);
     const cookie = `${DEVICE_SESSION_COOKIE}=${result.token}; HttpOnly; SameSite=Lax; Path=/${isHttps ? "; Secure" : ""}`;
     return new Response(JSON.stringify(result), {

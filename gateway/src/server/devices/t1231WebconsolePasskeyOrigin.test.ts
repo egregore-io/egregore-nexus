@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { spawnSync } from "node:child_process";
 import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
-import { chmod, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -171,7 +171,7 @@ it("T-1302 exchanges a fresh owner proof once on the issuing relay with S256 and
   const origin = "https://" + env.signing.nodeId + "." + rpId;
   const owner = makeWebAuthnKey("owner_phone");
   const dir = join(env.folder, "android-app-links.d");
-  await import("node:fs/promises").then(fs => fs.mkdir(dir, { mode: 0o700 }));
+  await mkdir(dir, { mode: 0o700 });
   await writeFile(join(dir, "lens.json"), JSON.stringify({
     packageName: "io.egregorelabs.lens.phone", sha256CertFingerprint: Array(32).fill("AA").join(":"),
   }), { mode: 0o600 });
@@ -199,10 +199,13 @@ it("T-1302 exchanges a fresh owner proof once on the issuing relay with S256 and
     const start = await post("device-auth/challenge", { role: "owner", android });
     expect(start.status).toBe(200);
     const c = await start.json();
-    const proof = await post("device-auth/verify", {
+    const payload = {
       credentialId: owner.credentialId, challengeId: c.challengeId, keyEpoch: c.keyEpoch, android,
       assertion: owner.buildAssertion({ challengeB64: c.challengeB64, origin, rpId, type: "webauthn.get" }),
-    });
+    };
+    expect((await post("device-auth/verify", { ...payload, android: undefined })).status).toBe(403);
+    expect((await post("device-auth/verify", { ...payload, android: { ...android, state: "x".repeat(43) } })).status).toBe(403);
+    const proof = await post("device-auth/verify", payload);
     expect(proof.status).toBe(200);
     expect(proof.headers.has("set-cookie")).toBe(false);
     const response = await proof.json();

@@ -4,6 +4,9 @@
 
 ### Added
 
+- Android Lens can complete a fresh owner passkey login in a browser and return
+  a single-use, one-minute S256-bound code to the app (T-1302).
+
 - Serve the optional Lens desktop workbench at `/lens/` over the Nexus relay.
   The owner's Gateway checks the paired passkey session for every asset and the
   live WebSocket. Scoped device grants do not grant Lens access (T-1300).

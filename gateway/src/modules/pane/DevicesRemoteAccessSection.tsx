@@ -95,22 +95,22 @@ export interface PairingModalProps {
 
 export function PairingModal({ open, onOpenChange, issued, error, pending }: PairingModalProps) {
   const [now, setNow] = useState(() => Date.now());
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"lens" | "code" | null>(null);
 
   useEffect(() => {
     if (!open || !issued) return;
     setNow(Date.now());
-    setCopied(false);
+    setCopied(null);
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [open, issued]);
 
-  async function handleCopyCode() {
+  async function handleCopyCode(kind: "lens" | "code") {
     if (!issued) return;
     try {
-      await navigator.clipboard?.writeText(issued.pairingCode);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      await navigator.clipboard.writeText(kind === "lens" ? JSON.stringify(issued.qrPayload) : issued.pairingCode);
+      setCopied(kind);
+      setTimeout(() => setCopied(null), 2000);
     } catch {
       // Ignore clipboard failures in restricted environments.
     }
@@ -174,14 +174,18 @@ export function PairingModal({ open, onOpenChange, issued, error, pending }: Pai
               <div className="w-full rounded-2 border border-border-subtle bg-bg-tertiary p-3">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-medium text-text-muted">Pairing code</span>
+                  <button type="button" onClick={() => void handleCopyCode("lens")}
+                    className="rounded-2 border border-border-subtle px-2 py-0.5 text-[11px] font-semibold text-text-normal hover:bg-[color:var(--lens-fill-active)]">
+                    {copied === "lens" ? "Copied" : "Copy for Lens"}
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
-                      void handleCopyCode();
+                      void handleCopyCode("code");
                     }}
                     className="rounded-2 border border-border-subtle px-2 py-0.5 text-[11px] font-semibold text-text-normal hover:bg-[color:var(--lens-fill-active)]"
                   >
-                    {copied ? "Copied" : "Copy code"}
+                    {copied === "code" ? "Copied" : "Copy code"}
                   </button>
                 </div>
                 <p

@@ -42,6 +42,7 @@ const TUNNEL_PUBLIC_POST_PATHS = new Set([
   "/api/v1/device-auth/enroll/status",
   "/api/v1/device-auth/challenge",
   "/api/v1/device-auth/verify",
+  "/api/v1/device-auth/android/exchange",
   "/api/v1/device-auth/logout",
 ]);
 

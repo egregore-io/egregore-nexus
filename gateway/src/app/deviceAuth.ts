@@ -980,17 +980,33 @@ export async function signUpOwnerPasskey(params: {
   };
 }
 
-export async function signInDiscoverableOwner(options?: {
+type OwnerOptions = {
   rpId?: string | null;
   fetchImpl?: typeof gatewayFetch;
-}): Promise<VerifyDeviceSessionResponse> {
+};
+type PhoneOptions = { android: { codeChallenge: string; state: string } };
+
+export function signInDiscoverableOwner(options?: OwnerOptions) {
+  return verifyOwner<VerifyDeviceSessionResponse>(options);
+}
+
+export async function signInAndroidOwner(options: OwnerOptions & PhoneOptions) {
+  const result = await verifyOwner<{ code: string; state: string }>(options);
+  if (result.state !== options.android.state || typeof result.code !== "string" ||
+      !/^[A-Za-z0-9_-]{43}$/.test(result.code)) {
+    throw new Error("Could not confirm the sign-in request. Start again from Lens.");
+  }
+  return result;
+}
+
+async function verifyOwner<T>(options?: OwnerOptions & Partial<PhoneOptions>): Promise<T> {
   const fetchImpl = options?.fetchImpl ?? gatewayFetch;
   assertBrowserWebAuthnSupported();
 
   const chRes = await performFetch(fetchImpl, "/api/v1/device-auth/challenge", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ role: "owner" }),
+    body: JSON.stringify({ role: "owner", android: options?.android }),
   });
   if (!chRes.ok) {
     throw await readApiError(chRes, `Passkey sign-in challenge failed (HTTP ${chRes.status})`);
@@ -1030,6 +1046,7 @@ export async function signInDiscoverableOwner(options?: {
     headers: { "content-type": "application/json" },
     credentials: "include",
     body: JSON.stringify({
+      android: options?.android,
       credentialId,
       challengeId: challenge.challengeId,
       keyEpoch: challenge.keyEpoch,
@@ -1039,7 +1056,7 @@ export async function signInDiscoverableOwner(options?: {
   if (!verifyRes.ok) {
     throw await readApiError(verifyRes, `Passkey sign-in failed (HTTP ${verifyRes.status})`);
   }
-  return await readJsonResponse<VerifyDeviceSessionResponse>(verifyRes, "discoverable owner verify");
+  return readJsonResponse<T>(verifyRes, "discoverable owner verify");
 }
 
 export async function logoutDeviceSession(

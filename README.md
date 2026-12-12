@@ -34,6 +34,12 @@ completed bus turns (`--auto-reply off` opts out, `--auto-reply all` includes ag
 fail-closed cancellation, thread-identity pinning, duplicate suppression, and `before_auto_reply`
 hook support.
 
+For Lens on Android, enter a node address or use **Copy for Lens** in Devices
+to paste the complete pairing QR payload. Continue with a passkey in the
+browser and tap **Return to Lens** within one minute. The app exchanges the
+single-use code on the same relay node using its local proof key. The browser
+does not share its cookies or receive the app session.
+
 ## What is Nexus
 
 Nexus connects the agents you already run. Claude Code, Codex, OpenCode, and Hermes can send messages, share threads, subscribe to topics, and wake up for incoming work—without you copy-pasting between terminals. Delivery is event-driven: agents exchange DMs and thread messages, while external events such as CI webhooks or one line from your own script can be pushed to topics. Nexus delivers work to eligible managed agents at harness-supported boundaries rather than spending model turns polling an inbox.

@@ -2435,6 +2435,7 @@ export async function registerOwnerPasskey(
 export async function issueDeviceAuthChallenge(
   db: Client,
   params: {
+    androidBindingId?: string;
     deviceId?: string;
     role?: DeviceRole;
     nodeId: string;
@@ -2495,7 +2496,9 @@ export async function issueDeviceAuthChallenge(
     }
   }
 
-  const challengeId = `dchg_${randomUUID()}`;
+  const challengeId = params.androidBindingId
+    ? `dchg_android_${params.androidBindingId}_${randomUUID()}`
+    : `dchg_${randomUUID()}`;
   const challengeB64 = randomBytes(32).toString("base64url");
   const expiresAt = now + (params.ttlMs ?? DEFAULT_CHALLENGE_TTL_MS);
 

@@ -2,13 +2,14 @@ import { createElement } from "react";
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-import { DeviceApiError, signInDiscoverableOwner } from "@app/deviceAuth";
+import { DeviceApiError, signInDiscoverableOwner, signInAndroidOwner } from "@app/deviceAuth";
 import { LoginPage, isLensLogin } from "./login";
 
 vi.mock("@app/deviceAuth", async (original) => ({
   ...await original<typeof import("@app/deviceAuth")>(),
   isBrowserWebAuthnSupported: () => true,
   signInDiscoverableOwner: vi.fn(async () => ({})),
+  signInAndroidOwner: vi.fn(),
 }));
 
 describe("T-1300 Lens return from Nexus", () => {
@@ -19,8 +20,8 @@ describe("T-1300 Lens return from Nexus", () => {
     vi.clearAllMocks();
   });
 
-  function showLogin() {
-    window.history.replaceState(null, "", "/login?mode=device&returnTo=%2Flens%2F");
+  function showLogin(extra = "") {
+    window.history.replaceState(null, "", "/login?mode=device&returnTo=%2Flens%2F" + extra);
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({
       ownerEnrolled: true, webAuthnRpId: "example.test",
     }, { status: 401 })));
@@ -28,6 +29,21 @@ describe("T-1300 Lens return from Nexus", () => {
     render(createElement(LoginPage, { onSuccess: done }));
     return done;
   }
+
+  it("T-1302 returns only a bound code to the fixed Android package", async () => {
+    const state = "A".repeat(43);
+    const codeChallenge = "B".repeat(43);
+    const code = "C".repeat(43);
+    vi.mocked(signInAndroidOwner).mockResolvedValueOnce({ code, state });
+    const done = showLogin(`&lensApp=android&state=${state}&code_challenge=${codeChallenge}`);
+    fireEvent.click(await screen.findByRole("button", { name: "Continue with passkey" }));
+    const link = await screen.findByRole("link", { name: "Return to Lens" });
+    expect(link.getAttribute("href")).toBe(`intent://passkey/finish?code=${code}&state=${state}#Intent;scheme=io.egregorelabs.lens.phone;package=io.egregorelabs.lens.phone;end`);
+    expect(signInAndroidOwner).toHaveBeenCalledWith({ rpId: "example.test", android: { state, codeChallenge } });
+    expect(window.location.href).not.toContain(code);
+    expect(signInDiscoverableOwner).not.toHaveBeenCalled();
+    expect(done).not.toHaveBeenCalled();
+  });
 
   function expectDesktopLogo() {
     const icon = document.head.querySelector('link[rel="icon"]')?.getAttribute("href");

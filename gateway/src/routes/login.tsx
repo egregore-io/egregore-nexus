@@ -15,6 +15,7 @@ import {
   pollEnrollmentStatus,
   saveOwnerDevice,
   signInDiscoverableOwner,
+  signInAndroidOwner,
   signInRegisteredDevice,
   signUpOwnerPasskey,
   type ClaimEnrollmentResult,
@@ -296,10 +297,32 @@ export function LoginPage({
     };
   }, [claimed, enrollmentOutcome, pollIntervalMs]);
 
+  const [handoff, setHandoff] = useState<{ code: string; state: string } | null>(null);
+  useEffect(() => {
+    if (!handoff) return;
+    const timer = window.setTimeout(() => {
+      setHandoff(null);
+      setDeviceError("The return code expired. Continue with your passkey again.");
+    }, 60_000);
+    return () => window.clearTimeout(timer);
+  }, [handoff]);
+
   async function handleDiscoverableOwnerSignIn() {
     setDevicePending(true);
     setDeviceError(null);
     try {
+      const query = new URLSearchParams(window.location.search);
+      if (isLensLogin() && query.has("lensApp")) {
+        const state = query.get("state") ?? "";
+        const codeChallenge = query.get("code_challenge") ?? "";
+        if (query.get("lensApp") !== "android" ||
+            ["lensApp", "state", "code_challenge"].some(key => query.getAll(key).length !== 1) ||
+            ![state, codeChallenge].every(value => /^[A-Za-z0-9_-]{43}$/.test(value))) {
+          throw new Error("Invalid phone sign-in. Start again from Lens.");
+        }
+        setHandoff(await signInAndroidOwner({ rpId: webAuthnRpId, android: { state, codeChallenge } }));
+        return;
+      }
       await signInDiscoverableOwner({ rpId: webAuthnRpId });
       onSuccess();
     } catch (err) {
@@ -402,7 +425,8 @@ export function LoginPage({
               {revoked ? "Access revoked" : unpaired ? "Pair this phone" : "Open Lens"}
             </h1>
             <p className="text-base text-text-normal/65 text-pretty">
-              {revoked ? "This passkey is no longer active. Pair this phone again to continue."
+              {handoff ? "Passkey verified. Return to the Lens app within one minute."
+                : revoked ? "This passkey is no longer active. Pair this phone again to continue."
                 : unpaired ? "In Nexus, open Devices on your desktop and approve this phone as an owner."
                 : "Use your passkey to open this workspace on your phone."}
             </p>
@@ -420,6 +444,12 @@ export function LoginPage({
               {webAuthnAvailable ? deviceError : webAuthnUnavailableMessage}
             </p>
           )}
+          {handoff ? (
+            <a className={cn(button, "bg-text-normal text-bg-primary")} rel="noreferrer"
+              href={`intent://passkey/finish?code=${handoff.code}&state=${handoff.state}#Intent;scheme=io.egregorelabs.lens.phone;package=io.egregorelabs.lens.phone;end`}>
+              Return to Lens
+            </a>
+          ) : (
           <button type="button" className={cn(button, "bg-text-normal text-bg-primary hover:bg-text-read")}
             disabled={devicePending || (!webAuthnAvailable && !revoked && !unpaired)}
             onClick={() => {
@@ -432,13 +462,14 @@ export function LoginPage({
             {revoked ? "Pair again" : unpaired ? <><Smartphone size={18} />Request pairing</>
               : <><KeyRound size={18} />{devicePending ? "Signing in…" : "Continue with passkey"}</>}
           </button>
+          )}
           {unpaired && (
             <button type="button" className={cn(button, "mt-2 bg-bg-hover")}
               onClick={() => ownerEnrolled === false ? window.location.reload() : setLensStep("entry")}>
               I’ve paired this phone
             </button>
           )}
-          {!revoked && !unpaired && (
+          {!handoff && !revoked && !unpaired && (
             <button type="button" disabled={devicePending} className="mt-2 flex min-h-11 items-center gap-2 text-sm text-text-muted"
               onClick={() => { setDeviceError(null); setLensStep("unpaired"); }}>
               <ShieldCheck size={16} /> Pair this phone as an owner
