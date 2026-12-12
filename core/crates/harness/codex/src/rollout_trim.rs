@@ -219,27 +219,14 @@ pub fn trim_rollout_at_last_compaction(
         .and_then(|s| s.to_str())
         .unwrap_or("rollout");
     let parent = rollout_path.parent().unwrap_or_else(|| Path::new("."));
-    let archive_path = parent.join(format!("{stem}.pre-trim-{ts_ms}.zst"));
-    let archive_tmp = parent.join(format!("{stem}.pre-trim-{ts_ms}.zst.tmp"));
+    let archive_base = parent.join(format!("{stem}.pre-trim-{ts_ms}"));
     let trim_tmp = parent.join(format!("{stem}.trim-{ts_ms}.jsonl.tmp"));
 
-    // 3. Stream discarded prefix [first_line_end..cut_offset] to zstd archive.
-    if let Err(err) = write_zstd_slice(rollout_path, first_line_end, archived_bytes, &archive_tmp) {
-        let _ = fs::remove_file(&archive_tmp);
-        return Err(err);
-    }
-
-    // 4. Verify the zstd archive byte-for-byte against the original slice BEFORE replacing the live
-    //    rollout file.
-    if let Err(err) =
-        verify_zstd_slice_exact(rollout_path, first_line_end, archived_bytes, &archive_tmp)
-    {
-        let _ = fs::remove_file(&archive_tmp);
-        return Err(err);
-    }
-
-    // Publish verified archive before replacing the rollout.
-    fs::rename(&archive_tmp, &archive_path)?;
+    // 3 & 4. Stream discarded prefix [first_line_end..cut_offset] to a lossless archive (preferring
+    //        zstd, falling back to gzip when zstd is not installed on PATH) and verify the archive
+    //        byte-for-byte against the original slice BEFORE replacing the live rollout file.
+    let archive_path =
+        archive_and_verify_slice(rollout_path, first_line_end, archived_bytes, &archive_base)?;
 
     // 5. Write trimmed rollout (line 1 + [cut_offset..orig_size]) to temp file, fsync, and atomic
     //    rename over `rollout_path`.
@@ -410,24 +397,110 @@ fn parse_turn_context_model(line: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn write_zstd_slice(
+#[derive(Clone, Copy)]
+enum ArchiveCodec {
+    Zstd,
+    Gzip,
+}
+
+impl ArchiveCodec {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Zstd => "zst",
+            Self::Gzip => "gz",
+        }
+    }
+
+    fn spawn_compress(self, archive_tmp: &Path) -> io::Result<std::process::Child> {
+        match self {
+            Self::Zstd => Command::new("zstd")
+                .args(["-q", "-3", "-T2", "-f", "-o"])
+                .arg(archive_tmp)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn(),
+            Self::Gzip => {
+                let out_file = File::create(archive_tmp)?;
+                Command::new("gzip")
+                    .args(["-c", "-1"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::from(out_file))
+                    .stderr(Stdio::piped())
+                    .spawn()
+            }
+        }
+    }
+
+    fn spawn_decompress(self, archive_tmp: &Path) -> io::Result<std::process::Child> {
+        match self {
+            Self::Zstd => Command::new("zstd")
+                .args(["-q", "-dc"])
+                .arg(archive_tmp)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn(),
+            Self::Gzip => Command::new("gzip")
+                .args(["-dc"])
+                .arg(archive_tmp)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn(),
+        }
+    }
+}
+
+fn archive_and_verify_slice(
+    rollout_path: &Path,
+    offset: u64,
+    length: u64,
+    archive_base: &Path,
+) -> io::Result<PathBuf> {
+    let mut last_not_found: Option<io::Error> = None;
+    for codec in [ArchiveCodec::Zstd, ArchiveCodec::Gzip] {
+        let ext = codec.extension();
+        let archive_path = PathBuf::from(format!("{}.{ext}", archive_base.display()));
+        let archive_tmp = PathBuf::from(format!("{}.{ext}.tmp", archive_base.display()));
+        match write_compressed_slice(codec, rollout_path, offset, length, &archive_tmp) {
+            Ok(()) => {
+                if let Err(err) =
+                    verify_compressed_slice_exact(codec, rollout_path, offset, length, &archive_tmp)
+                {
+                    let _ = fs::remove_file(&archive_tmp);
+                    return Err(err);
+                }
+                fs::rename(&archive_tmp, &archive_path)?;
+                return Ok(archive_path);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let _ = fs::remove_file(&archive_tmp);
+                last_not_found = Some(err);
+                continue;
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&archive_tmp);
+                return Err(err);
+            }
+        }
+    }
+    Err(last_not_found.unwrap_or_else(|| io::Error::other("neither zstd nor gzip found on PATH")))
+}
+
+fn write_compressed_slice(
+    codec: ArchiveCodec,
     rollout_path: &Path,
     offset: u64,
     length: u64,
     archive_tmp: &Path,
 ) -> io::Result<()> {
-    let mut child = Command::new("zstd")
-        .args(["-q", "-3", "-T2", "-f", "-o"])
-        .arg(archive_tmp)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = codec.spawn_compress(archive_tmp)?;
 
     let mut stdin = child
         .stdin
         .take()
-        .ok_or_else(|| io::Error::other("zstd stdin unavailable"))?;
+        .ok_or_else(|| io::Error::other("compressor stdin unavailable"))?;
     let mut src = File::open(rollout_path)?;
     src.seek(SeekFrom::Start(offset))?;
     let mut limited = src.take(length);
@@ -450,37 +523,33 @@ fn write_zstd_slice(
     copy_res?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
-            "zstd compression failed (status={}): {}",
+            "{} compression failed (status={}): {}",
+            codec.extension(),
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
     if written != length {
         return Err(io::Error::other(format!(
-            "zstd archived {written} bytes, expected {length}"
+            "archived {written} bytes, expected {length}"
         )));
     }
     Ok(())
 }
 
-fn verify_zstd_slice_exact(
+fn verify_compressed_slice_exact(
+    codec: ArchiveCodec,
     rollout_path: &Path,
     offset: u64,
     length: u64,
     archive_tmp: &Path,
 ) -> io::Result<()> {
-    let mut child = Command::new("zstd")
-        .args(["-q", "-dc"])
-        .arg(archive_tmp)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = codec.spawn_decompress(archive_tmp)?;
 
     let mut stdout = child
         .stdout
         .take()
-        .ok_or_else(|| io::Error::other("zstd -dc stdout unavailable"))?;
+        .ok_or_else(|| io::Error::other("decompressor stdout unavailable"))?;
     let mut src = File::open(rollout_path)?;
     src.seek(SeekFrom::Start(offset))?;
 
@@ -495,7 +564,7 @@ fn verify_zstd_slice_exact(
             stdout.read_exact(&mut dec_buf[..want])?;
             if orig_buf[..want] != dec_buf[..want] {
                 return Err(io::Error::other(
-                    "zstd archive verification mismatch against original rollout prefix",
+                    "archive verification mismatch against original rollout prefix",
                 ));
             }
             remaining -= want as u64;
@@ -504,7 +573,7 @@ fn verify_zstd_slice_exact(
         let mut extra = [0u8; 1];
         if stdout.read(&mut extra)? != 0 {
             return Err(io::Error::other(
-                "zstd archive decompressed more bytes than expected",
+                "archive decompressed more bytes than expected",
             ));
         }
         Ok(())
@@ -515,7 +584,8 @@ fn verify_zstd_slice_exact(
     verify_res?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
-            "zstd -dc verification failed (status={}): {}",
+            "{} decompression verification failed (status={}): {}",
+            codec.extension(),
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         )));

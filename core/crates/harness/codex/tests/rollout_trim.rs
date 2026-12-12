@@ -101,15 +101,23 @@ fn trims_at_last_compaction_archives_losslessly_and_reads_latest_model() {
         Some("gpt-6.3-astra")
     );
 
-    // Decompress zst archive and verify byte-exact match with discarded prefix.
-    let decompressed = Command::new("zstd")
-        .args(["-q", "-dc"])
-        .arg(&archive_path)
-        .output()
-        .expect("run zstd -dc");
+    // Decompress archive (zst or gz fallback) and verify byte-exact match with discarded prefix.
+    let decompressed = if archive_path.extension().and_then(|e| e.to_str()) == Some("zst") {
+        Command::new("zstd")
+            .args(["-q", "-dc"])
+            .arg(&archive_path)
+            .output()
+            .expect("run zstd -dc")
+    } else {
+        Command::new("gzip")
+            .args(["-dc"])
+            .arg(&archive_path)
+            .output()
+            .expect("run gzip -dc")
+    };
     assert!(
         decompressed.status.success(),
-        "zstd -dc failed: {}",
+        "archive decompress failed: {}",
         String::from_utf8_lossy(&decompressed.stderr)
     );
     assert_eq!(decompressed.stdout, expected_discarded.as_bytes());
