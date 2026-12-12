@@ -1489,6 +1489,7 @@ export class TunnelClient {
     ) => {
       if (res.destroyed || res.headersSent) return;
       res.statusCode = status;
+      res.setHeader("cache-control", "private, no-store");
       res.setHeader("content-type", "application/json");
       if (closeConnection) {
         req.pause();

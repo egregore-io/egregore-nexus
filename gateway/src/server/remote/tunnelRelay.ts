@@ -1491,6 +1491,7 @@ function writeJsonResponse(res: ServerResponse, status: number, body: unknown): 
   if (res.destroyed || res.headersSent) return;
   const payload = JSON.stringify(body);
   res.statusCode = status;
+  res.setHeader("cache-control", "private, no-store");
   res.setHeader("content-type", "application/json");
   res.setHeader("content-length", String(Buffer.byteLength(payload, "utf8")));
   res.end(payload);

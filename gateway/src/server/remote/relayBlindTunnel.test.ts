@@ -741,6 +741,7 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
     cleanups.push(() => ws.terminate());
     expect((await get("/lens/assets/main-aBC3D-89.css", lens.cookie)).headers["cache-control"])
       .toBe("private, max-age=31536000, immutable");
+    expect((await get("/lens/assets/main-aBC3D-89.css")).headers["cache-control"]).toContain("no-store");
     const ended = once(ws, "close");
     const logout = await httpsOverSniTap({
       tapPort, hostname: h.subdomainHost, caCertPem: ca.caCertPem,
