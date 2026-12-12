@@ -262,6 +262,11 @@ timeout, device revocation or disabling Remote Access closes live connections.
 Reopen `/lens/` to sign in again. With the framed relay, existing tunnel frame
 limits still apply. Blind TLS carries the encrypted stream in chunks.
 
+The WebSocket endpoint sends a ping every 20 seconds and disconnects after
+two unanswered pings. Pongs do not reset the owner's idle timeout. For framed
+mode, update the relay too: it terminates the phone connection. The browser
+can cache fingerprinted assets privately for one year, not the entry page.
+
 For source development, the Gateway and WebUI packages have separate entrypoints even when the
 development server serves both from one checkout:
 

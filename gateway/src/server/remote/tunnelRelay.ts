@@ -12,6 +12,7 @@ import WebSocket, { WebSocketServer, type RawData } from "ws";
 
 import { computeSpkiFingerprint, verifyNodeStatement } from "../peer/nodeIdentity";
 import { authenticatePeerRelayMember } from "../peer/store";
+import { startLensHeartbeat } from "./lensHeartbeat";
 import { MAX_CLIENT_HELLO_BYTES, parseTlsClientHello } from "./tlsSni";
 import {
   buildTunnelPublicUrl,
@@ -444,6 +445,9 @@ export class TunnelRelay {
       };
       tunnel.streams.set(streamId, stream);
 
+      // Framed mode terminates WebSocket here; node pings only reach
+      // TunnelClient's in-process socket, not the phone.
+      if (pathname === "/lens/socket") startLensHeartbeat(clientWs);
       clientWs.on("message", (data, isBinary) => {
         if (stream.ended || tunnel.closed) return;
         const buf = rawDataToBuffer(data);
@@ -1487,6 +1491,7 @@ function writeJsonResponse(res: ServerResponse, status: number, body: unknown): 
   if (res.destroyed || res.headersSent) return;
   const payload = JSON.stringify(body);
   res.statusCode = status;
+  res.setHeader("cache-control", "private, no-store");
   res.setHeader("content-type", "application/json");
   res.setHeader("content-length", String(Buffer.byteLength(payload, "utf8")));
   res.end(payload);

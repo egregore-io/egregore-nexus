@@ -22,7 +22,8 @@ Gateway operators can configure [blocking outbound hooks](./docs/gateway-outboun
 with per-lane policy, durable audit and fail-closed lifecycle handling.
 
 Owners can [open Egregore Lens on a phone](./docs/getting-started.md#lens-on-a-phone)
-at `/lens/` on their existing Nexus Remote Access URL.
+at `/lens/` on their existing Nexus Remote Access URL. Connection keepalives
+do not extend the owner's sign-in.
 
 Terminal viewers use a [coherent snapshot and live-output boundary](docs/contracts/terminal-snapshot-handoff.md)
 for reconnect repainting and synchronized terminal updates.

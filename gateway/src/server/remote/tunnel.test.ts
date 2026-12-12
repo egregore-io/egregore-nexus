@@ -47,7 +47,7 @@ import {
 import { TunnelRelay } from "./tunnelRelay";
 import { TunnelClient } from "./tunnelClient";
 import { seedSignedUpOwner } from "../../test/ownerFixture";
-import { expectLensRoundtrip, largeBundle, startLensFixture } from "../../test/lensFixture";
+import { expectIdleLens, largeBundle, startLensFixture } from "../../test/lensFixture";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -362,16 +362,18 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
     expect((await get("/lens/../lens/", { cookie })).status).toBe(403);
     expect((await get("/lens/", { cookie, origin: "https://other.example" })).status).toBe(403);
     expect(lens.requests).toHaveLength(0);
-    expect(await get("/lens/", { cookie })).toMatchObject({ status: 200, body: "/lens/" });
+    expect(await get("/lens/", { cookie })).toMatchObject({
+      status: 200, body: "/lens/", headers: { "cache-control": "private, no-store" },
+    });
     const asset = await get("/lens/assets/app.js?cache=1", { cookie });
     expect(asset).toMatchObject({ status: 200, body: "/lens/assets/app.js" });
     expect(asset.headers["cache-control"]).toContain("no-store");
     expect(asset.headers["set-cookie"]).toBeUndefined();
-    const ws = new WebSocket(`ws://127.0.0.1:${h.relayPort}/lens/socket`, {
+    const connectLens = () => new WebSocket(`ws://127.0.0.1:${h.relayPort}/lens/socket`, {
+      autoPong: false,
       headers: { host: h.subdomainHost, origin: h.expectedPublicUrl, cookie },
     });
-    cleanups.push(() => ws.terminate());
-    await expectLensRoundtrip(ws);
+    await expectIdleLens(connectLens, true);
     expect(lens.requests).toHaveLength(3);
     for (const { headers } of lens.requests) {
       expect(headers.host).toBe("localhost");
@@ -395,6 +397,9 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
     expect(zipped.headers["content-encoding"]).toBe("gzip");
     expect(zipped.headers["content-length"]).toBeUndefined();
     expect(zipped.body).toBe(largeBundle);
+    expect((await get("/lens/assets/mobile-ABcd89_r.js", { cookie })).headers["cache-control"])
+      .toBe("private, max-age=31536000, immutable");
+    expect((await get("/lens/assets/mobile-ABcd89_r.js")).headers["cache-control"]).toContain("no-store");
     vi.stubEnv("LENS_MOBILE_SOCKET", "relative.sock");
     const offline = await get("/lens/", { cookie });
     expect(offline.status).toBe(503);
