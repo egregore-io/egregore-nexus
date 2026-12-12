@@ -6,6 +6,7 @@ import {
   type KeyObject,
 } from "node:crypto";
 import { isIP } from "node:net";
+import { isValidAndroidApkKeyHashOrigin } from "./androidAssetLinks";
 
 export const DEVICE_KINDS = ["phone", "browser", "desktop"] as const;
 export type DeviceKind = (typeof DEVICE_KINDS)[number];
@@ -340,14 +341,17 @@ export function verifyWebAuthnAssertion(params: {
   if (typeof clientData.origin !== "string" || !clientData.origin) {
     return { ok: false, reason: "missing_origin" };
   }
-  let parsedOrigin: URL;
-  try {
-    parsedOrigin = new URL(clientData.origin);
-  } catch {
-    return { ok: false, reason: "invalid_origin" };
-  }
-  if (parsedOrigin.origin !== clientData.origin) {
-    return { ok: false, reason: "invalid_origin" };
+  const isAndroidOrigin = isValidAndroidApkKeyHashOrigin(clientData.origin);
+  let parsedOrigin: URL | null = null;
+  if (!isAndroidOrigin) {
+    try {
+      parsedOrigin = new URL(clientData.origin);
+    } catch {
+      return { ok: false, reason: "invalid_origin" };
+    }
+    if (parsedOrigin.origin !== clientData.origin) {
+      return { ok: false, reason: "invalid_origin" };
+    }
   }
   if (!params.allowedOrigins.includes(clientData.origin)) {
     return { ok: false, reason: "origin_not_allowed" };
@@ -363,12 +367,17 @@ export function verifyWebAuthnAssertion(params: {
       ? params.allowedRpIds
       : params.expectedRpId !== undefined
         ? [params.expectedRpId]
-        : [parsedOrigin.hostname];
+        : parsedOrigin
+          ? [parsedOrigin.hostname]
+          : [];
   const actualRpIdHash = authData.subarray(0, 32);
   let rpId: string | null = null;
   for (const candidate of candidateRpIds) {
     const normalized = candidate.trim().replace(/\.+$/, "").toLowerCase();
-    if (!isValidWebAuthnRpIdForOrigin(normalized, parsedOrigin.hostname)) {
+    const rpIdValid = isAndroidOrigin
+      ? isValidWebAuthnRpIdForOrigin(normalized, normalized)
+      : isValidWebAuthnRpIdForOrigin(normalized, parsedOrigin!.hostname);
+    if (!rpIdValid) {
       continue;
     }
     if (timingSafeEqual(actualRpIdHash, sha256Buffer(normalized))) {

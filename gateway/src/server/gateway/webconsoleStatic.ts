@@ -2,9 +2,18 @@ import { existsSync } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  ANDROID_ASSET_LINKS_PATH,
+  resolveConfiguredAndroidAppLinks,
+  serveAndroidAssetLinks,
+  type AndroidAppLinkEntry,
+} from "../devices/androidAssetLinks";
 
 export interface WebconsoleStaticOptions {
   distDir?: string;
+  env?: NodeJS.ProcessEnv;
+  nexusHome?: string;
+  androidAppLinks?: readonly AndroidAppLinkEntry[];
 }
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -156,6 +165,16 @@ export async function serveWebconsoleStatic(
   }
   if (hasUnsafePathToken(decodedPath)) {
     return jsonError(403, "forbidden", "path traversal refused");
+  }
+
+  if (decodedPath === ANDROID_ASSET_LINKS_PATH) {
+    const entries = resolveConfiguredAndroidAppLinks({
+      env: options.env ?? process.env,
+      nexusHome: options.nexusHome,
+      explicitEntries: options.androidAppLinks,
+    });
+    const dalResponse = serveAndroidAssetLinks(method, entries);
+    if (dalResponse) return dalResponse;
   }
 
   const distDir = resolveWebconsoleDistDir(options);

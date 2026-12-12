@@ -59,6 +59,11 @@ import {
 import { dispatchWebuiApi, isWebuiApiPath } from "./webuiApi";
 import { serveWebconsoleStatic, type WebconsoleStaticOptions } from "./webconsoleStatic";
 import {
+  ANDROID_ASSET_LINKS_PATH,
+  resolveConfiguredAndroidAppLinks,
+  serveAndroidAssetLinks,
+} from "../devices/androidAssetLinks";
+import {
   currentSocketLocality,
   hasForwardedProxyHeaders,
   isLoopbackSocketAddress,
@@ -415,7 +420,10 @@ export async function handleHeadlessGatewayRequest(
       );
     }
     if (routeClass === "static") {
-      return serveWebconsoleStatic(request, options.webconsoleStatic);
+      return serveWebconsoleStatic(request, {
+        ...options.webconsoleStatic,
+        env: options.webconsoleStatic?.env ?? env,
+      });
     }
     if (routeClass === "lens_entry" || url.pathname.startsWith("/lens/")) {
       return serveLens(request, socketLocality?.tunnelPublicOrigin, dispatchers.canonicalDb ?? getGatewayStore, env);
@@ -445,6 +453,18 @@ export async function handleHeadlessGatewayRequest(
         );
       }
     }
+  }
+  if (
+    (request.method === "GET" || request.method === "HEAD") &&
+    url.pathname === ANDROID_ASSET_LINKS_PATH
+  ) {
+    const entries = resolveConfiguredAndroidAppLinks({
+      env,
+      nexusHome: options.webconsoleStatic?.nexusHome,
+      explicitEntries: options.webconsoleStatic?.androidAppLinks,
+    });
+    const dalResponse = serveAndroidAssetLinks(request.method, entries);
+    if (dalResponse) return dalResponse;
   }
   if (url.pathname === "/api/mcp") {
     return dispatchers.networkMcp(request);

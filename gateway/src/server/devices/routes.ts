@@ -1,5 +1,9 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { isIP } from "node:net";
+import {
+  resolveAllowedAndroidWebAuthnOrigins,
+  type AndroidAppLinkEntry,
+} from "./androidAssetLinks";
 import { join } from "node:path";
 import type { Client } from "@libsql/client";
 import { z } from "zod";
@@ -211,6 +215,7 @@ export interface DeviceRoutesDeps {
     request: Request,
     policy: RemoteAccessPolicyState,
   ) => readonly string[];
+  androidAppLinks?: readonly AndroidAppLinkEntry[];
   nexusHome?: string;
   isProcessAlive?: (pid: number) => boolean;
   deviceSessionHub?: DeviceSessionHub;
@@ -1122,7 +1127,10 @@ function resolveLocalWebConsoleRequestRpId(
 export function resolveAllowedWebAuthnOrigins(
   request: Request,
   policy: RemoteAccessPolicyState,
-  deps: Pick<DeviceRoutesDeps, "allowedWebAuthnOrigins" | "nexusHome" | "isProcessAlive">,
+  deps: Pick<
+    DeviceRoutesDeps,
+    "allowedWebAuthnOrigins" | "androidAppLinks" | "nexusHome" | "isProcessAlive"
+  >,
   effectivePublicUrl?: string | null,
   nodeId?: string,
 ): readonly string[] {
@@ -1176,6 +1184,15 @@ export function resolveAllowedWebAuthnOrigins(
       }
     } catch {
       // Ignore invalid request URL.
+    }
+  }
+  if (policy.enabled) {
+    for (const androidOrigin of resolveAllowedAndroidWebAuthnOrigins({
+      env: process.env,
+      nexusHome: deps.nexusHome,
+      explicitEntries: deps.androidAppLinks,
+    })) {
+      origins.add(androidOrigin);
     }
   }
   return [...origins];
