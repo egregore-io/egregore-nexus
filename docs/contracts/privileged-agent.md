@@ -23,9 +23,8 @@ tier a client claims.
 - MCP grants (`mcp_hub.*`), MCP ACL routes, acting on other Principals' MCP providers.
 - Agent ACL grant/revoke and owner transfer on protected targets; ACP reach to protected targets.
 - `metadata.role`.
-- Headed terminal attach; daemon `local.*` operator reads and controls (store export/read, store
-  status, lifecycle status, subagents, delivery mode, agent memory settings, session queue,
-  terminal queries).
+- Headed terminal attach; daemon `local.*` operator reads and controls (store status, lifecycle
+  status, subagents, delivery mode, agent memory settings, session queue, terminal queries).
 - System identities: list, show, revoke, restore.
 
 ## Excluded (human operator only)
@@ -35,6 +34,10 @@ tier a client claims.
   `?evict=1`). Evict stays operator authority.
 - Escalation: `admin.grantTier` (granting or revoking any tier), `metadata.default_mode`
   (approval mode), system identity `ensure` (mints a credential).
+- Raw store access: `local.store.read` (SQL over the whole store) and `local.store.export`
+  (every message, notification and thread). They expose other principals' secrets (client keys,
+  source tokens, credential hashes, private messages), so they stay with the local operator and
+  the Gateway service.
 - Acting as the human: `local.operator.token`, `local.humanRead.markDelivered`,
   `local.caller.resolve`, `local.mcp.resolveIdentity`, `local.reply.target`, `?me=` reads,
   minting bearers under another name, owner devices, remote-access settings, peer links and relay.

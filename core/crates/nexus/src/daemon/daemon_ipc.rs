@@ -1636,8 +1636,11 @@ async fn handle_local_store_export_query(
     caller: Option<DaemonIpcCaller>,
     params: Value,
 ) -> DaemonIpcResponse {
-    if !has_ipc_operator_authority(state, caller.as_ref(), is_local_operator_or_gateway_service)
-        .await
+    // T-1296 (review r2): whole-store export is a raw store primitive (every message,
+    // notification and thread on the node), not operator authority: privileged agents never get it.
+    if !caller
+        .as_ref()
+        .is_some_and(is_local_operator_or_gateway_service)
     {
         return failure(
             request_id,
@@ -2233,8 +2236,12 @@ async fn handle_local_store_read_query(
     caller: Option<DaemonIpcCaller>,
     params: Value,
 ) -> DaemonIpcResponse {
-    if !has_ipc_operator_authority(state, caller.as_ref(), is_local_operator_or_gateway_service)
-        .await
+    // T-1296 (review r2): raw SQL over the whole store exposes other principals' secrets
+    // (client keys, source tokens, credential hashes, every private message). It acts as the
+    // human, not with the agent's own credential, so privileged agents never get it.
+    if !caller
+        .as_ref()
+        .is_some_and(is_local_operator_or_gateway_service)
     {
         return failure(
             request_id,

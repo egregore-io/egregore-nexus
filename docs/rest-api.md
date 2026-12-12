@@ -100,7 +100,8 @@ Auth lives **only** at the gateway (the daemon behind it has no browser login st
   set `metadata.role`, attach to headed terminals, and list, show, revoke and restore system
   identities. It is refused daemon stop, shutdown and restart, agent delete and remove
   (`DELETE /agents/:id` except `?evict=1`), granting or revoking the admin tier,
-  `metadata.default_mode`, minting a system identity credential (`ensure`), and anything that acts
+  `metadata.default_mode`, minting a system identity credential (`ensure`), raw store read and
+  export (`local.store.read`, `local.store.export`), and anything that acts
   as the human (reading as another name, settling a human's reads, resolving which caller holds a
   handle, minting tokens under another name, owner devices and peer links). Remote, peer-delegated,
   device, guest and system callers never have operator authority. See
