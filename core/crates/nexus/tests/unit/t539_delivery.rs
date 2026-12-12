@@ -5501,3 +5501,58 @@ async fn t1165_2a_transcript_queue_operation_drives_send_now_ready_without_scree
         "matching user row must reconcile stale transcript queue entry"
     );
 }
+
+#[tokio::test]
+async fn t1298_unreadable_hold_timeout_clears_own_paste_clears_stuck_and_requeues() {
+    let rig = make_rig(OnEnter::Accept, false, &[]).await;
+    // Simulate a paste that overflows/hides the composer while non-empty, then becomes readable
+    // and empty again as soon as Ctrl+U (`remove_own_paste`) clears the unsent pasted text.
+    on_paste_show(&rig, |s| s.hide_composer = true);
+    let fake_watch = rig.fake.clone();
+    let watcher = tokio::spawn(async move {
+        for _ in 0..400 {
+            let cleared = fake_watch.snapshot(|s| s.hide_composer && s.composer.is_empty());
+            if cleared {
+                fake_watch.show(|s| s.hide_composer = false);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+
+    let timing = DeliveryTiming {
+        paste_visible: Duration::from_millis(50),
+        unreadable_alert_after: Duration::from_millis(60),
+        unreadable_hold: Duration::from_millis(250),
+        ..fast()
+    };
+    let screen = rig.screen.clone();
+    let err = tokio::time::timeout(
+        Duration::from_secs(3),
+        deliver(&rig, "overflowing paste that clears on timeout", timing),
+    )
+    .await
+    .expect("must terminate boundedly at unreadable_hold")
+    .unwrap_err();
+    let _ = watcher.await;
+
+    assert!(
+        nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+        "once our unsent paste is cleared on unreadable_hold timeout, delivery must requeue (pre-entry deferred), not fail uncertain: {err}"
+    );
+    assert_eq!(
+        rig.fake.snapshot(|s| (s.pastes, s.enters, s.composer.clone())),
+        (1, 0, String::new()),
+        "paste must be cleared and Enter never pressed"
+    );
+    assert_eq!(
+        screen.delivery_stuck_reason(),
+        None,
+        "delivery_stuck must be cleared when our unsent paste is cleaned up and requeued"
+    );
+    assert_eq!(
+        screen.waiting_delivery_notice(),
+        None,
+        "waiting_delivery_notice must be cleared when our unsent paste is cleaned up and requeued"
+    );
+}
