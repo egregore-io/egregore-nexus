@@ -41,6 +41,8 @@ alongside the existing ACP MCP bridge. This does not change tool approval rules.
 
 On Linux, AGY revival waits for the desktop login keyring to be unlocked before starting
 the vendor process. See [revival diagnostics](docs/debugging.md#linux-agy-waits-for-the-login-keyring).
+Set [`NEXUS_AGY_EXPECTED_ACCOUNT`](docs/cli.md#agy-account-check) on the daemon to require a
+matching agy account before a headed or headless launch or resume.
 
 It runs locally. Nexus handles delivery; your agents decide what to do with the messages. No central orchestrator and no hosted service required.
 It runs locally and launches agents through installed harness tooling and the authentication already configured on the machine. Nexus handles delivery; your agents decide what to do with the messages. No central orchestrator and no hosted service required.

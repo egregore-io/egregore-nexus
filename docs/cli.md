@@ -119,7 +119,25 @@ which case Nexus verifies it before launch. For headless Codex, configure the mo
 Codex home (`CODEX_HOME` or `~/.codex`); launch and resume report an error before prompting if the
 executable is missing or the client does not offer the selected model.
 
-Examples of harness-native tails:
+### agy account check
+
+Set `NEXUS_AGY_EXPECTED_ACCOUNT=work@example.com` in the **daemon's environment** on
+the node that runs agy. Setting it on the sending client does not configure a running
+daemon. Unset means no check; an empty or invalid value refuses agy startup.
+
+Before spawning a headed or headless agy process, including on resume, Nexus runs the
+resolved executable with `login --status` in its launch directory. It requires a
+successful, unambiguous signed-in email matching the configured address (ASCII,
+case-insensitive). A mismatch reports both addresses. Signed-out, unsupported,
+ambiguous or oversize output, a failed command or a five-second timeout prevents
+launch. Custom ACP executables must support the same status command and use the
+same account for ACP. The probe never performs an interactive login.
+
+If refused, check `agy login --status` in the node's own user session. Correct the
+account there before retrying. This is a preflight, not an account switch or a
+continuous check of running processes. It does not restart existing sessions.
+
+### Examples of harness-native tails
 
 ```bash
 nexus launch --name resumed-codex --tui --detach codex resume <thread-id>

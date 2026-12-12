@@ -4,6 +4,9 @@
 
 ### Added
 
+- Optionally refuse agy launch and resume when `agy login --status` does not confirm the
+  node's `NEXUS_AGY_EXPECTED_ACCOUNT` (T-1291).
+
 - Add an optional operator harness-readiness integration with per-agent retry windows,
   persistent uncertain-command keys and existing memory settings. Expose neutral exact-runtime
   intent snapshots and conditional recovery that respects newer Stop/replacement intent.
