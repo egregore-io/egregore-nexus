@@ -105,6 +105,8 @@ pub enum ProxyControlOperation {
     WitnessNext,
     #[serde(rename = "witness.ack")]
     WitnessAck,
+    #[serde(rename = "turn.boundary")]
+    TurnBoundary,
 }
 impl ProxyControlOperation {
     pub const fn as_str(self) -> &'static str {
@@ -116,6 +118,7 @@ impl ProxyControlOperation {
             Self::Retire => "retire",
             Self::WitnessNext => "witness.next",
             Self::WitnessAck => "witness.ack",
+            Self::TurnBoundary => "turn.boundary",
         }
     }
     pub const fn http_path(self) -> &'static str {
@@ -127,6 +130,7 @@ impl ProxyControlOperation {
             Self::Retire => "/nexus/v1/retire",
             Self::WitnessNext => "/nexus/v1/witness.next",
             Self::WitnessAck => "/nexus/v1/witness.ack",
+            Self::TurnBoundary => "/nexus/v1/turn.boundary",
         }
     }
 }
@@ -146,6 +150,7 @@ impl FromStr for ProxyControlOperation {
             "retire" => Ok(Self::Retire),
             "witness.next" => Ok(Self::WitnessNext),
             "witness.ack" => Ok(Self::WitnessAck),
+            "turn.boundary" => Ok(Self::TurnBoundary),
             _ => Err("unsupported control operation".into()),
         }
     }
@@ -383,6 +388,12 @@ pub enum ProxyCapability {
     ModelProxy,
     #[serde(rename = "health")]
     Health,
+    #[serde(rename = "egress.proxy")]
+    EgressProxy,
+    #[serde(rename = "usage.observe")]
+    UsageObserve,
+    #[serde(rename = "tool.admit")]
+    ToolAdmit,
 }
 
 impl ProxyCapability {
@@ -391,6 +402,9 @@ impl ProxyCapability {
         match self {
             Self::ModelProxy => "model.proxy",
             Self::Health => "health",
+            Self::EgressProxy => "egress.proxy",
+            Self::UsageObserve => "usage.observe",
+            Self::ToolAdmit => "tool.admit",
         }
     }
 }
@@ -412,6 +426,8 @@ pub struct RegisterPlugin {
 impl RegisterPlugin {
     pub fn validate(&self) -> Result<(), crate::ContractError> {
         let paths = [&self.manifest_path, &self.package_root];
+        let unique_grants: std::collections::BTreeSet<ProxyCapability> =
+            self.grant.iter().copied().collect();
         if self.schema_version != 1
             || self.kind != "plugin.register"
             || paths.iter().any(|path| {
@@ -423,9 +439,9 @@ impl RegisterPlugin {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             || self.expected_registry_revision >= 9_007_199_254_740_991
-            || self.grant.len() != 2
-            || !self.grant.contains(&ProxyCapability::Health)
-            || !self.grant.contains(&ProxyCapability::ModelProxy)
+            || unique_grants.len() != self.grant.len()
+            || !unique_grants.contains(&ProxyCapability::Health)
+            || !unique_grants.contains(&ProxyCapability::ModelProxy)
         {
             return Err(crate::ContractError {
                 code: crate::codes::INVALID_PARAMS,
@@ -452,4 +468,110 @@ pub struct PluginRegistration {
     pub interface_version: u32,
     #[typeshare(serialized_as = "number")]
     pub registry_revision: u64,
+}
+
+/// Immutable, secret-free binding captured by Core at launch/reuse/revive/restart (T-976).
+/// Holds only opaque references (`account_ref` owned by the separate `nexus-accounts` extension);
+/// never stores credentials, tokens, or policy rules.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagerBindingRef {
+    pub schema_version: u32,
+    pub agent_id: String,
+    pub session_id: String,
+    pub runtime_id: String,
+    #[typeshare(serialized_as = "number")]
+    pub launch_incarnation: u64,
+    pub declaration_id: String,
+    #[typeshare(serialized_as = "number")]
+    pub declaration_revision: u64,
+    pub declaration_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_ref: Option<String>,
+    pub required_capabilities: Vec<ProxyCapability>,
+}
+
+impl ManagerBindingRef {
+    pub fn validate(&self) -> Result<(), crate::ContractError> {
+        let non_empty = [
+            self.agent_id.as_str(),
+            self.session_id.as_str(),
+            self.runtime_id.as_str(),
+            self.declaration_id.as_str(),
+        ];
+        let digest_ok = self.declaration_digest.len() == 64
+            && self
+                .declaration_digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        let account_ref_ok = self
+            .account_ref
+            .as_deref()
+            .map(|r| !r.is_empty() && r.len() <= 256 && !r.chars().any(char::is_control))
+            .unwrap_or(true);
+        let unique_caps: std::collections::BTreeSet<ProxyCapability> =
+            self.required_capabilities.iter().copied().collect();
+        if self.schema_version != 1
+            || non_empty
+                .iter()
+                .any(|s| s.is_empty() || s.len() > 256 || s.chars().any(char::is_control))
+            || self.launch_incarnation == 0
+            || self.declaration_revision == 0
+            || !digest_ok
+            || !account_ref_ok
+            || unique_caps.len() != self.required_capabilities.len()
+        {
+            return Err(crate::ContractError {
+                code: crate::codes::INVALID_PARAMS,
+                message: "invalid manager binding ref".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Phase of an authoritative native turn boundary reported by Core over Control v1 (T-976).
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnBoundaryPhase {
+    Start,
+    End,
+}
+
+/// Authoritative native turn-boundary notification sent from Core to the proxy extension.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TurnBoundaryEvent {
+    pub schema_version: u32,
+    pub binding_id: String,
+    pub runtime_id: String,
+    #[typeshare(serialized_as = "number")]
+    pub incarnation: u64,
+    pub turn_id: String,
+    pub phase: TurnBoundaryPhase,
+}
+
+impl TurnBoundaryEvent {
+    pub fn validate(&self) -> Result<(), crate::ContractError> {
+        let non_empty = [
+            self.binding_id.as_str(),
+            self.runtime_id.as_str(),
+            self.turn_id.as_str(),
+        ];
+        if self.schema_version != 1
+            || non_empty
+                .iter()
+                .any(|s| s.is_empty() || s.len() > 256 || s.chars().any(char::is_control))
+            || self.incarnation == 0
+        {
+            return Err(crate::ContractError {
+                code: crate::codes::INVALID_PARAMS,
+                message: "invalid turn boundary event".into(),
+            });
+        }
+        Ok(())
+    }
 }

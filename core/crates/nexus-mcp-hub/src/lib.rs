@@ -108,6 +108,8 @@ pub struct McpHub {
     /// Order: acquire `providers` first, then `dynamic_providers` if needed, then this lock.
     /// Publishing or clearing a tombstone on a registry change shares the provider write guard.
     removed_dynamic: std::sync::Mutex<std::collections::VecDeque<(String, std::time::Instant)>>,
+    /// Optional neutral tool-call admission seam (T-976). Default `None` (existing behavior).
+    admission_hook: RwLock<Option<Arc<dyn types::ToolAdmissionHook>>>,
 }
 
 /// How many removed dynamic provider ids are remembered, and for how long (T-896).
@@ -184,6 +186,7 @@ impl McpHub {
             providers: RwLock::new(BTreeMap::new()),
             dynamic_providers: RwLock::new(BTreeMap::new()),
             removed_dynamic: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            admission_hook: RwLock::new(None),
         });
         let bus_provider: Arc<dyn McpProvider> = Arc::new(NexusBusProvider::new(broker));
         hub.register_provider(bus_provider)?;
@@ -329,6 +332,20 @@ impl McpHub {
 
     pub fn vault(&self) -> &Arc<dyn SecretVault> {
         &self.vault
+    }
+
+    /// Install an optional neutral tool-call admission hook (T-976).
+    pub fn set_admission_hook(&self, hook: Option<Arc<dyn types::ToolAdmissionHook>>) {
+        let mut guard = self.admission_hook.write().unwrap_or_else(|e| e.into_inner());
+        *guard = hook;
+    }
+
+    /// Return the currently installed neutral tool-call admission hook, if any.
+    pub fn admission_hook(&self) -> Option<Arc<dyn types::ToolAdmissionHook>> {
+        self.admission_hook
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Register a provider into the hub, rejecting invalid IDs or duplicate provider IDs.
