@@ -88,13 +88,28 @@ fn is_gateway_service_process(pid: u32, probe: &dyn ProcessProvenanceProbe) -> b
 }
 
 /// The local MCP Hub runs as `nexus-mcp-hub.service` (or home-scoped `nexus-mcp-hub-*.service`);
-/// its cgroup identifies it when `mcp-hub/hub.json` is absent or mid-rotation.
+/// parse `/proc/<pid>/cgroup` lines and require an exact `.service` unit segment so non-service
+/// `.scope` or prefix-spoofed units (e.g. `evil-nexus-mcp-hub.scope`) are never matched.
+fn is_mcp_hub_service_cgroup(cgroup: &str) -> bool {
+    cgroup.lines().any(|line| {
+        let Some((_, path)) = line.rsplit_once(':') else {
+            return false;
+        };
+        path.split('/').any(|seg| {
+            seg == "nexus-mcp-hub.service"
+                || (seg.starts_with("nexus-mcp-hub-")
+                    && seg.ends_with(".service")
+                    && seg.len() > "nexus-mcp-hub-.service".len())
+        })
+    })
+}
+
 fn is_mcp_hub_service_process(pid: u32, probe: &dyn ProcessProvenanceProbe) -> bool {
     probe
         .inspect_process(pid)
         .ok()
         .and_then(|snapshot| snapshot.cgroup_text)
-        .is_some_and(|cgroup| cgroup.contains("nexus-mcp-hub"))
+        .is_some_and(|cgroup| is_mcp_hub_service_cgroup(&cgroup))
 }
 
 /// Pid of the local Gateway process from `<nexus_home>/gateway.json`, when present.
@@ -111,11 +126,25 @@ pub fn mcp_hub_pid(nexus_home: &std::path::Path) -> Option<u32> {
     u32::try_from(value.get("pid")?.as_u64()?).ok()
 }
 
+/// Verify that `cmdline` is an actual `nexus mcp-hub ...` invocation (argv[0] basename is
+/// `nexus` / `nexus.exe` and argv[1] == `"mcp-hub"`). Fails closed on empty or non-matching argv.
+fn is_nexus_mcp_hub_cmdline(cmdline: &[String]) -> bool {
+    if cmdline.len() < 2 {
+        return false;
+    }
+    let basename = std::path::Path::new(&cmdline[0])
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let exe_ok = basename == "nexus" || basename.eq_ignore_ascii_case("nexus.exe");
+    exe_ok && cmdline[1] == "mcp-hub"
+}
+
 /// Verify that `peer_pid` is the live, daemon-managed `nexus mcp-hub` forwarder.
 ///
-/// When matching by `hub.json` PID, also checks that `cmdline` (when reported by the OS probe)
-/// contains `"mcp-hub"` so a stale `hub.json` whose PID was recycled by an unrelated process
-/// can never pass handle binding.
+/// Fails closed when cmdline is empty or does not match `nexus mcp-hub`, preventing stale
+/// `hub.json` PID recycling or unrelated scripts passing `"mcp-hub"` as a trailing argument
+/// from bypassing handle binding.
 fn is_verified_mcp_hub_process(
     peer_pid: u32,
     hub_pid: Option<u32>,
@@ -127,16 +156,10 @@ fn is_verified_mcp_hub_process(
     if hub_pid != Some(peer_pid) {
         return false;
     }
-    match probe.inspect_process(peer_pid) {
-        Ok(snapshot) => {
-            if snapshot.cmdline.is_empty() {
-                true
-            } else {
-                snapshot.cmdline.iter().any(|arg| arg == "mcp-hub")
-            }
-        }
-        Err(_) => false,
-    }
+    probe
+        .inspect_process(peer_pid)
+        .ok()
+        .is_some_and(|snapshot| is_nexus_mcp_hub_cmdline(&snapshot.cmdline))
 }
 
 /// Decide whether a connection may use a handle bound to `bound_root`.

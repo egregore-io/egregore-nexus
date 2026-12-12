@@ -139,4 +139,65 @@ fn t1292_mcp_hub_forwarder_is_accepted_while_recycled_and_unrelated_pids_remain_
             root_pid: 4000,
         })
     );
+
+    // 6. Security hardening (T-1292 r2):
+    //    (a) spoofed .scope cgroup (`evil-nexus-mcp-hub.scope`) -> REFUSED
+    //    (b) empty cmdline on hub.json PID -> FAILS CLOSED (REFUSED)
+    //    (c) trailing `mcp-hub` arg on non-nexus binary (`python3 steal.py mcp-hub`) -> REFUSED
+    //    (d) home-scoped `nexus-mcp-hub-<hash>.service` cgroup -> ACCEPTED
+    let bypass_probe = SyntheticProbe::new(vec![
+        snap(1, 0, &["systemd"], None),
+        snap(4000, 1, &["nexus", "mux-host"], None),
+        snap(
+            8001,
+            1,
+            &["python3", "evil.py"],
+            Some("0::/user.slice/user-1000.slice/app.slice/evil-nexus-mcp-hub.scope"),
+        ),
+        snap(8002, 1, &[], None),
+        snap(8003, 1, &["python3", "steal.py", "mcp-hub"], None),
+        snap(
+            8004,
+            1,
+            &["/usr/local/bin/nexus", "mcp-hub", "run"],
+            Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-mcp-hub-deadbeef.service"),
+        ),
+    ]);
+    assert_eq!(
+        verify_handle_binding_with_mcp_hub(&unix_peer(8001), Some(4000), None, None, &bypass_probe),
+        Err(HandleBindingDenied::NotDescendant {
+            peer_pid: 8001,
+            root_pid: 4000,
+        })
+    );
+    assert_eq!(
+        verify_handle_binding_with_mcp_hub(
+            &unix_peer(8002),
+            Some(4000),
+            None,
+            Some(8002),
+            &bypass_probe,
+        ),
+        Err(HandleBindingDenied::NotDescendant {
+            peer_pid: 8002,
+            root_pid: 4000,
+        })
+    );
+    assert_eq!(
+        verify_handle_binding_with_mcp_hub(
+            &unix_peer(8003),
+            Some(4000),
+            None,
+            Some(8003),
+            &bypass_probe,
+        ),
+        Err(HandleBindingDenied::NotDescendant {
+            peer_pid: 8003,
+            root_pid: 4000,
+        })
+    );
+    assert_eq!(
+        verify_handle_binding_with_mcp_hub(&unix_peer(8004), Some(4000), None, None, &bypass_probe),
+        Ok(())
+    );
 }
