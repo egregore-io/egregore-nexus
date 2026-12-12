@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { KeyRound, Monitor, ScanLine, ShieldCheck, ShieldX, Smartphone } from "lucide-react";
 
 import {
   claimDeviceEnrollment,
@@ -29,6 +30,12 @@ import { qk } from "@shared/queryKeys";
 import { cn } from "@shared/ui";
 
 export type LoginTab = "device";
+
+// Only a fixed same-origin target can leave the Webconsole router.
+export function isLensLogin() {
+  return typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("returnTo") === "/lens/";
+}
 
 export interface LoginPageProps {
   /** Called after a successful passkey sign-in or device pairing. */
@@ -77,6 +84,9 @@ export function LoginPage({
   const reason = initialReason ?? query.reason;
   const pairParam = initialPair ?? query.pair ?? "";
   const isOwnerIntent = (initialIntent ?? query.intent) === "owner";
+  const [lensStep, setLensStep] = useState<"entry" | "unpaired" | "revoked" | "pair">(
+    pairParam ? "pair" : "entry",
+  );
 
   // Owner Passkey & Device state (passkey-only — no password sign-up form; nothing asks by default).
   const [savedDevice, setSavedDevice] = useState<SavedOwnerDevice | null>(() => loadSavedOwnerDevice());
@@ -282,6 +292,10 @@ export function LoginPage({
       await signInDiscoverableOwner({ rpId: webAuthnRpId });
       onSuccess();
     } catch (err) {
+      if (isLensLogin() && err instanceof DeviceApiError && err.code === "device_not_active") {
+        setLensStep("revoked");
+        return;
+      }
       setDeviceError(err instanceof Error ? err.message : "Passkey sign-in failed.");
     } finally {
       setDevicePending(false);
@@ -360,6 +374,70 @@ export function LoginPage({
     } finally {
       setDevicePending(false);
     }
+  }
+
+  if (isLensLogin() && lensStep !== "pair") {
+    const revoked = lensStep === "revoked";
+    const unpaired = lensStep === "unpaired" || (!revoked && ownerEnrolled === false);
+    const button = "flex min-h-12 w-full items-center justify-center gap-2 rounded-bubble text-base font-semibold disabled:opacity-50";
+    return (
+      <main className="fixed inset-0 overflow-auto bg-bg-primary text-text-normal">
+        <div className="mx-auto flex min-h-full max-w-[460px] flex-col items-center px-6 pt-[calc(env(safe-area-inset-top)+8px)] pb-[calc(env(safe-area-inset-bottom)+28px)]">
+          <div className="flex min-h-[60px] items-center gap-2 self-start text-[23px] font-semibold tracking-tight">
+            <img src="/egregore-sigil.svg" width={34} alt="" /> Lens
+          </div>
+          <section className="my-auto flex max-w-[290px] flex-col items-center py-6 text-center">
+            {revoked ? <ShieldX size={44} /> : unpaired ? <ScanLine size={44} /> :
+              <img src="/egregore-sigil.svg" width={88} alt="" />}
+            <h1 className="mt-5 mb-2 text-[30px] font-semibold tracking-tight">
+              {revoked ? "Access revoked" : unpaired ? "Pair this phone" : "Open Lens"}
+            </h1>
+            <p className="text-base text-text-read">
+              {revoked ? "This passkey is no longer active. Pair this phone again to continue."
+                : unpaired ? "In Nexus, open Devices on your desktop and approve this phone as an owner."
+                : "Use your passkey to open this workspace on your phone."}
+            </p>
+          </section>
+          <div className="flex w-full items-center gap-3 px-1 py-4 text-[13px]">
+            <Monitor size={22} />
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-base font-medium">{ownerNameMeta ? `${ownerNameMeta}’s desktop` : "Your desktop"}</p>
+              <p className="text-text-muted">Nexus relay</p>
+            </div>
+            {ownerEnrolled !== null && <><span className="size-2 rounded-full bg-online" />Online</>}
+          </div>
+          {(!webAuthnAvailable || deviceError) && (
+            <p role="alert" className="mb-4 text-sm text-alert">
+              {webAuthnAvailable ? deviceError : webAuthnUnavailableMessage}
+            </p>
+          )}
+          <button type="button" className={cn(button, "bg-text-normal text-bg-primary hover:bg-text-read")}
+            disabled={devicePending || (!webAuthnAvailable && !revoked && !unpaired)}
+            onClick={() => {
+              if (revoked) setLensStep("unpaired");
+              else if (unpaired) {
+                setShowPairForm(true);
+                setLensStep("pair");
+              } else void handleDiscoverableOwnerSignIn();
+            }}>
+            {revoked ? "Pair again" : unpaired ? <><Smartphone size={18} />Request pairing</>
+              : <><KeyRound size={18} />{devicePending ? "Signing in…" : "Continue with passkey"}</>}
+          </button>
+          {unpaired && (
+            <button type="button" className={cn(button, "mt-2 bg-bg-hover")}
+              onClick={() => ownerEnrolled === false ? window.location.reload() : setLensStep("entry")}>
+              I’ve paired this phone
+            </button>
+          )}
+          {!revoked && !unpaired && (
+            <button type="button" disabled={devicePending} className="mt-2 flex min-h-11 items-center gap-2 text-sm text-text-muted"
+              onClick={() => { setDeviceError(null); setLensStep("unpaired"); }}>
+              <ShieldCheck size={16} /> Pair this phone as an owner
+            </button>
+          )}
+        </div>
+      </main>
+    );
   }
 
   return (
@@ -673,6 +751,10 @@ function LoginRoute() {
   return (
     <LoginPage
       onSuccess={() => {
+        if (isLensLogin()) {
+          window.location.replace("/lens/");
+          return;
+        }
         void queryClient.invalidateQueries({ queryKey: qk.whoami() });
         void navigate({ to: "/" });
       }}

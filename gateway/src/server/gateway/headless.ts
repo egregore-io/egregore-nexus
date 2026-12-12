@@ -95,7 +95,8 @@ import {
   publishGatewayPeerLinkManager,
   publishGatewayPeerRelay,
 } from "../peer/registry";
-import { sharedDeviceSessionHub } from "../devices/sessionHub";
+import { sharedDeviceSessionHub, type DeviceSessionHub } from "../devices/sessionHub";
+import { serveLens } from "../remote/lens";
 import { registerPeerSessionHandlers } from "../peer/sessionProxy";
 import { TunnelClient, type TunneledWsUpgradeHandler } from "../remote/tunnelClient";
 import { classifyTunnelHttpRoute, inspectTunnelAuthHeaders } from "../remote/tunnelProtocol";
@@ -203,6 +204,8 @@ export async function gatewayAcpOptions(
 }
 
 export interface HeadlessGatewayDispatchers {
+  canonicalDb?: () => Client | Promise<Client>;
+  deviceSessionHub?: DeviceSessionHub;
   /** Function form is resolved once at server start, inside its cleanup boundary. */
   acp?: AcpWebSocketOptions | (() => Promise<AcpWebSocketOptions>);
   aguiObserve: (request: Request) => Promise<Response>;
@@ -239,6 +242,7 @@ export interface HeadlessGatewayLifecycle {
 }
 
 export interface HeadlessGatewayWsOptions {
+  deviceSessionHub?: DeviceSessionHub;
   publicOrigin?: string;
   acp?: AcpWebSocketOptions;
   acpLaneBridge?: AguiAcpLaneBridge;
@@ -413,6 +417,9 @@ export async function handleHeadlessGatewayRequest(
     if (routeClass === "static") {
       return serveWebconsoleStatic(request, options.webconsoleStatic);
     }
+    if (routeClass === "lens_entry" || url.pathname.startsWith("/lens/")) {
+      return serveLens(request, socketLocality?.tunnelPublicOrigin, dispatchers.canonicalDb ?? getGatewayStore, env);
+    }
     if (routeClass === "device_auth" || routeClass === "owner_auth") {
       const authCheck = inspectTunnelAuthHeaders(request.headers);
       if (authCheck.hasDisallowedAuth) {
@@ -564,6 +571,8 @@ export async function createHeadlessGatewayServer(
   try {
     const acp = typeof dispatchers.acp === "function" ? await dispatchers.acp() : dispatchers.acp;
     sockets = await attachHeadlessGatewayWs(server, {
+      canonicalDb: dispatchers.canonicalDb,
+      deviceSessionHub: dispatchers.deviceSessionHub,
       fetchHandler,
       acp,
       peerLinkManager,
@@ -802,6 +811,7 @@ export async function attachHeadlessGatewayWs(
       resolveCaller,
       resolveFleetMember,
       canonicalDb: resolveCanonicalDb,
+      deviceSessionHub: options.deviceSessionHub,
       nowStore,
       pushEvents: gatewayPushEvents,
       acpTransport,

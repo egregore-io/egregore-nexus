@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import { chmod } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
 import { join } from "node:path";
 
@@ -39,6 +40,7 @@ export async function startLensFixture(db: Client, dir: string) {
   const socket = join(dir, "lens.sock");
   server.listen(socket);
   await once(server, "listening");
+  await chmod(socket, 0o600);
   vi.stubEnv("LENS_MOBILE_SOCKET", socket);
   return {
     cookie: `nexus_device_session=${token}`,

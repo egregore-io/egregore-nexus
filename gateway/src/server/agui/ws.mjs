@@ -50,6 +50,7 @@ import {
 import { emptyDeviceResources } from "../devices/crypto";
 import { isDeviceSessionStillActive } from "../devices/store";
 import { sharedDeviceSessionHub } from "../devices/sessionHub";
+import { upgradeLens } from "../remote/lens";
 import { parseCookies } from "../http/cookies";
 import {
   inspectTunnelAuthHeaders,
@@ -771,6 +772,20 @@ export async function attachAguiWsUpgrade(server, options = {}) {
     try { request = bindWebSocketCsrf(nodeUpgradeRequestToFetch(req, override.publicOrigin ?? publicOrigin)); }
     catch { socket.destroy(); return; }
     const url = new URL(request.url);
+    if (url.pathname === "/lens/socket") {
+      const origin = override.publicOrigin ?? currentSocketLocality()?.tunnelPublicOrigin;
+      if (!isTunneled || !origin || url.search || hasTunneledWsCswshViolation(request, origin)) {
+        writeUpgradeRejection(socket, 403, "Forbidden");
+        return;
+      }
+      const reject = (status) => writeUpgradeRejection(socket, status, status === 401 ? "Unauthorized" : "Forbidden");
+      socket.once("error", () => socket.destroy());
+      void upgradeLens(request, origin, options, (connected) => {
+        if (stopped || socket.destroyed) return socket.destroy();
+        wss.handleUpgrade(req, socket, head, connected);
+      }, reject).catch(() => reject(403));
+      return;
+    }
     if (isTerminalWsPath(url.pathname)) {
       if (isTunneled) {
         const authCheck = inspectTunnelAuthHeaders(request.headers);

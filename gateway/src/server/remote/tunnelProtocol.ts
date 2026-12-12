@@ -75,7 +75,7 @@ const DEVICE_ALLOWED_V1_GET_PATTERNS: readonly RegExp[] = [
   /^\/api\/v1\/sessions\/[^/]+\/(config|models|hitl-status|presence)$/,
 ];
 
-export type TunnelHttpRouteClass = "static" | "public" | "device_auth" | "owner_auth" | "denied";
+export type TunnelHttpRouteClass = "static" | "public" | "device_auth" | "owner_auth" | "lens_entry" | "denied";
 export type TunnelWsRouteClass = "device_auth" | "owner_auth" | "denied";
 
 export type TunnelHeaderPair = [name: string, value: string];
@@ -338,6 +338,7 @@ export function isDevicePrincipalAllowedApiV1Route(
  * Refuses `/api/v1/agents/:id/acp`, `/api/v1/peer/ws`, `/api/v1/peer/relay`, and `/api/v1/remote/tunnel`.
  */
 export function classifyTunnelWsPath(rawPathname: string): TunnelWsRouteClass {
+  if (rawPathname === "/lens/socket") return "owner_auth";
   const decoded = decodePathSafely(rawPathname);
   if (decoded === null) return "denied";
   const canonical = canonicalApiPath(decoded);
@@ -367,6 +368,15 @@ export function classifyTunnelHttpRoute(
   if (canonical.split("/").includes("..")) return "denied";
 
   const upper = method.toUpperCase();
+  // Reserve the entire namespace before the Webconsole SPA fallback. Only the entry
+  // can redirect a missing/expired session to /login; it never serves anonymous bytes.
+  if (canonical === "/lens" || canonical.startsWith("/lens/")) {
+    if (upper !== "GET" && upper !== "HEAD") return "denied";
+    if (rawPathname === "/lens/" || rawPathname === "/lens") return "lens_entry";
+    if (!rawPathname.startsWith("/lens/") || canonical === "/lens/socket" ||
+        canonical.startsWith("/lens/socket/") || canonical === "/lens") return "denied";
+    return "owner_auth";
+  }
   if ((upper === "GET" || upper === "HEAD") && canonical !== "/api" && !canonical.startsWith("/api/")) {
     return "static";
   }

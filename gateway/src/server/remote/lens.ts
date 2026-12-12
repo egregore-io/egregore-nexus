@@ -1,0 +1,195 @@
+import { once } from "node:events";
+import { lstat, realpath } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
+import { connect } from "node:net";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
+import { Readable } from "node:stream";
+
+import type { Client } from "@libsql/client";
+import WebSocket, { type RawData } from "ws";
+
+import { extractDeviceTokenFromRequest } from "../devices/auth";
+import { sharedDeviceSessionHub, type DeviceSessionHub } from "../devices/sessionHub";
+import { resolveActiveDeviceSession, type ResolvedDeviceSession } from "../devices/store";
+import { inspectTunnelAuthHeaders } from "./tunnelProtocol";
+
+const login = "/login?mode=device&returnTo=%2Flens%2F";
+const privateHeaders = {
+  "cache-control": "private, no-store",
+  "referrer-policy": "no-referrer",
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "cross-origin-resource-policy": "same-origin",
+};
+type Store = () => Client | undefined | Promise<Client | undefined>;
+
+// Same-user, opt-in Lens service. Never fall back to a TCP host or a relative path.
+async function lensSocket(env: NodeJS.ProcessEnv): Promise<string> {
+  const path = env.LENS_MOBILE_SOCKET ??
+    join(homedir(), ".local", "state", "egregore-lens", "mobile", "lens.sock");
+  if (!process.getuid || !isAbsolute(path) || Buffer.byteLength(path) > 103) throw Error("invalid Lens socket");
+  const [dir, socket, canonical] = await Promise.all([lstat(dirname(path)), lstat(path), realpath(path)]);
+  if (canonical !== path || !dir.isDirectory() || !socket.isSocket() ||
+      dir.uid !== process.getuid() || socket.uid !== process.getuid() ||
+      (dir.mode & 0o777) !== 0o700 || (socket.mode & 0o777) !== 0o600) {
+    throw Error("invalid Lens socket");
+  }
+  return path;
+}
+
+// No local-operator, human cookie, scoped device, or bearer fallback. The tunnel
+// supplies the expected origin; neither Host nor Forwarded is an authority here.
+async function authorize(request: Request, origin: string | undefined, store?: Store) {
+  const supplied = request.headers.get("origin");
+  if (!origin || new URL(request.url).origin !== origin ||
+      (supplied !== null && supplied !== origin) || request.headers.has("authorization") ||
+      inspectTunnelAuthHeaders(request.headers).hasDisallowedAuth) return 403;
+  const { token } = extractDeviceTokenFromRequest(request);
+  if (!token) return 401;
+  const db = await store?.();
+  if (!db) return 403;
+  const result = await resolveActiveDeviceSession(db, { token });
+  if (!result.ok) return result.reason === "remote_access_disabled" ? 403 : 401;
+  if (result.session.role !== "owner" || result.session.authKind !== "webauthn_es256") return 403;
+  return result.session;
+}
+
+export async function serveLens(
+  request: Request, origin: string | undefined, store: Store, env: NodeJS.ProcessEnv,
+): Promise<Response> {
+  const { pathname } = new URL(request.url);
+  const session = await authorize(request, origin, store);
+  if (session === 401 && (pathname === "/lens/" || pathname === "/lens")) {
+    return new Response(null, { status: 303, headers: { ...privateHeaders, location: login } });
+  }
+  if (typeof session === "number") {
+    return new Response("An active Nexus owner passkey is required.", { status: session, headers: privateHeaders });
+  }
+  if (pathname === "/lens") {
+    return new Response(null, { status: 308, headers: { ...privateHeaders, location: "/lens/" } });
+  }
+  try {
+    const socketPath = await lensSocket(env);
+    // Build a fresh request. Never send browser cookies, origin, query, or arbitrary
+    // headers; never let an upstream cookie, redirect or CORS header escape.
+    return await new Promise<Response>((resolve, reject) => {
+      const upstream = httpRequest({
+        socketPath, method: request.method, path: pathname, signal: request.signal,
+        agent: false, headers: { host: "localhost" }, timeout: 15_000,
+      }, (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          resolve(new Response(null, { status: res.statusCode === 404 ? 404 : 502, headers: privateHeaders }));
+          return;
+        }
+        const headers = new Headers(privateHeaders);
+        for (const key of ["content-type", "content-length"]) {
+          if (res.headers[key]) headers.set(key, res.headers[key]);
+        }
+        const body = request.method === "HEAD" ? null : Readable.toWeb(res) as ReadableStream<Uint8Array>;
+        resolve(new Response(body, { headers }));
+      });
+      upstream.once("timeout", () => upstream.destroy(Error("Lens timeout")));
+      upstream.once("error", reject);
+      upstream.end();
+    });
+  } catch {
+    return new Response(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+      <meta name="color-scheme" content="dark"><title>Lens offline</title>
+      <main style="font:1rem system-ui;padding:2rem"><h1>Lens offline</h1>
+      <p>Open Lens on your desktop and enable mobile access.</p><a href="/lens/">Try again</a></main>`,
+      { status: 503, headers: { ...privateHeaders, "content-type": "text/html; charset=utf-8" } });
+  }
+}
+
+export async function upgradeLens(
+  request: Request,
+  origin: string,
+  options: { canonicalDb?: Store; deviceSessionHub?: DeviceSessionHub },
+  accept: (connected: (ws: WebSocket) => void) => void,
+  reject: (status: number) => void,
+) {
+  if (!request.headers.has("origin")) return reject(403);
+  const prove = () => authorize(request, origin, options.canonicalDb);
+  const session = await prove();
+  if (typeof session === "number") return reject(session);
+  accept((browser) => {
+    const hub = options.deviceSessionHub ?? sharedDeviceSessionHub;
+    bridgeSocket(browser, session, hub, prove);
+  });
+}
+
+const MAX_BYTES = 32 * 1024 * 1024;
+
+function frameSize(data: RawData) {
+  return Array.isArray(data) ? data.reduce((n, item) => n + item.byteLength, 0) : data.byteLength;
+}
+
+function bridgeSocket(
+  browser: WebSocket, session: ResolvedDeviceSession, hub: DeviceSessionHub,
+  prove: () => ReturnType<typeof authorize>,
+) {
+  let lens: WebSocket | undefined;
+  let closed = false;
+  const stop = (code = 1011, reason = "Lens disconnected") => {
+    if (closed) return;
+    closed = true;
+    unregister();
+    lens?.terminate();
+    browser.close(code, reason);
+  };
+  const unregister = hub.register(session.deviceId, stop, session);
+  browser.once("close", () => stop());
+  browser.once("error", () => stop());
+
+  // Re-prove after hub registration to cover revocation during the upgrade.
+  // Only client activity extends idle time. Never let a desktop event keep an
+  // abandoned phone signed in.
+  async function stillOwner() {
+    const active = await prove().catch(() => null);
+    if (!active || typeof active === "number" || active.sessionId !== session.sessionId ||
+        active.deviceId !== session.deviceId || active.keyEpoch !== session.keyEpoch) {
+      stop(4403, "Owner session ended");
+    }
+    return !closed;
+  }
+
+  async function start() {
+    if (!await stillOwner()) return;
+    const path = await lensSocket(process.env);
+    if (closed) return;
+    lens = new WebSocket("ws://localhost/lens/socket", {
+      createConnection: () => connect({ path }),
+      handshakeTimeout: 5000, maxPayload: MAX_BYTES, perMessageDeflate: false,
+    });
+    lens.once("error", () => stop());
+    lens.once("close", () => stop());
+    lens.on("message", (data, binary) => {
+      if (closed) return;
+      if (browser.bufferedAmount + frameSize(data) > MAX_BYTES) return stop(1013, "Slow client");
+      browser.send(data, { binary });
+    });
+    await once(lens, "open");
+  }
+
+  // Preserve order across async credential checks, including frames that arrive
+  // with the upgrade. Bound both the logical queue and transport buffers.
+  let pending = start().catch(() => stop());
+  let count = 0;
+  let bytes = 0;
+  browser.on("message", (data, binary) => {
+    if (closed) return;
+    const size = frameSize(data);
+    bytes += size;
+    if (++count > 256 || bytes > MAX_BYTES) return stop(1013, "Lens busy");
+    pending = pending.then(async () => {
+      if (closed || !await stillOwner() || !lens) return;
+      if (lens.bufferedAmount + size > MAX_BYTES) return stop(1013, "Lens busy");
+      unregister.touchActivity();
+      lens.send(data, { binary });
+      count--;
+      bytes -= size;
+    }).catch(() => stop());
+  });
+}
