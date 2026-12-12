@@ -515,6 +515,69 @@ async fn runtime_from_session(
     })
 }
 
+/// Default age bound (24 hours) after which an unresolved `DELIVERY_UNCERTAIN` (`-32011`)
+/// `harness.prompt` / `harness.steer` entry is retired from the session queue snapshot.
+/// Exact `clientMessageId` submission lookups still return the durable receipt for idempotency.
+pub const DEFAULT_UNCERTAIN_PROMPT_RETIRE_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Optional environment variable overriding [`DEFAULT_UNCERTAIN_PROMPT_RETIRE_MS`].
+/// Setting `0` disables age-only retirement (later-turn retirement still applies).
+pub const UNCERTAIN_PROMPT_RETIRE_MS_ENV: &str = "NEXUS_UNCERTAIN_PROMPT_RETIRE_MS";
+
+fn uncertain_prompt_retire_age_ms() -> i64 {
+    std::env::var(UNCERTAIN_PROMPT_RETIRE_MS_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .filter(|&v| v >= 0)
+        .unwrap_or(DEFAULT_UNCERTAIN_PROMPT_RETIRE_MS)
+}
+
+fn is_stale_uncertain_prompt(
+    entry: &CommandQueueEntry,
+    latest_progress_at: Option<i64>,
+    now_ms: i64,
+    retire_age_ms: i64,
+) -> bool {
+    if entry.state != CommandQueueState::Failed
+        || entry.error_code != Some(nexus_contracts::codes::DELIVERY_UNCERTAIN)
+    {
+        return false;
+    }
+    let uncertain_ts = entry
+        .completed_at
+        .or(entry.started_at)
+        .unwrap_or(entry.created_at);
+    if latest_progress_at.is_some_and(|later| later > uncertain_ts) {
+        return true;
+    }
+    retire_age_ms > 0 && now_ms.saturating_sub(uncertain_ts) >= retire_age_ms
+}
+
+async fn latest_session_turn_ts(
+    store: &Store,
+    session_id: Option<&str>,
+) -> Result<Option<i64>, NexusError> {
+    let Some(sid) = session_id else {
+        return Ok(None);
+    };
+    if store.has_split_authority() {
+        return Ok(None);
+    }
+    let mut rows = store
+        .conn
+        .query(
+            "SELECT MAX(COALESCE(finalized_at, updated_at, started_at)) \
+             FROM agent_session_turns WHERE session_id = ?1",
+            params![sid.to_owned()],
+        )
+        .await
+        .map_err(store_err)?;
+    match rows.next().await.map_err(store_err)? {
+        Some(row) => get_opt_int(&row, 0),
+        None => Ok(None),
+    }
+}
+
 async fn queue_entries(
     store: &Store,
     target: QueueTarget<'_>,
@@ -629,10 +692,27 @@ async fn queue_entries(
             error_reason: structured_error_reason(get_opt_text(&row, 4)?.as_deref()),
             correlation_owned: None,
         });
-        // Validate ownership before applying the bounded viewport; another lane cannot starve it.
-        if entries.len() == 100 {
-            break;
-        }
+    }
+    if client_message_id.is_none() {
+        let latest_completed_ts = entries
+            .iter()
+            .filter(|e| e.state == CommandQueueState::Completed)
+            .map(|e| e.completed_at.or(e.started_at).unwrap_or(e.created_at))
+            .max();
+        let latest_turn_ts = latest_session_turn_ts(store, session_id).await?;
+        let latest_progress_at = match (latest_completed_ts, latest_turn_ts) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let retire_age_ms = uncertain_prompt_retire_age_ms();
+        entries.retain(|entry| {
+            !is_stale_uncertain_prompt(entry, latest_progress_at, now_ms, retire_age_ms)
+        });
+        entries.truncate(100);
     }
     Ok(entries)
 }
