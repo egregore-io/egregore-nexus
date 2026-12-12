@@ -149,7 +149,7 @@ async fn expire(tx: &WriteTxn, now: i64) -> Result<(), E> {
     )
     .await?;
     tx.execute(
-        "INSERT INTO bus_audit SELECT id,message_id,consumer,'nexus','retention',?1
+        "INSERT INTO bus_audit SELECT id,envelope_id,consumer,'nexus','retention',?1,origin
                 FROM bus_dead WHERE expired<=?2",
         params![now, now - DAY],
     )
@@ -563,8 +563,8 @@ async fn dlq(
     if matches!(action, "list" | "peek") {
         let mut rows = tx
             .query(
-                "SELECT seq,id,coalesce(json_extract(capsule,'$.busEnvelope.messageId'),message_id),attempt,expired,reason,
-            CASE WHEN ?1 THEN capsule END FROM bus_dead WHERE consumer=?2 AND seq>?3
+                "SELECT seq,id,envelope_id,attempt,expired,reason,
+            CASE WHEN ?1 THEN capsule END,origin FROM bus_dead WHERE consumer=?2 AND seq>?3
             AND (NOT ?1 OR id IN (SELECT value FROM json_each(?4))) ORDER BY seq LIMIT ?5",
                 params![
                     i64::from(action == "peek"),
@@ -595,6 +595,7 @@ async fn dlq(
             item["attempt"] = json!(r.get::<i64>(3).map_err(store_err)?);
             item["deadLetteredAt"] = json!(r.get::<i64>(4).map_err(store_err)?);
             item["reason"] = json!(get_text(&r, 5)?);
+            item["origin"] = json!(get_opt_text(&r, 7)?);
             entries.push(item);
         }
         return Ok(json!({"entries":entries,"cursor":last}));
@@ -604,7 +605,7 @@ async fn dlq(
     }
     let count = tx
         .execute(
-            "INSERT INTO bus_audit SELECT id,message_id,consumer,?4,?5,?6 FROM bus_dead
+            "INSERT INTO bus_audit SELECT id,envelope_id,consumer,?4,?5,?6,origin FROM bus_dead
         WHERE consumer=?1 AND (?2 OR id IN (SELECT value FROM json_each(?3)))",
             params![c, i64::from(all), selected.as_str(), who.owner, action, now],
         )

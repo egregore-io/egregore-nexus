@@ -187,6 +187,13 @@ pub(crate) async fn broadcast_messages(
             "deliveryTiming": delivery_timing,
         });
         if let Some(envelope) = bus_envelope {
+            if let Some(key) = idempotency_key.filter(|k| k.starts_with("bus:")) {
+                // Transport-owned fields, never copied from client metadata. Persist the
+                // replay witness in the same transaction as the admission, not on wake.
+                capsule["admission"] = serde_json::json!({
+                    "owner": crate::agent::receipt_owner(caller), "key": key, "at": created_at,
+                });
+            }
             capsule["busEnvelope"] = envelope;
         }
         Some(
@@ -345,7 +352,9 @@ pub(crate) async fn broadcast_messages(
                     } else if store_clone.has_split_authority() && !cleanup_obligations.is_empty() {
                         let obligations = DeliveryObligations::new(&store_clone);
                         for agent_id in &cleanup_obligations {
-                            let _ = obligations.remove(&msg_id_for_cleanup, agent_id).await;
+                            let _ = obligations
+                                .abort_admission(&msg_id_for_cleanup, agent_id)
+                                .await;
                         }
                     }
                     res
@@ -359,7 +368,7 @@ pub(crate) async fn broadcast_messages(
                 let _ = tx.rollback(&err).await;
                 if let Some(obligations) = &obligations {
                     for agent_id in &inserted_obligations {
-                        let _ = obligations.remove(&msg.id.0, agent_id).await;
+                        let _ = obligations.abort_admission(&msg.id.0, agent_id).await;
                     }
                 }
                 Err(err)
@@ -423,7 +432,9 @@ pub(crate) async fn broadcast_messages(
             } else if store_clone.has_split_authority() && !cleanup_obligations.is_empty() {
                 let obligations = DeliveryObligations::new(&store_clone);
                 for agent_id in &cleanup_obligations {
-                    let _ = obligations.remove(&msg_id_for_cleanup, agent_id).await;
+                    let _ = obligations
+                        .abort_admission(&msg_id_for_cleanup, agent_id)
+                        .await;
                 }
             }
             res.map(|_| ())

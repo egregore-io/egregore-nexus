@@ -28,7 +28,12 @@ CREATE TABLE IF NOT EXISTS bus_dead(
   seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, message_id TEXT NOT NULL,
   consumer TEXT NOT NULL, runtime TEXT, capsule TEXT NOT NULL, dedupe TEXT NOT NULL,
   attempt INTEGER NOT NULL, adapter TEXT NOT NULL, expired INTEGER NOT NULL,
-  reason TEXT NOT NULL
+  reason TEXT NOT NULL,
+  envelope_id TEXT GENERATED ALWAYS AS (
+    coalesce(json_extract(capsule,'$.busEnvelope.messageId'),message_id)) STORED,
+  origin TEXT GENERATED ALWAYS AS (
+    coalesce(json_extract(capsule,'$.message.from'),json_extract(capsule,'$.busEnvelope.origin'),
+             json_extract(capsule,'$.from'))) STORED
 );
 CREATE INDEX IF NOT EXISTS bus_dead_by_owner ON bus_dead(consumer,seq);
 CREATE INDEX IF NOT EXISTS bus_dead_by_time ON bus_dead(expired);
@@ -42,9 +47,10 @@ CREATE TABLE IF NOT EXISTS bus_receipts(
   expires INTEGER NOT NULL, PRIMARY KEY(owner,k)
 );
 CREATE INDEX IF NOT EXISTS bus_receipt_expire ON bus_receipts(expires);
+CREATE INDEX IF NOT EXISTS bus_native_rollback ON bus_receipts(result) WHERE fingerprint='native';
 CREATE TABLE IF NOT EXISTS bus_audit(
   id TEXT NOT NULL, message_id TEXT NOT NULL, consumer TEXT NOT NULL, actor TEXT NOT NULL,
-  outcome TEXT NOT NULL, at INTEGER NOT NULL
+  outcome TEXT NOT NULL, at INTEGER NOT NULL, origin TEXT
 );
 CREATE INDEX IF NOT EXISTS bus_audit_time ON bus_audit(at);
 
@@ -59,6 +65,17 @@ BEGIN
   UPDATE bus_consumers SET high_water=(SELECT seq FROM bus_positions
     WHERE message_id=NEW.message_id AND consumer=NEW.recipient_agent_id)
     WHERE consumer=NEW.recipient_agent_id;
+  INSERT INTO bus_receipts(owner,k,fingerprint,result,expires)
+    SELECT json_extract(NEW.payload_json,'$.admission.owner'),
+           json_extract(NEW.payload_json,'$.admission.key'),'native',NEW.message_id,
+           NEW.created_at+max(86400000,json_extract(NEW.payload_json,'$.busEnvelope.ttlMs'))
+    WHERE CASE WHEN json_valid(NEW.payload_json)
+      THEN json_extract(NEW.payload_json,'$.admission.at')=NEW.created_at END
+    ON CONFLICT(owner,k) DO UPDATE SET result=excluded.result,expires=excluded.expires
+      WHERE bus_receipts.expires<=NEW.created_at;
+  SELECT RAISE(ABORT,'duplicate admission') WHERE changes()=0 AND
+    CASE WHEN json_valid(NEW.payload_json)
+      THEN json_extract(NEW.payload_json,'$.admission.at')=NEW.created_at END;
 END;
 CREATE TRIGGER IF NOT EXISTS bus_settle AFTER DELETE ON delivery_obligations
 BEGIN

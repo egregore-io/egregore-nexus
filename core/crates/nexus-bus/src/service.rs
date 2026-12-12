@@ -1072,6 +1072,27 @@ impl Bus {
         caller: &Caller,
         key: &str,
     ) -> Result<Option<Ack>, NexusError> {
+        if self.store.has_split_authority() && key.starts_with("bus:") {
+            let mut rows = self
+                .store
+                .identity_conn()
+                .query(
+                    "SELECT result FROM bus_receipts WHERE owner=?1 AND k=?2 AND expires>?3",
+                    params![
+                        crate::agent::receipt_owner(caller),
+                        key,
+                        nexus_common::now()
+                    ],
+                )
+                .await
+                .map_err(store_row_err)?;
+            if let Some(row) = rows.next().await.map_err(store_row_err)? {
+                return Ok(Some(Ack {
+                    message_id: MessageId(row.get(0).map_err(store_row_err)?),
+                    fanout: Some(1),
+                }));
+            }
+        }
         let mut rows = self
             .store
             .conn

@@ -1866,13 +1866,13 @@ impl<'a> Inbox<'a> {
                     ).await?;
                     continue;
                 }
-                // Agent envelopes are single-destination DMs. Renew their delivery clock
+                // Each managed envelope has its own local message. Renew its delivery clock
                 // without rewriting the message timestamp visible in history.
                 let admitted = now();
                 txn.execute(
                     "UPDATE messages SET metadata_json = json_set(metadata_json, '$.busEnvelope.acceptedAt', ?2)
                      WHERE message_id = (SELECT message_id FROM in_flight WHERE in_flight_id = ?1 AND state = 'error')
-                       AND kind = 'dm' AND json_type(metadata_json, '$.busEnvelope.payload') = 'text'",
+                       AND kind IN ('dm','topic') AND json_type(metadata_json, '$.busEnvelope.payload') = 'text'",
                     params![id.clone(), admitted],
                 ).await?;
                 if self.store.has_split_authority() {
@@ -1989,7 +1989,7 @@ impl<'a> Inbox<'a> {
         let action = if retry { "requeue" } else { "discard" };
         let count = authority
             .execute(
-                "INSERT INTO bus_audit SELECT id,message_id,consumer,'legacy_inbox',?4,?5
+                "INSERT INTO bus_audit SELECT id,envelope_id,consumer,'legacy_inbox',?4,?5,origin
              FROM bus_dead WHERE message_id=?1 AND consumer=?2 AND expired=?3
                AND adapter!='queued' AND (?4='discard' OR expired>?5-86400000)",
                 params![message.as_str(), consumer.as_str(), failed, action, now()],
