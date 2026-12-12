@@ -1986,7 +1986,28 @@ impl AppState {
             }
             RevivePlan::OpenCodePlugin(mut m, sdir, argv, nkey, iso, obs) => {
                 let mcp_hub = m.mcp_hub.clone();
-                match sup()?
+                let supervisor = sup()?;
+                let mut opencode_proxy_attached = false;
+                if crate::daemon::proxy_control::opencode_route::proxy_opencode_enabled() {
+                    match crate::daemon::proxy_control::opencode_route::prepare_opencode_proxy_route(
+                        self,
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        &m.row.session_id.0,
+                    )
+                    .await
+                    {
+                        Ok(route) => {
+                            supervisor.attach_opencode_proxy_route(m.row.session_id.clone(), route);
+                            opencode_proxy_attached = true;
+                        }
+                        Err(error) => {
+                            m.revoke_mcp_hub_now().await;
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                }
+                match supervisor
                     .spawn_unpublished_opencode_plugin_with_mcp_hub(
                         m.target(m.agent_id(), size),
                         evs()?,
@@ -2002,6 +2023,13 @@ impl AppState {
                 {
                     Ok(u) => Ok(Some(UnpublishedRuntime::OpenCodePlugin(m, u, obs))),
                     Err(err) => {
+                        if opencode_proxy_attached {
+                            if let Some(route) =
+                                supervisor.detach_opencode_proxy_route(&m.row.session_id)
+                            {
+                                let _ = route.retire().await;
+                            }
+                        }
                         m.revoke_mcp_hub_now().await;
                         Err(map_pty_spawn_error(err))
                     }

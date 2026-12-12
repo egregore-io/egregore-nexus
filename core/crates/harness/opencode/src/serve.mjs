@@ -288,6 +288,36 @@ async function main() {
   }
   if (native.agent) config.default_agent = native.agent;
 
+  const proxyBaseUrl = baseEnv.NEXUS_PROXY_OPENCODE_BASE_URL?.trim();
+  if (proxyBaseUrl) {
+    const providerIds = (baseEnv.NEXUS_PROXY_OPENCODE_PROVIDERS?.trim() || "openai,opencode,opencode-go,zai-coding-plan")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const nextProvider =
+      config.provider && typeof config.provider === "object" && !Array.isArray(config.provider)
+        ? { ...config.provider }
+        : {};
+    for (const providerId of providerIds) {
+      const existing =
+        nextProvider[providerId] && typeof nextProvider[providerId] === "object" && !Array.isArray(nextProvider[providerId])
+          ? nextProvider[providerId]
+          : {};
+      const existingOptions =
+        existing.options && typeof existing.options === "object" && !Array.isArray(existing.options)
+          ? existing.options
+          : {};
+      nextProvider[providerId] = {
+        ...existing,
+        options: {
+          ...existingOptions,
+          baseURL: proxyBaseUrl,
+        },
+      };
+    }
+    config.provider = nextProvider;
+  }
+
   const serve = spawn(bin, ["serve", "--hostname", "127.0.0.1", "--port", port], {
     env: {
       ...baseEnv,

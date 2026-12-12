@@ -991,6 +991,31 @@ impl AppState {
                 )
                 .await?;
             let mut hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
+            let mut opencode_proxy_attached = false;
+            if crate::daemon::proxy_control::opencode_route::proxy_opencode_enabled() {
+                match crate::daemon::proxy_control::opencode_route::prepare_opencode_proxy_route(
+                    self,
+                    &identity.agent_id,
+                    &session.0,
+                    &session.0,
+                )
+                .await
+                {
+                    Ok(route) => {
+                        supervisor.attach_opencode_proxy_route(session.clone(), route);
+                        opencode_proxy_attached = true;
+                    }
+                    Err(error) => {
+                        hub_guard.revoke_now().await;
+                        if req.initial_prompt.is_some() {
+                            self.mark_initial_prompt_failed(&registered, &error.message)
+                                .await;
+                        }
+                        self.fail_initial_prompt_runtime(&registered).await;
+                        return Err(error);
+                    }
+                }
+            }
             let launch_result = supervisor
                 .launch_opencode_plugin_with_mcp_hub(
                     &session,
@@ -1015,6 +1040,11 @@ impl AppState {
                     message: format!("opencode native-plugin launch failed: {e}"),
                 });
             if let Err(error) = launch_result {
+                if opencode_proxy_attached {
+                    if let Some(route) = supervisor.detach_opencode_proxy_route(&session) {
+                        let _ = route.retire().await;
+                    }
+                }
                 hub_guard.revoke_now().await;
                 if req.initial_prompt.is_some() {
                     self.mark_initial_prompt_failed(&registered, &error.message)
