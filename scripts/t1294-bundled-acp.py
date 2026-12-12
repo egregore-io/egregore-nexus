@@ -107,29 +107,28 @@ def bundled_process(daemon_pid, node, adapter):
 
 
 def final_reply(db, sid, prompt, expected):
-    # The daemon atomically materializes the turn on turn_end. Only inspect
-    # this disposable stack's test session; don't request operator credentials.
-    rows = db.execute("""
-        SELECT t.id, t.last_stream_event_id, m.role, m.content_json
-        FROM agent_session_turns t JOIN agent_session_messages m
-          ON m.turn_id=t.id AND m.session_id=t.session_id
-        WHERE t.session_id=? AND t.status='final' AND m.status='final'
-        ORDER BY t.last_stream_event_id, m.ordinal LIMIT 3
-    """, (sid,)).fetchall()
-    if not rows:
-        return None
-    if (len(rows) != 2 or rows[0][:2] != rows[1][:2]
-            or [row[2] for row in rows] != ["user", "assistant"]):
-        raise GateFailure("unexpected finalized turn")
-    user, reply = (json.loads(row[3])["blocks"] for row in rows)
-    if (len(user) != 1 or user[0].get("type") != "text"
-            or user[0].get("source") != "initial_prompt" or user[0].get("text") != prompt):
-        raise GateFailure("unexpected prompt")
-    if any(block.get("type") == "turn_error" for block in reply):
-        raise GateFailure("failed assistant turn")
-    if "".join(b["text"] for b in reply if b.get("type") == "text").strip() != expected:
-        raise GateFailure("assistant reply mismatch")
-    return rows[0][1]
+    # Use the daemon's explicitly named test stream, not its identity store.
+    # Never inspect any other session, provider profile or credentials.
+    accepted = False
+    chunks = []
+    for event_id, kind, payload in db.execute("""
+        SELECT id, kind, data FROM stream_events
+        WHERE session_id=? AND kind IN ('user_input','text','turn_end') ORDER BY id
+    """, (sid,)):
+        data = json.loads(payload)
+        if kind == "user_input":
+            if accepted or data.get("source") != "initial_prompt" or data.get("text") != prompt:
+                raise GateFailure("unexpected prompt")
+            accepted = True
+        elif kind == "text" and accepted:
+            chunks.append(data["text"])
+        elif kind == "turn_end":
+            if data.get("outcome") == "error" or data.get("stopReason", "end_turn") != "end_turn":
+                raise GateFailure("failed assistant turn")
+            if not accepted or "".join(chunks).strip() != expected:
+                raise GateFailure("assistant reply mismatch")
+            return event_id
+    return None
 
 
 def prove(runtime, harness, root, children):
@@ -142,12 +141,14 @@ def prove(runtime, harness, root, children):
     home.mkdir()
     work.mkdir()
     db = home / "gateway.db"
+    stream = home / "probe-stream.db"
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     if port == 4100:
         raise GateFailure("reserved port selected")
     env = dict(os.environ, PATH=path, NEXUS_HOME=str(home), NEXUS_NO_SYSTEMD_SCOPE="1",
+               NEXUS_STREAM_DB_PATH=str(stream),
                NEXUS_NO_AUTOSTART="1", NEXUS_GATEWAY_DB=f"file:{db}",
                NEXUS_GATEWAY_PORT=str(port), NEXUS_GATEWAY_BIND="127.0.0.1",
                HOST="127.0.0.1", PORT=str(port), RUST_MIN_STACK="33554432")
@@ -195,7 +196,7 @@ def prove(runtime, harness, root, children):
                    AND backend='acp' AND status!='stopped'""", (sid, harness)).fetchone()
 
     aid, = wait_for(descriptor, children, "active headless ACP descriptor", 45)
-    with closing(sqlite3.connect(f"file:{home}/nexus.db?mode=ro", uri=True)) as store:
+    with closing(sqlite3.connect(f"file:{stream}?mode=ro", uri=True)) as store:
         event_id = wait_for(lambda: final_reply(store, sid, prompt, expected), children,
                             "finalized ACP reply", 90)
     return dict(sessionId=sid, agentId=aid, backend="acp", adapter=str(adapter.relative_to(runtime)),
