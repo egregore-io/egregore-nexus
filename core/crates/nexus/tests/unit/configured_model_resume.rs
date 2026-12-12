@@ -2202,3 +2202,86 @@ async fn t158_fu2_explicit_expected_key_refuses_unobserved_rootless_and_accepts_
         state.teardown_owned_transports_for_shutdown().await;
     }
 }
+
+#[test]
+fn headed_codex_to_headless_acp_confirms_model_from_appserver_report_and_rollout() {
+    let (mut row, mut stored) = fixture();
+    let thread_id = "019f575c-727f-77c0-a93d-65d4c1181537";
+    row.harness_session_id = Some(thread_id.into());
+    row.transport = Some("acp".into());
+    stored.transport = Some("acp".into());
+    stored.model_report_revision = 119714;
+    stored.model_report = Some(
+        serde_json::from_value(serde_json::json!({
+            "backend": "codex.appserver",
+            "observerActive": false,
+            "reportRevision": 119714,
+            "configured": {
+                "status": "observed",
+                "capability": "supported",
+                "observation": {
+                    "modelId": "gpt-6.3-astra",
+                    "providerId": "openai",
+                    "source": "codex.appserver.thread",
+                    "observedAt": 1797100894714u64,
+                    "nativeSessionId": thread_id
+                }
+            },
+            "turnSelected": {"status": "unknown", "capability": "unverified"},
+            "responseReported": {"status": "unknown", "capability": "unverified"}
+        }))
+        .unwrap(),
+    );
+
+    let profile = nexus_harness_codex::CodexAdapter::model_reporting_profile();
+    let hint = retained_acp_resume_model(&row, &stored, thread_id, &profile, false)
+        .expect("headed codex appserver report must confirm model on headless ACP switch")
+        .expect("confirmed model expected");
+    assert_eq!(hint.native_session_id(), thread_id);
+    assert_eq!(hint.model_id(), "gpt-6.3-astra");
+
+    // Inconclusive headed report (ObserverReplaced) falls back to the native rollout turn_context
+    // when a matching rollout exists, and fails closed when no rollout evidence exists.
+    let mut inconclusive = stored.clone();
+    inconclusive.model_report.as_mut().unwrap().configured = ModelEvidenceSlot::Unknown {
+        capability: ModelEvidenceCapability::Supported,
+        reason: Some(nexus_contracts::ModelUnknownReason::ObserverReplaced),
+    };
+    assert!(
+        retained_acp_resume_model_with_codex_homes(
+            &row,
+            &inconclusive,
+            thread_id,
+            &profile,
+            false,
+            &[],
+        )
+        .is_err(),
+        "must fail closed when neither report nor rollout provides model evidence"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sessions = tmp.path().join("sessions/2026/07/13");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let rollout_path = sessions.join(format!("rollout-2026-07-13T01-25-04-{thread_id}.jsonl"));
+    std::fs::write(
+        &rollout_path,
+        concat!(
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"019f575c-727f-77c0-a93d-65d4c1181537\"}}\n",
+            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\",\"effort\":\"high\"}}\n",
+        ),
+    )
+    .unwrap();
+    let from_rollout = retained_acp_resume_model_with_codex_homes(
+        &row,
+        &inconclusive,
+        thread_id,
+        &profile,
+        false,
+        &[tmp.path().to_path_buf()],
+    )
+    .expect("rollout turn_context must confirm model when headed report is inconclusive")
+    .expect("rollout model expected");
+    assert_eq!(from_rollout.native_session_id(), thread_id);
+    assert_eq!(from_rollout.model_id(), "gpt-6.3-astra");
+}
