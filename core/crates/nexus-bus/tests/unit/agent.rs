@@ -80,6 +80,12 @@ async fn t1293_agent_consumer_keeps_opaque_envelope_until_harness_acceptance() {
     let capsule: serde_json::Value = serde_json::from_str(&retried[0].payload_json).unwrap();
     assert_eq!(capsule["busEnvelope"]["payload"], envelope["payload"]);
     assert!(capsule["busEnvelope"]["acceptedAt"].is_i64());
+
+    // Deduplication must survive a new sender session and a discarded transport projection.
+    store.conn.execute("UPDATE messages SET idempotency_key=NULL",()).await.unwrap();
+    let retry = agent::send(&bus, &sender, AgentId("a_ben".into()), &envelope).await.unwrap();
+    assert_eq!(retry.message_id,admission.message_id);
+    assert_eq!(realtime.enqueue_count(), 1);
 }
 
 #[tokio::test]
