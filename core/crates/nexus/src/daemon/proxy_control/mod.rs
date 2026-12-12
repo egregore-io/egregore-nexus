@@ -6,6 +6,7 @@ pub mod client;
 pub mod codex_route;
 pub mod hermes_route;
 pub mod opencode_route;
+pub mod pi_route;
 pub mod discovery;
 pub mod hmac_v1;
 pub mod registration;

@@ -360,6 +360,9 @@ pub struct PtySupervisor {
     hermes_proxy_routes: Arc<
         Mutex<HashMap<SessionId, crate::daemon::proxy_control::hermes_route::HermesProxyRoute>>,
     >,
+    pi_proxy_routes: Arc<
+        Mutex<HashMap<SessionId, crate::daemon::proxy_control::pi_route::PiProxyRoute>>,
+    >,
     antigravity_completions: Arc<Mutex<HashMap<SessionId, Arc<AntigravityTurnCompletion>>>>,
     terminal: TerminalSocketRegistry,
     ctrl_c_guard: Arc<PtySupervisorCtrlCGuard>,
@@ -6724,6 +6727,7 @@ impl Default for PtySupervisor {
             agy_proxy_routes: Arc::new(Mutex::new(HashMap::new())),
             opencode_proxy_routes: Arc::new(Mutex::new(HashMap::new())),
             hermes_proxy_routes: Arc::new(Mutex::new(HashMap::new())),
+            pi_proxy_routes: Arc::new(Mutex::new(HashMap::new())),
             antigravity_completions: Arc::new(Mutex::new(HashMap::new())),
             terminal: TerminalSocketRegistry::default(),
             ctrl_c_guard,
@@ -7163,6 +7167,29 @@ impl PtySupervisor {
         session: &SessionId,
     ) -> Option<crate::daemon::proxy_control::hermes_route::HermesProxyRoute> {
         self.hermes_proxy_routes.lock().unwrap().remove(session)
+    }
+
+    pub fn attach_pi_proxy_route(
+        &self,
+        session: SessionId,
+        route: crate::daemon::proxy_control::pi_route::PiProxyRoute,
+    ) {
+        self.pi_proxy_routes.lock().unwrap().insert(session, route);
+    }
+
+    pub fn pi_proxy_env_overrides(&self, session: &SessionId) -> Option<Vec<(String, String)>> {
+        self.pi_proxy_routes
+            .lock()
+            .unwrap()
+            .get(session)
+            .map(|r| r.env_overrides())
+    }
+
+    pub fn detach_pi_proxy_route(
+        &self,
+        session: &SessionId,
+    ) -> Option<crate::daemon::proxy_control::pi_route::PiProxyRoute> {
+        self.pi_proxy_routes.lock().unwrap().remove(session)
     }
 
     pub fn new() -> Self {
@@ -7656,6 +7683,15 @@ impl PtySupervisor {
         if agent == "codex" {
             if let Some(hub) = &mcp_hub {
                 env.push((NEXUS_MCP_TOKEN_ENV.into(), hub.token.clone()));
+            }
+        }
+        if agent == "pi" {
+            if let Some(proxy_env) = self.pi_proxy_env_overrides(t.session) {
+                env.extend(proxy_env);
+            } else if crate::daemon::proxy_control::pi_route::proxy_pi_enabled() {
+                return Err(PtyError::Spawn(
+                    "proxy_unavailable: headed Pi requires an active proxy route when NEXUS_PROXY_PI_ENABLED=1".into(),
+                ));
             }
         }
         let hermes_bridge = if runtime == HeadedRuntimeKind::HermesGateway {
@@ -10000,6 +10036,7 @@ impl PtySupervisor {
         let detached_agy_route = self.detach_agy_proxy_route(id);
         let detached_opencode_route = self.detach_opencode_proxy_route(id);
         let detached_hermes_route = self.detach_hermes_proxy_route(id);
+        let detached_pi_route = self.detach_pi_proxy_route(id);
         if let Some(owner) = self.antigravity_completions.lock().unwrap().remove(id) {
             owner.invalidate();
         }
@@ -10042,6 +10079,13 @@ impl PtySupervisor {
             }
         }
         if let Some(route) = detached_hermes_route {
+            if kill_viewer {
+                let _ = route.retire().await;
+            } else {
+                drop(route);
+            }
+        }
+        if let Some(route) = detached_pi_route {
             if kill_viewer {
                 let _ = route.retire().await;
             } else {
