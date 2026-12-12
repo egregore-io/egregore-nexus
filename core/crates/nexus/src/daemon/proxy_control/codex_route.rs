@@ -307,7 +307,7 @@ pub async fn prepare_codex_proxy_route(
     let ready = resolve_ready_control(state)
         .await
         .map_err(|err| refusal(err.code.as_str(), &err.message))?;
-    if !ready.protocols.contains(&ProxyProtocol::OpenAiResponses) {
+    if !ready.protocols.contains(&ProxyProtocol::OpenaiResponses) {
         return Err(refusal(
             "proxy_unavailable",
             "Nexus Proxy grant does not authorize openai.responses for headed Codex.",
