@@ -14,6 +14,8 @@ struct DeliveryObligationPayload {
     delivery_timing: nexus_contracts::DeliveryTiming,
     #[serde(default)]
     bus_envelope: Option<serde_json::Value>,
+    #[serde(default)]
+    retry_at: Option<i64>,
 }
 
 fn decode_delivery_obligation(
@@ -24,6 +26,7 @@ fn decode_delivery_obligation(
             message,
             delivery_timing: nexus_contracts::DeliveryTiming::default(),
             bus_envelope: None,
+            retry_at: None,
         })
     })
 }
@@ -455,6 +458,17 @@ impl AppState {
             inbox
                 .enqueue_for_agent_with_timing(&message.id, recipient, payload.delivery_timing)
                 .await?;
+        }
+        if let Some(at) = payload.retry_at.or(requeued.then_some(admitted_at)) {
+            self.store
+                .conn
+                .execute(
+                    "UPDATE in_flight SET bus_requeued_at=?3 WHERE message_id=?1
+                 AND coalesce(recipient_agent_id,recipient_session)=?2",
+                    libsql::params![message.id.0.clone(), recipient, at],
+                )
+                .await
+                .map_err(|e| NexusError::Store(e.to_string()))?;
         }
         Ok(())
     }

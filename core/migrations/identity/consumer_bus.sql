@@ -59,7 +59,9 @@ BEGIN
   DELETE FROM bus_dead WHERE message_id=NEW.message_id AND consumer=NEW.recipient_agent_id;
   INSERT INTO bus_positions(id,message_id,consumer,expires)
   VALUES(lower(hex(randomblob(16))),NEW.message_id,NEW.recipient_agent_id,
-    NEW.created_at + coalesce(CASE WHEN json_valid(NEW.payload_json)
+    coalesce(CASE WHEN json_valid(NEW.payload_json)
+      THEN json_extract(NEW.payload_json,'$.retryAt') END,NEW.created_at)
+    + coalesce(CASE WHEN json_valid(NEW.payload_json)
       THEN json_extract(NEW.payload_json,'$.busEnvelope.ttlMs') END,
       (SELECT ttl FROM bus_consumers WHERE consumer=NEW.recipient_agent_id),1800000));
   UPDATE bus_consumers SET high_water=(SELECT seq FROM bus_positions

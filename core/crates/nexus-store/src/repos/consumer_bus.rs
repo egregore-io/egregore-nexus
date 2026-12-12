@@ -627,7 +627,8 @@ async fn dlq(
             "INSERT INTO delivery_obligations(message_id,recipient_agent_id,recipient_runtime_id,
             payload_json,dedupe_key,attempt,state,created_at,updated_at)
             SELECT message_id,consumer,runtime,CASE WHEN json_type(capsule,'$.busEnvelope')='object'
-            THEN json_set(capsule,'$.busEnvelope.acceptedAt',?4) ELSE capsule END,dedupe,attempt,
+            THEN json_set(capsule,'$.busEnvelope.acceptedAt',?4,'$.retryAt',?4)
+            ELSE json_set(capsule,'$.retryAt',?4) END,dedupe,attempt,
             CASE WHEN adapter='queued' THEN 'queued' ELSE 'pending' END,?4,?4 FROM bus_dead
             WHERE consumer=?1 AND (?2 OR id IN (SELECT value FROM json_each(?3))) ORDER BY seq",
             params![c, i64::from(all), selected.as_str(), now],

@@ -2272,9 +2272,23 @@ mod inbox {
             .any(|row| row.message_id == "m_ttl_fallback"
                 && row.recipient_agent_id == "s_legacy"
                 && row.recipient_runtime_id.as_deref() == Some("s_legacy")));
-        assert_eq!(inbox.dead_letter_expired_deliveries(ts + 1, ts - 9_000).await.unwrap().count,0);
-        let mut rows = store.identity_conn().query("SELECT count(*) FROM bus_dead",()).await.unwrap();
-        assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 0);
+        assert_eq!(
+            inbox
+                .dead_letter_expired_deliveries(ts + 1, ts - 9_000)
+                .await
+                .unwrap()
+                .count,
+            0
+        );
+        let mut rows = store
+            .identity_conn()
+            .query("SELECT count(*) FROM bus_dead", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            0
+        );
     }
 
     #[tokio::test]

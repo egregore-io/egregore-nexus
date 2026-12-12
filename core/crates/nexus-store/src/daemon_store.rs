@@ -116,6 +116,16 @@ impl DaemonStore {
             .execute_batch(TRANSPORT_SCHEMA)
             .await
             .map_err(store_error)?;
+        // This database is always new. An individual requeue must not rewrite the
+        // message timestamp shared by other recipients of the same broadcast.
+        transport
+            .conn
+            .execute(
+                "ALTER TABLE in_flight ADD COLUMN bus_requeued_at INTEGER",
+                (),
+            )
+            .await
+            .map_err(store_error)?;
         transport.mark_schema_variant(TRANSPORT_SCHEMA_NAME).await?;
 
         Ok(Self {

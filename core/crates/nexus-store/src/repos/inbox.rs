@@ -1600,6 +1600,11 @@ impl<'a> Inbox<'a> {
         ttl_ms: i64,
     ) -> Result<DeadLetterMutation, NexusError> {
         let cutoff = now_ms.saturating_sub(ttl_ms.max(0));
+        let clock = if self.store.has_split_authority() {
+            "coalesce(in_flight.bus_requeued_at,m.created_at)"
+        } else {
+            "m.created_at"
+        };
         let mut dead_lettered = Vec::new();
         loop {
             let candidates = self.expired_delivery_candidates(cutoff, now_ms).await?;
@@ -1619,7 +1624,7 @@ impl<'a> Inbox<'a> {
                            SELECT value FROM json_each(?1) \
                          ) AND EXISTS (SELECT 1 FROM messages m WHERE m.message_id = in_flight.message_id \
                            AND COALESCE(({AGENT_DEADLINE}) <= ?3, \
-                               in_flight.state <> 'injecting' AND m.created_at <= ?4)) \
+                               in_flight.state <> 'injecting' AND {clock} <= ?4)) \
                          RETURNING in_flight_id, message_id, recipient_agent_id, recipient_session"),
                         params![candidates_json, DELIVERY_TIMEOUT_REASON, now_ms, cutoff],
                     )
@@ -1675,6 +1680,11 @@ impl<'a> Inbox<'a> {
         cutoff: i64,
         now_ms: i64,
     ) -> Result<Vec<String>, NexusError> {
+        let clock = if self.store.has_split_authority() {
+            "coalesce(f.bus_requeued_at,m.created_at)"
+        } else {
+            "m.created_at"
+        };
         let mut rows = self
             .store
             .conn
@@ -1682,7 +1692,7 @@ impl<'a> Inbox<'a> {
                 &format!("SELECT f.in_flight_id \
                  FROM in_flight f JOIN messages m ON m.message_id = f.message_id \
                  WHERE f.state IN ('pending','notified','injecting') \
-                   AND COALESCE(({AGENT_DEADLINE}) <= ?3, f.state <> 'injecting' AND m.created_at <= ?1) \
+                   AND COALESCE(({AGENT_DEADLINE}) <= ?3, f.state <> 'injecting' AND {clock} <= ?1) \
                  ORDER BY m.created_at ASC, f.in_flight_id ASC LIMIT ?2"),
                 params![cutoff, i64::from(MAX_DLQ_LIMIT), now_ms],
             )
@@ -1869,6 +1879,10 @@ impl<'a> Inbox<'a> {
                 // Each managed envelope has its own local message. Renew its delivery clock
                 // without rewriting the message timestamp visible in history.
                 let admitted = now();
+                if durable.is_some() {
+                    txn.execute("UPDATE in_flight SET bus_requeued_at=?2 WHERE in_flight_id=?1",
+                                params![id.as_str(), admitted]).await?;
+                }
                 txn.execute(
                     "UPDATE messages SET metadata_json = json_set(metadata_json, '$.busEnvelope.acceptedAt', ?2)
                      WHERE message_id = (SELECT message_id FROM in_flight WHERE in_flight_id = ?1 AND state = 'error')
@@ -1898,7 +1912,7 @@ impl<'a> Inbox<'a> {
                         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
                         .and_then(|meta| meta.get("busEnvelope").cloned());
                     let mut capsule = serde_json::json!({
-                        "message": message, "deliveryTiming": timing,
+                        "message": message, "deliveryTiming": timing, "retryAt": admitted,
                     });
                     let created_at = if let Some(envelope) = bus_envelope {
                         capsule["busEnvelope"] = envelope;
@@ -1974,7 +1988,7 @@ impl<'a> Inbox<'a> {
     ) -> Result<bool, NexusError> {
         let mut rows = txn
             .query(
-                "SELECT message_id, coalesce(recipient_agent_id, recipient_session), failed_at
+                "SELECT message_id, coalesce(recipient_agent_id, recipient_session), failed_at,recipient_agent_id IS NULL
              FROM in_flight WHERE in_flight_id=?1 AND state='error' AND error_code=?2",
                 params![id, DELIVERY_TIMEOUT_REASON],
             )
@@ -1986,22 +2000,35 @@ impl<'a> Inbox<'a> {
         let message = get_text(&row, 0)?;
         let consumer = get_text(&row, 1)?;
         let failed = get_opt_int(&row, 2)?;
+        let runtime_only = row.get::<i64>(3).map_err(store_err)?;
         let action = if retry { "requeue" } else { "discard" };
         let count = authority
             .execute(
                 "INSERT INTO bus_audit SELECT id,envelope_id,consumer,'legacy_inbox',?4,?5,origin
-             FROM bus_dead WHERE message_id=?1 AND consumer=?2 AND expired=?3
+             FROM bus_dead WHERE message_id=?1 AND
+               (consumer=?2 OR (?6 AND runtime=?2)) AND expired=?3
                AND adapter!='queued' AND (?4='discard' OR expired>?5-86400000)",
-                params![message.as_str(), consumer.as_str(), failed, action, now()],
+                params![
+                    message.as_str(),
+                    consumer.as_str(),
+                    failed,
+                    action,
+                    now(),
+                    runtime_only
+                ],
             )
             .await?;
-        if retry {
-            // bus_allocate retires the matched bus_dead entry on re-insertion.
-            return Ok(count == 1);
+        if count > 1 {
+            return Err(NexusError::Conflict(
+                "ambiguous dead letter recipient".into(),
+            ));
+        }
+        if retry && count == 0 {
+            return Ok(false);
         }
         authority.execute(
-            "DELETE FROM bus_dead WHERE message_id=?1 AND consumer=?2 AND expired=?3 AND adapter!='queued'",
-            params![message, consumer, failed],
+            "DELETE FROM bus_dead WHERE message_id=?1 AND (consumer=?2 OR (?4 AND runtime=?2)) AND expired=?3 AND adapter!='queued'",
+            params![message, consumer, failed, runtime_only],
         ).await?;
         Ok(true)
     }
