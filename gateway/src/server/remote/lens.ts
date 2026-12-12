@@ -115,7 +115,8 @@ export async function serveLens(
         }
         const headers = new Headers(privateHeaders);
         for (const key of ["content-type", "content-length"]) {
-          if (res.headers[key]) headers.set(key, res.headers[key]);
+          const value = res.headers[key];
+          if (typeof value === "string") headers.set(key, value);
         }
         let body = request.method === "HEAD" ? null : Readable.toWeb(res) as ReadableStream<Uint8Array<ArrayBuffer>>;
         // The relay chunks HTTP but caps its outstanding bytes. Compress large

@@ -31,10 +31,13 @@ try {
     "src/server/remote/tunnel.test.ts", "src/server/remote/relayBlindTunnel.test.ts",
     "src/routes/lensLogin.test.ts", "-t", "T-1300");
   run(process.execPath, "node_modules/typescript/bin/tsc", "--noEmit");
+  if (process.exitCode) throw Error("Lens relay tests or Gateway TypeScript checks failed");
+  console.log("Gateway TypeScript passed");
   const { build } = await import("esbuild");
   const bundle = await build(gatewayPackageBuildOptions());
   validateGatewayBundle(bundle.metafile);
   if (!bundle.metafile.inputs["src/server/remote/lens.ts"]) throw Error("Missing Lens proxy in headless bundle");
+  console.log("Lens proxy included in validated headless bundle");
 } finally {
   rmSync(home, { recursive: true, force: true });
 }
