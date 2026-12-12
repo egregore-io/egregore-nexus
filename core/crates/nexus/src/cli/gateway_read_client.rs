@@ -897,6 +897,7 @@ mod tests {
             .route("/api/v1/admin/transport/secrets", any(record_handler))
             .route("/api/v1/admin/transport/secrets/:key", any(record_handler))
             .route("/api/v1/members", any(record_handler))
+            .route("/api/v1/bus/send", any(record_handler))
             .with_state(recorded.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -973,6 +974,14 @@ mod tests {
                             .remote_members(false, &GatewayLocalAuth::LocalOperator)
                             .await
                             .unwrap();
+                        client
+                            .bus(
+                                crate::cli::commands::bus::Operation::Send,
+                                &json!({"to":"worker","payload":"aGk="}),
+                                &GatewayLocalAuth::LocalOperator,
+                            )
+                            .await
+                            .unwrap();
                         tok
                     })
                 },
@@ -982,7 +991,7 @@ mod tests {
         .unwrap();
 
         let entries = recorded.entries.lock().unwrap();
-        assert_eq!(entries.len(), 10);
+        assert_eq!(entries.len(), 11);
         for (method, op_tok, _ipc_tok) in entries.iter() {
             assert_eq!(
                 op_tok.as_deref(),
@@ -991,6 +1000,7 @@ mod tests {
             );
         }
         assert_eq!(entries[9].2.as_deref(), Some("bus-tok-unit"));
+        assert!(entries[10].2.is_none(), "bus must use one auth mode");
 
         server.abort();
         ipc.shutdown().await;
