@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import sqlite3
 from pathlib import Path
 import sys
 import tempfile
@@ -67,6 +68,31 @@ def event(kind, sid="s_test", **data):
 
 class ReplyChecks(unittest.TestCase):
     prompt = "Reply only abcdef"
+
+    def test_private_materialized_receipt(self):
+        with sqlite3.connect(":memory:") as db:
+            db.executescript("""
+                CREATE TABLE agent_session_turns(id, session_id, status, last_stream_event_id);
+                CREATE TABLE agent_session_messages(turn_id, session_id, status, role, content_json, ordinal);
+                INSERT INTO agent_session_turns VALUES ('turn', 's_test', 'streaming', 5);
+            """)
+            def add(role, blocks, ordinal):
+                db.execute("INSERT INTO agent_session_messages VALUES ('turn','s_test','final',?,?,?)",
+                           (role, json.dumps({"blocks":blocks}), ordinal))
+            add("user", [{"type":"text","source":"initial_prompt","text":self.prompt}], 0)
+            add("assistant", [{"type":"thinking","text":"skip"}, {"type":"text","text":"abcdef"}], 1)
+            def read(sid="s_test", expected="abcdef"):
+                return gate.final_reply(db, sid, self.prompt, expected)
+            self.assertIsNone(read())
+            db.execute("UPDATE agent_session_turns SET status='final'")
+            self.assertIsNone(read("s_other"))
+            self.assertEqual(read(), 5)
+            with self.assertRaises(gate.GateFailure):
+                read(expected="incorrect")
+            db.execute("DELETE FROM agent_session_messages WHERE role='assistant'")
+            add("assistant", [{"type":"text","text":"abcdef"}, {"type":"turn_error"}], 1)
+            with self.assertRaises(gate.GateFailure):
+                read()
     user = event("user_input", source="initial_prompt", text=prompt)
     reply = event("text", text="abcdef")
     end = event("turn_end", streamEventId=5)
