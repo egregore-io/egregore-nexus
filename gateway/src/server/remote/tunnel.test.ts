@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { gunzipSync } from "node:zlib";
 
 import { createClient, type Client } from "@libsql/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -46,7 +47,7 @@ import {
 import { TunnelRelay } from "./tunnelRelay";
 import { TunnelClient } from "./tunnelClient";
 import { seedSignedUpOwner } from "../../test/ownerFixture";
-import { expectLensRoundtrip, startLensFixture } from "../../test/lensFixture";
+import { expectLensRoundtrip, largeBundle, startLensFixture } from "../../test/lensFixture";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -107,7 +108,9 @@ function httpOverRelay(options: {
           resolve({
             status: res.statusCode ?? 0,
             headers: res.headers,
-            body: Buffer.concat(chunks).toString("utf8"),
+            body: (res.headers["content-encoding"] === "gzip"
+              ? gunzipSync(Buffer.concat(chunks))
+              : Buffer.concat(chunks)).toString("utf8"),
           });
         });
         res.on("error", reject);
@@ -384,8 +387,19 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
     });
     expect(post.status).toBe(403);
     expect(lens.requests).toHaveLength(4);
+    const plain = await get("/lens/assets/bundle.js", { cookie, "accept-encoding": "gzip;q=0" });
+    expect(plain.headers["content-encoding"]).toBeUndefined();
+    expect(plain.body.length).toBe(largeBundle.length);
+    expect(plain.body).toBe(largeBundle);
+    const zipped = await get("/lens/assets/bundle.js", { cookie, "accept-encoding": "gzip, br" });
+    expect(zipped.headers["content-encoding"]).toBe("gzip");
+    expect(zipped.headers["content-length"]).toBeUndefined();
+    expect(zipped.body).toBe(largeBundle);
     vi.stubEnv("LENS_MOBILE_SOCKET", "relative.sock");
-    expect((await get("/lens/", { cookie })).status).toBe(503);
+    const offline = await get("/lens/", { cookie });
+    expect(offline.status).toBe(503);
+    expect(offline.body).toContain('<link rel="icon" href="data:image/svg+xml,');
+    expect(offline.body).toContain('<img src="data:image/svg+xml,');
     expect((await fetch(`http://127.0.0.1:${h.nodePort}/lens/`, { headers: { cookie } })).status).toBe(404);
   });
 

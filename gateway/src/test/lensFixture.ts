@@ -11,6 +11,8 @@ import { readRemoteAccessPolicy } from "@server/devices/store";
 import { mintCredential } from "@server/identity/credentials";
 import { TEST_OWNER_DEVICE_ID } from "./ownerFixture";
 
+export const largeBundle = "void 0;\n".repeat(800_000);
+
 /** Disposable Lens endpoint. Seed a verified owner session on the node, never on the relay. */
 export async function startLensFixture(db: Client, dir: string) {
   const now = Date.now();
@@ -30,7 +32,7 @@ export async function startLensFixture(db: Client, dir: string) {
     requests.push(req);
     res.setHeader("content-type", "text/javascript");
     res.setHeader("set-cookie", "not_for_browser=1");
-    res.end(req.url);
+    res.end(req.url === "/lens/assets/bundle.js" ? largeBundle : req.url);
   });
   const sockets = new WebSocketServer({ server, path: "/lens/socket" });
   sockets.on("connection", (ws, req) => {
