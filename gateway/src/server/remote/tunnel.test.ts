@@ -355,6 +355,8 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
     expect((await get("/lens/", { cookie: "nexus_human=other" })).status).toBe(403);
     const cookie = lens.cookie;
     expect((await get("/lens/socket", { cookie })).status).toBe(403);
+    expect((await get("/lens/", { authorization: "Bearer nx_op_test" })).status).toBe(403);
+    expect((await get("/lens/../lens/", { cookie })).status).toBe(403);
     expect((await get("/lens/", { cookie, origin: "https://other.example" })).status).toBe(403);
     expect(lens.requests).toHaveLength(0);
     expect(await get("/lens/", { cookie })).toMatchObject({ status: 200, body: "/lens/" });
@@ -372,6 +374,9 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
       expect(headers.host).toBe("localhost");
       expect(headers.cookie ?? headers.authorization ?? headers.origin).toBeUndefined();
     }
+    vi.stubEnv("LENS_MOBILE_SOCKET", "relative.sock");
+    expect((await get("/lens/", { cookie })).status).toBe(503);
+    expect((await fetch(`http://127.0.0.1:${h.nodePort}/lens/`, { headers: { cookie } })).status).toBe(404);
   });
 
   it("validates tunnelProtocol helpers, Option A subdomain routing, and WS/HTTP path guards", () => {

@@ -240,6 +240,28 @@ nexus webconsole start --host 0.0.0.0 --port 4200
 Nexus prints a warning for non-loopback binds. Use a firewall or trusted private network and keep
 Gateway authentication enabled for remote access.
 
+### Lens on a phone
+
+Use the HTTPS URL shown in **Devices → Remote Access** on the desktop, with
+`/lens/` appended. Enable relay access and approve the phone **as an owner** in
+Nexus first. This grants access to the desktop workbench, not just read or
+message scopes. Sign in with your Nexus owner passkey when prompted. The Gateway
+serves the sign-in page from its bundled Webconsole; no separate WebUI server,
+phone-specific password, or additional network listener is required.
+
+Run a compatible Lens desktop with `LENS_MOBILE_ENABLED=1` as the same Unix user
+as the Gateway. Lens owns `~/.local/state/egregore-lens/mobile/lens.sock`. To
+override it, set the same absolute `LENS_MOBILE_SOCKET` in **both** processes.
+Use a private directory (0700) and socket (0600), without symlinks. The Gateway
+does not start Lens. A 503 after sign-in means the desktop socket is unavailable.
+
+Only the relay exposes these routes. The Gateway accepts GET/HEAD for the workbench
+and built files, and a same-origin WebSocket at `/lens/socket`. It validates the
+owner session locally; credentials are never sent to Lens. Logout, expiry, idle
+timeout, device revocation or disabling Remote Access closes live connections.
+Reopen `/lens/` to sign in again. With the framed relay, existing tunnel frame
+limits still apply. Blind TLS carries the encrypted stream in chunks.
+
 For source development, the Gateway and WebUI packages have separate entrypoints even when the
 development server serves both from one checkout:
 

@@ -725,11 +725,11 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
     const get = (path: string, cookie?: string) => httpsOverSniTap({
       tapPort, hostname: h.subdomainHost, caCertPem: ca.caCertPem, path, headers: cookie ? { cookie } : {},
     });
-    const connect = (origin?: string) => new WebSocket(`wss://${h.subdomainHost}/lens/socket`, {
+    const connect = (origin?: string, cookie = lens.cookie) => new WebSocket(`wss://${h.subdomainHost}/lens/socket`, {
       createConnection: () => tls.connect({
         host: "127.0.0.1", port: tapPort, servername: h.subdomainHost, ca: ca.caCertPem,
       }),
-      headers: { cookie: lens.cookie, ...(origin && { origin }) },
+      headers: { cookie, ...(origin && { origin }) },
     });
     expect((await get("/lens/")).status).toBe(303);
     expect(await get("/lens/", lens.cookie)).toMatchObject({ status: 200, body: "/lens/" });
@@ -750,6 +750,10 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
     expect((await ended)[0]).toBe(4403);
     expect(h.hub.activeCount()).toBe(0);
     expect((await get("/lens/assets/app.js", lens.cookie)).status).toBe(401);
+    const scoped = await enrollAndVerifyDeviceOverNode(h, tapPort, ca.caCertPem);
+    expect((await get("/lens/", scoped.cookiePair)).status).toBe(403);
+    expect((await get("/lens/assets/app.js", scoped.cookiePair)).status).toBe(403);
+    await expect(once(connect(h.expectedPublicUrl, scoped.cookiePair), "open")).rejects.toThrow("403");
     expect(lens.requests).toHaveLength(2);
   });
 

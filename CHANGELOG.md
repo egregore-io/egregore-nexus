@@ -4,6 +4,9 @@
 
 ### Added
 
+- Serve the optional Lens desktop workbench at `/lens/` over the Nexus relay.
+  The owner's Gateway checks the paired passkey session for every asset and the
+  live WebSocket. Scoped device grants do not grant Lens access (T-1300).
 - Optionally refuse agy launch and resume when `agy login --status` does not confirm the
   node's `NEXUS_AGY_EXPECTED_ACCOUNT` (T-1291).
 - Give a privileged agent (a local agent with its own credential and the admin tier granted
