@@ -87,20 +87,15 @@ fn is_gateway_service_process(pid: u32, probe: &dyn ProcessProvenanceProbe) -> b
         .is_some_and(|cgroup| cgroup.contains("nexus-gateway.service"))
 }
 
-/// The local MCP Hub runs as `nexus-mcp-hub.service` (or home-scoped `nexus-mcp-hub-*.service`);
-/// parse `/proc/<pid>/cgroup` lines and require an exact `.service` unit segment so non-service
-/// `.scope` or prefix-spoofed units (e.g. `evil-nexus-mcp-hub.scope`) are never matched.
+/// The local MCP Hub runs as `nexus-mcp-hub.service`; parse `/proc/<pid>/cgroup` lines and
+/// require an exact `nexus-mcp-hub.service` unit segment so non-service `.scope` or spoofed
+/// units (e.g. `evil-nexus-mcp-hub.scope`) are never matched.
 fn is_mcp_hub_service_cgroup(cgroup: &str) -> bool {
     cgroup.lines().any(|line| {
         let Some((_, path)) = line.rsplit_once(':') else {
             return false;
         };
-        path.split('/').any(|seg| {
-            seg == "nexus-mcp-hub.service"
-                || (seg.starts_with("nexus-mcp-hub-")
-                    && seg.ends_with(".service")
-                    && seg.len() > "nexus-mcp-hub-.service".len())
-        })
+        path.split('/').any(|seg| seg == "nexus-mcp-hub.service")
     })
 }
 
@@ -119,35 +114,62 @@ pub fn gateway_pid(nexus_home: &std::path::Path) -> Option<u32> {
     u32::try_from(value.get("pid")?.as_u64()?).ok()
 }
 
-/// Pid of the local MCP Hub process from `<nexus_home>/mcp-hub/hub.json`, when present.
+/// Returns `true` when `<nexus_home>/mcp-hub/hub.lock` is actively held by a live exclusive flock.
+fn is_mcp_hub_lock_held(hub_dir: &std::path::Path) -> bool {
+    let lock_path = hub_dir.join("hub.lock");
+    let Ok(file) = std::fs::File::open(&lock_path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: non-blocking advisory flock probe on a valid FD we own.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            // Lock was NOT held by a live hub; release immediately and reject stale hub.json.
+            let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            return false;
+        }
+        matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EWOULDBLOCK) | Some(libc::EAGAIN)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        true
+    }
+}
+
+/// Pid of the local MCP Hub process from `<nexus_home>/mcp-hub/hub.json`, ONLY when
+/// `<nexus_home>/mcp-hub/hub.lock` is actively held by a live hub process.
 pub fn mcp_hub_pid(nexus_home: &std::path::Path) -> Option<u32> {
-    let bytes = std::fs::read(nexus_home.join("mcp-hub").join("hub.json")).ok()?;
+    let hub_dir = nexus_home.join("mcp-hub");
+    if !is_mcp_hub_lock_held(&hub_dir) {
+        return None;
+    }
+    let bytes = std::fs::read(hub_dir.join("hub.json")).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     u32::try_from(value.get("pid")?.as_u64()?).ok()
 }
 
-/// Verify that `cmdline` is an actual `nexus mcp-hub ...` invocation (argv[0] basename is
-/// `nexus` / `nexus.exe` and argv[1] == `"mcp-hub"`). Fails closed on empty or non-matching argv.
-fn is_nexus_mcp_hub_cmdline(cmdline: &[String]) -> bool {
-    if cmdline.len() < 2 {
-        return false;
-    }
-    let basename = std::path::Path::new(&cmdline[0])
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
-    let exe_ok = basename == "nexus" || basename.eq_ignore_ascii_case("nexus.exe");
-    exe_ok && cmdline[1] == "mcp-hub"
+fn canonical_or_raw(path: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Verify that `peer_pid` is the live, daemon-managed `nexus mcp-hub` forwarder.
 ///
-/// Fails closed when cmdline is empty or does not match `nexus mcp-hub`, preventing stale
-/// `hub.json` PID recycling or unrelated scripts passing `"mcp-hub"` as a trailing argument
-/// from bypassing handle binding.
+/// Admits ONLY:
+/// 1. A process in the exact `nexus-mcp-hub.service` systemd unit cgroup, OR
+/// 2. The exact PID from `mcp-hub/hub.json` (verified under live `hub.lock`) whose `/proc/<pid>/exe`
+///    resolves to the same installed `nexus` binary as the daemon (`expected_exe`) AND whose
+///    non-empty `cmdline` has `argv[1] == "mcp-hub"`. Fails closed on empty/unreadable cmdline or
+///    unverified exe.
 fn is_verified_mcp_hub_process(
     peer_pid: u32,
     hub_pid: Option<u32>,
+    expected_exe: Option<&std::path::Path>,
     probe: &dyn ProcessProvenanceProbe,
 ) -> bool {
     if is_mcp_hub_service_process(peer_pid, probe) {
@@ -156,10 +178,21 @@ fn is_verified_mcp_hub_process(
     if hub_pid != Some(peer_pid) {
         return false;
     }
+    let Some(expected_exe) = expected_exe else {
+        return false;
+    };
+    let Some(peer_exe) = probe.process_exe(peer_pid) else {
+        return false;
+    };
+    if canonical_or_raw(&peer_exe) != canonical_or_raw(expected_exe) {
+        return false;
+    }
     probe
         .inspect_process(peer_pid)
         .ok()
-        .is_some_and(|snapshot| is_nexus_mcp_hub_cmdline(&snapshot.cmdline))
+        .is_some_and(|snapshot| {
+            snapshot.cmdline.len() >= 2 && snapshot.cmdline[1] == "mcp-hub"
+        })
 }
 
 /// Decide whether a connection may use a handle bound to `bound_root`.
@@ -172,7 +205,15 @@ pub fn verify_handle_binding(
     forwarder_pid: Option<u32>,
     probe: &dyn ProcessProvenanceProbe,
 ) -> Result<(), HandleBindingDenied> {
-    verify_handle_binding_inner(provenance, bound_root, forwarder_pid, false, None, probe)
+    verify_handle_binding_inner(
+        provenance,
+        bound_root,
+        forwarder_pid,
+        false,
+        None,
+        None,
+        probe,
+    )
 }
 
 /// Decide whether a connection may use a handle bound to `bound_root`, additionally admitting the
@@ -186,9 +227,18 @@ pub fn verify_handle_binding_with_mcp_hub(
     bound_root: Option<u32>,
     forwarder_pid: Option<u32>,
     hub_pid: Option<u32>,
+    expected_nexus_exe: Option<&std::path::Path>,
     probe: &dyn ProcessProvenanceProbe,
 ) -> Result<(), HandleBindingDenied> {
-    verify_handle_binding_inner(provenance, bound_root, forwarder_pid, true, hub_pid, probe)
+    verify_handle_binding_inner(
+        provenance,
+        bound_root,
+        forwarder_pid,
+        true,
+        hub_pid,
+        expected_nexus_exe,
+        probe,
+    )
 }
 
 fn verify_handle_binding_inner(
@@ -197,6 +247,7 @@ fn verify_handle_binding_inner(
     forwarder_pid: Option<u32>,
     allow_mcp_hub: bool,
     hub_pid: Option<u32>,
+    expected_nexus_exe: Option<&std::path::Path>,
     probe: &dyn ProcessProvenanceProbe,
 ) -> Result<(), HandleBindingDenied> {
     let Some(root_pid) = bound_root else {
@@ -211,7 +262,8 @@ fn verify_handle_binding_inner(
     };
     if forwarder_pid == Some(peer_pid)
         || is_gateway_service_process(peer_pid, probe)
-        || (allow_mcp_hub && is_verified_mcp_hub_process(peer_pid, hub_pid, probe))
+        || (allow_mcp_hub
+            && is_verified_mcp_hub_process(peer_pid, hub_pid, expected_nexus_exe, probe))
         || descends_from(peer_pid, root_pid, probe)
     {
         return Ok(());

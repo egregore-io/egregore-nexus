@@ -829,8 +829,14 @@ async fn enforce_handle_binding(
     let forwarder = super::handle_binding::gateway_pid(&home);
     if allow_mcp_hub {
         let hub_pid = super::handle_binding::mcp_hub_pid(&home);
+        let current_exe = std::env::current_exe().ok();
         super::handle_binding::verify_handle_binding_with_mcp_hub(
-            provenance, root, forwarder, hub_pid, probe,
+            provenance,
+            root,
+            forwarder,
+            hub_pid,
+            current_exe.as_deref(),
+            probe,
         )
     } else {
         super::handle_binding::verify_handle_binding(provenance, root, forwarder, probe)
