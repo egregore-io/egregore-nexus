@@ -68,19 +68,21 @@ impl<'a> DeliveryObligations<'a> {
         &self,
         obligations: &[NewDeliveryObligation],
     ) -> Result<(), NexusError> {
-        self.restore_requeued(obligations).await
+        if obligations.is_empty() {
+            return Ok(());
+        }
+        self.store
+            .execute_identity_write_batch(
+                "delivery_obligation_upsert",
+                &Self::upsert_sql(obligations)?,
+            )
+            .await
     }
 
     /// Commit continuity before the caller acquires or commits transport state.
     /// Every writer must own the identity gate, including ordinary admission:
     /// otherwise it could accidentally participate in another owner's rollback.
-    pub(crate) async fn restore_requeued(
-        &self,
-        obligations: &[NewDeliveryObligation],
-    ) -> Result<(), NexusError> {
-        if obligations.is_empty() {
-            return Ok(());
-        }
+    pub(crate) fn upsert_sql(obligations: &[NewDeliveryObligation]) -> Result<String, NexusError> {
         let data = obligations
             .iter()
             .map(|obligation| {
@@ -97,7 +99,7 @@ impl<'a> DeliveryObligations<'a> {
             })
             .collect::<Vec<_>>();
         let data = json_sql_literal(&serde_json::Value::Array(data))?;
-        self.store.execute_identity_write_batch("delivery_obligation_upsert", &format!(
+        Ok(format!(
                     "INSERT INTO delivery_obligations
                  (message_id, recipient_agent_id, recipient_runtime_id, payload_json,
                   dedupe_key, attempt, state, created_at, updated_at)
@@ -113,7 +115,7 @@ impl<'a> DeliveryObligations<'a> {
                    attempt = excluded.attempt,
                    state = excluded.state,
                    updated_at = excluded.updated_at"
-        )).await
+        ))
     }
 
     /// Fence a native write in the durable identity store before the external call.
@@ -204,6 +206,16 @@ impl<'a> DeliveryObligations<'a> {
             });
         }
         Ok(obligations)
+    }
+
+    /// A transport commit failed: unlike an ACK this also cancels the admission receipt.
+    pub async fn abort_admission(&self, message: &str, recipient: &str) -> Result<(), NexusError> {
+        let tx = self.store.begin_identity_write_txn("abort_admission").await?;
+        tx.execute("DELETE FROM bus_receipts WHERE fingerprint='native' AND result=?1",
+            params![message]).await?;
+        tx.execute("DELETE FROM delivery_obligations WHERE message_id=?1 AND recipient_agent_id=?2",
+            params![message, recipient]).await?;
+        tx.commit().await
     }
 
     pub async fn remove(
