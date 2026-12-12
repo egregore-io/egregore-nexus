@@ -1183,6 +1183,7 @@ impl AppState {
                 .await?;
             hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
             let mut claude_proxy_attached = false;
+            let mut agy_proxy_attached = false;
             if req.kind.as_str() == "claude"
                 && crate::daemon::proxy_control::claude_route::proxy_claude_enabled()
             {
@@ -1197,6 +1198,32 @@ impl AppState {
                     Ok(route) => {
                         supervisor.attach_claude_proxy_route(session.clone(), route);
                         claude_proxy_attached = true;
+                    }
+                    Err(error) => {
+                        hub_guard.revoke_now().await;
+                        if let Some((registered, _)) = &registered {
+                            self.mark_initial_prompt_failed(registered, &error.message)
+                                .await;
+                            self.fail_initial_prompt_runtime(registered).await;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            if req.kind.as_str() == "agy"
+                && crate::daemon::proxy_control::agy_route::proxy_agy_enabled()
+            {
+                match crate::daemon::proxy_control::agy_route::prepare_agy_proxy_route(
+                    self,
+                    &identity.agent_id,
+                    &session.0,
+                    &session.0,
+                )
+                .await
+                {
+                    Ok(route) => {
+                        supervisor.attach_agy_proxy_route(session.clone(), route);
+                        agy_proxy_attached = true;
                     }
                     Err(error) => {
                         hub_guard.revoke_now().await;
@@ -1235,6 +1262,11 @@ impl AppState {
                 });
             if launch_result.is_err() && claude_proxy_attached {
                 if let Some(route) = supervisor.detach_claude_proxy_route(&session) {
+                    let _ = route.retire().await;
+                }
+            }
+            if launch_result.is_err() && agy_proxy_attached {
+                if let Some(route) = supervisor.detach_agy_proxy_route(&session) {
                     let _ = route.retire().await;
                 }
             }

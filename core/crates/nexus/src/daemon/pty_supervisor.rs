@@ -349,6 +349,9 @@ pub struct PtySupervisor {
     codex_proxy_routes: Arc<
         Mutex<HashMap<SessionId, crate::daemon::proxy_control::codex_route::CodexProxyRoute>>,
     >,
+    agy_proxy_routes: Arc<
+        Mutex<HashMap<SessionId, crate::daemon::proxy_control::agy_route::AgyProxyRoute>>,
+    >,
     antigravity_completions: Arc<Mutex<HashMap<SessionId, Arc<AntigravityTurnCompletion>>>>,
     terminal: TerminalSocketRegistry,
     ctrl_c_guard: Arc<PtySupervisorCtrlCGuard>,
@@ -6710,6 +6713,7 @@ impl Default for PtySupervisor {
             claude_completions: Arc::new(Mutex::new(HashMap::new())),
             claude_proxy_routes: Arc::new(Mutex::new(HashMap::new())),
             codex_proxy_routes: Arc::new(Mutex::new(HashMap::new())),
+            agy_proxy_routes: Arc::new(Mutex::new(HashMap::new())),
             antigravity_completions: Arc::new(Mutex::new(HashMap::new())),
             terminal: TerminalSocketRegistry::default(),
             ctrl_c_guard,
@@ -7071,6 +7075,29 @@ impl PtySupervisor {
         session: &SessionId,
     ) -> Option<crate::daemon::proxy_control::codex_route::CodexProxyRoute> {
         self.codex_proxy_routes.lock().unwrap().remove(session)
+    }
+
+    pub fn attach_agy_proxy_route(
+        &self,
+        session: SessionId,
+        route: crate::daemon::proxy_control::agy_route::AgyProxyRoute,
+    ) {
+        self.agy_proxy_routes.lock().unwrap().insert(session, route);
+    }
+
+    pub fn agy_proxy_base_url(&self, session: &SessionId) -> Option<String> {
+        self.agy_proxy_routes
+            .lock()
+            .unwrap()
+            .get(session)
+            .map(|r| r.base_url.clone())
+    }
+
+    pub fn detach_agy_proxy_route(
+        &self,
+        session: &SessionId,
+    ) -> Option<crate::daemon::proxy_control::agy_route::AgyProxyRoute> {
+        self.agy_proxy_routes.lock().unwrap().remove(session)
     }
 
     pub fn new() -> Self {
@@ -7543,6 +7570,13 @@ impl PtySupervisor {
             if let Some(hub) = &mcp_hub {
                 env.push((NEXUS_MCP_URL_ENV.into(), hub.hub_url.clone()));
                 env.push((NEXUS_MCP_TOKEN_ENV.into(), hub.token.clone()));
+            }
+            if let Some(base_url) = self.agy_proxy_base_url(t.session) {
+                env.push(("CLOUD_CODE_URL".into(), base_url));
+            } else if crate::daemon::proxy_control::agy_route::proxy_agy_enabled() {
+                return Err(PtyError::Spawn(
+                    "proxy_unavailable: headed Antigravity requires an active proxy route when NEXUS_PROXY_AGY_ENABLED=1".into(),
+                ));
             }
         }
         if agent == "claude" {
@@ -9889,6 +9923,7 @@ impl PtySupervisor {
         }
         let detached_claude_route = self.detach_claude_proxy_route(id);
         let _detached_codex_route = self.detach_codex_proxy_route(id);
+        let detached_agy_route = self.detach_agy_proxy_route(id);
         if let Some(owner) = self.antigravity_completions.lock().unwrap().remove(id) {
             owner.invalidate();
         }
@@ -9910,6 +9945,13 @@ impl PtySupervisor {
             || (codex_had_session && !codex_detached)
             || self.opencode_plugins.lock().unwrap().contains_key(id);
         if let Some(route) = detached_claude_route {
+            if kill_viewer {
+                let _ = route.retire().await;
+            } else {
+                drop(route);
+            }
+        }
+        if let Some(route) = detached_agy_route {
             if kill_viewer {
                 let _ = route.retire().await;
             } else {

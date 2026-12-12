@@ -58,6 +58,8 @@ pub enum ProxyProtocol {
     AnthropicMessages,
     #[serde(rename = "openai.responses")]
     OpenaiResponses,
+    #[serde(rename = "google.cloudcode")]
+    GoogleCloudcode,
 }
 
 impl ProxyProtocol {
@@ -66,6 +68,7 @@ impl ProxyProtocol {
         match self {
             Self::AnthropicMessages => "anthropic.messages",
             Self::OpenaiResponses => "openai.responses",
+            Self::GoogleCloudcode => "google.cloudcode",
         }
     }
 }
@@ -83,6 +86,7 @@ impl FromStr for ProxyProtocol {
         match value {
             "anthropic.messages" => Ok(Self::AnthropicMessages),
             "openai.responses" => Ok(Self::OpenaiResponses),
+            "google.cloudcode" => Ok(Self::GoogleCloudcode),
             other => Err(format!("unsupported proxy protocol: {other:?}")),
         }
     }

@@ -1201,9 +1201,9 @@ fn validate_response_success_payload(
         .get("protocols")
         .and_then(Value::as_array)
         .ok_or_else(|| ProxyControlError::protocol_invalid("protocols must be an array"))?;
-    if protocols.is_empty() || protocols.len() > 2 {
+    if protocols.is_empty() || protocols.len() > 3 {
         return Err(ProxyControlError::protocol_invalid(
-            "protocols must contain 1 or 2 items",
+            "protocols must contain 1 to 3 items",
         ));
     }
     let mut seen = HashSet::new();
