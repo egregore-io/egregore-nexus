@@ -269,6 +269,20 @@ impl ControlClient {
         .await
     }
 
+    pub async fn turn_boundary(
+        &self,
+        instance_id: &str,
+        payload: &Value,
+    ) -> Result<Value, ControlClientError> {
+        self.execute_json_op(
+            ProxyControlOperation::TurnBoundary,
+            instance_id,
+            payload,
+            self.request_timeout_ms,
+        )
+        .await
+    }
+
     pub async fn witness_next(
         &self,
         instance_id: &str,

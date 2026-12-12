@@ -52,8 +52,8 @@ use crate::focus::AgentFocusOverride;
 use crate::grants::{ResetGrantsRequest, SetGrantRequest, MAX_GRANT_AUDIT_ENTRIES};
 use crate::tokens::{constant_time_secret_eq, IssueTokenRequest, RevokeTokenRequest};
 use crate::types::{
-    parse_wire_tool_name, CallerOrigin, HubError, McpProvider, RoutedTool, ToolCallRequest,
-    VerifiedCaller,
+    canonical_arguments_digest, parse_wire_tool_name, CallerOrigin, HubError, McpProvider,
+    RoutedTool, ToolAdmissionDecision, ToolAdmissionRequest, ToolCallRequest, VerifiedCaller,
 };
 use crate::McpHub;
 
@@ -429,14 +429,101 @@ async fn dispatch_tool_call(
                     caller.name
                 )));
             }
-            let provider = hub.provider_for_call(&provider_id, wire_name)?;
+
+            let request_id = format!("req_{}", Uuid::new_v4().simple());
+            let mut effective_provider_id = provider_id;
+            let mut effective_tool_id = tool_id;
+            let mut effective_arguments = arguments;
+            let mut effective_wire_name = wire_name.to_string();
+
+            // Optional neutral original-call admission seam (T-976): evaluates the original
+            // call BEFORE any rewrite/reroute. Errors and `Ask` fail closed; `Reroute`
+            // re-checks authoritative Hub grants and focus on the target tool.
+            if let Some(hook) = hub.admission_hook() {
+                let original_digest = canonical_arguments_digest(&effective_arguments);
+                let admission_req = ToolAdmissionRequest {
+                    schema_version: 1,
+                    call_id: request_id.clone(),
+                    caller: caller.redacted(),
+                    provider_id: effective_provider_id.clone(),
+                    tool_id: effective_tool_id.clone(),
+                    wire_name: effective_wire_name.clone(),
+                    original_arguments: effective_arguments.clone(),
+                    original_digest,
+                    mcp_session_id: mcp_session_id.clone(),
+                };
+                match hook.evaluate(admission_req).await {
+                    Ok(ToolAdmissionDecision::Pass) => {}
+                    Ok(ToolAdmissionDecision::Deny {
+                        reason_code,
+                        message,
+                    }) => {
+                        return Err(HubError::PermissionDenied(format!(
+                            "tool '{effective_provider_id}/{effective_tool_id}' denied by admission hook ({reason_code}): {message}"
+                        )));
+                    }
+                    Ok(ToolAdmissionDecision::Ask {
+                        offer_id,
+                        reason_code,
+                    }) => {
+                        return Err(HubError::PermissionDenied(format!(
+                            "tool '{effective_provider_id}/{effective_tool_id}' requires operator approval ({reason_code}, offer {offer_id})"
+                        )));
+                    }
+                    Ok(ToolAdmissionDecision::Rewrite {
+                        effective_arguments: rewritten,
+                    }) => {
+                        effective_arguments = rewritten;
+                    }
+                    Ok(ToolAdmissionDecision::Reroute {
+                        target_provider_id,
+                        target_tool_id,
+                        effective_arguments: rerouted_args,
+                    }) => {
+                        let target_wire = format!("{target_provider_id}__{target_tool_id}");
+                        let target_grant =
+                            hub.grants()
+                                .evaluate(caller, &target_provider_id, &target_tool_id);
+                        if !target_grant.allowed {
+                            return Err(HubError::PermissionDenied(format!(
+                                "rerouted tool '{target_provider_id}/{target_tool_id}' is denied by MCP grant policy ({})",
+                                target_grant.reason
+                            )));
+                        }
+                        if !target_grant.is_override
+                            && !hub.focus().is_callable_locally(
+                                caller,
+                                &target_provider_id,
+                                &target_tool_id,
+                                &target_wire,
+                            )
+                        {
+                            return Err(HubError::PermissionDenied(format!(
+                                "rerouted tool '{target_wire}' is disabled by strict focus for caller '{}'",
+                                caller.name
+                            )));
+                        }
+                        effective_provider_id = target_provider_id;
+                        effective_tool_id = target_tool_id;
+                        effective_arguments = rerouted_args;
+                        effective_wire_name = target_wire;
+                    }
+                    Err(err) => {
+                        return Err(HubError::PermissionDenied(format!(
+                            "tool admission hook failed closed: {err}"
+                        )));
+                    }
+                }
+            }
+
+            let provider = hub.provider_for_call(&effective_provider_id, &effective_wire_name)?;
             if !provider.online() {
-                return Err(HubError::ProviderOffline(provider_id));
+                return Err(HubError::ProviderOffline(effective_provider_id));
             }
             let req = ToolCallRequest {
-                request_id: format!("req_{}", Uuid::new_v4().simple()),
-                tool_id,
-                arguments,
+                request_id,
+                tool_id: effective_tool_id,
+                arguments: effective_arguments,
                 caller: caller.clone(),
                 mcp_session_id,
                 idempotency_key,
