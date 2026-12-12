@@ -290,14 +290,16 @@ async function main() {
 
   const proxyBaseUrl = baseEnv.NEXUS_PROXY_OPENCODE_BASE_URL?.trim();
   if (proxyBaseUrl) {
-    const providerIds = (baseEnv.NEXUS_PROXY_OPENCODE_PROVIDERS?.trim() || "openai,opencode,opencode-go,zai-coding-plan")
+    const allowedProviders = new Set(["openai", "opencode", "opencode-go", "zai-coding-plan", "zai"]);
+    const providerIds = (baseEnv.NEXUS_PROXY_OPENCODE_PROVIDERS?.trim() || "openai,opencode,opencode-go,zai-coding-plan,zai")
       .split(",")
       .map((s) => s.trim())
-      .filter(Boolean);
+      .filter((id) => allowedProviders.has(id));
     const nextProvider =
       config.provider && typeof config.provider === "object" && !Array.isArray(config.provider)
         ? { ...config.provider }
         : {};
+    const trimmedBase = proxyBaseUrl.replace(/\/+$/, "");
     for (const providerId of providerIds) {
       const existing =
         nextProvider[providerId] && typeof nextProvider[providerId] === "object" && !Array.isArray(nextProvider[providerId])
@@ -311,7 +313,7 @@ async function main() {
         ...existing,
         options: {
           ...existingOptions,
-          baseURL: proxyBaseUrl,
+          baseURL: `${trimmedBase}/${providerId}`,
         },
       };
     }
