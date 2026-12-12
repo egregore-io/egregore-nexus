@@ -3,6 +3,38 @@
 //! agy queues natively (queued receipt, never failed), Alt+M sends a queued input now, Lens prompts
 //! go first, and an open question holds input unwritten.
 use super::*;
+use crate::daemon::AppState;
+
+#[path = "../support/t1293_delivery.rs"]
+mod t1293_delivery;
+
+#[tokio::test]
+async fn t1293_agent_bus_headed_agy_pre_invocation_receipt() {
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::wire_pty(store, &nexus_common::Config::default());
+    state.wait_for_runtime_identity_ready().await.unwrap();
+    let sid = SessionId("s_agy".into());
+    t1293_delivery::seed(&state, "agy", "a_agy", &sid).await;
+    let rig = agy_rig(false, &[]).await;
+    state
+        .pty_supervisor()
+        .unwrap()
+        .transport()
+        .bind(sid.clone(), rig.harness.clone());
+    let message = t1293_delivery::deliver(&state, "a_agy", &sid).await;
+    let pastes = rig.fake.snapshot(|s| s.pastes.clone());
+    let submitted: Vec<_> = pastes
+        .into_iter()
+        .map(|p| String::from_utf8(p).unwrap())
+        .collect();
+    t1293_delivery::check(&submitted, &message);
+    assert!(rig.completion.has_open_turn());
+    assert_eq!(rig.fake.snapshot(|s| s.enters), 1);
+    state
+        .freeze_background_presence_writers_for_shutdown()
+        .await;
+}
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::OnceLock;
 
