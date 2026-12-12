@@ -148,7 +148,6 @@ async fn retires_stale_uncertain_prompts_after_later_turn_or_age_but_keeps_exact
 
     let snap1 = queue
         .snapshot_for_requester(
-            "default",
             None,
             Some(&AgentId("a_trisha".into())),
             Some("s_trisha"),
@@ -182,7 +181,6 @@ async fn retires_stale_uncertain_prompts_after_later_turn_or_age_but_keeps_exact
 
     let snap2 = queue
         .snapshot_for_requester(
-            "default",
             None,
             Some(&AgentId("a_trisha".into())),
             Some("s_trisha"),
@@ -248,7 +246,6 @@ async fn retires_uncertain_prompt_when_later_agent_session_turn_exists() {
 
     let snap = queue
         .snapshot_for_requester(
-            "default",
             None,
             Some(&AgentId("a_trisha".into())),
             Some("s_trisha"),
