@@ -339,3 +339,58 @@ pub fn keep_tail_policy(args: &mut Vec<String>) {
         args.remove(default);
     }
 }
+
+/// Build strict `-c` TOML config overrides that route a Codex CLI or dedicated app-server
+/// through the local per-agent Nexus Proxy (`T-1305`) while retaining Codex's native login
+/// (`requires_openai_auth = true`, `supports_websockets = false`).
+///
+/// Validates that `base_url` is a loopback HTTP URL (`http://127.0.0.1:<port>/...`) without
+/// whitespace or control characters so a malformed URL can never inject TOML or route off-host.
+pub fn codex_proxy_config_overrides(base_url: &str) -> Result<Vec<String>, String> {
+    let trimmed = base_url.trim();
+    if !trimmed.starts_with("http://127.0.0.1:")
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || !trimmed.contains("/codex/v1")
+    {
+        return Err("invalid Codex proxy base_url: expected loopback http://127.0.0.1:<port>/.../codex/v1".into());
+    }
+    let provider_table = format!(
+        "model_providers.nexus_proxy={{ name = \"Nexus Proxy\", base_url = {}, wire_api = \"responses\", requires_openai_auth = true, supports_websockets = false }}",
+        toml_quote(trimmed)
+    );
+    Ok(vec![
+        "model_provider=\"nexus_proxy\"".into(),
+        provider_table,
+    ])
+}
+
+/// Append `-c <override>` flags for `codex_proxy_config_overrides` at the tail of `args`
+/// so caller-supplied `-c model_provider=...` overrides cannot bypass the proxy route.
+pub fn append_codex_proxy_args(args: &mut Vec<String>, base_url: &str) -> Result<(), String> {
+    for item in codex_proxy_config_overrides(base_url)? {
+        args.push("-c".into());
+        args.push(item);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod t1305_proxy_tests {
+    use super::*;
+
+    #[test]
+    fn codex_proxy_overrides_format_loopback_provider_and_reject_non_loopback() {
+        let url = "http://127.0.0.1:41234/a/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/codex/v1";
+        let overrides = codex_proxy_config_overrides(url).expect("valid loopback url");
+        assert_eq!(overrides.len(), 2);
+        assert_eq!(overrides[0], "model_provider=\"nexus_proxy\"");
+        assert!(overrides[1].contains("wire_api = \"responses\""));
+        assert!(overrides[1].contains("requires_openai_auth = true"));
+        assert!(overrides[1].contains("supports_websockets = false"));
+        assert!(overrides[1].contains(url));
+
+        assert!(codex_proxy_config_overrides("https://evil.example/codex/v1").is_err());
+        assert!(codex_proxy_config_overrides("http://127.0.0.1:41234/other").is_err());
+        assert!(codex_proxy_config_overrides("http://127.0.0.1:41234/a/x/codex/v1\nfoo=1").is_err());
+    }
+}

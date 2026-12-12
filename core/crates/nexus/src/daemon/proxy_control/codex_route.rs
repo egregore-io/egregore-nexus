@@ -1,0 +1,393 @@
+//! Headed Codex live proxy route preparation, warm-restart lease restoration (`rebind`),
+//! witness acknowledgement, and explicit refusals (`T-1305`).
+//!
+//! When proxy routing is opted in for headed Codex (`NEXUS_PROXY_CODEX_ENABLED=1`), Core
+//! verifies the registered `@egregore/nexus-proxy` plugin, refuses clearly with
+//! `proxy_not_installed` or `proxy_unavailable` if absent/unhealthy (no silent direct fallback),
+//! reserves a per-session Codex route via Control v1 (`launch` + `renew`, protocol
+//! `openai.responses`, route suffix `codex`), persists route ownership metadata privately
+//! (`0600`), acknowledges the first-request witness (`witness.next` -> `witness.ack`), and
+//! returns `base_url = http://127.0.0.1:<modelPort>/a/<routeToken>/codex/v1` for `-c
+//! model_provider="nexus_proxy"` launch overrides.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use nexus_common::{new_proxy_opaque_id, sha256_hex};
+use nexus_contracts::{ContractError, ProxyProtocol};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::task::JoinHandle;
+
+use super::client::{system_clock_ms, ControlClient, ControlClientError};
+use super::discovery::resolve_ready_control;
+use crate::daemon::AppState;
+
+const ROUTE_LEASE_MS: u64 = 60_000;
+const ROUTE_RENEW_INTERVAL_SECS: u64 = 15;
+
+/// Explicit opt-in flag for routing headed Codex launches through `@egregore/nexus-proxy`.
+pub fn proxy_codex_enabled() -> bool {
+    std::env::var("NEXUS_PROXY_CODEX_ENABLED")
+        .ok()
+        .as_deref()
+        == Some("1")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct PersistedCodexProxyRoute {
+    instance_id: String,
+    binding_id: String,
+    agent_id: String,
+    session_id: String,
+    runtime_id: String,
+    incarnation: u64,
+    launch_generation: u64,
+    route_token: String,
+    native_instance_digest: String,
+    core_epoch: u64,
+    ownership_revision: u64,
+    first_request_witness_id: Option<String>,
+    base_url: String,
+}
+
+fn route_record_path(nexus_home: &str, session_id: &str) -> Result<PathBuf, ContractError> {
+    let trimmed = nexus_home.trim();
+    if trimmed.is_empty() {
+        return Err(refusal(
+            "proxy_unavailable",
+            "Nexus home directory is not configured for Codex proxy route persistence.",
+        ));
+    }
+    let key = sha256_hex(session_id.as_bytes());
+    Ok(Path::new(trimmed)
+        .join("runtime")
+        .join("codex-proxy-routes")
+        .join(format!("{key}.json")))
+}
+
+fn save_route_record(path: &Path, record: &PersistedCodexProxyRoute) -> Result<(), ContractError> {
+    let parent = path.parent().ok_or_else(|| {
+        refusal(
+            "proxy_unavailable",
+            "Codex proxy route persistence path has no parent directory.",
+        )
+    })?;
+    std::fs::create_dir_all(parent).map_err(|err| {
+        refusal(
+            "proxy_unavailable",
+            &format!("could not create Codex proxy route state directory: {err}"),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    let bytes = serde_json::to_vec(record).map_err(|err| {
+        refusal(
+            "proxy_unavailable",
+            &format!("could not serialize Codex proxy route record: {err}"),
+        )
+    })?;
+    let tmp = parent.join(format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("route"),
+        new_proxy_opaque_id()
+    ));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|err| {
+                refusal(
+                    "proxy_unavailable",
+                    &format!("could not write temporary Codex proxy route record: {err}"),
+                )
+            })?;
+        file.write_all(&bytes).map_err(|err| {
+            let _ = std::fs::remove_file(&tmp);
+            refusal(
+                "proxy_unavailable",
+                &format!("could not flush temporary Codex proxy route record: {err}"),
+            )
+        })?;
+        let _ = file.sync_all();
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, &bytes).map_err(|err| {
+            refusal(
+                "proxy_unavailable",
+                &format!("could not write temporary Codex proxy route record: {err}"),
+            )
+        })?;
+    }
+    std::fs::rename(&tmp, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        refusal(
+            "proxy_unavailable",
+            &format!("could not commit Codex proxy route record: {err}"),
+        )
+    })?;
+    Ok(())
+}
+
+fn remove_route_record(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+fn new_route_token_hex() -> String {
+    let mut raw = [0u8; 32];
+    crate::daemon::daemon_ipc::fill_csprng_bytes(&mut raw);
+    let token = hex::encode(raw);
+    raw.fill(0);
+    token
+}
+
+fn refusal(code: &str, message: &str) -> ContractError {
+    ContractError {
+        code: -32004,
+        message: format!("{code}: {message}"),
+    }
+}
+
+/// Active per-session headed Codex proxy route.
+pub struct CodexProxyRoute {
+    pub base_url: String,
+    pub binding_id: String,
+    pub instance_id: String,
+    ownership_revision: u64,
+    record_path: PathBuf,
+    client: Arc<ControlClient>,
+    bg_task: JoinHandle<()>,
+}
+
+impl CodexProxyRoute {
+    pub async fn retire(self) -> Result<(), ControlClientError> {
+        self.bg_task.abort();
+        remove_route_record(&self.record_path);
+        let _ = self
+            .client
+            .retire(
+                &self.instance_id,
+                &json!({
+                    "bindingId": self.binding_id,
+                    "ownershipRevision": self.ownership_revision,
+                    "reason": "stopped",
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub fn retire_in_background(self) {
+        self.bg_task.abort();
+        remove_route_record(&self.record_path);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let client = Arc::clone(&self.client);
+            let instance_id = self.instance_id.clone();
+            let binding_id = self.binding_id.clone();
+            let ownership_revision = self.ownership_revision;
+            handle.spawn(async move {
+                let _ = client
+                    .retire(
+                        &instance_id,
+                        &json!({
+                            "bindingId": binding_id,
+                            "ownershipRevision": ownership_revision,
+                            "reason": "stopped",
+                        }),
+                    )
+                    .await;
+            });
+        }
+    }
+}
+
+impl Drop for CodexProxyRoute {
+    fn drop(&mut self) {
+        self.bg_task.abort();
+    }
+}
+
+fn spawn_route_background_task(
+    bg_client: Arc<ControlClient>,
+    record_path: PathBuf,
+    mut record: PersistedCodexProxyRoute,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut witness_acked = record.first_request_witness_id.is_some();
+        let mut next_renew =
+            tokio::time::Instant::now() + Duration::from_secs(ROUTE_RENEW_INTERVAL_SECS);
+        loop {
+            if !witness_acked {
+                match bg_client
+                    .witness_next(
+                        &record.instance_id,
+                        &json!({
+                            "bindingId": record.binding_id,
+                            "afterWitnessId": null,
+                            "waitMs": 5000,
+                        }),
+                        8_000,
+                    )
+                    .await
+                {
+                    Ok(reply) => {
+                        if let Some(witness_id) = reply
+                            .get("witness")
+                            .and_then(|w| w.get("witnessId"))
+                            .and_then(|v| v.as_str())
+                        {
+                            if bg_client
+                                .witness_ack(
+                                    &record.instance_id,
+                                    &json!({
+                                        "bindingId": record.binding_id,
+                                        "witnessId": witness_id,
+                                        "ownershipRevision": record.ownership_revision,
+                                    }),
+                                )
+                                .await
+                                .is_ok()
+                            {
+                                witness_acked = true;
+                                record.first_request_witness_id = Some(witness_id.to_owned());
+                                let _ = save_route_record(&record_path, &record);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            } else {
+                tokio::time::sleep_until(next_renew).await;
+            }
+            if tokio::time::Instant::now() >= next_renew {
+                let _ = bg_client
+                    .renew(
+                        &record.instance_id,
+                        &json!({
+                            "bindingId": record.binding_id,
+                            "ownershipRevision": record.ownership_revision,
+                            "nativeInstanceDigest": record.native_instance_digest,
+                            "leaseExpiresAtMs": system_clock_ms().saturating_add(ROUTE_LEASE_MS),
+                        }),
+                    )
+                    .await;
+                next_renew =
+                    tokio::time::Instant::now() + Duration::from_secs(ROUTE_RENEW_INTERVAL_SECS);
+            }
+        }
+    })
+}
+
+/// Prepare an authenticated headed-Codex proxy route on the registered `@egregore/nexus-proxy`.
+///
+/// Fails closed with `proxy_not_installed` or `proxy_unavailable` — never silently falls back to
+/// direct upstream traffic.
+pub async fn prepare_codex_proxy_route(
+    state: &AppState,
+    agent_id: &str,
+    session_id: &str,
+    runtime_id: &str,
+) -> Result<CodexProxyRoute, ContractError> {
+    let record_path = route_record_path(state.nexus_home(), session_id)?;
+    let ready = resolve_ready_control(state)
+        .await
+        .map_err(|err| refusal(err.code.as_str(), &err.message))?;
+    if !ready.protocols.contains(&ProxyProtocol::OpenaiResponses) {
+        return Err(refusal(
+            "proxy_unavailable",
+            "Nexus Proxy grant does not authorize openai.responses for headed Codex.",
+        ));
+    }
+
+    let client = Arc::new(ready.client);
+    let instance_id = ready.instance_id;
+    let binding_id = new_proxy_opaque_id();
+    let route_token = new_route_token_hex();
+    let native_digest = sha256_hex(session_id.as_bytes());
+    let now_ms = system_clock_ms();
+
+    client
+        .launch(
+            &instance_id,
+            &json!({
+                "binding": {
+                    "bindingId": binding_id,
+                    "agentId": agent_id,
+                    "sessionId": session_id,
+                    "runtimeId": runtime_id,
+                    "incarnation": 1,
+                    "launchGeneration": 1,
+                    "harness": "codex",
+                },
+                "routeToken": route_token,
+                "protocol": "openai.responses",
+                "routeSuffix": "codex/v1",
+                "ownershipRevision": 1,
+                "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
+                "nativeInstanceDigest": null,
+            }),
+        )
+        .await
+        .map_err(|err| refusal("proxy_unavailable", &format!("proxy launch failed: {err}")))?;
+
+    client
+        .renew(
+            &instance_id,
+            &json!({
+                "bindingId": binding_id,
+                "ownershipRevision": 1,
+                "nativeInstanceDigest": native_digest,
+                "leaseExpiresAtMs": system_clock_ms().saturating_add(ROUTE_LEASE_MS),
+            }),
+        )
+        .await
+        .map_err(|err| refusal("proxy_unavailable", &format!("proxy renew failed: {err}")))?;
+
+    let base_url = format!(
+        "http://127.0.0.1:{}/a/{}/codex/v1",
+        ready.model_port, route_token
+    );
+    let record = PersistedCodexProxyRoute {
+        instance_id: instance_id.clone(),
+        binding_id: binding_id.clone(),
+        agent_id: agent_id.to_owned(),
+        session_id: session_id.to_owned(),
+        runtime_id: runtime_id.to_owned(),
+        incarnation: 1,
+        launch_generation: 1,
+        route_token,
+        native_instance_digest: native_digest,
+        core_epoch: client.core_epoch(),
+        ownership_revision: 1,
+        first_request_witness_id: None,
+        base_url: base_url.clone(),
+    };
+    save_route_record(&record_path, &record)?;
+
+    let bg_task = spawn_route_background_task(Arc::clone(&client), record_path.clone(), record);
+
+    Ok(CodexProxyRoute {
+        base_url,
+        binding_id,
+        instance_id,
+        ownership_revision: 1,
+        record_path,
+        client,
+        bg_task,
+    })
+}

@@ -103,6 +103,10 @@ pub struct ProcessSnapshot {
 pub trait ProcessProvenanceProbe: Send + Sync {
     fn current_euid(&self) -> Option<u32>;
     fn inspect_process(&self, pid: u32) -> Result<ProcessSnapshot, String>;
+    /// Resolve the executable path of `pid` (e.g. `/proc/<pid>/exe` on Linux).
+    fn process_exe(&self, _pid: u32) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// Default OS-backed provenance probe (`/proc` on Linux, `ps` on macOS, safe fallback elsewhere).
@@ -124,6 +128,21 @@ impl ProcessProvenanceProbe for OsProcessProvenanceProbe {
 
     fn inspect_process(&self, pid: u32) -> Result<ProcessSnapshot, String> {
         inspect_os_process(pid)
+    }
+
+    fn process_exe(&self, pid: u32) -> Option<std::path::PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            if pid == 0 {
+                return None;
+            }
+            std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            None
+        }
     }
 }
 

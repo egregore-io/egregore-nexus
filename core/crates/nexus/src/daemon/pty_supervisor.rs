@@ -346,6 +346,9 @@ pub struct PtySupervisor {
     claude_proxy_routes: Arc<
         Mutex<HashMap<SessionId, crate::daemon::proxy_control::claude_route::ClaudeProxyRoute>>,
     >,
+    codex_proxy_routes: Arc<
+        Mutex<HashMap<SessionId, crate::daemon::proxy_control::codex_route::CodexProxyRoute>>,
+    >,
     antigravity_completions: Arc<Mutex<HashMap<SessionId, Arc<AntigravityTurnCompletion>>>>,
     terminal: TerminalSocketRegistry,
     ctrl_c_guard: Arc<PtySupervisorCtrlCGuard>,
@@ -6706,6 +6709,7 @@ impl Default for PtySupervisor {
             setup_screen_kinds: Arc::new(Mutex::new(HashMap::new())),
             claude_completions: Arc::new(Mutex::new(HashMap::new())),
             claude_proxy_routes: Arc::new(Mutex::new(HashMap::new())),
+            codex_proxy_routes: Arc::new(Mutex::new(HashMap::new())),
             antigravity_completions: Arc::new(Mutex::new(HashMap::new())),
             terminal: TerminalSocketRegistry::default(),
             ctrl_c_guard,
@@ -7041,6 +7045,32 @@ impl PtySupervisor {
         session: &SessionId,
     ) -> Option<crate::daemon::proxy_control::claude_route::ClaudeProxyRoute> {
         self.claude_proxy_routes.lock().unwrap().remove(session)
+    }
+
+    pub fn attach_codex_proxy_route(
+        &self,
+        session: SessionId,
+        route: crate::daemon::proxy_control::codex_route::CodexProxyRoute,
+    ) {
+        self.codex_proxy_routes
+            .lock()
+            .unwrap()
+            .insert(session, route);
+    }
+
+    pub fn codex_proxy_base_url(&self, session: &SessionId) -> Option<String> {
+        self.codex_proxy_routes
+            .lock()
+            .unwrap()
+            .get(session)
+            .map(|r| r.base_url.clone())
+    }
+
+    pub fn detach_codex_proxy_route(
+        &self,
+        session: &SessionId,
+    ) -> Option<crate::daemon::proxy_control::codex_route::CodexProxyRoute> {
+        self.codex_proxy_routes.lock().unwrap().remove(session)
     }
 
     pub fn new() -> Self {
@@ -7478,6 +7508,14 @@ impl PtySupervisor {
                 args = merged;
             }
             nexus_harness_codex::headed::keep_tail_policy(&mut args);
+            if let Some(base_url) = self.codex_proxy_base_url(t.session) {
+                nexus_harness_codex::headed::append_codex_proxy_args(&mut args, &base_url)
+                    .map_err(PtyError::Spawn)?;
+            } else if crate::daemon::proxy_control::codex_route::proxy_codex_enabled() {
+                return Err(PtyError::Spawn(
+                    "proxy_unavailable: headed Codex requires an active proxy route when NEXUS_PROXY_CODEX_ENABLED=1".into(),
+                ));
+            }
         }
         let resolved_memory = self.resolved_agent_memory(agent, Some(t.agent_id));
         let mut env = merge_agent_memory_env(
@@ -9416,6 +9454,9 @@ impl PtySupervisor {
         if let Some(route) = self.detach_claude_proxy_route(id) {
             route.retire_in_background();
         }
+        if let Some(route) = self.detach_codex_proxy_route(id) {
+            route.retire_in_background();
+        }
         if let Some(owner) = self.antigravity_completions.lock().unwrap().remove(id) {
             owner.invalidate();
         }
@@ -9453,6 +9494,9 @@ impl PtySupervisor {
             owner.invalidate();
         }
         if let Some(route) = self.detach_claude_proxy_route(id) {
+            let _ = route.retire().await;
+        }
+        if let Some(route) = self.detach_codex_proxy_route(id) {
             let _ = route.retire().await;
         }
         if let Some(owner) = self.antigravity_completions.lock().unwrap().remove(id) {
@@ -9844,6 +9888,7 @@ impl PtySupervisor {
             owner.invalidate();
         }
         let detached_claude_route = self.detach_claude_proxy_route(id);
+        let _detached_codex_route = self.detach_codex_proxy_route(id);
         if let Some(owner) = self.antigravity_completions.lock().unwrap().remove(id) {
             owner.invalidate();
         }
@@ -10301,9 +10346,17 @@ impl PtySupervisor {
         bridge_options.model_reporting = model_reporting;
         bridge_options.memory_limits = shared_memory.scope_limits();
         bridge_options.launch_config = launch_config;
+        let codex_proxy_url = self.codex_proxy_base_url(session);
+        if codex_proxy_url.is_none()
+            && crate::daemon::proxy_control::codex_route::proxy_codex_enabled()
+        {
+            return Err(PtyError::Spawn(
+                "proxy_unavailable: headed Codex requires an active proxy route when NEXUS_PROXY_CODEX_ENABLED=1".into(),
+            ));
+        }
         let sock_path = self
             .codex_bridge
-            .launch_with_options(session.clone(), opts, events, bridge_options)
+            .launch_with_options_and_proxy(session.clone(), opts, events, bridge_options, codex_proxy_url)
             .await
             .map_err(|e| PtyError::Spawn(format!("codex app-server launch failed: {e}")))?;
         let tui_thread_id = self
@@ -10767,8 +10820,9 @@ impl PtySupervisor {
         // Codex resolves the MCP bearer variable and per-agent `-c` overrides in its server
         // process. Give hub-backed or launchConfig-customized runtimes a dedicated process so
         // other agents cannot inherit scoped tokens or custom settings.
-        let dedicated_server =
-            mcp_hub.is_some() || launch_config.as_ref().is_some_and(|c| !c.is_empty());
+        let dedicated_server = mcp_hub.is_some()
+            || launch_config.as_ref().is_some_and(|c| !c.is_empty())
+            || self.codex_proxy_base_url(t.session).is_some();
         let server_dir = if dedicated_server {
             Path::new(state_dir).join("codex-sessions").join(&t.session.0)
         } else {

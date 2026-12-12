@@ -622,6 +622,7 @@ where
                 key,
                 &provenance,
                 probe.as_ref(),
+                false,
             ))
             .await
             {
@@ -801,6 +802,7 @@ async fn enforce_handle_binding(
     key: &str,
     provenance: &PeerProvenance,
     probe: &dyn ProcessProvenanceProbe,
+    allow_mcp_hub: bool,
 ) -> Result<(), super::handle_binding::HandleBindingDenied> {
     // Connection kinds without a peer pid source never need the lookup.
     if !matches!(
@@ -823,8 +825,22 @@ async fn enforce_handle_binding(
         .filter(|runtime| runtime.active && runtime.stopped_at.is_none())
         .and_then(|runtime| runtime.runtime_process_ids())
         .map(|ids| ids.os_pid);
-    let forwarder = super::handle_binding::gateway_pid(&crate::daemon::lifecycle::nexus_home());
-    super::handle_binding::verify_handle_binding(provenance, root, forwarder, probe)
+    let home = crate::daemon::lifecycle::nexus_home();
+    let forwarder = super::handle_binding::gateway_pid(&home);
+    if allow_mcp_hub {
+        let hub_pid = super::handle_binding::mcp_hub_pid(&home);
+        let current_exe = std::env::current_exe().ok();
+        super::handle_binding::verify_handle_binding_with_mcp_hub(
+            provenance,
+            root,
+            forwarder,
+            hub_pid,
+            current_exe.as_deref(),
+            probe,
+        )
+    } else {
+        super::handle_binding::verify_handle_binding(provenance, root, forwarder, probe)
+    }
 }
 
 async fn handle_request_inner(
@@ -867,7 +883,9 @@ async fn handle_request_inner(
         .and_then(|caller| caller.client_key.as_deref())
         .filter(|key| !key.is_empty())
     {
-        if let Err(denied) = Box::pin(enforce_handle_binding(state, key, provenance, probe)).await {
+        if let Err(denied) =
+            Box::pin(enforce_handle_binding(state, key, provenance, probe, true)).await
+        {
             return failure(request_id, codes::UNAUTHORIZED, denied.message());
         }
     }
