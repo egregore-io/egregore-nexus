@@ -682,6 +682,8 @@ strictly from the harness's own native submit record (`_nexus/session/reception`
 with `stage: "terminal_received"` / `"api_accepted"`), and `session/prompt`
 resolves with `stopReason: "end_turn"` or `"cancelled"` only on the first
 post-receipt native `turn_end` projection record for projection-based bindings.
+Headed Antigravity can also settle when its transcript receipt arrives after the
+projection, provided its own native invocation and Stop have already been paired.
 Headed Hermes instead uses the matching processing-start and processing-complete
 callbacks on its existing gateway connection. Display and transcript events do
 not settle its ACP prompt, and Hermes does not advertise `session/cancel` or

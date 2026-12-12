@@ -107,6 +107,10 @@ pub trait AntigravityHookObservationSink: Send + Sync {
     /// registered strictly before that `Stop` hook offset may be accepted.
     async fn accept_transcript_user_input(&self, _prompt: &str, _before_stop_offset: Option<u64>) {}
 
+    /// All projected output for this pass is published. The observer may now resolve a late
+    /// transcript receipt whose own native Stop already arrived.
+    async fn finish_transcript_pass(&self) {}
+
     /// Antigravity's own transcript `USER_INPUT` prompts newly read in this pass, in order: the
     /// agent's record that an input entered its context.
     fn observe_transcript_user_inputs(&self, _prompts: &[String]) {}
@@ -1188,6 +1192,10 @@ async fn emit_correlated_pass(
         };
         emit_transcript_responses(session, &seg.responses, turn_id, background, events, stats)
             .await;
+    }
+
+    if let Some(hooks) = hooks {
+        hooks.finish_transcript_pass().await;
     }
 
     (

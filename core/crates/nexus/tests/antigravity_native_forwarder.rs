@@ -3702,3 +3702,260 @@ async fn retired_root_late_stop_in_same_batch_and_next_poll_never_rotates_back()
         "root B's assistant reply must be forwarded cleanly"
     );
 }
+
+#[tokio::test]
+async fn t1216_headed_acp_cold_root_settles_from_native_first_turn() {
+    cold_root_prompt_settles(false).await;
+}
+
+#[tokio::test]
+async fn t1216_headed_acp_receipt_after_stop_preserves_reply_and_settles_once() {
+    cold_root_prompt_settles(true).await;
+}
+
+async fn cold_root_prompt_settles(receipt_after_stop: bool) {
+    use nexus::daemon::gateway_stream_socket::GatewayStreamPublisher;
+    use nexus::daemon::headed_acp::{self, HeadedTurnPort, HeadedUpdateSource};
+    use nexus_contracts::acp::AcpMessage;
+    use nexus_contracts::events::WsEvent;
+    use nexus_contracts::ports::EventSink;
+    use nexus_contracts::{AcpSessionTarget, AgentId, OperatorPromptAdmission, SessionId};
+    use nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths;
+    use nexus_harness_antigravity::native::forwarder::forward_once_with_observations_in_brain_root;
+    use nexus_store::Store;
+    use std::sync::atomic::AtomicI64;
+    use std::sync::Mutex;
+
+    struct Sink(GatewayStreamPublisher, AtomicI64);
+    #[async_trait]
+    impl EventSink for Sink {
+        async fn emit(&self, event: WsEvent) {
+            if let WsEvent::AgentUpdate {
+                session_id,
+                kind,
+                data,
+                ..
+            } = event
+            {
+                self.0.publish_agent_update(
+                    &session_id,
+                    self.1.fetch_add(1, Ordering::SeqCst),
+                    kind,
+                    data,
+                );
+            }
+        }
+    }
+
+    type Registration =
+        nexus::daemon::antigravity_native_forwarder::AntigravityAcceptedInputRegistration;
+    struct Input(
+        Arc<AntigravityTurnCompletion>,
+        Mutex<Option<(Registration, i128)>>,
+    );
+    #[async_trait]
+    impl HeadedTurnPort for Input {
+        fn is_current(&self) -> bool {
+            self.0.is_current()
+        }
+        async fn admit_prompt(
+            &self,
+            text: &str,
+            observer: Arc<dyn TurnAcceptanceObserver>,
+        ) -> Result<OperatorPromptAdmission, String> {
+            let before = nexus_common::time::now_ns();
+            let registration = self.0.register_accepted_input(text, observer);
+            *self.1.lock().unwrap() = Some((registration, before));
+            Ok(OperatorPromptAdmission::NativeQueued)
+        }
+        async fn interrupt(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_queued_now(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = AntigravityNativeBridgePaths::from_bridge_dir(tmp.path().join("bridge"));
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+    let brain = tmp.path().join("brain");
+    let root = "1561754c-d888-4af1-b86b-e52bf6925230";
+    let transcript = brain
+        .join(root)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    let completion = Arc::new(AntigravityTurnCompletion::new(
+        None,
+        Some(paths.hook_log_path.clone()),
+    ));
+    let input = Arc::new(Input(completion.clone(), Mutex::new(None)));
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_t1216".into());
+    nexus_harness_antigravity::storage::AntigravityRuntimeStateRepo::new(&store)
+        .upsert_launch(
+            nexus_harness_antigravity::storage::AntigravityRuntimeLaunch {
+                runtime_id: session.clone(),
+                bridge_dir: paths.bridge_dir.clone(),
+                antigravity_session_id: None,
+                launch_cwd: tmp.path().to_owned(),
+                transcript_path: None,
+                bridge_pid: None,
+                add_dirs: Vec::new(),
+                execution_mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    let publisher = GatewayStreamPublisher::new(64);
+    let sink = Arc::new(Sink(publisher.clone(), AtomicI64::new(1)));
+    let mut channel = headed_acp::attach(
+        input.clone(),
+        &AcpSessionTarget {
+            agent_id: AgentId("a_t1216".into()),
+            runtime_id: session.clone(),
+            session_id: session.clone(),
+            conversation_id: None,
+        },
+        HeadedUpdateSource::from_publisher(&publisher, &session.0),
+    )
+    .unwrap();
+    const PROMPT: &str = "Reply with just: ok (T1199_SEND)";
+    channel
+        .sender()
+        .send(
+            AcpMessage::parse(
+                1,
+                &json!({
+                    "jsonrpc":"2.0","id":1,"method":"session/prompt",
+                    "params":{"sessionId":"primary","prompt":[{"type":"text","text":PROMPT}]}
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let admitted = tokio::time::timeout(Duration::from_secs(1), channel.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .message()
+        .value()
+        .clone();
+    assert_eq!(admitted["params"]["stage"], "terminal_received");
+    let registered_ns = input.1.lock().unwrap().as_ref().unwrap().1;
+    let at = (registered_ns / 1_000_000 + 1) as u64;
+    let second = registered_ns.div_euclid(1_000_000_000) * 1_000_000_000;
+    let timestamp = nexus_common::time::format_rfc3339_ns(second).replace(".000000000Z", "Z");
+    assert!(
+        !nexus_common::input_receipt::parse_rfc3339_timestamp(&timestamp)
+            .unwrap()
+            .has_subsecond
+    );
+    let hook = |event: &str, at: u64| {
+        json!({
+            "event":event, "at":at, "payload":{
+                "hookEventName":event,"conversationId":root,"rootConversationId":root,
+                "transcriptPath":transcript,"invocationNum":0,"lastUserInput":PROMPT,
+                "fullyIdle":true,"terminationReason":"NO_TOOL_CALL",
+            }
+        })
+    };
+    std::fs::write(
+        &paths.hook_log_path,
+        format!(
+            "{}\n{}\n{}\n",
+            hook("SessionStart", at),
+            hook("PreInvocation", at + 1),
+            hook("Stop", at + 2)
+        ),
+    )
+    .unwrap();
+    let forward = || {
+        forward_once_with_observations_in_brain_root(
+            store.clone(),
+            session.clone(),
+            paths.clone(),
+            sink.clone(),
+            None,
+            Some(completion.clone()),
+            Some(&brain),
+        )
+    };
+    if receipt_after_stop {
+        std::fs::write(&transcript, "").unwrap();
+        let stats = forward().await.unwrap();
+        assert_eq!(stats.turn_end_events, 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), channel.recv())
+                .await
+                .is_err(),
+            "a Stop before native input evidence must not settle an ACP prompt"
+        );
+    }
+    std::fs::write(&transcript, format!("{}\n{}\n", json!({
+        "step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",
+        "created_at":timestamp,"content":format!("<USER_REQUEST>\n{PROMPT}\n</USER_REQUEST>")
+    }), json!({
+        "step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":timestamp,
+        "content":"<RESPONSE>\nok (T1199_SEND)\n</RESPONSE>"
+    }))).unwrap();
+    let stats = forward().await.unwrap();
+    assert_eq!(
+        stats.turn_end_events,
+        usize::from(!receipt_after_stop),
+        "the fixture's real Stop must be projected once"
+    );
+    let result = tokio::time::timeout(Duration::from_millis(225), async {
+        let mut stages = Vec::new();
+        let mut reply = String::new();
+        loop {
+            let frame = channel.recv().await.unwrap().unwrap();
+            let v = frame.message().value();
+            if v["id"] == 1 {
+                break (stages, reply, v.clone());
+            }
+            if let Some(stage) = v["params"]["stage"].as_str() {
+                stages.push(stage.to_owned());
+            }
+            let update = &v["params"]["update"];
+            if update["sessionUpdate"] == "agent_message_chunk" {
+                reply.push_str(update["content"]["text"].as_str().unwrap());
+            }
+        }
+    })
+    .await
+    .expect("the ACP prompt must settle from its own cold-root native transcript and Stop");
+    assert_eq!(result.0, ["api_accepted"]);
+    assert!(
+        result.1.contains("ok (T1199_SEND)"),
+        "reply must arrive before completion"
+    );
+    assert_eq!(result.2["result"]["stopReason"], "end_turn");
+    assert_eq!(
+        result.2["result"]["_meta"]["nexus"]["evidence"],
+        "native-turn-end-record"
+    );
+
+    use std::io::Write;
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&paths.hook_log_path)
+            .unwrap(),
+        "{}",
+        hook("Stop", at + 2)
+    )
+    .unwrap();
+    forward().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), channel.recv())
+            .await
+            .is_err(),
+        "a repeated Stop must not publish a second prompt result"
+    );
+}

@@ -188,6 +188,8 @@ struct AntigravityActivity {
     valid_owner: bool,
     native_session: Option<String>,
     retired_roots: Vec<String>,
+    /// Verified SessionStart for the first root of a fresh launch.
+    first_root_start: Option<AntigravityHookRecord>,
     offset: u64,
     unknown: bool,
     ambiguous: bool,
@@ -557,6 +559,7 @@ impl AntigravityTurnCompletion {
                 valid_owner: true,
                 native_session,
                 retired_roots: Vec::new(),
+                first_root_start: None,
                 offset,
                 unknown: true,
                 ambiguous: false,
@@ -2104,12 +2107,8 @@ impl AntigravityTurnCompletion {
         &self,
         rows: &[AntigravityTranscriptUserInputRow],
     ) {
-        let current_file_id = self
-            .transcript_source
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|(_, fid, _)| fid.clone());
+        let transcript = self.transcript_source.lock().unwrap().clone();
+        let current_file_id = transcript.as_ref().and_then(|(_, fid, _)| fid.as_deref());
         let state = self.activity.lock().unwrap();
         if !state.valid_owner {
             return;
@@ -2117,7 +2116,7 @@ impl AntigravityTurnCompletion {
         let mut inputs = self.accepted_inputs.lock().unwrap();
         for row in rows {
             let ids = record_ids(&row.prompt);
-            let row_identity = agy_row_identity(row, current_file_id.as_deref());
+            let row_identity = agy_row_identity(row, current_file_id);
             let (exact_consumed_before, bus_consumed_before) = {
                 let fence = self.transcript_row_fence.lock().unwrap();
                 (
@@ -2137,14 +2136,46 @@ impl AntigravityTurnCompletion {
                     {
                         continue;
                     }
-                    if !row_is_fresh_for_pending(
-                        pending.transcript_file_id.as_deref(),
-                        pending.transcript_after_offset,
-                        pending.registered_at_ns,
-                        current_file_id.as_deref(),
-                        row.end_offset,
-                        row.timestamp,
-                    ) {
+                    let fresh_cold_start = transcript.as_ref().is_some_and(|(path, file_id, _)| {
+                        file_id.is_some()
+                            && pending.transcript_file_id.is_none()
+                            && pending.transcript_after_offset == 0
+                            && row.step_index == Some(0)
+                            && row.end_offset > 0
+                            && row.timestamp.is_some_and(|ts| {
+                                !ts.has_subsecond
+                                    && ts.is_not_before_for_same_file_append(
+                                        pending.registered_at_ns,
+                                    )
+                            })
+                            && state.first_root_start.as_ref().is_some_and(|start| {
+                                // A first-root file has no pre-Enter inode. Only a verified root
+                                // Start and the registration's own subsequent PreInvocation can
+                                // substitute for its byte floor. Existing and rotated roots still
+                                // use the shared freshness rules.
+                                pending.after_offset < start.end_offset
+                                    && start
+                                        .transcript_path
+                                        .as_deref()
+                                        .is_some_and(|p| Path::new(p) == path)
+                                    && pending.receipt.as_ref().is_some_and(|submit| {
+                                        submit.is_turn_start()
+                                            && start.end_offset < submit.end_offset
+                                            && submit.conversation_id == start.conversation_id
+                                            && submit.conversation_id == state.native_session
+                                    })
+                            })
+                    });
+                    if !fresh_cold_start
+                        && !row_is_fresh_for_pending(
+                            pending.transcript_file_id.as_deref(),
+                            pending.transcript_after_offset,
+                            pending.registered_at_ns,
+                            current_file_id,
+                            row.end_offset,
+                            row.timestamp,
+                        )
+                    {
                         continue;
                     }
                     let (entry_is_bus, expected_ids) = match &pending.receipt_kind {
@@ -2219,6 +2250,9 @@ impl AntigravityTurnCompletion {
                             && !pending.accepting
                             && !pending.accepted.load(Ordering::SeqCst)
                             && pending.transcript_credited
+                            // After a paired Stop, let the forwarder finish publishing this
+                            // pass before it signals the caller's native result.
+                            && (before_stop_offset.is_some() || !pending.terminal.load(Ordering::SeqCst))
                             && before_stop_offset
                                 .is_none_or(|stop_offset| pending.after_offset < stop_offset)
                             && matches_input_with_kind(&pending.receipt_kind, &pending.text, prompt)
@@ -2268,15 +2302,24 @@ impl AntigravityTurnCompletion {
                             pending.id,
                             pending.observer.clone(),
                             pending.accepted.clone(),
+                            pending.terminal.load(Ordering::SeqCst)
+                                && pending.receipt.as_ref().is_some_and(|submit| {
+                                    submit.conversation_id == state.native_session
+                                }),
                         )
                     })
             };
-            let Some((id, observer, accepted)) = claimed else {
+            let Some((id, observer, accepted, matched_stop)) = claimed else {
                 return;
             };
             observer.accepted().await;
             if !self.is_current() {
                 return;
+            }
+            if matched_stop {
+                observer
+                    .native_result(nexus_pty::NativeTurnResult::Completed)
+                    .await;
             }
             self.signal_submission();
             self.finish_acceptance(id, &accepted);
@@ -2522,6 +2565,10 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                 let is_verified_root =
                     record.root_conversation_id.as_deref() == Some(conv_id.as_str());
                 if is_verified_root && state.native_session.as_deref() != Some(conv_id.as_str()) {
+                    state.first_root_start = (!self.adopting
+                        && state.native_session.is_none()
+                        && record.event.as_deref() == Some("SessionStart"))
+                    .then(|| record.clone());
                     if let Some(prev) = state.native_session.replace(conv_id.clone()) {
                         nexus_harness_antigravity::storage::record_retired_root(
                             &mut state.retired_roots,
@@ -2808,6 +2855,10 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
             .await;
     }
 
+    async fn finish_transcript_pass(&self) {
+        self.accept_drained_inputs().await;
+    }
+
     fn observe_transcript_user_inputs(&self, prompts: &[String]) {
         self.credit_transcript_user_inputs(prompts);
     }
@@ -2942,6 +2993,9 @@ pub fn spawn_antigravity_native_forwarder_with_approval_tracker(
             if completion.as_ref().is_some_and(|c| !c.is_current()) {
                 break;
             }
+            let bus_queue_full_before_pass = completion
+                .as_ref()
+                .is_some_and(|c| c.bus_native_queue_is_full());
             match forward_once_with_observations(
                 store.clone(),
                 session.clone(),
@@ -2956,7 +3010,8 @@ pub fn spawn_antigravity_native_forwarder_with_approval_tracker(
             {
                 Ok(stats) => {
                     if let Some(completion) = completion.as_ref() {
-                        let had_full_bus_queue = completion.bus_native_queue_is_full();
+                        let had_full_bus_queue =
+                            bus_queue_full_before_pass || completion.bus_native_queue_is_full();
                         completion.accept_drained_inputs().await;
                         if had_full_bus_queue && !completion.bus_native_queue_is_full() {
                             bell.ring(&session);

@@ -37,6 +37,9 @@
 
 ### Fixed
 
+- Settle headed Antigravity ACP prompts when the first native input receipt has
+  second-precision timing or arrives after its own Stop was projected (T-1216).
+
 - Keep ordinary mail queued while an adopted Codex turn or unresolved archive
   restoration blocks launch-config reconciliation. Deliver after reconciliation,
   instead of reporting known-unsent mail as a terminal error (T-1197).

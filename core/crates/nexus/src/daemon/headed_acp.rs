@@ -275,11 +275,7 @@ pub fn attach_with_requests(
         .as_ref()
         .map(|broker| broker.subscribe(&target.session_id.0));
     let HeadedUpdateSource { feed, watermark } = updates;
-    let initial_projection_watermark = if port.uses_native_result() {
-        watermark()
-    } else {
-        0
-    };
+    let initial_projection_watermark = watermark();
     let scope = Arc::new(Scope {
         port,
         requests,
@@ -345,7 +341,7 @@ fn profile(
             if port.uses_native_result() {
                 "Acceptance and stopReason require separate native receipts matched to this exact prompt".into()
             } else {
-                "Acceptance is the harness's own submit record; stopReason is the first native turn-end record after it. Natively queued prompts can share one native turn".into()
+                "Acceptance and stopReason require the harness's own submit and turn-end records. Natively queued prompts can share one native turn".into()
             },
             "Updates are the daemon's existing agent.update projection, including manual terminal work; a lagged subscription fails the attachment, never silently drops".into(),
             if port.supports_prompt_controls() {
@@ -469,7 +465,7 @@ struct Pending {
     /// Attachment-local identity, so a late observer cannot settle a successor prompt.
     serial: u64,
     /// Authoritative publication `stream_event_id` watermark captured at native acceptance.
-    /// Only a `TurnEnd` with `stream_event_id > accepted_after_event_id` completes this prompt.
+    /// Watermark for projected `TurnEnd` events. An explicit native result bypasses this fence.
     accepted_after_event_id: Option<i64>,
     native_result: Option<(i64, NativeTurnResult)>,
     cancel_requested: bool,
@@ -633,12 +629,15 @@ impl Scope {
         if let Some(update) = update {
             self.update(update);
         }
-        if self.port.uses_native_result() {
-            let mut state = self.state.lock().unwrap();
-            state.last_projected_event_id = state.last_projected_event_id.max(stream_event_id);
-            if let Some(prompt) = state.prompt.take() {
-                state.prompt = self.settle_native_result_locked(&mut state, prompt);
-            }
+        let mut state = self.state.lock().unwrap();
+        state.last_projected_event_id = state.last_projected_event_id.max(stream_event_id);
+        if state
+            .prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.native_result.is_some())
+        {
+            let prompt = state.prompt.take().unwrap();
+            state.prompt = self.settle_native_result_locked(&mut state, prompt);
         }
     }
 
@@ -654,12 +653,20 @@ impl Scope {
         }
         match (prompt.accepted_after_event_id.is_some(), result) {
             (true, NativeTurnResult::Completed | NativeTurnResult::Cancelled) => {
-                let stop = if result == NativeTurnResult::Completed {
-                    "end_turn"
-                } else {
+                let stop = if result == NativeTurnResult::Cancelled
+                    || (!self.port.uses_native_result() && prompt.cancel_requested)
+                {
                     "cancelled"
+                } else {
+                    "end_turn"
                 };
-                self.result_locked(state, &prompt.id, json!({"stopReason": stop}));
+                let response = if self.port.uses_native_result() {
+                    json!({"stopReason": stop})
+                } else {
+                    json!({"stopReason": stop,
+                        "_meta": {"nexus": {"evidence": "native-turn-end-record"}}})
+                };
+                self.result_locked(state, &prompt.id, response);
             }
             (true, NativeTurnResult::Failed) => {
                 self.error_locked(state, &prompt.id, "native processing failed", json!({}));
@@ -996,9 +1003,6 @@ impl TurnAcceptanceObserver for Observer {
 
     async fn native_result(&self, result: NativeTurnResult) {
         self.with_prompt(|scope, state, mut prompt| {
-            if !scope.port.uses_native_result() {
-                return Some(prompt);
-            }
             // The native adapter has published its output before this signal,
             // but the ACP subscription may not yet have consumed that output.
             // Use publication only as a delivery barrier, not terminal evidence.
