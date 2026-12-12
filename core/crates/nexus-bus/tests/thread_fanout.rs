@@ -587,10 +587,19 @@ async fn topic_legacy_publish_survives_restart_and_shares_pull_groups_without_fa
     let (dir, store) = split_store().await;
     seed_agent_runtime(&store, "a_writer", "writer", "s_writer").await;
     seed_agent_runtime(&store, "a_worker", "worker", "s_worker").await;
+    seed_agent_runtime(&store, "a_pull", "pull", "s_pull").await;
     let topics = Topics::new(&store);
     topics.ensure("jobs", PROJECT).await.unwrap();
     topics.subscribe("jobs", "s_worker", None).await.unwrap();
     let call = ConsumerBus::new(&store);
+    // A legacy subscribe from a registered, externally drained agent must still
+    // deliver to its pull endpoint, not to the registration session.
+    let mut external = Principal::consumer("a_pull", "pull");
+    external.agent = Some("a_pull");
+    call.request(external, "register", json!({}), nexus_common::now())
+        .await
+        .unwrap();
+    topics.subscribe("jobs", "s_pull", None).await.unwrap();
     for id in ["first", "second"] {
         for (op, params) in [
             ("register", json!({})),
@@ -606,6 +615,13 @@ async fn topic_legacy_publish_survives_restart_and_shares_pull_groups_without_fa
         .await
         .unwrap();
     let store = Arc::new(daemon.compatibility_store());
+    let topics = Topics::new(&store);
+    topics.restore_projection().await.unwrap();
+    assert_eq!(topics.subscriber_count("jobs").await.unwrap(), 4);
+    assert_eq!(
+        topics.subscribers("jobs").await.unwrap(),
+        vec!["s_worker".to_string()]
+    );
     let bells = Arc::new(MockRealtime::default());
     let bus = Bus::new(
         store.clone(),
@@ -631,10 +647,20 @@ async fn topic_legacy_publish_survives_restart_and_shares_pull_groups_without_fa
             )
             .await
             .unwrap();
-        assert_eq!(ack.fanout, Some(2));
+        assert_eq!(ack.fanout, Some(3));
     }
     assert_eq!(bells.recipients(), vec![SessionId("s_worker".into()); 2]);
     let pull = ConsumerBus::new(&store);
+    let external = pull
+        .request(
+            Principal::consumer("a_pull", "pull"),
+            "receive",
+            json!({}),
+            nexus_common::now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(external["deliveries"].as_array().unwrap().len(), 2);
     for id in ["first", "second"] {
         let page = pull
             .request(

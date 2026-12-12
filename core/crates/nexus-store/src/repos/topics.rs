@@ -259,7 +259,8 @@ impl<'a> Topics<'a> {
                     .await?;
                     let mut rows = tx.query(
                     "SELECT c.cursor FROM bus_consumers c JOIN bus_channels t ON t.channel=?2
-                     WHERE c.consumer=?1 AND c.owner=?1 AND c.runtime=?3 AND t.kind='normal'",
+                     WHERE c.consumer=?1 AND c.owner=?1 AND (c.runtime=?3 OR c.runtime IS NULL)
+                       AND t.kind='normal'",
                     params![consumer,topic,session],
                 ).await?;
                     let row = rows.next().await.map_err(store_err)?.ok_or_else(|| {
