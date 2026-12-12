@@ -717,6 +717,36 @@ describe("Batch6 0b: Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", ()
     return { ca, harness, sniAddr };
   }
 
+  it("T-1300 keeps blind Lens delivery open across a large desktop snapshot", async () => {
+    const { ca, harness: h, sniAddr } = await connectedBlindNode();
+    const lens = await startLensFixture(h.nodeDb, h.nodeDir);
+    cleanups.push(lens.stop);
+    const ws = new WebSocket(`wss://${h.subdomainHost}/lens/socket`, {
+      createConnection: () => tls.connect({
+        host: "127.0.0.1", port: sniAddr!.port, servername: h.subdomainHost, ca: ca.caCertPem,
+      }),
+      headers: { cookie: lens.cookie, origin: h.expectedPublicUrl },
+    });
+    cleanups.push(() => ws.terminate());
+    await once(ws, "open");
+    const ack = once(ws, "message");
+    ws.send(JSON.stringify({ type: "ping", connectionId: "f2".repeat(16) }));
+    await ack;
+    const first = new Promise<number | string>(resolve => {
+      ws.once("close", code => resolve("closed:" + code));
+      ws.once("message", data => resolve(data.toString().length));
+    });
+    const size = 12 * 1024 * 1024;
+    ws.pause();
+    lens.broadcast("x".repeat(size));
+    await new Promise(resolve => setTimeout(resolve, 750));
+    ws.resume();
+    expect(await first).toBe(size);
+    const after = once(ws, "message");
+    lens.broadcast("still connected");
+    expect((await after)[0].toString()).toBe("still connected");
+  }, 15000);
+
   it("T-1300 authenticates Lens inside blind TLS and disconnects on owner logout", async () => {
     const { ca, harness: h, sniAddr } = await connectedBlindNode();
     const lens = await startLensFixture(h.nodeDb, h.nodeDir);

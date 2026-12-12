@@ -5,6 +5,8 @@ import type { Client } from "@libsql/client";
 import WebSocket, { type RawData } from "ws";
 
 import { runWithSocketLocality, type SocketLocalityContext } from "../auth/requestIdentity";
+import { trackTunnelTrace, noteTunnelClose, type LensTunnelTrace } from "./lensTunnelTrace";
+import { TcpWriteWindow } from "./tcpWriteWindow";
 import { isOwnerPasskeyCaller, resolveDeviceCallerFromToken } from "../devices/auth";
 import { readRemoteAccessPolicy, type RemoteAccessPolicyState } from "../devices/store";
 import type { NodeSigningIdentity } from "../peer/nodeIdentity";
@@ -80,6 +82,7 @@ interface ActiveHttpStream {
 }
 
 interface ActiveWsStream {
+  trace?: LensTunnelTrace;
   kind: "ws";
   streamId: string;
   clientWs: WebSocket;
@@ -88,6 +91,8 @@ interface ActiveWsStream {
 }
 
 interface ActiveTcpStream {
+  writer?: TcpWriteWindow;
+  trace?: LensTunnelTrace;
   kind: "tcp";
   streamId: string;
   expectedHost: string;
@@ -570,6 +575,11 @@ export class TunnelClient {
       this.handleTcpOpen(ws, gen, frame);
       return;
     }
+    if (frame.t === "tcp.ack") {
+      const stream = this.streams.get(frame.streamId);
+      if (stream?.kind === "tcp" && !stream.ended) stream.writer?.acknowledge(frame.through);
+      return;
+    }
     if (frame.t === "tcp.data") {
       this.handleTcpData(ws, gen, frame);
       return;
@@ -577,9 +587,11 @@ export class TunnelClient {
     if (frame.t === "tcp.close") {
       const stream = this.streams.get(frame.streamId);
       if (stream && stream.kind === "tcp") {
+        noteTunnelClose(stream.trace, frame.reason);
         this.streams.delete(frame.streamId);
         if (stream.rawDuplex && !stream.rawDuplex.destroyed) {
           stream.ended = true;
+          stream.writer?.cancel();
           stream.rawDuplex.push(null);
         } else {
           this.abortClientStream(stream, frame.reason ?? "tcp_closed");
@@ -657,6 +669,7 @@ export class TunnelClient {
     if (frame.t === "ws.close") {
       const stream = this.streams.get(frame.streamId);
       if (stream && stream.kind === "ws") {
+        noteTunnelClose(stream.trace, "relay_closed");
         stream.ended = true;
         this.streams.delete(frame.streamId);
         try {
@@ -1116,6 +1129,7 @@ export class TunnelClient {
       tunnelPublicOrigin: new URL(this.registeredPublicUrl).origin,
     };
 
+    const trace = trackTunnelTrace(locality, frame.streamId);
     const [clientSide, serverSide] = createInMemoryDuplexPair(locality);
     const upgradeHandler = this.wsUpgradeHandler;
 
@@ -1163,6 +1177,7 @@ export class TunnelClient {
     });
 
     const stream: ActiveWsStream = {
+      trace,
       kind: "ws",
       streamId: frame.streamId,
       clientWs,
@@ -1293,6 +1308,14 @@ export class TunnelClient {
       handshakeStarted: false,
       ended: false,
     };
+    if (frame.flow === 1) {
+      stream.writer = new TcpWriteWindow(
+        chunk => sendFrame(ws, { t: "tcp.data", streamId: stream.streamId, flow: 1,
+          chunkB64: chunk.toString("base64") }),
+        () => ws.readyState === WebSocket.OPEN && ws.bufferedAmount < MAX_STREAM_BUFFER_BYTES / 2,
+        () => this.closeTcpStream(ws, stream, "tcp_write_stalled"),
+      );
+    }
     this.streams.set(frame.streamId, stream);
   }
 
@@ -1385,6 +1408,7 @@ export class TunnelClient {
         forwarded: true,
         tunnelPublicOrigin: publicOrigin,
       };
+      stream.trace = trackTunnelTrace(locality, stream.streamId);
       this.tlsSocketContexts.set(tlsSocket, {
         locality,
         publicOrigin,
@@ -1419,6 +1443,7 @@ export class TunnelClient {
           return;
         }
         const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+        if (stream.writer) return stream.writer.write(buf, cb);
         if (ws.bufferedAmount > MAX_STREAM_BUFFER_BYTES) {
           this.closeTcpStream(ws, stream, "stream_buffer_overflow");
           cb(new Error("stream buffer overflow"));
@@ -1436,6 +1461,7 @@ export class TunnelClient {
       },
       final: (cb) => {
         if (!stream.ended && gen === this.generation && ws.readyState === WebSocket.OPEN) {
+          noteTunnelClose(stream.trace, "upstream_end");
           sendFrame(ws, {
             t: "tcp.close",
             streamId: stream.streamId,
@@ -1453,7 +1479,9 @@ export class TunnelClient {
 
   private closeTcpStream(ws: WebSocket, stream: ActiveTcpStream, reason: string): void {
     if (stream.ended) return;
+    noteTunnelClose(stream.trace, reason);
     stream.ended = true;
+    stream.writer?.cancel();
     this.streams.delete(stream.streamId);
     if (ws.readyState === WebSocket.OPEN) {
       sendFrame(ws, {
@@ -1786,8 +1814,10 @@ export class TunnelClient {
 
   private abortClientStream(stream: ActiveClientStream, reason: string): void {
     if (stream.ended) return;
+    if (stream.kind !== "http") noteTunnelClose(stream.trace, reason === "stream_buffer_overflow" ? reason : "tunnel_closed");
     stream.ended = true;
     if (stream.kind === "tcp") {
+      stream.writer?.cancel();
       if (stream.tlsSocket && !stream.tlsSocket.destroyed) {
         stream.tlsSocket.destroy();
       }
