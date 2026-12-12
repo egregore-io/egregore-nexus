@@ -46,6 +46,9 @@ export async function startLensFixture(db: Client, dir: string) {
   vi.stubEnv("LENS_MOBILE_SOCKET", socket);
   return {
     cookie: `nexus_device_session=${token}`,
+    broadcast(data: string) {
+      for (const ws of sockets.clients) ws.send(data);
+    },
     requests,
     async stop() {
       vi.unstubAllEnvs();
