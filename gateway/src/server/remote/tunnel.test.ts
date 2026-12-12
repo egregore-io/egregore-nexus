@@ -374,6 +374,16 @@ describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
       expect(headers.host).toBe("localhost");
       expect(headers.cookie ?? headers.authorization ?? headers.origin).toBeUndefined();
     }
+    const head = await httpOverRelay({
+      hostHeader: h.subdomainHost, port: h.relayPort, path: "/lens/assets/app.js", method: "HEAD", headers: { cookie },
+    });
+    expect(head).toMatchObject({ status: 200, body: "" });
+    expect(lens.requests.at(-1)?.method).toBe("HEAD");
+    const post = await httpOverRelay({
+      hostHeader: h.subdomainHost, port: h.relayPort, path: "/lens/", method: "POST", headers: { cookie },
+    });
+    expect(post.status).toBe(403);
+    expect(lens.requests).toHaveLength(4);
     vi.stubEnv("LENS_MOBILE_SOCKET", "relative.sock");
     expect((await get("/lens/", { cookie })).status).toBe(503);
     expect((await fetch(`http://127.0.0.1:${h.nodePort}/lens/`, { headers: { cookie } })).status).toBe(404);

@@ -42,7 +42,7 @@ async function lensSocket(env: NodeJS.ProcessEnv): Promise<string> {
 // supplies the expected origin; neither Host nor Forwarded is an authority here.
 async function authorize(request: Request, origin: string | undefined, store?: Store) {
   const supplied = request.headers.get("origin");
-  if (!origin || new URL(request.url).origin !== origin ||
+  if (!origin?.startsWith("https://") || new URL(request.url).origin !== origin ||
       (supplied !== null && supplied !== origin) || request.headers.has("authorization") ||
       inspectTunnelAuthHeaders(request.headers).hasDisallowedAuth) return 403;
   const { token } = extractDeviceTokenFromRequest(request);
