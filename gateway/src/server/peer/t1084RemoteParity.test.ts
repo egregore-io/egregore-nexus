@@ -821,4 +821,132 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
     expect(res2.applied).toBe(0);
     expect((await listOwnerDevices(box.db))[0]?.status).toBe("revoked");
   });
+
+  it("rewrites proxied history and recording binding.gateway to the local gateway origin for cross-port owner links", async () => {
+    const desk = await createNode("desk");
+    const box = await createNode("box");
+
+    await seedRemoteAgent(box.db, "a_box_hist", "BoxHist", "s_box_hist");
+
+    let failWith503 = false;
+    registerPeerSessionHandlers(box.manager, {
+      db: () => box.db,
+      apiV1: async (req) => {
+        const u = new URL(req.url);
+        if (failWith503) {
+          return Response.json(
+            { error: { code: "recording_disabled", message: "recording disabled" } },
+            { status: 503 },
+          );
+        }
+        if (u.pathname.endsWith("/history")) {
+          return Response.json(
+            {
+              version: 1,
+              binding: {
+                agentId: "a_box_hist",
+                sessionId: "s_box_hist",
+                gateway: "http://127.0.0.1:4397",
+              },
+              events: [],
+            },
+            {
+              status: 200,
+              headers: {
+                "x-nexus-agent-id": "a_box_hist",
+                "x-nexus-session-id": "s_box_hist",
+                "x-nexus-runtime-id": "s_box_hist",
+              },
+            },
+          );
+        }
+        if (u.pathname.endsWith("/recording")) {
+          return Response.json(
+            {
+              version: 1,
+              binding: {
+                agentId: "a_box_hist",
+                sessionId: "s_box_hist",
+                gateway: "http://127.0.0.1:4397",
+              },
+              recording: { status: "active" },
+            },
+            {
+              status: 200,
+              headers: {
+                "x-nexus-agent-id": "a_box_hist",
+                "x-nexus-session-id": "s_box_hist",
+                "x-nexus-runtime-id": "s_box_hist",
+              },
+            },
+          );
+        }
+        return Response.json({ ok: true });
+      },
+      prompt: async () => Response.json({ ok: true }, { status: 201 }),
+      interrupt: async () => Response.json({ ok: true }, { status: 201 }),
+    });
+
+    const ownerLink = await box.manager.createInboundLink("desk", undefined, "owner");
+    await desk.manager.addOutboundLink("box", box.url, ownerLink.token, "owner");
+    await waitFor(async () =>
+      (await desk.manager.listLinks()).some((l) => l.node === "box" && l.status === "connected"),
+    );
+    await waitFor(async () =>
+      (await canonicalMembers(desk.db)).some((m) => m.name === "BoxHist@box" && m.presence === "online"),
+    );
+
+    const deskDispatch = asLocalOperator(
+      makeDispatch({
+        ...testLocalOperatorDeps,
+        db: async () => desk.db,
+        canonicalDb: () => desk.db,
+        peerLinks: () => desk.manager,
+        authMode: "local-operator",
+      }),
+    );
+
+    const histRes = await deskDispatch(
+      new Request(
+        "http://127.0.0.1:4100/api/v1/agent-sessions/s_box_hist/history?agentId=a_box_hist&expectedSessionId=s_box_hist&direction=before&limit=50&node=box",
+      ),
+    );
+    expect(histRes.status).toBe(200);
+    expect(histRes.headers.get("x-nexus-agent-id")).toBe("a_box_hist");
+    expect(histRes.headers.get("x-nexus-session-id")).toBe("s_box_hist");
+    const histBody = (await histRes.json()) as {
+      binding: { agentId: string; sessionId: string; gateway: string };
+    };
+    expect(histBody.binding).toEqual({
+      agentId: "a_box_hist",
+      sessionId: "s_box_hist",
+      gateway: "http://127.0.0.1:4100",
+    });
+
+    const recRes = await deskDispatch(
+      new Request(
+        "http://127.0.0.1:4100/api/v1/agent-sessions/s_box_hist/recording?agentId=a_box_hist&expectedSessionId=s_box_hist&node=box",
+      ),
+    );
+    expect(recRes.status).toBe(200);
+    const recBody = (await recRes.json()) as {
+      binding: { agentId: string; sessionId: string; gateway: string };
+    };
+    expect(recBody.binding).toEqual({
+      agentId: "a_box_hist",
+      sessionId: "s_box_hist",
+      gateway: "http://127.0.0.1:4100",
+    });
+
+    // Non-200 (503 recording_disabled) passes through untouched.
+    failWith503 = true;
+    const errRes = await deskDispatch(
+      new Request(
+        "http://127.0.0.1:4100/api/v1/agent-sessions/s_box_hist/history?agentId=a_box_hist&expectedSessionId=s_box_hist&direction=before&limit=50&node=box",
+      ),
+    );
+    expect(errRes.status).toBe(503);
+    const errBody = (await errRes.json()) as { error: { code: string } };
+    expect(errBody.error.code).toBe("recording_disabled");
+  });
 });
