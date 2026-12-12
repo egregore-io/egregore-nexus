@@ -60,7 +60,15 @@ impl<'a> DeliveryObligations<'a> {
     }
 
     pub async fn insert(&self, obligation: NewDeliveryObligation) -> Result<(), NexusError> {
-        self.restore_requeued(&[obligation]).await
+        self.insert_batch(&[obligation]).await
+    }
+
+    /// Admit an entire fan-out in one identity write, before exposing a transport row.
+    pub async fn insert_batch(
+        &self,
+        obligations: &[NewDeliveryObligation],
+    ) -> Result<(), NexusError> {
+        self.restore_requeued(obligations).await
     }
 
     /// Commit continuity before the caller acquires or commits transport state.

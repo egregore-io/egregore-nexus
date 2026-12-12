@@ -622,6 +622,7 @@ impl Bus {
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
+                        &[],
                         dm::spec(&recipients),
                         req.summary.clone(),
                         req.body.clone(),
@@ -677,6 +678,7 @@ impl Bus {
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
+                        &[],
                         dm::local_operator_spec(operator_name, operator_agent_id, &recipients),
                         req.summary.clone(),
                         req.body.clone(),
@@ -730,6 +732,7 @@ impl Bus {
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
+                        &[],
                         thread::spec_checked(
                             &thread_id,
                             thread_name,
@@ -773,7 +776,8 @@ impl Bus {
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
-                        topic::spec(&topic_id, &subscribers),
+                        &subscribers.pull,
+                        topic::spec(&topic_id, &subscribers.native),
                         req.summary.clone(),
                         req.body.clone(),
                         req.metadata.clone(),
@@ -807,6 +811,7 @@ impl Bus {
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
+                        &[],
                         dm::group_spec(group, &members),
                         req.summary.clone(),
                         req.body.clone(),
@@ -855,6 +860,7 @@ impl Bus {
     async fn broadcast_idempotent(
         &self,
         caller: &Caller,
+        pull_consumers: &[String],
         spec: WriteSpec<'_>,
         summary: Option<String>,
         body: String,
@@ -889,6 +895,7 @@ impl Bus {
             &self.realtime,
             Some(&self.events),
             caller,
+            pull_consumers,
             spec,
             summary,
             body,
@@ -1969,7 +1976,7 @@ impl BusPort for Bus {
             let topics = Topics::new(&self.store);
             let mut out = Vec::new();
             for t in topics.list(&caller.project).await? {
-                let subscribers = topics.subscribers(&t).await?.len() as u32;
+                let subscribers = topics.subscriber_count(&t).await?;
                 out.push(TopicSummary {
                     topic: t,
                     subscribers,
