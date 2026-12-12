@@ -16,6 +16,8 @@ pub struct Principal<'a> {
     pub name: &'a str,
     pub operator: bool,
     pub system: bool,
+    pub peer: bool,
+    pub agent: Option<&'a str>,
 }
 impl<'a> Principal<'a> {
     pub fn consumer(owner: &'a str, name: &'a str) -> Self {
@@ -24,6 +26,8 @@ impl<'a> Principal<'a> {
             name,
             operator: false,
             system: false,
+            peer: false,
+            agent: None,
         }
     }
 }
@@ -163,6 +167,7 @@ async fn execute(
     let ttl = number(&p, "ttlMs", DEFAULT_TTL, 1, 31_536_000_000)?;
     expire(tx, now).await?;
     if op == "register" {
+        label(name)?;
         if !who.operator && name != who.name {
             return Err(E::Unauthorized);
         }
@@ -180,7 +185,12 @@ async fn execute(
         } else {
             tx.execute(
                 "INSERT INTO bus_consumers(name,owner,consumer,ttl) VALUES(?1,?2,?3,?4)",
-                params![name, who.owner, new_binding_id(), ttl],
+                params![
+                    name,
+                    who.owner,
+                    who.agent.map(str::to_owned).unwrap_or_else(new_binding_id),
+                    ttl
+                ],
             )
             .await?;
         }
@@ -245,6 +255,17 @@ async fn execute(
             values.push(v);
         }
         return Ok(json!({"deliveries":values,"cursor":last}));
+    }
+    if who.peer {
+        return Err(E::Unauthorized);
+    }
+    if op == "dlq" {
+        if let Some(agent) = who.agent {
+            if !who.operator && who.owner != agent {
+                return Err(E::Unauthorized);
+            }
+            return dlq(tx, &who, agent, &p, now, cursor, limit).await;
+        }
     }
     let (owner, c) = consumer(tx, name)
         .await?

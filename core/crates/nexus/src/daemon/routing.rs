@@ -1782,6 +1782,17 @@ async fn route_request_inner(
         }
 
         // ---- Bus / realtime ----
+        method if method.starts_with("bus.") => {
+            let c = require(caller)?;
+            Box::pin(super::consumer_bus::route(
+                state,
+                c,
+                &method[4..],
+                p.clone().unwrap_or_else(|| json!({})),
+                sender_kind,
+            ))
+            .await
+        }
         "send" => {
             let c = require(caller)?;
             let expected_thread_id = extract_expected_thread_id(p.as_ref())?;

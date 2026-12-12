@@ -223,7 +223,7 @@ impl<'a> DeliveryObligations<'a> {
             .execute_identity_parameterized_write(
                 "delivery_obligation_remove_runtime",
                 "DELETE FROM delivery_obligations
-                 WHERE message_id = ?1 AND (
+                 WHERE state!='queued' AND message_id = ?1 AND (
                    recipient_runtime_id = ?2 OR recipient_agent_id = (
                      SELECT agent_id FROM agent_runtimes WHERE runtime_id = ?2 LIMIT 1
                    )
@@ -342,7 +342,7 @@ impl<'a> DeliveryObligations<'a> {
             .execute_identity_parameterized_write(
                 "delivery_obligation_pull_settlement",
                 "DELETE FROM delivery_obligations
-                 WHERE message_id IN (SELECT value FROM json_each(?1)) AND (
+                 WHERE state!='queued' AND message_id IN (SELECT value FROM json_each(?1)) AND (
                    recipient_runtime_id = ?2 OR recipient_agent_id = (
                      SELECT agent_id FROM agent_runtimes WHERE runtime_id = ?2 LIMIT 1
                    )

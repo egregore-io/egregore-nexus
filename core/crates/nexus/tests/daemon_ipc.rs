@@ -38,29 +38,73 @@ async fn t1293_bus_ipc_separates_publisher_from_consumer_and_preserves_bytes() {
     let db = nexus_store::DaemonStore::open(":memory:").await.unwrap();
     let app = AppState::wire(Arc::new(db.compatibility_store()), &Config::default());
     app.wait_for_runtime_identity_ready().await.unwrap();
-    let query = |caller, operation: &str, params: Value| daemon_ipc::handle_request(
-        &app, "boot", DaemonIpcRequest {
-            version: DAEMON_IPC_PROTOCOL_VERSION, token:"boot".into(), request_id:"consumer".into(),
-            caller: Some(caller), call:DaemonIpcCall::Query{method:format!("bus.{operation}"),params}
-        });
+    let query = |caller, operation: &str, params: Value| {
+        daemon_ipc::handle_request(
+            &app,
+            "boot",
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: "boot".into(),
+                request_id: "consumer".into(),
+                caller: Some(caller),
+                call: DaemonIpcCall::Query {
+                    method: format!("bus.{operation}"),
+                    params,
+                },
+            },
+        )
+    };
     let mut service = queue_operator();
     service.kind = Kind::App;
     service.session_id = Some("gateway-service".into());
     service.runtime_id = service.session_id.clone();
-    assert!(query(service.clone(),"register",json!({"name":"sink"})).await.error.is_some());
-    let status=json!({"channel":"sys.agent.status","key":"a_test","payload":"AA==","ttlMs":60000});
-    assert!(query(queue_operator(),"send",status.clone()).await.error.is_some());
-    assert!(query(service,"publishStatus",status).await.error.is_none());
-    let read=query(queue_operator(),"receive",json!({"channel":"sys.agent.status"})).await;
-    assert_eq!(read.result.unwrap()["deliveries"][0]["payload"],"AA==");
-    assert!(query(queue_operator(),"register",json!({"name":"sink"})).await.error.is_none());
-    let sent=query(queue_operator(),"send",json!({"to":"sink","payload":"AP+A"})).await.result.unwrap();
-    let page=query(queue_operator(),"receive",json!({"name":"sink"})).await.result.unwrap();
-    let row=&page["deliveries"][0];
-    assert_eq!(row["messageId"],sent["id"]);
-    assert_eq!(row["payload"],"AP+A");
-    let ack=query(queue_operator(),"ack",json!({"name":"sink","ids":[row["id"]]})).await;
-    assert_eq!(ack.result.unwrap()["count"],1);
+    assert!(query(service.clone(), "register", json!({"name":"sink"}))
+        .await
+        .error
+        .is_some());
+    let status =
+        json!({"channel":"sys.agent.status","key":"a_test","payload":"AA==","ttlMs":60000});
+    assert!(query(queue_operator(), "send", status.clone())
+        .await
+        .error
+        .is_some());
+    assert!(query(service, "publishStatus", status)
+        .await
+        .error
+        .is_none());
+    let read = query(
+        queue_operator(),
+        "receive",
+        json!({"channel":"sys.agent.status"}),
+    )
+    .await;
+    assert_eq!(read.result.unwrap()["deliveries"][0]["payload"], "AA==");
+    assert!(query(queue_operator(), "register", json!({"name":"sink"}))
+        .await
+        .error
+        .is_none());
+    let sent = query(
+        queue_operator(),
+        "send",
+        json!({"to":"sink","payload":"AP+A"}),
+    )
+    .await
+    .result
+    .unwrap();
+    let page = query(queue_operator(), "receive", json!({"name":"sink"}))
+        .await
+        .result
+        .unwrap();
+    let row = &page["deliveries"][0];
+    assert_eq!(row["messageId"], sent["id"]);
+    assert_eq!(row["payload"], "AP+A");
+    let ack = query(
+        queue_operator(),
+        "ack",
+        json!({"name":"sink","ids":[row["id"]]}),
+    )
+    .await;
+    assert_eq!(ack.result.unwrap()["count"], 1);
 }
 
 struct ObservedQueueExec {
@@ -1342,7 +1386,8 @@ async fn local_store_export_identities_reads_identity_authority_across_projects(
         },
     };
 
-    let first = daemon_ipc::handle_request(&state, "boot-token", request("id-export-1", None)).await;
+    let first =
+        daemon_ipc::handle_request(&state, "boot-token", request("id-export-1", None)).await;
     assert!(first.error.is_none(), "{:?}", first.error);
     let first = first.result.unwrap();
     assert_eq!(first["kind"], "identities");
@@ -1366,7 +1411,10 @@ async fn local_store_export_identities_reads_identity_authority_across_projects(
     exported_ids.sort();
     assert_eq!(
         exported_ids,
-        vec!["a_offline_other".to_string(), "a_online_default".to_string()]
+        vec![
+            "a_offline_other".to_string(),
+            "a_online_default".to_string()
+        ]
     );
 }
 
@@ -3132,7 +3180,11 @@ async fn local_session_queue_read_reports_structured_session_not_retained_error(
         )
         .await;
         let error = response.error.expect("unretained exact session must fail");
-        assert_eq!(error.code, nexus_contracts::codes::INVALID_PARAMS, "{request_id}");
+        assert_eq!(
+            error.code,
+            nexus_contracts::codes::INVALID_PARAMS,
+            "{request_id}"
+        );
         assert!(
             error
                 .message
@@ -3605,7 +3657,10 @@ async fn t1084_owner_peer_prompt_lookup_and_reconnect_recovery_correlation() {
     .await;
     assert!(foreign_lookup.error.is_none(), "{:?}", foreign_lookup.error);
     assert_eq!(
-        foreign_lookup.result.unwrap()["commands"].as_array().unwrap().len(),
+        foreign_lookup.result.unwrap()["commands"]
+            .as_array()
+            .unwrap()
+            .len(),
         0,
         "different peer:owner must not recover another peer's clientMessageId"
     );
@@ -3721,7 +3776,10 @@ async fn t1084_owner_peer_prompt_lookup_and_reconnect_recovery_correlation() {
     )
     .await;
     assert_eq!(
-        mutate_resp.error.expect("peer:owner must not gain local.sessionQueue.mutate").code,
+        mutate_resp
+            .error
+            .expect("peer:owner must not gain local.sessionQueue.mutate")
+            .code,
         nexus_contracts::codes::UNAUTHORIZED
     );
 }
@@ -3825,7 +3883,11 @@ async fn a_bound_handle_is_refused_from_a_process_outside_the_launched_tree() {
     };
 
     let inside = call(4100).await;
-    assert!(inside.error.is_none(), "descendant refused: {:?}", inside.error);
+    assert!(
+        inside.error.is_none(),
+        "descendant refused: {:?}",
+        inside.error
+    );
     let root = call(4000).await;
     assert!(root.error.is_none(), "root refused: {:?}", root.error);
 
