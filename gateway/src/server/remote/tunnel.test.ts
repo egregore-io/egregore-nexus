@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
+import { once } from "node:events";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
@@ -47,7 +48,7 @@ import {
 import { TunnelRelay } from "./tunnelRelay";
 import { TunnelClient } from "./tunnelClient";
 import { seedSignedUpOwner } from "../../test/ownerFixture";
-import { expectIdleLens, largeBundle, startLensFixture } from "../../test/lensFixture";
+import { expectIdleLens, expectLensRoundtrip, largeBundle, startLensFixture } from "../../test/lensFixture";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -340,6 +341,64 @@ async function startTwoServerTunnelHarness(options: {
 }
 
 describe("T-957 Relay-Agnostic Outbound Reverse Tunnel", () => {
+  it("T-1300 traces Lens sends at the owning Gateway without logging payloads or changing frames", async () => {
+    const h = await startTwoServerTunnelHarness();
+    await h.nodeDispatch(new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+      method: "PUT", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: true, carrierMode: "relay", relayUrl: h.relayPublicUrl, relayConsentAccepted: true }),
+    }));
+    await vi.waitFor(() => expect(h.tunnelClient().getStatus().state).toBe("connected"), { timeout: 3000 });
+    const lens = await startLensFixture(h.nodeDb, h.nodeDir);
+    cleanups.push(lens.stop);
+    const ws = new WebSocket(`ws://127.0.0.1:${h.relayPort}/lens/socket`, {
+      headers: { host: h.subdomainHost, origin: h.expectedPublicUrl, cookie: lens.cookie },
+    });
+    cleanups.push(() => ws.terminate());
+    await expectLensRoundtrip(ws);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    cleanups.push(() => { info.mockRestore(); });
+    const traceId = "abcd1234".repeat(4);
+    const frame = {
+      type: "invoke", id: "21", command: "nexus.prompt", traceId, tapAt: 11, socketAt: 12,
+      args: { text: "fixture-only" },
+    };
+    const roundTrip = async (request: unknown, binary = false) => {
+      const reply = once(ws, "message");
+      const message = JSON.stringify(request);
+      ws.send(message, { binary });
+      const [data, receivedBinary] = await reply;
+      expect(data.toString()).toBe(message);
+      expect(receivedBinary).toBe(binary);
+    };
+    await roundTrip({ ...frame, command: "nexus.members" });
+    await roundTrip({ ...frame, traceId: "not a trace" });
+    await roundTrip({ ...frame, traceId: undefined, args: { traceId } });
+    await roundTrip(frame, true);
+    expect(info).not.toHaveBeenCalled();
+    const before = Date.now();
+    await roundTrip(frame);
+    expect(info).toHaveBeenCalledTimes(1);
+    const receipt = JSON.parse(info.mock.calls[0]![0]);
+    expect(receipt).toEqual({ tag: "lens-send", hop: "gateway", traceId, at: expect.any(Number), forwardAt: expect.any(Number) });
+    expect(receipt.at).toBeGreaterThanOrEqual(before);
+    expect(receipt.forwardAt).toBeGreaterThanOrEqual(receipt.at);
+    expect(receipt.forwardAt).toBeLessThanOrEqual(Date.now());
+    // The longest header still fits the prefix budget. A broken log sink
+    // cannot stop this send or prevent the following policy check.
+    info.mockImplementationOnce(() => { throw Error("log sink unavailable"); });
+    await roundTrip({ ...frame, id: "9007199254740991", command: "sessions.send_message" });
+    expect(info).toHaveBeenCalledTimes(2);
+    info.mockClear();
+    await h.nodeDb.execute("UPDATE device_sessions SET expires_at=0");
+    const closed = once(ws, "close");
+    ws.send(JSON.stringify(frame));
+    await closed;
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(info.mock.calls[0]![0])).toEqual({
+      tag: "lens-send", hop: "gateway", traceId, at: expect.any(Number), rejected: true,
+    });
+  });
+
   it("T-1300 routes Lens through the owning Gateway, never the webconsole fallback", async () => {
     const h = await startTwoServerTunnelHarness();
     await h.nodeDispatch(new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {

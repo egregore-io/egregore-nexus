@@ -169,6 +169,30 @@ function frameSize(data: RawData) {
   return Array.isArray(data) ? data.reduce((n, item) => n + item.byteLength, 0) : data.byteLength;
 }
 
+// Lens writes these fields in order, before tapAt, socketAt and args. Match
+// only the fixed header of ws text messages, never JSON-parse a phone frame.
+const sendHeader = /^\{"type":"invoke","id":"\d{1,16}","command":"(?:sessions\.send_message|nexus\.(?:prompt|dm|dm_agent|post|steer|send_now|command))","traceId":"([0-9a-f]{32})"$/;
+const endOfSendHeader = Buffer.from(',"tapAt":');
+
+function sendTrace(data: RawData, binary: boolean) {
+  if (binary || !Buffer.isBuffer(data)) return;
+  const end = data.subarray(0, 128).indexOf(endOfSendHeader);
+  if (end === -1) return;
+  const traceId = sendHeader.exec(data.toString("latin1", 0, end))?.[1];
+  if (!traceId) return;
+  const at = Date.now();
+  return (forwarded: boolean) => {
+    try {
+      console.info(JSON.stringify({
+        tag: "lens-send", hop: "gateway", traceId, at,
+        ...(forwarded ? { forwardAt: Date.now() } : { rejected: true }),
+      }));
+    } catch {
+      // A diagnostic sink must never change forwarding or close the socket.
+    }
+  };
+}
+
 function bridgeSocket(
   browser: WebSocket, session: ResolvedDeviceSession, hub: DeviceSessionHub,
   prove: () => ReturnType<typeof authorize>,
@@ -224,16 +248,26 @@ function bridgeSocket(
   let bytes = 0;
   browser.on("message", (data, binary) => {
     if (closed) return;
+    const trace = sendTrace(data, binary);
     const size = frameSize(data);
     bytes += size;
-    if (++count > 256 || bytes > MAX_BYTES) return stop(1013, "Lens busy");
+    if (++count > 256 || bytes > MAX_BYTES) {
+      trace?.(false);
+      return stop(1013, "Lens busy");
+    }
     pending = pending.then(async () => {
-      if (closed || !await stillOwner() || !lens) return;
-      if (lens.bufferedAmount + size > MAX_BYTES) return stop(1013, "Lens busy");
-      unregister.touchActivity();
-      lens.send(data, { binary });
-      count--;
-      bytes -= size;
+      let forwarded = false;
+      try {
+        if (closed || !await stillOwner() || !lens) return;
+        if (lens.bufferedAmount + size > MAX_BYTES) return stop(1013, "Lens busy");
+        unregister.touchActivity();
+        lens.send(data, { binary });
+        forwarded = true;
+        count--;
+        bytes -= size;
+      } finally {
+        trace?.(forwarded);
+      }
     }).catch(() => stop());
   });
 }
