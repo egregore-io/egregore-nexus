@@ -8,6 +8,9 @@ export const MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
 export const MAX_REQ_BODY_BYTES = 4 * 1024 * 1024;
 export const MAX_TUNNEL_CHUNK_BYTES = 512 * 1024;
 export const MAX_TCP_TUNNEL_CHUNK_BYTES = 64 * 1024;
+// Count raw ciphertext, not the larger base64 representation on the carrier.
+export const TCP_WRITE_WINDOW = 1024 * 1024;
+export const TCP_ACK_INTERVAL = TCP_WRITE_WINDOW / 4;
 export const MAX_TUNNEL_FRAME_BYTES = 4 * 1024 * 1024 + 64 * 1024;
 
 export const DEFAULT_TUNNEL_HEARTBEAT_INTERVAL_MS = 15_000;
@@ -141,8 +144,9 @@ export type TunnelFrame =
   | { t: "ws.opened"; streamId: string; protocol?: string }
   | { t: "ws.frame"; streamId: string; isBinary: boolean; dataB64: string }
   | { t: "ws.close"; streamId: string; code?: number; reason?: string }
-  | { t: "tcp.open"; streamId: string; sni: string; remoteIp: string }
-  | { t: "tcp.data"; streamId: string; chunkB64: string }
+  | { t: "tcp.open"; streamId: string; sni: string; remoteIp: string; flow?: 1 }
+  | { t: "tcp.data"; streamId: string; chunkB64: string; flow?: 1 }
+  | { t: "tcp.ack"; streamId: string; through: number }
   | { t: "tcp.close"; streamId: string; reason?: string };
 
 export function isValidTunnelNodeId(nodeId: string): boolean {

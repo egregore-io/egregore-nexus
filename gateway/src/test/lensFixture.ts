@@ -37,8 +37,13 @@ export async function startLensFixture(db: Client, dir: string) {
   const sockets = new WebSocketServer({ server, path: "/lens/socket" });
   sockets.on("connection", (ws, req) => {
     requests.push(req);
-    ws.on("message", (data, binary) => ws.send(
-      !binary && data.toString() === '{"type":"ping","replica":1}' ? '{"type":"pong"}' : data, { binary }));
+    ws.on("message", (data, binary) => {
+      if (!binary && data.toString().startsWith('{"type":"ping",')) {
+        const ping = JSON.parse(data.toString());
+        if (ping.replica === 1) return ws.send('{"type":"pong"}');
+      }
+      ws.send(data, { binary });
+    });
   });
   const socket = join(dir, "lens.sock");
   server.listen(socket);
@@ -47,6 +52,9 @@ export async function startLensFixture(db: Client, dir: string) {
   vi.stubEnv("LENS_MOBILE_SOCKET", socket);
   return {
     cookie: `nexus_device_session=${token}`,
+    broadcast(data: string) {
+      for (const ws of sockets.clients) ws.send(data);
+    },
     requests,
     async stop() {
       vi.unstubAllEnvs();
