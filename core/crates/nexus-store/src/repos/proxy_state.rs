@@ -227,7 +227,7 @@ fn decode_registry(raw: &str) -> Result<ProxyGrantRegistry, NexusError> {
             || grant.capabilities.is_empty()
             || grant.capabilities.len() > 2
             || grant.protocols.is_empty()
-            || grant.protocols.len() > 2
+            || grant.protocols.len() > 3
             || grant
                 .capabilities
                 .iter()
