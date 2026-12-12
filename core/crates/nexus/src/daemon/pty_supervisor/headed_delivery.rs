@@ -743,6 +743,13 @@ async fn deliver_headed_prompt_inner(
     let queued_before = queued_entries(target, evidence);
     // Never directly after an interrupt key (see `owned_fenced_write`).
     super::wait_daemon_keys_quiet(target.terminal).await;
+    if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
+        crate::daemon::delivery_timeline::log_paste_attempted(
+            &trace.session_id,
+            target.label,
+            &trace.message_ids,
+        );
+    }
     let mut pre_enter_gate: Option<nexus_pty::PreEnterPasteGuard> = None;
     let mut staged_gate: Option<nexus_pty::PreEnterPasteGuard> = None;
     let mut staged_key_seq: Option<u64> = None;
@@ -790,6 +797,16 @@ async fn deliver_headed_prompt_inner(
     let pasted = match pasted {
         Some(Ok(())) => {
             crate::daemon::prompt_timing::record_paste_written();
+            if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
+                crate::daemon::delivery_timeline::log_gate_decision(
+                    &trace.session_id,
+                    target.label,
+                    &trace.message_ids,
+                    "sent",
+                    "composer_ready",
+                    None,
+                );
+            }
             mark_paste_written();
             mark_redelivery_paste_written();
             pre_enter_gate = staged_gate;
@@ -1061,6 +1078,50 @@ async fn writable_composer(
     let deadline = prewrite_deadline().map_or(Instant::now() + timing.prompt_ready, |limit| {
         limit.min(Instant::now() + timing.prompt_ready)
     });
+    let trace = crate::daemon::delivery_timeline::current_delivery_trace();
+    let mut last_gate: Option<(String, Option<String>)> = None;
+    let mut note_gate = |decision: &str, reason: &str, matched: Option<&str>, pane: Option<&str>| {
+        if let Some(ref tr) = trace {
+            let key = (reason.to_string(), matched.map(str::to_string));
+            if last_gate.as_ref() != Some(&key) {
+                crate::daemon::delivery_timeline::log_gate_decision(
+                    &tr.session_id,
+                    target.label,
+                    &tr.message_ids,
+                    decision,
+                    reason,
+                    matched,
+                );
+                last_gate = Some(key);
+            }
+            let now = Instant::now();
+            if crate::daemon::delivery_timeline::is_snapshot_due(
+                &tr.session_id,
+                &tr.message_ids,
+                now,
+                crate::daemon::delivery_timeline::HOLD_SNAPSHOT_THRESHOLD,
+            ) {
+                let owned_screen;
+                let screen = match pane {
+                    Some(s) => s,
+                    None => {
+                        owned_screen = target.terminal.contents();
+                        &owned_screen
+                    }
+                };
+                crate::daemon::delivery_timeline::record_held_and_maybe_snapshot(
+                    &tr.session_id,
+                    &tr.message_ids,
+                    reason,
+                    matched,
+                    screen,
+                    target.strategy,
+                    now,
+                    crate::daemon::delivery_timeline::HOLD_SNAPSHOT_THRESHOLD,
+                );
+            }
+        }
+    };
     let mut waiting: String;
     loop {
         if !target.owner.is_current() {
@@ -1075,14 +1136,17 @@ async fn writable_composer(
             ));
         }
         if !target.terminal.input_screen_available() {
+            note_gate("deferred", "screen_unavailable", None, None);
             return Err(headed_pre_entry_deferred_error(
                 "terminal screen evidence is unavailable",
             ));
         }
         if target.owner.question_open() {
+            note_gate("deferred", "question_open", None, None);
             return Err(headed_pre_entry_deferred_error(WAITING_ON_A_QUESTION));
         }
         if target.yields_to_operator && target.owner.operator_waiting() {
+            note_gate("deferred", "agent_busy", Some("operator_first"), None);
             return Err(headed_pre_entry_deferred_error(OPERATOR_FIRST));
         }
         let key_mark = last_key(target.terminal);
@@ -1092,6 +1156,7 @@ async fn writable_composer(
             .retire_settled_operator_prompts_on_key_advance(key_seq);
         let expected_mux_viewer_seq = target.terminal.human_input_snapshot().mux_viewer_seq;
         if key_mark.is_some_and(|at| at.elapsed() < timing.typing_quiet) {
+            note_gate("held", "typing_guard", None, None);
             waiting = format!(
                 "{} held while human typing remained active for {}s",
                 target.label,
@@ -1103,6 +1168,7 @@ async fn writable_composer(
         } else {
             let (full, non_dim) = target.terminal.draft_panes_for(target.strategy);
             if let Some(action) = target.strategy.detect_operator_action(&full) {
+                note_gate("held", "operator_action", Some(action), Some(&full));
                 target.terminal.set_waiting_delivery_notice(Some(format!(
                     "operator action required: {action}"
                 )));
@@ -1111,6 +1177,7 @@ async fn writable_composer(
             if let Some(dialog) = target.strategy.blocking_dialog(&full) {
                 // A question the broker may not track: never key into it, never read its
                 // options as a draft.
+                note_gate("held", "dialog_detected", Some(dialog), Some(&full));
                 target.terminal.set_waiting_delivery_notice(Some(format!(
                     "bus message waiting: {WAITING_ON_A_QUESTION}"
                 )));
@@ -1281,6 +1348,7 @@ async fn writable_composer(
                                 }
                             }
                         }
+                        note_gate("held", "composer_not_empty", Some(&reason), Some(&full));
                         target.terminal.set_waiting_delivery_notice(Some(format!(
                             "bus message waiting: {reason}"
                         )));
@@ -1292,6 +1360,7 @@ async fn writable_composer(
                     }
                 }
             } else {
+                note_gate("held", "prompt_not_rendered", None, Some(&full));
                 target.terminal.set_waiting_delivery_notice(Some(
                     "bus message waiting: harness input prompt not ready yet".into(),
                 ));
@@ -1534,6 +1603,18 @@ async fn submit_paste(
                 if composer_state(target) == ComposerDraftState::Empty {
                     target.owner.retire_unsubmitted_paste_on_accepted(written);
                 }
+                if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
+                    crate::daemon::delivery_timeline::log_receipt(
+                        &trace.session_id,
+                        &trace.message_ids,
+                        "queued",
+                        "native_queued",
+                    );
+                    crate::daemon::delivery_timeline::clear_held(
+                        &trace.session_id,
+                        &trace.message_ids,
+                    );
+                }
                 return (
                     Ok(Delivered::Queued),
                     key_mark,
@@ -1570,6 +1651,18 @@ async fn submit_paste(
                     if composer_state(target) == ComposerDraftState::Empty {
                         target.owner.retire_unsubmitted_paste_on_accepted(written);
                     }
+                    if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
+                        crate::daemon::delivery_timeline::log_receipt(
+                            &trace.session_id,
+                            &trace.message_ids,
+                            "accepted",
+                            "native_receipt",
+                        );
+                        crate::daemon::delivery_timeline::clear_held(
+                            &trace.session_id,
+                            &trace.message_ids,
+                        );
+                    }
                     return (
                         Ok(Delivered::Accepted),
                         key_mark,
@@ -1580,6 +1673,21 @@ async fn submit_paste(
                 if hold {
                     // Never press Enter into a question, and never take our paste back under
                     // one: hold it with no deadline and press Enter once it settles.
+                    if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
+                        if let Some(ref screen) = full_pane {
+                            let matched = target.strategy.blocking_dialog(screen);
+                            crate::daemon::delivery_timeline::record_held_and_maybe_snapshot(
+                                &trace.session_id,
+                                &trace.message_ids,
+                                if matched.is_some() { "dialog_detected" } else { "question_open" },
+                                matched,
+                                screen,
+                                target.strategy,
+                                now,
+                                crate::daemon::delivery_timeline::HOLD_SNAPSHOT_THRESHOLD,
+                            );
+                        }
+                    }
                     unreadable_hold.clear(target);
                     begin_hold(&mut held);
                 } else {
@@ -1649,6 +1757,16 @@ async fn submit_paste(
                                     pre_enter_gate = None;
                                 }
                                 enters += 1;
+                                if let Some(trace) =
+                                    crate::daemon::delivery_timeline::current_delivery_trace()
+                                {
+                                    crate::daemon::delivery_timeline::log_submit_pressed(
+                                        &trace.session_id,
+                                        target.label,
+                                        &trace.message_ids,
+                                        enters,
+                                    );
+                                }
                                 next_enter = Instant::now() + timing.enter_retry;
                                 deadline = Instant::now() + timing.receipt_wait;
                             }
@@ -1742,6 +1860,19 @@ async fn submit_paste(
                     if composer_state(target) == ComposerDraftState::Empty {
                         target.owner.retire_unsubmitted_paste_on_accepted(written);
                     }
+                    if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace()
+                    {
+                        crate::daemon::delivery_timeline::log_receipt(
+                            &trace.session_id,
+                            &trace.message_ids,
+                            "queued",
+                            "native_queued_empty",
+                        );
+                        crate::daemon::delivery_timeline::clear_held(
+                            &trace.session_id,
+                            &trace.message_ids,
+                        );
+                    }
                     return (
                         Ok(Delivered::Queued),
                         key_mark,
@@ -1752,6 +1883,19 @@ async fn submit_paste(
                 if accepted {
                     if composer_state(target) == ComposerDraftState::Empty {
                         target.owner.retire_unsubmitted_paste_on_accepted(written);
+                    }
+                    if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace()
+                    {
+                        crate::daemon::delivery_timeline::log_receipt(
+                            &trace.session_id,
+                            &trace.message_ids,
+                            "accepted",
+                            "native_receipt_empty",
+                        );
+                        crate::daemon::delivery_timeline::clear_held(
+                            &trace.session_id,
+                            &trace.message_ids,
+                        );
                     }
                     return (
                         Ok(Delivered::Accepted),
@@ -1767,6 +1911,19 @@ async fn submit_paste(
                     begin_hold(&mut held);
                     deadline = now + timing.receipt_wait;
                 } else if now >= deadline {
+                    if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace()
+                    {
+                        crate::daemon::delivery_timeline::log_receipt(
+                            &trace.session_id,
+                            &trace.message_ids,
+                            "uncertain",
+                            "no_receipt_after_enter",
+                        );
+                        crate::daemon::delivery_timeline::clear_held(
+                            &trace.session_id,
+                            &trace.message_ids,
+                        );
+                    }
                     return (
                         Err(headed_delivery_uncertain_error(format!(
                             "the paste left the composer after Enter but no receipt arrived \
@@ -1788,6 +1945,19 @@ async fn submit_paste(
                         target
                             .owner
                             .mark_unsubmitted_paste_painted(written, target.terminal.key_seq());
+                    }
+                    if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace()
+                    {
+                        crate::daemon::delivery_timeline::log_receipt(
+                            &trace.session_id,
+                            &trace.message_ids,
+                            "accepted",
+                            "native_receipt_hidden",
+                        );
+                        crate::daemon::delivery_timeline::clear_held(
+                            &trace.session_id,
+                            &trace.message_ids,
+                        );
                     }
                     return (
                         Ok(Delivered::Accepted),

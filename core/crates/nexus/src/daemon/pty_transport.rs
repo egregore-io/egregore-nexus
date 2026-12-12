@@ -447,10 +447,15 @@ impl PtyTransport {
         let input = self.harness_for(recipient)?;
         let _active_turn = self.active_turns.begin(recipient);
         let context = self.bus_context(recipient, batch);
-        let result = send_turn_with_prompt_retries(
-            input,
-            &render_identified_input_for(batch, &recipient.0),
-            Some(&context),
+        let trace_ids: Vec<String> = batch.message_ids.iter().map(|id| id.0.clone()).collect();
+        let result = crate::daemon::delivery_timeline::with_delivery_trace(
+            recipient.0.clone(),
+            trace_ids,
+            send_turn_with_prompt_retries(
+                input,
+                &render_identified_input_for(batch, &recipient.0),
+                Some(&context),
+            ),
         )
         .await;
         if result.is_err() {
@@ -761,11 +766,16 @@ impl AgentTurnExecutionPort for PtyTransport {
         }
         let _active_turn = self.active_turns.begin(recipient);
         let context = self.bus_context(recipient, batch);
-        let result = send_turn_observed_with_prompt_retries(
-            input,
-            &render_identified_input_for(batch, &recipient.0),
-            Arc::new(EmitAcceptedEvent::new(events, accepted_event)),
-            Some(&context),
+        let trace_ids: Vec<String> = batch.message_ids.iter().map(|id| id.0.clone()).collect();
+        let result = crate::daemon::delivery_timeline::with_delivery_trace(
+            recipient.0.clone(),
+            trace_ids,
+            send_turn_observed_with_prompt_retries(
+                input,
+                &render_identified_input_for(batch, &recipient.0),
+                Arc::new(EmitAcceptedEvent::new(events, accepted_event)),
+                Some(&context),
+            ),
         )
         .await;
         if result.is_err() {

@@ -550,6 +550,20 @@ async fn run(session: SessionId, deps: LoopDeps) {
                 break;
             }
             operator_action_hold.storage_retry.clear();
+            let timeline_ids = batch
+                .message_ids
+                .iter()
+                .map(|id| id.0.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            tracing::info!(
+                target: nexus_common::log::DELIVERY_TIMELINE_TARGET,
+                stage = "queued",
+                session = %session,
+                message_ids = %timeline_ids,
+                count = batch.counts.total,
+                "delivery timeline: queued for consumer"
+            );
 
             // Inject the whole batch as a single turn. The await is BOUNDED: adapters that wait
             // for harness turn-completion (structured app-server RPC or ACP transports) can hang
@@ -595,6 +609,15 @@ async fn run(session: SessionId, deps: LoopDeps) {
                                     count = batch.counts.total,
                                     "turn injected; marking delivered"
                                 );
+                                tracing::info!(
+                                    target: nexus_common::log::DELIVERY_TIMELINE_TARGET,
+                                    stage = "receipt",
+                                    session = %session,
+                                    message_ids = %timeline_ids,
+                                    outcome = "delivered",
+                                    detail = "turn_injected",
+                                    "delivery timeline: receipt"
+                                );
                                 if operator_action_hold.active {
                                     operator_action_hold.clear_all();
                                     deps.registry.compare_and_set(
@@ -617,6 +640,17 @@ async fn run(session: SessionId, deps: LoopDeps) {
                                     reason = %reason,
                                     count = batch.counts.total,
                                     "pre-entry delivery deferred; restoring notified batch for retry"
+                                );
+                                tracing::info!(
+                                    target: nexus_common::log::DELIVERY_TIMELINE_TARGET,
+                                    stage = "gate_decision",
+                                    session = %session,
+                                    label = "dispatch",
+                                    message_ids = %timeline_ids,
+                                    decision = "deferred",
+                                    reason = %reason,
+                                    matched_words = "-",
+                                    "delivery timeline: gate decision"
                                 );
                                 deferred_loop.record_and_warn(
                                     &session,
@@ -653,6 +687,17 @@ async fn run(session: SessionId, deps: LoopDeps) {
                                     reason = %reason,
                                     count = batch.counts.total,
                                     "operator action required; holding pre-entry delivery for retry"
+                                );
+                                tracing::info!(
+                                    target: nexus_common::log::DELIVERY_TIMELINE_TARGET,
+                                    stage = "gate_decision",
+                                    session = %session,
+                                    label = "dispatch",
+                                    message_ids = %timeline_ids,
+                                    decision = "held",
+                                    reason = "operator_action",
+                                    matched_words = %reason,
+                                    "delivery timeline: gate decision"
                                 );
                                 let failed_restore_ids =
                                     restore_deferred_batch(&session, &inbox, &batch).await;

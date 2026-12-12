@@ -67,6 +67,88 @@ impl SpawnMuxRequest {
     }
 }
 
+/// Maximum size of a per-session `mux-host` stderr log file before rotation (2 MiB).
+pub const MUX_HOST_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// Number of rotated `mux-host` stderr log backups kept (`.log.1` .. `.log.<N>`).
+pub const MUX_HOST_LOG_ROTATIONS: usize = 3;
+
+/// Path to a session's `mux-host` stderr log under `<nexus_home>/logs/`.
+pub fn mux_host_log_path(nexus_home: &Path, session_id: &str) -> PathBuf {
+    let safe = safe_session_id(session_id);
+    nexus_home.join("logs").join(format!("mux-host-{safe}.log"))
+}
+
+/// Open a private (0600) per-session `mux-host` stderr log file, rotating `.log` -> `.log.1` ->
+/// ... -> `.log.<max_rotations>` whenever the existing file reaches `max_bytes`.
+pub fn open_rotating_mux_host_log_with_limits(
+    nexus_home: &Path,
+    session_id: &str,
+    max_bytes: u64,
+    max_rotations: usize,
+) -> std::io::Result<fs::File> {
+    let logs_dir = nexus_home.join("logs");
+    fs::create_dir_all(&logs_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&logs_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let path = mux_host_log_path(nexus_home, session_id);
+    if max_bytes > 0 {
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.len() >= max_bytes {
+                if max_rotations == 0 {
+                    let _ = fs::remove_file(&path);
+                } else {
+                    for idx in (1..=max_rotations).rev() {
+                        let dst = path.with_extension(format!("log.{idx}"));
+                        if idx == max_rotations {
+                            let _ = fs::remove_file(&dst);
+                        }
+                        let src = if idx == 1 {
+                            path.clone()
+                        } else {
+                            path.with_extension(format!("log.{}", idx - 1))
+                        };
+                        if src.exists() {
+                            let _ = fs::rename(&src, &dst);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
+/// Open a private rotating `mux-host` stderr log using the production size/rotation defaults.
+pub fn open_rotating_mux_host_log(
+    nexus_home: &Path,
+    session_id: &str,
+) -> std::io::Result<fs::File> {
+    open_rotating_mux_host_log_with_limits(
+        nexus_home,
+        session_id,
+        MUX_HOST_LOG_MAX_BYTES,
+        MUX_HOST_LOG_ROTATIONS,
+    )
+}
+
 /// Spawn a detached `nexus mux-host` process that survives daemon restarts and wait
 /// until its socket + manifest are ready, returning a connected `Daemon` client.
 pub async fn spawn_detached_mux_host(
@@ -137,10 +219,21 @@ pub async fn spawn_detached_mux_host(
         scope_unit.as_deref(),
         &scope_limits,
     )?;
+    let stderr_stdio = match open_rotating_mux_host_log(&req.nexus_home, &req.session_id) {
+        Ok(file) => Stdio::from(file),
+        Err(err) => {
+            tracing::warn!(
+                session_id = %req.session_id,
+                error = %err,
+                "failed to open rotating mux-host stderr log; falling back to /dev/null"
+            );
+            Stdio::null()
+        }
+    };
     host_cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr_stdio);
 
     let child = host_cmd
         .spawn()

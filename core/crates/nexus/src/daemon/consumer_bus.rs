@@ -150,6 +150,12 @@ pub(super) async fn route(
                 )
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
+                crate::daemon::delivery_timeline::log_accepted(
+                    &ack.message_id.0,
+                    &caller.name,
+                    &id.0,
+                    "dm",
+                );
                 state.wake_dm_agent(
                     None,
                     Some(id),
