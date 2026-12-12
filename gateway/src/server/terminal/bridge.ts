@@ -8,6 +8,7 @@ import { resolveNexusHome } from "@server/daemon/ipc";
 import type { GatewayCallerIdentity } from "@server/api/http";
 import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
 import { isOwnerPasskeyCaller } from "@server/devices/auth";
+import { isPrivilegedAgent } from "@server/permissions/authorize";
 import { sharedDeviceSessionHub, type DeviceSessionHub } from "@server/devices/sessionHub";
 import { isDeviceSessionStillActive } from "@server/devices/store";
 import { Kind, Locality, Tier } from "@shared/types";
@@ -283,7 +284,9 @@ export function isAuthorizedLocalTerminalCaller(caller: GatewayCallerIdentity | 
   if (caller.locality === Locality.External || caller.access === "guest") return false;
   return (
     isLocalOperatorCaller(caller) ||
-    (caller.tier === Tier.Admin && caller.kind === Kind.Human)
+    (caller.tier === Tier.Admin && caller.kind === Kind.Human) ||
+    // T-1296: a privileged agent attaches to a headed terminal with operator authority.
+    isPrivilegedAgent(caller)
   );
 }
 

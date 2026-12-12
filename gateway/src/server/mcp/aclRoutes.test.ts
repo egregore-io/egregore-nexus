@@ -463,23 +463,26 @@ describe("local operators only: ACL management and metadata.role", () => {
     expect((await f.rest("GET", "/mcp/acl/audit", op)).status).toBe(200);
   });
 
-  it("refuses a local Admin-tier agent with admin:* on every ACL route, at the edge and in the handler", async () => {
+  it("T-1296: admits a privileged agent (local Admin-tier agent with admin:*) on every ACL route, at the edge and in the handler", async () => {
     const f = await fixture();
     const agent = await f.token(LOCAL_ADMIN_AGENT);
     for (const [method, path, body] of ACL_ROUTES) {
       const res = await f.rest(method, path, agent, body);
-      expect({ method, path, status: res.status, code: res.body?.error?.code })
-        .toEqual({ method, path, status: 403, code: "forbidden" });
+      expect([401, 403], `${method} ${path}: ${JSON.stringify(res.body)}`).not.toContain(res.status);
     }
+  });
+
+  it("still refuses a privileged agent's shape without its own credential in the handler", async () => {
+    const f = await fixture();
     const deps = { db: async () => f.db, mcpAcl: createMemoryMcpAclStore({ now: () => NOW }) } as unknown as ApiDeps;
     for (const [method, rawPath, body] of ACL_ROUTES) {
       const [path, qs] = rawPath.split("?");
       const res = await handle({
         method, path: `/api/v1${path}`, query: Object.fromEntries(new URLSearchParams(qs ?? "")),
-        headers: {}, caller: LOCAL_ADMIN_AGENT, body,
+        headers: {}, caller: { ...LOCAL_ADMIN_AGENT, tokenId: undefined, clientKey: undefined }, body,
       }, deps);
       expect({ method, path, status: res.status, message: (res.body as { error?: { message?: string } }).error?.message })
-        .toEqual({ method, path, status: 403, message: "requires a local human operator" });
+        .toEqual({ method, path, status: 403, message: "requires a local human operator or a privileged agent" });
     }
     // The ACL stayed at the seeded default: nothing was written by the refused PUT.
     const op = await f.token(OPERATOR);

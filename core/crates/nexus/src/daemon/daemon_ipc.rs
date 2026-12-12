@@ -1096,7 +1096,15 @@ async fn handle_query(
     }
     if method.starts_with(super::system_identities::METHOD_PREFIX) {
         // T-898: system identities are created and controlled only with local operator proof.
-        if !caller.as_ref().is_some_and(is_local_operator) {
+        // T-1296: a privileged agent may list, show, revoke and restore them (operator authority);
+        // `ensure` mints a credential for another identity and stays with the operator.
+        let operator_only = method == "local.system.ensure";
+        let authorized = if operator_only {
+            caller.as_ref().is_some_and(is_local_operator)
+        } else {
+            has_ipc_operator_authority(state, caller.as_ref(), is_local_operator).await
+        };
+        if !authorized {
             return failure(
                 request_id,
                 codes::FORBIDDEN,
@@ -1187,7 +1195,8 @@ async fn handle_query(
     ) {
         return handle_local_gateway_delivery_mode_query(
             state, request_id, caller, &method, params,
-        );
+        )
+        .await;
     }
     if matches!(
         method.as_str(),
@@ -1373,14 +1382,14 @@ struct LocalGatewayDeliveryModeSetRequest {
     delivery_mode: String,
 }
 
-fn handle_local_gateway_delivery_mode_query(
+async fn handle_local_gateway_delivery_mode_query(
     state: &AppState,
     request_id: String,
     caller: Option<DaemonIpcCaller>,
     method: &str,
     params: Value,
 ) -> DaemonIpcResponse {
-    if !caller.as_ref().is_some_and(is_local_operator) {
+    if !has_ipc_operator_authority(state, caller.as_ref(), is_local_operator).await {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
@@ -1468,7 +1477,7 @@ async fn handle_local_agent_memory_query(
     method: &str,
     params: Value,
 ) -> DaemonIpcResponse {
-    if !caller.as_ref().is_some_and(is_local_operator) {
+    if !has_ipc_operator_authority(state, caller.as_ref(), is_local_operator).await {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
@@ -1627,6 +1636,8 @@ async fn handle_local_store_export_query(
     caller: Option<DaemonIpcCaller>,
     params: Value,
 ) -> DaemonIpcResponse {
+    // T-1296 (review r2): whole-store export is a raw store primitive (every message,
+    // notification and thread on the node), not operator authority: privileged agents never get it.
     if !caller
         .as_ref()
         .is_some_and(is_local_operator_or_gateway_service)
@@ -1817,7 +1828,7 @@ async fn handle_local_lifecycle_status(
     caller: Option<DaemonIpcCaller>,
     params: Value,
 ) -> DaemonIpcResponse {
-    if !caller.as_ref().is_some_and(is_local_operator) {
+    if !has_ipc_operator_authority(state, caller.as_ref(), is_local_operator).await {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
@@ -1888,9 +1899,12 @@ async fn handle_local_session_queue_read(
         {
             return store_failure(request_id, error);
         }
-    } else if !caller
-        .as_ref()
-        .is_some_and(is_local_operator_or_gateway_owner)
+    } else if !has_ipc_operator_authority(
+        state,
+        caller.as_ref(),
+        is_local_operator_or_gateway_owner,
+    )
+    .await
     {
         return failure(
             request_id,
@@ -2124,7 +2138,13 @@ async fn handle_local_session_queue_mutation(
         {
             return store_failure(request_id, error);
         }
-    } else if caller.filter(is_local_operator_or_gateway_owner).is_none() {
+    } else if !has_ipc_operator_authority(
+        state,
+        caller.as_ref(),
+        is_local_operator_or_gateway_owner,
+    )
+    .await
+    {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
@@ -2216,6 +2236,9 @@ async fn handle_local_store_read_query(
     caller: Option<DaemonIpcCaller>,
     params: Value,
 ) -> DaemonIpcResponse {
+    // T-1296 (review r2): raw SQL over the whole store exposes other principals' secrets
+    // (client keys, source tokens, credential hashes, every private message). It acts as the
+    // human, not with the agent's own credential, so privileged agents never get it.
     if !caller
         .as_ref()
         .is_some_and(is_local_operator_or_gateway_service)
@@ -2389,9 +2412,8 @@ async fn handle_local_daemon_status_query(
     request_id: String,
     caller: Option<DaemonIpcCaller>,
 ) -> DaemonIpcResponse {
-    if !caller
-        .as_ref()
-        .is_some_and(is_local_operator_or_gateway_service)
+    if !has_ipc_operator_authority(state, caller.as_ref(), is_local_operator_or_gateway_service)
+        .await
     {
         return failure(
             request_id,
@@ -2472,7 +2494,15 @@ async fn handle_local_terminal_query(
     method: &str,
     params: &Value,
 ) -> DaemonIpcResponse {
-    let Some(caller) = caller.filter(is_local_operator_or_gateway_owner) else {
+    let Some(caller) =
+        (if has_ipc_operator_authority(state, caller.as_ref(), is_local_operator_or_gateway_owner)
+            .await
+        {
+            caller
+        } else {
+            None
+        })
+    else {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
@@ -3075,6 +3105,39 @@ fn is_local_operator_or_gateway_owner(caller: &DaemonIpcCaller) -> bool {
         || super::device_authority::is_verified_gateway_owner_ipc_caller(caller)
 }
 
+/// T-1296: a privileged agent on daemon IPC. A registered local agent session whose verified
+/// tier is Admin. Kind, tier and locality come from the registered session and identity, never
+/// from the client's own assertion. Devices, peers, apps and humans never match.
+async fn is_admin_agent_ipc_caller(state: &AppState, caller: &DaemonIpcCaller) -> bool {
+    if caller.device_authority.is_some()
+        || caller.client_key.is_none()
+        || caller.locality != Locality::Local
+    {
+        return false;
+    }
+    let Ok((resolved, session)) = resolve_registered_query_caller_with_session(state, caller).await
+    else {
+        return false;
+    };
+    resolved.tier == Tier::Admin
+        && resolved.locality == Locality::Local
+        && resolved.agent_id.is_some()
+        && matches!(session.entity_kind(), Ok((_, Kind::Agent)))
+}
+
+/// T-1296: operator authority on daemon IPC. The method's existing operator check, or a
+/// privileged agent. Excluded and act-as-the-human methods keep calling their check directly.
+async fn has_ipc_operator_authority(
+    state: &AppState,
+    caller: Option<&DaemonIpcCaller>,
+    operator_check: fn(&DaemonIpcCaller) -> bool,
+) -> bool {
+    match caller {
+        None => false,
+        Some(caller) => operator_check(caller) || is_admin_agent_ipc_caller(state, caller).await,
+    }
+}
+
 async fn handle_local_device_authority_query(
     state: &AppState,
     request_id: String,
@@ -3238,9 +3301,8 @@ async fn handle_local_runtime_subagents_query(
     request_id: String,
     caller: Option<DaemonIpcCaller>,
 ) -> DaemonIpcResponse {
-    if !caller
-        .as_ref()
-        .is_some_and(is_local_operator_or_gateway_service)
+    if !has_ipc_operator_authority(state, caller.as_ref(), is_local_operator_or_gateway_service)
+        .await
     {
         return failure(
             request_id,

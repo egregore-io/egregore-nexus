@@ -92,6 +92,20 @@ Auth lives **only** at the gateway (the daemon behind it has no browser login st
   its actor tier; `admin:*` scope on an agent-tier Principal still cannot call Admin-tier routes.
   Web terminal attach uses the dedicated `agent:attach` scope so it can be granted separately from
   agent reads, launch, or admin operations.
+- Operator authority (T-1296): the routes and daemon methods below that say "operator" admit the
+  local human operator and a **privileged agent**: a local agent authenticated with its own
+  credential (bearer or registered client key) whose tier is Admin, granted through the keyring.
+  A privileged agent may stop, restart, resume, recover and switch any agent session (protected
+  ones included), press send-now, manage MCP grants, the MCP ACL and other Principals' providers,
+  set `metadata.role`, attach to headed terminals, and list, show, revoke and restore system
+  identities. It is refused daemon stop, shutdown and restart, agent delete and remove
+  (`DELETE /agents/:id` except `?evict=1`), granting or revoking the admin tier,
+  `metadata.default_mode`, minting a system identity credential (`ensure`), raw store read and
+  export (`local.store.read`, `local.store.export`), and anything that acts
+  as the human (reading as another name, settling a human's reads, resolving which caller holds a
+  handle, minting tokens under another name, owner devices and peer links). Remote, peer-delegated,
+  device, guest and system callers never have operator authority. See
+  [privileged agent](contracts/privileged-agent.md).
 - Entity metadata routes are intentionally ungated beyond authentication: any authenticated
   Principal may read or replace the opaque JSON bag on a project-scoped message, session, thread,
   or agent. Two agent keys are the exception: `metadata.role` is operator-only and
@@ -893,7 +907,7 @@ endpoints enqueue daemon command intents unless explicitly marked as not impleme
 | POST | `/agents` | Spawn an agent (admin). | command intent: `admin.spawn` |
 | DELETE | `/agents/:id` | Remove/detach, evict, or delete an agent by stable `agentId` or current name (admin). Remove retains history, marks the resolved session offline immediately, and releases harness-native resume ownership. Query: `kill`, `evict`, `delete`. | command intent: `admin.remove` / `admin.evict` / `admin.delete` |
 | POST | `/agents/:agentId/lifecycle` | Operator restart / stop / resume of one exact agent session. Human admin with `agent:lifecycle` only, checked before the body is read. Body (strict, max 4 KiB): `{ "sessionId": "...", "action": "restart" \| "stop" \| "resume" }`; `sessionId` must be a live or retained runtime of `:agentId` (`404` otherwise). Optional `Idempotency-Key`; reusing a key for a different action or session is `409`. Returns `202` `{ commandId, status, createdAt, revision, seq, sessionId }` without waiting. | command intent: `harness.restart` / `harness.stop` / `harness.revive` (`{ sessionId }`) |
-| GET | `/agents/:agentId/recovery` | Operator-only exact-runtime intent/native-owner snapshot. Query: exactly one `sessionId`, no node selector. Returns `{ agentId, sessionId, revision, desired, status, resumable }`; closed desired/status enums and native ownership fences are described in [silent lifecycle](runtime-supervision.md). Same human-admin `agent:lifecycle` authorization as lifecycle submit, before target reads. | read: daemon `recoverySnapshot` |
+| GET | `/agents/:agentId/recovery` | Operator-only exact-runtime intent/native-owner snapshot. Query: exactly one `sessionId`, no node selector. Returns `{ agentId, sessionId, revision, desired, status, resumable }`; closed desired/status enums and native ownership fences are described in [silent lifecycle](runtime-supervision.md). Same operator `agent:lifecycle` authorization as lifecycle submit (human admin or privileged agent), before target reads. | read: daemon `recoverySnapshot` |
 | GET | `/agents/:agentId/lifecycle/:commandId` | Status of one lifecycle command. Query: exactly one `sessionId`. Returns `{ commandId, agentId, sessionId, action, phase, reason?, revision }`; `phase` is `queued` (pending), `stopping`/`resuming` (claimed), `stopped`/`resumed` (done), `failed` (error) or `cancelled`. `reason` appears only for a typed daemon error reason (`busy`, `draft_present`, `subagents`, `approval_pending`, `not_running`, `wait_timed_out`). `404` when the command is unknown, not a lifecycle kind, or bound to another agent/session. Same auth as submit. | read: daemon `local.lifecycle.status` (exact lifecycle kinds; `local.store.read` is refused on the split production store) |
 | POST | `/agents/:id/tier` | Grant or revoke an agent's durable privilege tier (`agent` / `admin`). Human-admin gated. | command intent: `admin.grant_tier` |
 | POST | `/agents/:id/access` | Grant delegated `/agent` session access. Body: `{ "principal": "...", "role": "viewer" \| "coOwner", "project": "..."? }`. | command intent: `agent.grant_access` |
@@ -930,17 +944,17 @@ endpoints enqueue daemon command intents unless explicitly marked as not impleme
 | DELETE | `/sources/:name` | Remove a notification source. | command intent: `source.remove` |
 | POST | `/sources/:name/push` | Signed source push. | store token verification + command intent: `source.push` |
 | POST | `/mcp/providers` | Register an MCP hub tool provider owned by the caller (pull transport only). | `mcp:provide` + ACL `provide`; proxied to the MCP hub |
-| POST | `/mcp/providers/:id/heartbeat` | Renew the provider's lease. | `mcp:provide` + ACL `provide`, owner or local human operator |
-| PUT | `/mcp/providers/:id/catalog` | Replace the provider's tool catalog. | `mcp:provide` + ACL `provide`, owner or local human operator |
-| DELETE | `/mcp/providers/:id` | Unregister the provider (`204`). | `mcp:provide` + ACL `provide`, owner or local human operator |
-| POST | `/mcp/providers/:id/invocations/poll` | Wait up to 30 s (`waitMs`) for the next tool call; `204` when none. | `mcp:provide` + ACL `provide`, owner or local human operator |
-| POST | `/mcp/providers/:id/invocations/:requestId/result` | Answer one tool call. | `mcp:provide` + ACL `provide`, owner or local human operator |
-| GET | `/mcp/acl` | Read the MCP ACL: `{revision, acl, isDefault}`. | local human operator: local, human, Admin tier + `admin:*` |
-| PUT | `/mcp/acl` | Replace the ACL: body `{expectedRevision, acl}`; `409` on a stale revision. | local human operator: local, human, Admin tier + `admin:*` |
-| GET | `/mcp/acl/effective` | Explain what one subject may do, with the deciding entry. | local human operator: local, human, Admin tier + `admin:*` |
-| POST | `/mcp/acl/preview` | Who would gain or lose access under a proposed ACL or role switch; stores nothing. | local human operator: local, human, Admin tier + `admin:*` |
-| GET | `/mcp/acl/audit` | ACL edits and agent role changes (`op: "role"`), newest first, with per-entry changes. | local human operator: local, human, Admin tier + `admin:*` |
-| GET | `/mcp/acl/denials` | Refused MCP calls and provider requests, newest first. | local human operator: local, human, Admin tier + `admin:*` |
+| POST | `/mcp/providers/:id/heartbeat` | Renew the provider's lease. | `mcp:provide` + ACL `provide`, owner, local human operator or privileged agent |
+| PUT | `/mcp/providers/:id/catalog` | Replace the provider's tool catalog. | `mcp:provide` + ACL `provide`, owner, local human operator or privileged agent |
+| DELETE | `/mcp/providers/:id` | Unregister the provider (`204`). | `mcp:provide` + ACL `provide`, owner, local human operator or privileged agent |
+| POST | `/mcp/providers/:id/invocations/poll` | Wait up to 30 s (`waitMs`) for the next tool call; `204` when none. | `mcp:provide` + ACL `provide`, owner, local human operator or privileged agent |
+| POST | `/mcp/providers/:id/invocations/:requestId/result` | Answer one tool call. | `mcp:provide` + ACL `provide`, owner, local human operator or privileged agent |
+| GET | `/mcp/acl` | Read the MCP ACL: `{revision, acl, isDefault}`. | operator authority + `admin:*`: local human operator (local, human, Admin tier) or privileged agent |
+| PUT | `/mcp/acl` | Replace the ACL: body `{expectedRevision, acl}`; `409` on a stale revision. | operator authority + `admin:*`: local human operator (local, human, Admin tier) or privileged agent |
+| GET | `/mcp/acl/effective` | Explain what one subject may do, with the deciding entry. | operator authority + `admin:*`: local human operator (local, human, Admin tier) or privileged agent |
+| POST | `/mcp/acl/preview` | Who would gain or lose access under a proposed ACL or role switch; stores nothing. | operator authority + `admin:*`: local human operator (local, human, Admin tier) or privileged agent |
+| GET | `/mcp/acl/audit` | ACL edits and agent role changes (`op: "role"`), newest first, with per-entry changes. | operator authority + `admin:*`: local human operator (local, human, Admin tier) or privileged agent |
+| GET | `/mcp/acl/denials` | Refused MCP calls and provider requests, newest first. | operator authority + `admin:*`: local human operator (local, human, Admin tier) or privileged agent |
 
 Conditional local recovery also uses that POST with strict `{ "sessionId": "...", "action": "recover", "expectedRevision": 7 }`. It queues `harness.recover`, keeps the same idempotency/status contract, and never clears a newer operator Stop. `expectedRevision` is accepted only for recover; schedules and memory caps remain optional operator policy. No new peer forwarding action is added.
 
@@ -984,9 +998,10 @@ Other entities' metadata endpoints retain their existing replacement behavior.
 Two agent metadata keys are protected:
 
 - `metadata.role` is operator-only. It drives the MCP ACL `role:` subjects (the ACL reads an
-  agent's role only from this key), so only a local operator (a local, human, Admin-tier
-  Principal) may set, change or clear it. Any other caller, including the agent itself, another
-  agent, an Admin-tier agent and a remote Admin, gets `403 forbidden` for a write that would change
+  agent's role only from this key), so only operator authority (a local operator, i.e. a local,
+  human, Admin-tier Principal, or since T-1296 a privileged agent) may set, change or clear it.
+  Any other caller, including the agent itself (at the agent tier), another agent and a remote
+  Admin, gets `403 forbidden` for a write that would change
   it: a merge that sets, alters or `null`-deletes it, or a `replace: true` that drops or alters it.
   A merge that repeats the current value, and a replace that keeps it unchanged, are allowed. Each
   successful role change is appended to the agent's `nexusAclAudit` (`{ kind: "role", from, to,
@@ -1362,7 +1377,8 @@ running hub these routes answer `503` (`504` on a hub timeout).
   which tools a Principal may list and call and which providers it may serve.
 - A provider belongs to the Principal that registered it. Any other caller, an Admin-tier agent
   included, gets `403` on its routes and `409` when registering an id another Principal holds
-  live; only a local human operator may act on or take over another Principal's provider. The
+  live; only a local human operator or a privileged agent (T-1296) may act on or take over
+  another Principal's provider. The
   register response omits the hub's provider token, which the Gateway keeps.
 - `/api/mcp` `tools/list` returns the Gateway's own bus tools plus the hub tools (named
   `<provider>__<tool>`) the caller may `list`. `tools/call` of a hub tool the caller may not

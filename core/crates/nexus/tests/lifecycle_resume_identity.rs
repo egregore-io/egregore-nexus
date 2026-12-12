@@ -108,10 +108,25 @@ async fn resume_authorizes_operator_before_parsing_or_target_lookup() {
         }
     }
     let entry = registered(&state, Kind::Agent).await;
+    // A registered agent at the agent tier is still refused before the target lookup.
+    let mut plain_agent = operator();
+    plain_agent.tier = Tier::Agent;
+    plain_agent.session = entry.session_id.clone();
+    plain_agent.agent_id = entry.agent_id.clone();
+    assert_eq!(
+        invoke(&state, Some(plain_agent), json!({"sessionId":"missing"}))
+            .await
+            .error
+            .unwrap()
+            .code,
+        codes::UNAUTHORIZED
+    );
+    // T-1296: a registered admin-tier (privileged) agent has operator authority: it gets past
+    // authorization to the target lookup, which finds nothing.
     let mut admin_agent = operator();
     admin_agent.session = entry.session_id;
     admin_agent.agent_id = entry.agent_id;
-    assert_eq!(
+    assert_ne!(
         invoke(&state, Some(admin_agent), json!({"sessionId":"missing"}))
             .await
             .error

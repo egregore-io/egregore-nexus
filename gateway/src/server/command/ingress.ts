@@ -25,7 +25,7 @@ import type {
   GatewayCallerIdentity,
 } from "@server/api/http";
 import { Kind, Locality, Tier } from "@shared/types";
-import { isHumanOperator } from "../permissions/authorize";
+import { hasOperatorAuthority } from "../permissions/authorize";
 import { dottedEntityKind } from "@server/identity/entityKind";
 import { beginIngress, settleIngress, type GatewayIngressRow } from "@server/store/repos/ingress";
 import {
@@ -196,13 +196,14 @@ export const LIFECYCLE_COMMAND_KINDS: ReadonlySet<string> = new Set([
   COMMAND_KINDS.harnessRecover,
 ]);
 
-/** Operator lifecycle needs an explicit human admin; an absent kind is never human authority. */
+/** Operator lifecycle (session stop, restart, resume, recover) needs operator authority: an explicit
+ *  human admin or (T-1296) a privileged agent; an absent kind is never authority. */
 export function assertLifecycleOperator(
   caller: GatewayCallerIdentity | undefined,
 ): asserts caller is GatewayCallerIdentity {
   if (!caller) throw new GatewayError(401, "agent lifecycle requires an authenticated operator");
-  if (!isHumanOperator(caller)) {
-    throw new GatewayError(403, "agent lifecycle requires a human admin operator");
+  if (!hasOperatorAuthority(caller)) {
+    throw new GatewayError(403, "agent lifecycle requires a human admin operator or a privileged agent");
   }
 }
 

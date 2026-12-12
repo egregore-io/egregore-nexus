@@ -485,11 +485,11 @@ async fn typed_and_picker_switch_share_bound_control_and_never_submit_a_turn() {
     assert_eq!(*terminal.0.lock().unwrap(), vec![choice.clone(), choice]);
 }
 
-/// T-1234 2(b): the daemon applies the one shared agent-access rule, protection included. An
-/// admin-tier agent reaches only unprotected agents (as on the Gateway); the local operator, a
-/// human admin, reaches every agent. Before 2(b) the daemon's reach ignored protection.
+/// T-1234 2(b): the daemon applies the one shared agent-access rule, protection included.
+/// T-1296: an admin-tier (privileged) agent has operator authority and reaches protected agents
+/// too, as the local operator does; a system identity's reach still stops at them.
 #[tokio::test]
-async fn t1234_admin_agent_reach_stops_at_protected_agents_on_the_daemon_too() {
+async fn t1296_admin_agent_reaches_protected_agents_and_system_identity_stops_on_the_daemon() {
     let (mut state, store, mut caller) = fixture().await;
     state.agent = Arc::new(NativeFixture::default());
     Agents::new(&store)
@@ -538,28 +538,39 @@ async fn t1234_admin_agent_reach_stops_at_protected_agents_on_the_daemon_too() {
         .unwrap();
     let protected = json!({"agentId":"agent-protected","expectedSessionId":"runtime-protected"});
     let ordinary = json!({"agentId":"agent-config","expectedSessionId":"runtime-config"});
-    // An admin-tier agent (not a human): reaches the ordinary agent, not the protected one.
+    // An admin-tier agent (not a human): reaches the ordinary agent and the protected one.
     caller.agent_id = Some(nexus_contracts::AgentId("agent-admin".into()));
     caller.session = SessionId("admin-agent-session".into());
     caller.name = "admin-agent".into();
     assert!(dispatch(
         &state,
         Some(caller.clone()),
-        request("agent.acp.state", ordinary)
+        request("agent.acp.state", ordinary.clone())
     )
     .await
     .error
     .is_none());
-    assert_eq!(
-        dispatch(
-            &state,
-            Some(caller.clone()),
-            request("agent.acp.state", protected.clone())
-        )
+    assert!(dispatch(
+        &state,
+        Some(caller.clone()),
+        request("agent.acp.state", protected.clone())
+    )
+    .await
+    .error
+    .is_none());
+    // A system identity reaches the ordinary agent but not the protected one.
+    let mut system = caller.clone();
+    system.tier = nexus_contracts::Tier::System;
+    assert!(dispatch(&state, Some(system.clone()), request("agent.acp.state", ordinary))
         .await
         .error
-        .unwrap()
-        .code,
+        .is_none());
+    assert_eq!(
+        dispatch(&state, Some(system), request("agent.acp.state", protected.clone()))
+            .await
+            .error
+            .unwrap()
+            .code,
         codes::UNAUTHORIZED
     );
     // The local operator (a human admin) reaches it.

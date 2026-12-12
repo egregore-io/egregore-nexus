@@ -56,7 +56,7 @@ export type AgentAccessDecision =
 
 const present = (value: string | null | undefined): value is string => typeof value === "string" && value !== "";
 
-/** Admin-tier agents, admin or human sessions and leads are protected: only a human admin reaches them unasked. */
+/** Admin-tier agents, admin or human sessions and leads are protected: only operator authority (a human admin or, T-1296, a privileged admin-tier agent) reaches them unasked; a system identity's reach stops at them. */
 export function isProtectedTarget(target: AgentAccessTarget): boolean {
   return target.agentTier === Tier.Admin
     || target.sessionKind === Kind.Human
@@ -66,9 +66,11 @@ export function isProtectedTarget(target: AgentAccessTarget): boolean {
 
 function hasReach(caller: AgentAccessCaller, target: AgentAccessTarget): boolean {
   if (caller.device) return false;
-  if (caller.human && caller.tier === Tier.Admin) return true;
-  // The agent.reach rule: an admin agent or a system identity (the user's reach), unprotected targets only.
-  return (caller.tier === Tier.Admin || caller.tier === Tier.System) && !isProtectedTarget(target);
+  // T-1296: operator authority (a human admin or a privileged admin-tier agent) reaches every target.
+  // Peer-delegated and device callers never carry the admin tier here.
+  if (caller.tier === Tier.Admin) return true;
+  // The agent.reach rule for a system identity (the user's reach): unprotected targets only.
+  return caller.tier === Tier.System && !isProtectedTarget(target);
 }
 
 /** Observation treats project as metadata; ACP read/control needs the same project. */

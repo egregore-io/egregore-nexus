@@ -5,7 +5,9 @@ import { describe, expect, it } from "vitest";
 import { Kind, Locality, Tier } from "@shared/types";
 import type { GatewayCallerIdentity } from "../api/http";
 import { HUMAN_ADMIN_SCOPES } from "../auth/principal";
-import { ACTIONS, authorize, type Action } from "./authorize";
+import {
+  ACTIONS, authorize, hasOperatorAuthority, isHumanOperator, isOperatorControlCaller, isPrivilegedAgent, type Action,
+} from "./authorize";
 
 const human: GatewayCallerIdentity = {
   name: "earl", project: "default", kind: Kind.Human, locality: Locality.Local, tier: Tier.Admin,
@@ -74,5 +76,42 @@ describe("authorize", () => {
     for (const action of ["agent.admin", "agent.lifecycle", "agent.launch", "admin", "source.manage", "mcp.policy", "peer.link"] as Action[]) {
       expect(authorize(system, action, { localLinkAdmin: () => true }).allow, action).toBe(false);
     }
+  });
+});
+
+describe("T-1296: operator authority", () => {
+  const privileged: GatewayCallerIdentity = {
+    ...agent, name: "trisha", tier: Tier.Admin, agentId: "a_trisha", sessionId: "s_trisha", tokenId: "tok_trisha",
+  };
+  const operator: GatewayCallerIdentity = { ...human, sessionId: "local-operator" };
+
+  it("admits the human operator and a privileged agent, and nothing else", () => {
+    expect(hasOperatorAuthority(operator)).toBe(true);
+    expect(isPrivilegedAgent(privileged)).toBe(true);
+    expect(hasOperatorAuthority(privileged)).toBe(true);
+    expect(isOperatorControlCaller(privileged)).toBe(true);
+    for (const caller of [
+      agent,
+      system,
+      { ...privileged, locality: undefined },
+      { ...privileged, locality: Locality.External },
+      { ...privileged, locality: Locality.Trusted },
+      { ...privileged, kind: undefined },
+      { ...privileged, kind: Kind.App },
+      { ...privileged, agentId: undefined },
+      { ...privileged, tokenId: undefined },
+      { ...privileged, access: "peer" },
+      { ...privileged, access: "guest" },
+      { ...privileged, devicePrincipal: { deviceId: "dev" } as never },
+      { ...privileged, ownerSession: { sessionId: "own" } as never },
+    ] as GatewayCallerIdentity[]) {
+      expect(hasOperatorAuthority(caller), JSON.stringify(caller)).toBe(false);
+      expect(isOperatorControlCaller(caller), JSON.stringify(caller)).toBe(false);
+    }
+  });
+
+  it("keeps the exclusions on the human-only predicate", () => {
+    expect(isHumanOperator(privileged)).toBe(false);
+    expect(isHumanOperator(operator)).toBe(true);
   });
 });

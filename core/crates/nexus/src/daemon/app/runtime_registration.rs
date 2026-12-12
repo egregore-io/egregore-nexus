@@ -509,6 +509,9 @@ impl AppState {
         }
         let operator = caller.tier == Tier::Admin && caller.agent_id.is_none();
         let own_session = caller.session == row.session_id;
+        // T-1296: a privileged agent has operator authority to record another session's attach.
+        let operator = (caller.tier == Tier::Admin && caller.agent_id.is_none())
+            || (!own_session && self.caller_is_admin_agent(caller).await?);
         if !operator && !own_session {
             return Err(NexusError::Unauthorized.to_contract_error());
         }

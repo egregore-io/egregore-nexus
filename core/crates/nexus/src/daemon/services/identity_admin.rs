@@ -304,6 +304,41 @@ impl IdentityAdminService {
         self.caller_is_human_admin(caller).await
     }
 
+    /// T-1296: a privileged agent. A local agent authenticated with its OWN credential whose
+    /// tier is Admin (granted through the keyring). It is never the operator's session, a
+    /// device, an owner peer, a system identity or a remote caller.
+    pub(crate) async fn caller_is_admin_agent(
+        &self,
+        caller: &Caller,
+    ) -> Result<bool, ContractError> {
+        if caller.tier != Tier::Admin
+            || caller.locality != Locality::Local
+            || caller.agent_id.is_none()
+            || caller.session.0 == LOCAL_OPERATOR_SESSION_ID
+            || crate::daemon::device_authority::is_verified_owner_peer_caller(caller)
+            || crate::daemon::device_authority::is_verified_gateway_owner_caller(caller)
+            || crate::daemon::device_authority::is_verified_device_caller(caller)
+        {
+            return Ok(false);
+        }
+        let row = Sessions::new(&self.store)
+            .find_by_session_id(&caller.session)
+            .await
+            .map_err(|e| e.to_contract_error())?;
+        Ok(row
+            .is_some_and(|row| matches!(row.entity_kind(), Ok((_, nexus_contracts::Kind::Agent)))))
+    }
+
+    /// T-1296: operator authority. The verified human operator, or a local admin-tier agent
+    /// with its own credential. The exclusions (daemon stop/shutdown/restart, agent
+    /// delete/remove) and acting AS the human keep using `caller_is_human_admin`.
+    pub(crate) async fn caller_has_operator_authority(
+        &self,
+        caller: &Caller,
+    ) -> Result<bool, ContractError> {
+        Ok(self.caller_is_human_admin(caller).await? || self.caller_is_admin_agent(caller).await?)
+    }
+
     async fn require_human_admin(&self, caller: &Caller) -> Result<(), ContractError> {
         if self.caller_is_human_admin(caller).await? {
             Ok(())
@@ -320,7 +355,8 @@ impl IdentityAdminService {
         if caller.tier != Tier::Admin {
             return Ok(false);
         }
-        if self.caller_is_human_admin(caller).await? {
+        // T-1296: a privileged agent has the operator's override, protected targets included.
+        if self.caller_has_operator_authority(caller).await? {
             return Ok(true);
         }
         Ok(!self.protected_agent_acl_target(agent).await?)
@@ -1421,8 +1457,12 @@ impl IdentityAdminService {
             (None, Some(principal_id)) => format!("principal:{principal_id}"),
             (None, None) => format!("session:{}", caller.session.0),
         };
+        let human_operator = self.caller_is_local_operator(caller).await?;
         Ok(AgentMetadataWriter {
-            operator: self.caller_is_local_operator(caller).await?,
+            // T-1296: `role` is operator authority, so a privileged agent may set it too (still
+            // audited with its actor). `default_mode` stays with the human operator.
+            operator: human_operator || self.caller_is_admin_agent(caller).await?,
+            human_operator,
             actor: caller.name.clone(),
             actor_id,
             actor_project: caller.project.clone(),

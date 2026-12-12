@@ -102,11 +102,38 @@ export function hasReachOverAgent(principal: GatewayCallerIdentity | undefined, 
   return passesTier(principal, ACTIONS["agent.reach"]) && !isProtectedAgentTarget(target);
 }
 
-/** T-1234: an operator control (send-now presses a harness key in someone's terminal) is a human's
- *  act: never an agent, a script or system identity, or a device. One predicate for every path:
- *  REST send_now, the Gateway ACP channel and the AG-UI bridge. */
+/** T-1234: an operator control (send-now presses a harness key in someone's terminal) is operator
+ *  authority: a human (T-1296: or a privileged agent), never another agent, a script or system
+ *  identity, or a device. One predicate for every path: REST send_now, the Gateway ACP channel and
+ *  the AG-UI bridge. */
 export function isOperatorControlCaller(principal: GatewayCallerIdentity | undefined): boolean {
+  if (isPrivilegedAgent(principal)) return true;
   return Boolean(principal && principal.kind === Kind.Human && !principal.devicePrincipal);
+}
+
+/** T-1296: a privileged agent. A local agent authenticated with its OWN credential (a bearer token
+ *  or its registered client key) whose verified tier is admin, granted through the keyring. Never a
+ *  device, an owner passkey, a peer-delegated or guest caller, a script/system identity, or a
+ *  remote caller. Kind and locality are never defaulted: an absent value is not authority. */
+export function isPrivilegedAgent(principal: GatewayCallerIdentity | undefined): boolean {
+  return Boolean(
+    principal &&
+      principal.kind === Kind.Agent &&
+      principal.tier === Tier.Admin &&
+      principal.locality === Locality.Local &&
+      principal.agentId &&
+      (principal.tokenId || principal.clientKey) &&
+      !principal.devicePrincipal &&
+      !principal.ownerSession &&
+      principal.access !== "peer" &&
+      principal.access !== "guest",
+  );
+}
+
+/** T-1296: operator authority. The human operator, or a privileged agent. The exclusions (daemon
+ *  stop/shutdown/restart, agent delete/remove) and acts AS the human keep `isHumanOperator`. */
+export function hasOperatorAuthority(principal: GatewayCallerIdentity | undefined): boolean {
+  return isHumanOperator(principal) || isPrivilegedAgent(principal);
 }
 
 /** Operator lifecycle (restart, stop, resume, delete) needs an explicit human admin: never an

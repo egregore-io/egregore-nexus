@@ -6,6 +6,11 @@
 
 - Optionally refuse agy launch and resume when `agy login --status` does not confirm the
   node's `NEXUS_AGY_EXPECTED_ACCOUNT` (T-1291).
+- Give a privileged agent (a local agent with its own credential and the admin tier granted
+  through the keyring) the operator's authority: session stop, restart (keeping the session),
+  resume, recover and switch, send-now, MCP grants and ACL, roles, terminal attach and system
+  identity control. Daemon stop, shutdown and restart, agent delete and remove, tier grants,
+  approval mode and acts as the human stay with the human operator (T-1296).
 
 - Add an optional operator harness-readiness integration with per-agent retry windows,
   persistent uncertain-command keys and existing memory settings. Expose neutral exact-runtime
