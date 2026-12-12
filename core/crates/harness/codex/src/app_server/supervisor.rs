@@ -1398,6 +1398,16 @@ impl CodexAppServer {
         limits: &nexus_common::ScopeMemoryLimits,
         launch_config: Option<&nexus_contracts::LaunchConfig>,
     ) -> Result<CodexAppServer, CodexRpcError> {
+        Self::start_with_memory_limits_launch_config_and_proxy(opts, limits, launch_config, None)
+            .await
+    }
+
+    pub async fn start_with_memory_limits_launch_config_and_proxy(
+        opts: SupervisorOpts,
+        limits: &nexus_common::ScopeMemoryLimits,
+        launch_config: Option<&nexus_contracts::LaunchConfig>,
+        proxy_base_url: Option<&str>,
+    ) -> Result<CodexAppServer, CodexRpcError> {
         validate_scope_memory_limits(limits)?;
         let shared_mode = is_shared_app_server_dir(&opts.session_dir);
         if shared_mode && opts.mcp_hub.is_some() {
@@ -1410,7 +1420,12 @@ impl CodexAppServer {
                 "a per-agent launchConfig requires a dedicated Codex app-server".into(),
             ));
         }
-        let caller_launch_overrides = if let Some(cfg) = launch_config {
+        if shared_mode && proxy_base_url.is_some() {
+            return Err(CodexRpcError::Connect(
+                "per-agent proxy routing requires a dedicated Codex app-server".into(),
+            ));
+        }
+        let mut caller_launch_overrides = if let Some(cfg) = launch_config {
             let suppressed = opts
                 .mcp_hub
                 .as_ref()
@@ -1421,6 +1436,11 @@ impl CodexAppServer {
         } else {
             Vec::new()
         };
+        if let Some(base_url) = proxy_base_url {
+            let proxy_overrides = crate::headed::codex_proxy_config_overrides(base_url)
+                .map_err(CodexRpcError::Connect)?;
+            caller_launch_overrides.extend(proxy_overrides);
+        }
         // 1. Prepare the machine-owned CODEX_HOME directory. An inherited Nexus session home is
         // legacy runtime state, not machine authority, so the resolver falls back to HOME/.codex.
         let codex_home = match opts.codex_home.clone() {

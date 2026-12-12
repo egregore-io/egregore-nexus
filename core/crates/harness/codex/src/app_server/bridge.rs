@@ -1646,9 +1646,21 @@ impl CodexBridge {
     pub async fn launch_with_options(
         &self,
         session: SessionId,
+        opts: SupervisorOpts,
+        events: Arc<dyn EventSink>,
+        options: BridgeLaunchOptions,
+    ) -> Result<PathBuf, CodexRpcError> {
+        self.launch_with_options_and_proxy(session, opts, events, options, None)
+            .await
+    }
+
+    pub async fn launch_with_options_and_proxy(
+        &self,
+        session: SessionId,
         mut opts: SupervisorOpts,
         events: Arc<dyn EventSink>,
         options: BridgeLaunchOptions,
+        proxy_base_url: Option<String>,
     ) -> Result<PathBuf, CodexRpcError> {
         let BridgeLaunchOptions {
             model_reporting,
@@ -1926,10 +1938,11 @@ impl CodexBridge {
             }
         } else {
             tokio::select! {
-                server = CodexAppServer::start_with_memory_limits_and_launch_config(
+                server = CodexAppServer::start_with_memory_limits_launch_config_and_proxy(
                     opts,
                     &memory_limits,
                     launch_config.as_ref(),
+                    proxy_base_url.as_deref(),
                 ) => {
                     ServerRef::Exclusive(server?)
                 }

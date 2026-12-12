@@ -2,6 +2,7 @@
 //! No registration, launch, lease, witness supervisor or mutation APIs ship here.
 pub mod claude_route;
 pub mod client;
+pub mod codex_route;
 pub mod discovery;
 pub mod hmac_v1;
 pub mod registration;
