@@ -915,14 +915,12 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
     expect(histRes.headers.get("x-nexus-agent-id")).toBe("a_box_hist");
     expect(histRes.headers.get("x-nexus-session-id")).toBe("s_box_hist");
     const histBody = (await histRes.json()) as {
-      binding: { agentId: string; sessionId: string; gateway: string; remoteGateway?: string; node?: string };
+      binding: { agentId: string; sessionId: string; gateway: string };
     };
-    expect(histBody.binding).toMatchObject({
+    expect(histBody.binding).toEqual({
       agentId: "a_box_hist",
       sessionId: "s_box_hist",
       gateway: "http://127.0.0.1:4100",
-      remoteGateway: "http://127.0.0.1:4397",
-      node: "box",
     });
 
     const recRes = await deskDispatch(
@@ -932,12 +930,12 @@ describe("T-1084 Owner-peer parity: switch-mode, steer/compact, lifecycle, and i
     );
     expect(recRes.status).toBe(200);
     const recBody = (await recRes.json()) as {
-      binding: { gateway: string; remoteGateway?: string; node?: string };
+      binding: { agentId: string; sessionId: string; gateway: string };
     };
-    expect(recBody.binding).toMatchObject({
+    expect(recBody.binding).toEqual({
+      agentId: "a_box_hist",
+      sessionId: "s_box_hist",
       gateway: "http://127.0.0.1:4100",
-      remoteGateway: "http://127.0.0.1:4397",
-      node: "box",
     });
 
     // Non-200 (503 recording_disabled) passes through untouched.

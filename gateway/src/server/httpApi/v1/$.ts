@@ -1295,6 +1295,9 @@ export function makeDispatch(deps: DispatchDeps) {
           if (!originAuth.ok) {
             return json({ error: { code: originAuth.code, message: originAuth.message } }, originAuth.status);
           }
+          const localGatewayUrl = (
+            process.env.NEXUS_RECORDING_GATEWAY_URL?.trim() || new URL(request.url).origin
+          ).replace(/\/+$/, "");
           if (sessionEvents[2] === "history") {
             const direction = query.get("direction") ?? "before";
             const rawLimit = query.get("limit") ?? "80";
@@ -1309,6 +1312,7 @@ export function makeDispatch(deps: DispatchDeps) {
               remoteLookup.target,
               originAuth.peerCaller,
               { cursor, direction, limit: rawLimit },
+              localGatewayUrl,
             );
           }
           const remoteLink = await getPeerLink(canonicalDb, remoteLookup.target.node).catch(() => undefined);
@@ -1319,7 +1323,12 @@ export function makeDispatch(deps: DispatchDeps) {
                 403,
               );
             }
-            return proxyRemoteSessionRecording(peerManager, remoteLookup.target, originAuth.peerCaller);
+            return proxyRemoteSessionRecording(
+              peerManager,
+              remoteLookup.target,
+              originAuth.peerCaller,
+              localGatewayUrl,
+            );
           }
           if (remoteLink?.mode === "talk") {
             const requestedView = (query.get("view") ?? "agui").trim();

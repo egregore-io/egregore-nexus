@@ -1504,13 +1504,48 @@ export function registerPeerSessionHandlers(
 
 // ── Client-side Gateway proxy helpers ────────────────────────────────────────
 
+async function rewriteProxiedRecordingBinding(
+  res: Response,
+  localGatewayUrl?: string,
+): Promise<Response> {
+  const normalized = localGatewayUrl?.trim().replace(/\/+$/, "");
+  if (res.status !== 200 || !normalized) return res;
+  const raw = await res.text();
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      parsed.binding &&
+      typeof parsed.binding === "object" &&
+      !Array.isArray(parsed.binding)
+    ) {
+      const binding = parsed.binding as Record<string, unknown>;
+      // Preserve the exact 3-key wire binding schema ({gateway, agentId, sessionId})
+      // required by egregore_nexus SDK and Lens gateway_recording strict validation.
+      parsed.binding = {
+        ...binding,
+        gateway: normalized,
+      };
+      const headers = new Headers(res.headers);
+      headers.delete("content-length");
+      return new Response(JSON.stringify(parsed), { status: res.status, headers });
+    }
+  } catch {
+    // Non-JSON body: pass through untouched.
+  }
+  return new Response(raw, { status: res.status, headers: new Headers(res.headers) });
+}
+
 export async function proxyRemoteSessionHistory(
   manager: PeerLinkManager,
   target: RemoteSessionTarget,
   caller: PeerCallerContext,
   query: { cursor?: string | null; direction?: string | null; limit?: string | null },
+  localGatewayUrl?: string,
 ): Promise<Response> {
-  return callProxiedRpc(manager, target, PEER_SESSION_RPC_METHODS.history, {
+  const res = await callProxiedRpc(manager, target, PEER_SESSION_RPC_METHODS.history, {
     caller,
     sessionId: target.sessionId,
     agentId: target.agentId,
@@ -1520,12 +1555,14 @@ export async function proxyRemoteSessionHistory(
     ...(query.direction ? { direction: query.direction } : {}),
     ...(query.limit ? { limit: query.limit } : {}),
   });
+  return rewriteProxiedRecordingBinding(res, localGatewayUrl);
 }
 
 export async function proxyRemoteSessionRecording(
   manager: PeerLinkManager,
   target: RemoteSessionTarget,
   caller: PeerCallerContext,
+  localGatewayUrl?: string,
 ): Promise<Response> {
   if (manager.currentLinkMode(target.node) === "talk") {
     return jsonResponse(
@@ -1533,13 +1570,14 @@ export async function proxyRemoteSessionRecording(
       403,
     );
   }
-  return callProxiedRpc(manager, target, PEER_SESSION_RPC_METHODS.recording, {
+  const res = await callProxiedRpc(manager, target, PEER_SESSION_RPC_METHODS.recording, {
     caller,
     sessionId: target.sessionId,
     agentId: target.agentId,
     runtimeId: target.runtimeId,
     expectedSessionId: target.sessionId,
   });
+  return rewriteProxiedRecordingBinding(res, localGatewayUrl);
 }
 
 export async function proxyRemoteSessionFacts(
