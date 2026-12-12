@@ -13,9 +13,13 @@ import { lensLogo } from "../../shared/lensLogo";
 import { extractDeviceTokenFromRequest } from "../devices/auth";
 import { sharedDeviceSessionHub, type DeviceSessionHub } from "../devices/sessionHub";
 import { resolveActiveDeviceSession, type ResolvedDeviceSession } from "../devices/store";
+import { startLensHeartbeat } from "./lensHeartbeat";
 import { inspectTunnelAuthHeaders } from "./tunnelProtocol";
 
 const login = "/login?mode=device&returnTo=%2Flens%2F";
+// Vite's assets/[name]-[hash:8].[ext]. Do not cache entry HTML, dynamic
+// responses, or unfingerprinted files across desktop upgrades.
+const versionedAsset = /^\/lens\/assets\/[\w.-]+-[\w-]{8}\.(?:[cm]?js|css|woff2?|png|webp|svg|wasm)$/;
 const privateHeaders = {
   "cache-control": "private, no-store",
   "referrer-policy": "no-referrer",
@@ -114,6 +118,7 @@ export async function serveLens(
           return;
         }
         const headers = new Headers(privateHeaders);
+        if (versionedAsset.test(pathname)) headers.set("cache-control", "private, max-age=31536000, immutable");
         for (const key of ["content-type", "content-length"]) {
           const value = res.headers[key];
           if (typeof value === "string") headers.set(key, value);
@@ -178,6 +183,7 @@ function bridgeSocket(
     browser.close(code, reason);
   };
   const unregister = hub.register(session.deviceId, stop, session);
+  startLensHeartbeat(browser);
   browser.once("close", () => stop());
   browser.once("error", () => stop());
 
