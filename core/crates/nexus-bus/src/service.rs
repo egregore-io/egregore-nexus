@@ -936,13 +936,15 @@ impl Bus {
                 "metadata._nexus is reserved for Nexus provenance".into(),
             ));
         }
+        let timing = crate::agent::timing(req.metadata.as_ref());
         let Some(hooks) = &self.message_hooks else {
             return Ok(EvaluatedSend {
                 request: req,
-                timing: DeliveryTiming::default(),
+                timing,
             });
         };
 
+        let bus_envelope = crate::agent::envelope(req.metadata.as_ref()).cloned();
         let evaluation_id = hook_evaluation_id(caller, req.idempotency_key.as_deref());
         let original_sender = HookSender {
             agent_id: caller.agent_id.clone(),
@@ -986,6 +988,10 @@ impl Bus {
             .map_err(|error| NexusError::Invalid(error.message))?;
 
         let mut metadata = result.message.metadata;
+        // Hooks may transform the rendered text, but not the opaque transport envelope.
+        if let Some(envelope) = bus_envelope {
+            metadata.insert("busEnvelope".into(), envelope);
+        }
         if !result.executed_by.is_empty() {
             metadata.insert(
                 "_nexus".into(),
@@ -1006,7 +1012,7 @@ impl Bus {
                 idempotency_key: req.idempotency_key,
                 auto_reply: req.auto_reply,
             },
-            timing: result.timing.unwrap_or_default(),
+            timing: result.timing.unwrap_or(timing),
         })
     }
 

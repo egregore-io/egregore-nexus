@@ -18,6 +18,7 @@
 //!
 //! [`BusPort`]: nexus_contracts::ports::BusPort
 
+pub mod agent;
 pub mod broadcast_messages;
 mod dm;
 mod error;
@@ -342,97 +343,7 @@ mod tests {
         (bus, realtime)
     }
 
-    #[tokio::test]
-    async fn t1293_agent_consumer_keeps_opaque_envelope_until_harness_acceptance() {
-        use nexus_store::repos::DeliveryObligations;
-
-        let store = split_store().await;
-        seed_agent_runtime(&store, "a_ben", "ben", "s_ben").await;
-        seed_agent_runtime(&store, "a_erin", "erin", "s_erin").await;
-        let identity =
-            identity_with_agents(&[("ben", "s_ben", "a_ben"), ("erin", "s_erin", "a_erin")]);
-        let (bus, realtime) = build(store.clone(), identity);
-        let sender = caller_with_agent("erin", "s_erin", "a_erin");
-        let envelope = serde_json::json!({
-            "payload": "aGVsbG8=", "ttlMs": 60_000, "headers": {"priority":"normal", "app": ["雪"]},
-            "contentType":"text/plain", "idempotencyKey":"same-send"
-        });
-        let request = SendRequest {
-            to: SendTarget::dm_agent(AgentId("a_ben".into()), None),
-            body: "hello".into(),
-            summary: None,
-            mention: vec![],
-            metadata: Some([("busEnvelope".into(), envelope.clone())].into()),
-            idempotency_key: Some("bus:same-send".into()),
-            auto_reply: false,
-        };
-        let admission = bus.send(&sender, request.clone()).await.unwrap();
-        let retry = bus.send(&sender, request).await.unwrap();
-        assert_eq!(admission.message_id, retry.message_id);
-        assert_eq!(realtime.enqueue_count(), 1);
-        let inbox = Inbox::new(&store);
-        let session = SessionId("s_ben".into());
-        let pending = inbox
-            .pending_timed_for(&session, PROJECT, 10)
-            .await
-            .unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(
-            pending[0].timing,
-            nexus_contracts::DeliveryTiming::YieldTurn
-        );
-        assert_eq!(pending[0].message.body, "hello");
-        let repo = DeliveryObligations::new(&store);
-        let obligations = repo.pending().await.unwrap();
-        assert_eq!(obligations.len(), 1);
-        let capsule: serde_json::Value =
-            serde_json::from_str(&obligations[0].payload_json).unwrap();
-        assert_eq!(capsule["busEnvelope"], envelope);
-        inbox.mark_notified(&session).await.unwrap();
-        assert_eq!(
-            inbox
-                .mark_injecting(&admission.message_id, &session)
-                .await
-                .unwrap(),
-            1
-        );
-        assert_eq!(repo.pending().await.unwrap()[0].state, "injecting");
-        let deadline = pending[0].message.created_at + 60_000;
-        assert_eq!(
-            inbox
-                .dead_letter_expired_deliveries(deadline - 1, 1000)
-                .await
-                .unwrap()
-                .count,
-            0
-        );
-        let expired = inbox
-            .dead_letter_expired_deliveries(deadline, 1000)
-            .await
-            .unwrap();
-        assert_eq!(expired.count, 1);
-        assert_eq!(
-            inbox
-                .mark_delivered(&admission.message_id, &session)
-                .await
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            inbox
-                .requeue_dead_letters(nexus_store::repos::inbox::DeadLetterSelector::InFlightId(
-                    expired.in_flight_ids[0].clone()
-                ))
-                .await
-                .unwrap()
-                .count,
-            1
-        );
-        let retried = repo.pending().await.unwrap();
-        let capsule: serde_json::Value = serde_json::from_str(&retried[0].payload_json).unwrap();
-        assert_eq!(capsule["busEnvelope"]["payload"], envelope["payload"]);
-        assert!(capsule["busEnvelope"]["acceptedAt"].is_i64());
-    }
+    include!("../tests/unit/agent.rs");
 
     #[tokio::test]
     async fn dm_resolves_to_two_party_and_enqueues_one_recipient() {

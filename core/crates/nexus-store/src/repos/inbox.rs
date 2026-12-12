@@ -30,6 +30,16 @@ const MAX_DLQ_LIMIT: u32 = 500;
 const DLQ_PREVIEW_CHARS: usize = 80;
 pub const DELIVERY_TIMEOUT_REASON: &str = "delivery_timeout";
 pub const DELIVERY_TIMEOUT_TTL_MS: i64 = 30 * 60 * 1_000;
+// The per-send TTL is fixed at destination admission. Requeue resets the admission
+// clock, not the immutable history timestamp. Older messages retain the daemon
+// retention policy and the existing ambiguous-outcome fence for native writes.
+const AGENT_DEADLINE: &str = "CASE
+    WHEN json_type(m.metadata_json,'$.busEnvelope.payload') = 'text'
+     AND json_type(m.metadata_json,'$.busEnvelope.ttlMs') = 'integer'
+     AND json_extract(m.metadata_json,'$.busEnvelope.ttlMs') > 0
+    THEN COALESCE(json_extract(m.metadata_json,'$.busEnvelope.acceptedAt'),m.created_at)
+       + json_extract(m.metadata_json,'$.busEnvelope.ttlMs')
+    END";
 pub const TARGET_DEAD_ERROR_CODE: &str = "target_dead";
 pub const TARGET_UNREACHABLE_ERROR_CODE: &str = "target_unreachable";
 pub const PROVIDER_LIMIT_ERROR_CODE: &str = "provider_limit";
@@ -127,13 +137,12 @@ fn delivery_effect_from_row(row: &libsql::Row) -> Result<GatewayProjectionEffect
     let acked_at = get_opt_int(row, 7)?;
     let failed_at = get_opt_int(row, 8)?;
     let error_code = get_opt_text(row, 9)?;
-    let projected_state = if state == "error"
-        && error_code.as_deref() == Some(DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE)
-    {
-        "unknown".to_string()
-    } else {
-        state
-    };
+    let projected_state =
+        if state == "error" && error_code.as_deref() == Some(DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE) {
+            "unknown".to_string()
+        } else {
+            state
+        };
     let occurred_at = acked_at.or(delivered_at).or(failed_at).unwrap_or_else(now);
     let error_details = get_opt_text(row, 11)?.map(|raw| {
         serde_json::from_str::<serde_json::Value>(&raw)
@@ -363,9 +372,10 @@ impl<'a> Inbox<'a> {
                  OR (f.recipient_agent_id IS NULL AND f.recipient_session = ?1) \
                  OR (?3 IS NOT NULL AND f.recipient_agent_id = ?3)) \
                  AND f.state IN {eligible_states} \
+                 AND COALESCE(({AGENT_DEADLINE}) > ?4, 1) \
                  ORDER BY m.created_at ASC LIMIT ?2"
                 ),
-                params![recipient.0.clone(), limit as i64, agent_id],
+                params![recipient.0.clone(), limit as i64, agent_id, now()],
             )
             .await
             .map_err(store_err)?;
@@ -453,7 +463,8 @@ impl<'a> Inbox<'a> {
             .store
             .conn
             .execute(
-                "UPDATE in_flight SET state = 'injecting', \
+                &format!(
+                    "UPDATE in_flight SET state = 'injecting', \
                  attempt_count = attempt_count + 1, attempt_started_at = ?3, failed_at = NULL, \
                  error_code = NULL, error_reason = NULL, error_details_json = NULL, \
                  delivered_at = NULL, acked_at = NULL \
@@ -461,10 +472,13 @@ impl<'a> Inbox<'a> {
                    AND state = 'notified' \
                    AND (recipient_session = ?2 OR (?4 IS NOT NULL AND recipient_agent_id = ?4)) \
                    AND (SELECT COUNT(*) FROM in_flight candidate \
+                        JOIN messages m ON m.message_id = candidate.message_id \
                         WHERE candidate.message_id IN (SELECT value FROM json_each(?1)) \
                           AND candidate.state = 'notified' \
+                          AND COALESCE(({AGENT_DEADLINE}) > ?3, 1) \
                           AND (candidate.recipient_session = ?2 OR \
-                               (?4 IS NOT NULL AND candidate.recipient_agent_id = ?4))) = ?5",
+                               (?4 IS NOT NULL AND candidate.recipient_agent_id = ?4))) = ?5"
+                ),
                 params![
                     ids_json.as_str(),
                     recipient.0.clone(),
@@ -569,11 +583,13 @@ impl<'a> Inbox<'a> {
             .store
             .conn
             .execute(
-                "UPDATE in_flight SET state = 'delivered', delivered_at = ?3, acked_at = NULL, \
+                &format!("UPDATE in_flight SET state = 'delivered', delivered_at = ?3, acked_at = NULL, \
                  failed_at = NULL, error_code = NULL, error_reason = NULL, \
                  error_details_json = NULL \
                  WHERE message_id = ?1 AND state = 'injecting' \
-                 AND (recipient_session = ?2 OR (?4 IS NOT NULL AND recipient_agent_id = ?4))",
+                 AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = ?1 \
+                                 AND ({AGENT_DEADLINE}) <= ?3) \
+                 AND (recipient_session = ?2 OR (?4 IS NOT NULL AND recipient_agent_id = ?4))"),
                 params![message.0.clone(), recipient.0.clone(), now(), agent_id],
             )
             .await
@@ -1563,7 +1579,7 @@ impl<'a> Inbox<'a> {
             .map_err(store_err)
     }
 
-    /// Move old pending/notified deliveries to the operator-visible dead-letter queue.
+    /// Dead-letter old pending/notified deliveries and expired in-flight agent envelopes.
     ///
     /// `in_flight` rows do not carry their own creation timestamp; the durable message timestamp is
     /// the creation clock already shown by the DLQ surface.
@@ -1571,8 +1587,8 @@ impl<'a> Inbox<'a> {
     /// The expiry probe runs on the plain read path BEFORE any write transaction is opened. With
     /// no expired rows (the common case, every sweep tick), acquiring the serialized daemon writer
     /// would add needless contention. Only when expired
-    /// ids exist does a write transaction open; its UPDATEs re-check `state IN
-    /// ('pending','notified')`, so rows that changed state after the probe are skipped, and the
+    /// ids exist does a write transaction open; its UPDATEs re-check state and deadline
+    /// so rows requeued or settled after the probe are skipped, and the
     /// returned mutation counts only rows actually dead-lettered.
     /// In split storage, the exact updated recipient obligations are retired atomically before
     /// the volatile transaction commits. A durable failure rolls the staged errors back; once
@@ -1586,7 +1602,7 @@ impl<'a> Inbox<'a> {
         let cutoff = now_ms.saturating_sub(ttl_ms.max(0));
         let mut dead_lettered = Vec::new();
         loop {
-            let candidates = self.expired_delivery_candidates(cutoff).await?;
+            let candidates = self.expired_delivery_candidates(cutoff, now_ms).await?;
             if candidates.is_empty() {
                 break;
             }
@@ -1596,13 +1612,16 @@ impl<'a> Inbox<'a> {
             let result = async {
                 let mut rows = txn
                     .query(
-                        "UPDATE in_flight SET state = 'error', failed_at = ?3, \
+                        &format!("UPDATE in_flight SET state = 'error', failed_at = ?3, \
                          error_code = ?2, error_reason = ?2, error_details_json = NULL, \
                          delivered_at = NULL, acked_at = NULL \
-                         WHERE state IN ('pending','notified') AND in_flight_id IN ( \
+                         WHERE state IN ('pending','notified','injecting') AND in_flight_id IN ( \
                            SELECT value FROM json_each(?1) \
-                         ) RETURNING in_flight_id, message_id, recipient_agent_id, recipient_session",
-                        params![candidates_json, DELIVERY_TIMEOUT_REASON, now_ms],
+                         ) AND EXISTS (SELECT 1 FROM messages m WHERE m.message_id = in_flight.message_id \
+                           AND COALESCE(({AGENT_DEADLINE}) <= ?3, \
+                               in_flight.state <> 'injecting' AND m.created_at <= ?4)) \
+                         RETURNING in_flight_id, message_id, recipient_agent_id, recipient_session"),
+                        params![candidates_json, DELIVERY_TIMEOUT_REASON, now_ms, cutoff],
                     )
                     .await?;
                 let mut updated = HashSet::new();
@@ -1651,18 +1670,21 @@ impl<'a> Inbox<'a> {
     /// Read-path probe for [`Self::dead_letter_expired_deliveries`]: expired pending/notified
     /// delivery ids as of `cutoff`. Deliberately OUTSIDE any write transaction so a no-op sweep
     /// never acquires the serialized embedded writer.
-    async fn expired_delivery_candidates(&self, cutoff: i64) -> Result<Vec<String>, NexusError> {
+    async fn expired_delivery_candidates(
+        &self,
+        cutoff: i64,
+        now_ms: i64,
+    ) -> Result<Vec<String>, NexusError> {
         let mut rows = self
             .store
             .conn
             .query(
-                "SELECT f.in_flight_id \
+                &format!("SELECT f.in_flight_id \
                  FROM in_flight f JOIN messages m ON m.message_id = f.message_id \
-                 WHERE f.state IN ('pending','notified') \
-                   AND m.created_at IS NOT NULL \
-                   AND m.created_at <= ?1 \
-                 ORDER BY m.created_at ASC, f.in_flight_id ASC LIMIT ?2",
-                params![cutoff, i64::from(MAX_DLQ_LIMIT)],
+                 WHERE f.state IN ('pending','notified','injecting') \
+                   AND COALESCE(({AGENT_DEADLINE}) <= ?3, f.state <> 'injecting' AND m.created_at <= ?1) \
+                 ORDER BY m.created_at ASC, f.in_flight_id ASC LIMIT ?2"),
+                params![cutoff, i64::from(MAX_DLQ_LIMIT), now_ms],
             )
             .await
             .map_err(store_err)?;
@@ -1805,6 +1827,15 @@ impl<'a> Inbox<'a> {
             }
             let mut obligations = Vec::new();
             for id in &ids {
+                // Agent envelopes are single-destination DMs. Renew their delivery clock
+                // without rewriting the message timestamp visible in history.
+                let admitted = now();
+                txn.execute(
+                    "UPDATE messages SET metadata_json = json_set(metadata_json, '$.busEnvelope.acceptedAt', ?2)
+                     WHERE message_id = (SELECT message_id FROM in_flight WHERE in_flight_id = ?1 AND state = 'error')
+                       AND kind = 'dm' AND json_type(metadata_json, '$.busEnvelope.payload') = 'text'",
+                    params![id.clone(), admitted],
+                ).await?;
                 if self.store.has_split_authority() {
                     let mut rows = txn.query(
                         "SELECT f.in_flight_id, m.message_id, m.from_name, m.kind, m.thread_id,
@@ -1824,17 +1855,27 @@ impl<'a> Inbox<'a> {
                     let runtime = get_opt_text(&row, 13)?;
                     let agent = get_opt_text(&row, 12)?.or_else(|| runtime.clone())
                         .ok_or_else(|| NexusError::Store(format!("missing requeue recipient for {id}")))?;
+                    let bus_envelope = get_opt_text(&row, 15)?
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                        .and_then(|meta| meta.get("busEnvelope").cloned());
+                    let mut capsule = serde_json::json!({
+                        "message": message, "deliveryTiming": timing,
+                    });
+                    let created_at = if let Some(envelope) = bus_envelope {
+                        capsule["busEnvelope"] = envelope;
+                        admitted
+                    } else {
+                        message.created_at
+                    };
                     obligations.push(crate::repos::NewDeliveryObligation {
                         message_id: message.id.0.clone(),
                         dedupe_key: format!("delivery:{}:{agent}", message.id.0),
                         recipient_agent_id: agent,
                         recipient_runtime_id: runtime,
-                        payload_json: serde_json::to_string(&serde_json::json!({
-                            "message": message, "deliveryTiming": timing,
-                        })).map_err(store_msg)?,
+                        payload_json: serde_json::to_string(&capsule).map_err(store_msg)?,
                         attempt: get_opt_int(&row, 14)?.unwrap_or_default(),
                         state: "pending".into(),
-                        created_at: message.created_at,
+                        created_at,
                     });
                 }
                 txn.execute(

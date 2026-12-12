@@ -126,6 +126,7 @@ pub(crate) async fn broadcast_messages(
             serde_json::Value::Bool(true),
         );
     }
+    let bus_envelope = crate::agent::envelope(effective_metadata.as_ref()).cloned();
     let metadata_json = effective_metadata
         .map(|value| serde_json::to_string(&value))
         .transpose()
@@ -177,12 +178,16 @@ pub(crate) async fn broadcast_messages(
     // separate from the boot-scoped rich message row: after a daemon restart only this payload,
     // stable recipient and idempotency identity are needed to resume unsettled delivery.
     let continuity_payload = if store.has_split_authority() {
+        let mut capsule = serde_json::json!({
+            "message": msg,
+            "deliveryTiming": delivery_timing,
+        });
+        if let Some(envelope) = bus_envelope {
+            capsule["busEnvelope"] = envelope;
+        }
         Some(
-            serde_json::to_string(&serde_json::json!({
-                "message": msg,
-                "deliveryTiming": delivery_timing,
-            }))
-            .map_err(|error| NexusError::Store(error.to_string()))?,
+            serde_json::to_string(&capsule)
+                .map_err(|error| NexusError::Store(error.to_string()))?,
         )
     } else {
         None

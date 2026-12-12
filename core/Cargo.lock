@@ -1965,6 +1965,7 @@ name = "nexus-bus"
 version = "0.2.5"
 dependencies = [
  "async-trait",
+ "base64",
  "egregore-nexus-common",
  "futures",
  "libsql",
