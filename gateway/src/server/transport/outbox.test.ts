@@ -1,8 +1,10 @@
-import { createClient } from "@libsql/client";
+import { createClient, type Client } from "@libsql/client";
 import { describe, expect, it } from "vitest";
 
 import { bindLane } from "@server/store/repos/lane-bindings";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { createImAccount } from "@server/im/accounts";
+import { mapImRoom } from "@server/im/rooms";
 import {
   enqueueObligationsForMessage,
   listPendingObligations,
@@ -73,6 +75,104 @@ describe("chat-addressed transport outbox", () => {
     db.close();
   });
 });
+
+describe("IM routing bugs (step 3)", () => {
+  it("bug i: does not echo an inbound IM message back to the chat it came from", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      await bindLane(db, { provider: "slack", externalChatId: "C_origin", laneKind: "thread", laneName: "design" });
+      await bindLane(db, { provider: "slack", externalChatId: "C_other", laneKind: "thread", laneName: "design" });
+      await projectedMessage(db, "m_inbound", {
+        provenance: { from: "Earl Tan (Slack)", kind: "human", locality: "external", access: "guest" },
+        metadata: { im: { provider: "slack", chatId: "C_origin", accountId: "" } },
+      });
+
+      await expect(enqueueObligationsForMessage(db, message("m_inbound", "thread", "design"))).resolves.toBe(1);
+      const pending = await listPendingObligations(db, "slack", 256);
+      expect(pending.map((row) => row.externalChatId)).toEqual(["C_other"]);
+    } finally { db.close(); }
+  });
+
+  it("bug i: a local message claiming an IM origin in metadata still reaches that chat", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      await bindLane(db, { provider: "slack", externalChatId: "C_origin", laneKind: "thread", laneName: "design" });
+      await projectedMessage(db, "m_local", {
+        provenance: { from: "neon", kind: "agent", locality: "local" },
+        metadata: { im: { provider: "slack", chatId: "C_origin" } },
+      });
+      await expect(enqueueObligationsForMessage(db, message("m_local", "thread", "design"))).resolves.toBe(1);
+    } finally { db.close(); }
+  });
+
+  it("bug ii: two accounts on one provider send a room message once, through the sender's own account", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      await createImAccount(db, { accountId: "acct_neon", adapter: "slack", provider: "slack", agentId: "a_neon", agentName: "neon", imUserId: "U_NEON" });
+      await createImAccount(db, { accountId: "acct_iris", adapter: "slack", provider: "slack", agentId: "a_iris", agentName: "iris", imUserId: "U_IRIS" });
+      await mapImRoom(db, { provider: "slack", roomId: "C_demo", threadName: "slack-demo", createdBy: "operator" });
+      await projectedMessage(db, "m_from_neon", {
+        fromAgentId: "a_neon",
+        provenance: { from: "neon", kind: "agent", locality: "local" },
+      });
+
+      await enqueueObligationsForMessage(db, message("m_from_neon", "thread", "slack-demo"));
+      // Each account's drainer asks for its own pending work, as the per-account host will.
+      const sends = [
+        ...await listPendingObligations(db, "slack", 256, "acct_neon"),
+        ...await listPendingObligations(db, "slack", 256, "acct_iris"),
+      ];
+      expect(sends).toHaveLength(1);
+      expect(sends[0]).toMatchObject({ accountId: "acct_neon", externalChatId: "C_demo" });
+    } finally { db.close(); }
+  });
+
+  it("bug ii: a room message from an agent with no account (and no relay) is skipped and logged", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      await createImAccount(db, { accountId: "acct_neon", adapter: "slack", provider: "slack", agentId: "a_neon", agentName: "neon" });
+      await mapImRoom(db, { provider: "slack", roomId: "C_demo", threadName: "slack-demo", createdBy: "operator" });
+      await projectedMessage(db, "m_from_ben", { fromAgentId: "a_ben", provenance: { from: "ben", kind: "agent" } });
+      await expect(enqueueObligationsForMessage(db, message("m_from_ben", "thread", "slack-demo"))).resolves.toBe(0);
+      const log = await db.execute("SELECT message, data FROM logs WHERE scope = 'im' ORDER BY seq DESC LIMIT 1");
+      expect(log.rows[0]?.message).toBe("im.no_account");
+      expect(String(log.rows[0]?.data)).not.toContain("hello");
+    } finally { db.close(); }
+  });
+
+  it("bug ii: an account-scoped DM goes only through that account and only for its own agent", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      await createImAccount(db, { accountId: "acct_neon", adapter: "slack", provider: "slack", agentId: "a_neon", agentName: "neon" });
+      await db.execute("INSERT INTO transport_lane_bindings VALUES ('slack','D_earl','dm','x_earl',1,'acct_neon')");
+      await projectedMessage(db, "m_neon_dm", { fromAgentId: "a_neon", provenance: { from: "neon", kind: "agent" } });
+      await projectedMessage(db, "m_ben_dm", { fromAgentId: "a_ben", provenance: { from: "ben", kind: "agent" } });
+      await expect(enqueueObligationsForMessage(db, message("m_neon_dm", "dm", "x_earl"))).resolves.toBe(1);
+      await expect(enqueueObligationsForMessage(db, message("m_ben_dm", "dm", "x_earl"))).resolves.toBe(0);
+      expect((await listPendingObligations(db, "slack", 256, "acct_neon")).map((row) => row.messageId))
+        .toEqual(["m_neon_dm"]);
+      expect(await listPendingObligations(db, "slack", 256)).toEqual([]);
+    } finally { db.close(); }
+  });
+});
+
+async function projectedMessage(
+  db: Client,
+  messageId: string,
+  input: { fromAgentId?: string; provenance: Record<string, unknown>; metadata?: Record<string, unknown> },
+) {
+  await db.execute({
+    sql: `INSERT INTO bus_messages (message_id, kind, from_name, from_agent_id, body, provenance_json, metadata_json, created_at)
+          VALUES (?, 'thread', ?, ?, 'hello', ?, ?, 10)`,
+    args: [messageId, String(input.provenance.from ?? "x"), input.fromAgentId ?? null,
+      JSON.stringify(input.provenance), JSON.stringify(input.metadata ?? {})],
+  });
+}
 
 function message(messageId: string, kind: "thread" | "dm", laneName: string) {
   return {

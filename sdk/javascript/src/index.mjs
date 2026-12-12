@@ -15,6 +15,16 @@ export { AcpChannel, AcpChannelError, AcpRemoteError } from './acp-channel.mjs';
 export { NEXUS_SESSION_METHODS, nexusExtensions, nexusSessionEvent } from './acp-extensions.mjs';
 export { JsonNumber, AcpProtocolError, parseAcpJson, parseAcpMessage, stringifyAcpJson } from './acp-json.mjs';
 export { Mcp, McpError } from './mcp.mjs';
+export {
+  ImAdapter,
+  createImAdapter,
+  receipt as imReceipt,
+  retry as imRetry,
+  uncertain as imUncertain,
+  reject as imReject,
+  TRANSPORT_PROTOCOL_V2,
+  TRANSPORT_MAX_FRAME_BYTES,
+} from './im.mjs';
 
 /** A non-success Gateway answer. `code` and `remoteMessage` come from the Gateway's
  * `{"error": {"code", "message"}}` body when it has one, else they are undefined. */

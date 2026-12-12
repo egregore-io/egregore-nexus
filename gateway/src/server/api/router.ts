@@ -15,6 +15,7 @@
 import type { ApiRequest, ApiResponse, ApiDeps, Handler, HandlerCtx } from "./http";
 import { extractPreconditionDetails, fail, GatewayError, ok, ValidationError } from "./http";
 import * as h from "./handlers";
+import * as im from "./imHandlers";
 import { ACP_CONFIG_METHODS, ACP_READ_METHODS } from "../acp/session";
 import { COMMAND_KINDS } from "@server/command/ingress";
 import { HOOK_EVENTS } from "@server/hooks/events";
@@ -229,6 +230,24 @@ const ROUTES: Route[] = [
   { method: "POST", pattern: "/admin/monitor", projection: { command: COMMAND_KINDS.adminMonitor }, handler: h.postAdminMonitor },
   { method: "POST", pattern: "/admin/transport/secrets", projection: { command: "gateway.transport.secret.set" }, handler: h.postTransportSecret },
   { method: "DELETE", pattern: "/admin/transport/secrets/:key", projection: { command: "gateway.transport.secret.rm" }, handler: h.deleteTransportSecret },
+  // ── IM messaging core (local human operator only; tokens from user env/config, no SecretStore in 1.0) ──
+  { method: "GET", pattern: "/admin/im/accounts", projection: { read: "gateway.im.accounts" }, handler: im.getImAccounts },
+  { method: "POST", pattern: "/admin/im/accounts", projection: { command: "gateway.im.account.add", status: 201 }, handler: im.postImAccount },
+  { method: "PATCH", pattern: "/admin/im/accounts/:id", projection: { command: "gateway.im.account.config" }, handler: im.patchImAccount },
+  { method: "DELETE", pattern: "/admin/im/accounts/:id", projection: { command: "gateway.im.account.rm" }, handler: im.deleteImAccountHandler },
+  { method: "POST", pattern: "/admin/im/accounts/:id/enable", projection: { command: "gateway.im.account.enable" }, handler: im.postImAccountEnable },
+  { method: "POST", pattern: "/admin/im/accounts/:id/disable", projection: { command: "gateway.im.account.disable" }, handler: im.postImAccountDisable },
+  { method: "GET", pattern: "/admin/im/accounts/:id/rooms", projection: { read: "gateway.im.account.rooms" }, handler: im.getImAccountRooms },
+  { method: "GET", pattern: "/admin/im/accounts/:id/rooms/:room/members", projection: { read: "gateway.im.account.members" }, handler: im.getImAccountRoomMembers },
+  { method: "GET", pattern: "/admin/im/rooms", projection: { read: "gateway.im.rooms" }, handler: im.getImRooms },
+  { method: "POST", pattern: "/admin/im/rooms", projection: { command: "gateway.im.room.map", status: 201 }, handler: im.postImRoom },
+  { method: "DELETE", pattern: "/admin/im/rooms/:provider/:room", projection: { command: "gateway.im.room.unmap" }, handler: im.deleteImRoom },
+  { method: "GET", pattern: "/admin/im/links", projection: { read: "gateway.im.links" }, handler: im.getImLinks },
+  { method: "POST", pattern: "/admin/im/links", projection: { command: "gateway.im.link.add", status: 201 }, handler: im.postImLink },
+  { method: "DELETE", pattern: "/admin/im/links/:provider/:user", projection: { command: "gateway.im.link.rm" }, handler: im.deleteImLink },
+  { method: "GET", pattern: "/admin/im/policy", projection: { read: "gateway.im.policy" }, handler: im.getImPolicy },
+  { method: "POST", pattern: "/admin/im/policy", projection: { command: "gateway.im.policy.add", status: 201 }, handler: im.postImPolicy },
+  { method: "DELETE", pattern: "/admin/im/policy/:id", projection: { command: "gateway.im.policy.rm" }, handler: im.deleteImPolicy },
   { method: "GET", pattern: "/admin/settings/agent-memory", projection: { read: "local.settings.agentMemory.get" }, handler: h.getAdminAgentMemory },
   { method: "PUT", pattern: "/admin/settings/agent-memory", projection: { command: "local.settings.agentMemory.set" }, handler: h.putAdminAgentMemory },
   { method: "GET", pattern: "/admin/settings/agent-memory/agents/:agentId", projection: { read: "local.settings.agentMemory.getAgent" }, handler: h.getAdminAgentMemoryAgent },

@@ -188,6 +188,8 @@ describe("headless gateway", () => {
           start: async () => undefined,
           stop: async () => undefined,
           states: () => [{ name: "fake", state: "running" as const }],
+          reconcileImAccounts: async () => undefined,
+          queryImAccount: async () => [],
         };
       },
       async stopTransports() { calls.push("transports:stop"); },

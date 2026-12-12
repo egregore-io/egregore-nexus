@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from .acp_extensions import NEXUS_SESSION_METHODS, NexusReception, NexusRequestSettled, nexus_extensions, nexus_session_event
     from .acp import AcpError, SessionAcp
     from .mcp import Mcp, McpError, McpProviderError, ToolContext
+    from .im import ImAdapter, ImAdapterContext, DeliveryOutcome, receipt as im_receipt, retry as im_retry, uncertain as im_uncertain, reject as im_reject
     from .reader import (
         BufferLimitError, Client, Delivery, EventStream, GatewayError, NexusError,
         ProtocolError, RetryPolicy, StreamGap, StreamLimits, StreamRemoteError,
@@ -28,6 +29,7 @@ __all__ = [
     "NEXUS_SESSION_METHODS", "NexusReception", "NexusRequestSettled", "nexus_extensions", "nexus_session_event",
     "AcpError", "SessionAcp",
     "Mcp", "McpError", "McpProviderError", "ToolContext",
+    "ImAdapter", "ImAdapterContext", "DeliveryOutcome", "im_receipt", "im_retry", "im_uncertain", "im_reject",
     "BufferLimitError", "Client", "Delivery", "EventStream", "GatewayError", "NexusError",
     "ProtocolError", "RetryPolicy", "StreamGap", "StreamLimits", "StreamRemoteError",
     "StreamSource", "TransportError",
@@ -72,6 +74,12 @@ def __getattr__(name):
     elif name in ("Mcp", "McpError", "McpProviderError", "ToolContext"):
         from . import mcp
         value = getattr(mcp, name)
+    elif name in ("ImAdapter", "ImAdapterContext", "DeliveryOutcome"):
+        from . import im
+        value = getattr(im, name)
+    elif name in ("im_receipt", "im_retry", "im_uncertain", "im_reject"):
+        from . import im
+        value = getattr(im, name[3:])
     elif name in ("AcpError", "SessionAcp"):
         from . import acp
         value = getattr(acp, name)
