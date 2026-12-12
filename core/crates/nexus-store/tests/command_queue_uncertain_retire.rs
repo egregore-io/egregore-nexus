@@ -232,15 +232,17 @@ async fn retires_uncertain_prompt_when_later_agent_session_turn_exists() {
     )
     .await;
 
-    // Record a later turn directly in agent_session_turns (e.g. headed terminal turn).
-    let turn_ts = now - 5_000;
+    // Record a later finalized turn in agent_session_turns (real status = 'final', started after
+    // uncertain_ts).
+    let turn_started = now - 10_000;
+    let turn_finalized = now - 5_000;
     store
         .conn
         .execute(
             "INSERT INTO agent_session_turns \
              (id, session_id, status, first_stream_event_id, last_stream_event_id, started_at, updated_at, finalized_at) \
-             VALUES ('turn_later', 's_trisha', 'finalized', 1, 2, ?1, ?1, ?1)",
-            libsql::params![turn_ts],
+             VALUES ('turn_later', 's_trisha', 'final', 1, 2, ?1, ?2, ?2)",
+            libsql::params![turn_started, turn_finalized],
         )
         .await
         .unwrap();
@@ -258,6 +260,80 @@ async fn retires_uncertain_prompt_when_later_agent_session_turn_exists() {
     let ids: Vec<&str> = snap.commands.iter().map(|c| c.command_id.as_str()).collect();
     assert!(
         !ids.contains(&"cmd_uncertain_before_turn"),
-        "DELIVERY_UNCERTAIN prompt older than a later agent_session_turns row must be retired: {ids:?}"
+        "DELIVERY_UNCERTAIN prompt older than a later finalized agent_session_turns row must be retired: {ids:?}"
+    );
+}
+
+#[tokio::test]
+async fn streaming_aborted_or_preexisting_turns_never_hide_fresh_uncertain_prompt() {
+    let store = setup_store().await;
+    let now = now_ms();
+    let queue = CommandQueue::new(&store);
+    let req = requester();
+
+    let uncertain_ts = now - 10_000;
+    insert_prompt(
+        &store,
+        "cmd_fresh_uncertain",
+        "cm_fresh_uncertain",
+        "error",
+        uncertain_ts,
+        Some(uncertain_ts + 500),
+        Some(codes::DELIVERY_UNCERTAIN),
+    )
+    .await;
+
+    // 1. A 'streaming' turn updated after uncertain_ts must NOT hide the fresh uncertain prompt.
+    store
+        .conn
+        .execute(
+            "INSERT INTO agent_session_turns \
+             (id, session_id, status, first_stream_event_id, last_stream_event_id, started_at, updated_at, finalized_at) \
+             VALUES ('turn_streaming', 's_trisha', 'streaming', 1, 2, ?1, ?2, NULL)",
+            libsql::params![now - 2_000, now - 1_000],
+        )
+        .await
+        .unwrap();
+
+    // 2. An 'aborted' turn finalized after uncertain_ts (e.g. abort_open_turns_for_offline_sessions)
+    //    must NOT hide the fresh uncertain prompt.
+    store
+        .conn
+        .execute(
+            "INSERT INTO agent_session_turns \
+             (id, session_id, status, first_stream_event_id, last_stream_event_id, started_at, updated_at, finalized_at) \
+             VALUES ('turn_aborted', 's_trisha', 'aborted', 3, 4, ?1, ?2, ?2)",
+            libsql::params![now - 3_000, now - 500],
+        )
+        .await
+        .unwrap();
+
+    // 3. A 'final' turn that started BEFORE uncertain_ts (even though finalized after) must NOT
+    //    hide the fresh uncertain prompt.
+    store
+        .conn
+        .execute(
+            "INSERT INTO agent_session_turns \
+             (id, session_id, status, first_stream_event_id, last_stream_event_id, started_at, updated_at, finalized_at) \
+             VALUES ('turn_preexisting', 's_trisha', 'final', 5, 6, ?1, ?2, ?2)",
+            libsql::params![uncertain_ts - 5_000, now - 200],
+        )
+        .await
+        .unwrap();
+
+    let snap = queue
+        .snapshot_for_requester(
+            None,
+            Some(&AgentId("a_trisha".into())),
+            Some("s_trisha"),
+            &[],
+            Some(&req),
+        )
+        .await
+        .unwrap();
+    let ids: Vec<&str> = snap.commands.iter().map(|c| c.command_id.as_str()).collect();
+    assert!(
+        ids.contains(&"cmd_fresh_uncertain"),
+        "streaming, aborted, and pre-existing turns must never hide a fresh DELIVERY_UNCERTAIN prompt: {ids:?}"
     );
 }

@@ -566,8 +566,9 @@ async fn latest_session_turn_ts(
     let mut rows = store
         .conn
         .query(
-            "SELECT MAX(COALESCE(finalized_at, updated_at, started_at)) \
-             FROM agent_session_turns WHERE session_id = ?1",
+            "SELECT MAX(started_at) \
+             FROM agent_session_turns \
+             WHERE session_id = ?1 AND status = 'final' AND finalized_at IS NOT NULL",
             params![sid.to_owned()],
         )
         .await
