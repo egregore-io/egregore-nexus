@@ -240,7 +240,7 @@ describe("GET /api/v1/members/events (SSE roster & presence push)", () => {
     expect(res1.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
     expect(res1.headers.get("cache-control")).toBe("no-cache, no-transform");
     expect(res1.headers.get("x-accel-buffering")).toBe("no");
-    expect(activeUnsubscribes.size).toBe(3);
+    expect(activeUnsubscribes.size).toBe(4);
 
     const sse1 = new SseChunkReader(res1.body!);
     const readyFrame = await sse1.nextFrame();
@@ -271,7 +271,7 @@ describe("GET /api/v1/members/events (SSE roster & presence push)", () => {
       new Request("http://localhost/api/v1/members/events", { signal: abortController.signal }),
     );
     expect(res2.status).toBe(200);
-    expect(activeUnsubscribes.size).toBe(3);
+    expect(activeUnsubscribes.size).toBe(4);
     const sse2 = new SseChunkReader(res2.body!);
     expect(await sse2.nextDataEvent()).toEqual({ type: "roster.ready", ts: 123_456 });
 

@@ -333,7 +333,7 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
     }
   });
 
-  it("enforces read -> message -> operate scopes across HTTP, conversation, observe, and WS, while keeping acp-requests/respond disabled (403)", async () => {
+  it("enforces read -> message -> operate scopes across HTTP, conversation, observe, and WS, and enforces operate scope on acp-requests/respond", async () => {
     const env = await setupNode();
     await env.dispatch(
       new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
@@ -489,7 +489,7 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
     );
     expect(acpRespondDenied.status).toBe(403);
     expect(await acpRespondDenied.json()).toMatchObject({
-      error: { code: "remote_permission_approval_disabled" },
+      error: { code: "scope_not_granted" },
     });
 
     // WS with ["read"] allows ping & subscribe, rejects input & interrupt.
@@ -584,8 +584,8 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
     expect(interruptStillDenied.status).toBe(403);
 
     // 3. Grant ["read", "message", "operate"] with operateActions: ["stop"]:
-    //    enables interrupt for a_trisha, STILL blocks steer/prompt (403 direct_harness_input_forbidden)
-    //    AND STILL refuses acp-requests/respond (403 remote_permission_approval_disabled)!
+    //    enables interrupt for a_trisha, STILL blocks steer/prompt (403 direct_harness_input_forbidden),
+    //    and permits acp-requests/respond past the device-scope gate (reaching the broker/daemon layer).
     await env.dispatch(
       new Request(`http://127.0.0.1/api/v1/devices/${deviceId}/grants`, {
         method: "PUT",
@@ -623,7 +623,7 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
     expect(steerForbidden.status).toBe(403);
     expect(await steerForbidden.json()).toMatchObject({ error: { code: "direct_harness_input_forbidden" } });
 
-    const acpStillDisabled = await env.dispatch(
+    const acpWithOperate = await env.dispatch(
       new Request("https://node.remote.egregorelabs.io/api/v1/sessions/s_trisha/acp-requests/req_1/respond", {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -634,10 +634,7 @@ describe("T-957 remote_access default-off toggle and device capability/stream en
         }),
       }),
     );
-    expect(acpStillDisabled.status).toBe(403);
-    expect(await acpStillDisabled.json()).toMatchObject({
-      error: { code: "remote_permission_approval_disabled" },
-    });
+    expect(acpWithOperate.status).not.toBe(403);
 
     // Observe raw lane is also forbidden for remote devices; agui observe is allowed.
     const rawObserveDenied = await observeScoped(

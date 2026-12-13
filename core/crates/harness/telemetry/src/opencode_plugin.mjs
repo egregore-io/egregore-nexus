@@ -1050,6 +1050,23 @@ export const nexus = async () => {
           break;
       }
     },
+    "permission.ask": async (input, output) => {
+      if (input?.sessionID && !ours(input.sessionID)) return;
+      try {
+        const res = await bridge("/permission", {
+          method: "POST",
+          body: JSON.stringify(input ?? {}),
+        }, 300_000);
+        if (res?.status === "allow" || res?.status === "deny") {
+          output.status = res.status;
+        } else {
+          output.status = "deny";
+        }
+      } catch (error) {
+        log(`permission bridge failed (failing closed): ${error.message}`);
+        output.status = "deny";
+      }
+    },
     "tool.execute.before": async (input) => {
       if (!ours(input.sessionID)) return;
       // Tool parts carry their native identity, inputs and lifecycle. This hook

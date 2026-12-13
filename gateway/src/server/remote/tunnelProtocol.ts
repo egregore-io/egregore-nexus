@@ -66,6 +66,7 @@ const DEVICE_ALLOWED_V1_GET_PATHS = new Set([
   "/api/v1/threads",
   "/api/v1/topics",
   "/api/v1/notifications",
+  "/api/v1/permissions",
   "/api/v1/projects",
 ]);
 
@@ -75,6 +76,7 @@ const DEVICE_ALLOWED_V1_GET_PATTERNS: readonly RegExp[] = [
   /^\/api\/v1\/messages\/[^/]+$/,
   /^\/api\/v1\/agents\/[^/]+$/,
   /^\/api\/v1\/agents\/[^/]+\/runtimes$/,
+  /^\/api\/v1\/agents\/[^/]+\/permissions\/auto-approve$/,
   /^\/api\/v1\/agent-sessions\/[^/]+\/(events|presence)$/,
   /^\/api\/v1\/sessions\/[^/]+\/(config|models|hitl-status|presence)$/,
 ];
@@ -330,8 +332,12 @@ export function isDevicePrincipalAllowedApiV1Route(
   if (upper === "POST") {
     return (
       canonicalPath === "/api/v1/messages" ||
-      /^\/api\/v1\/sessions\/[^/]+\/acp$/.test(canonicalPath)
+      /^\/api\/v1\/sessions\/[^/]+\/acp$/.test(canonicalPath) ||
+      /^\/api\/v1\/sessions\/[^/]+\/acp-requests\/[^/]+\/respond$/.test(canonicalPath)
     );
+  }
+  if (upper === "PUT") {
+    return /^\/api\/v1\/agents\/[^/]+\/permissions\/auto-approve$/.test(canonicalPath);
   }
   return false;
 }

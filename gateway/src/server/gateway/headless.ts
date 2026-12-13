@@ -32,6 +32,7 @@ import {
 } from "../agui/sessionModels";
 import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
 import { startStatusPublisher } from "../projection/statusPublisher";
+import { gatewayChangeBus } from "../store/changeBus";
 import { gatewayNowStore, hasDeviceReadScope, type GatewayNowStore, type NowStoreCaller } from "../now/index";
 import {
   canonicalAgentAccessGrantsByAgentId,
@@ -265,6 +266,7 @@ export interface HeadlessGatewayWsOptions {
 
 let pendingDefaultShutdown: Promise<void> | undefined;
 let stopStatusPublisher: (() => void) | undefined;
+let stopPermissionsLaneKeepalive: (() => void) | undefined;
 
 const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
   startHotCache: async () => {
@@ -276,8 +278,17 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
     await startGatewayOutboundFanout(await startGatewayHookService(), hotCache);
     releaseGatewayHotCacheBootstrap();
     stopStatusPublisher = startStatusPublisher(gatewayNowStore);
+    const hookClient = getSharedHookDecisionsClient() as any;
+    hookClient.setOnGlobalChange?.(() => gatewayChangeBus.publish("permissions"));
+    const permKeepalive = hookClient.subscribeGlobal?.({});
+    stopPermissionsLaneKeepalive = () => {
+      permKeepalive?.close?.();
+      hookClient.setOnGlobalChange?.(null);
+    };
   },
   stopHotCache: async () => {
+    stopPermissionsLaneKeepalive?.();
+    stopPermissionsLaneKeepalive = undefined;
     stopStatusPublisher?.();
     stopStatusPublisher = undefined;
     try {

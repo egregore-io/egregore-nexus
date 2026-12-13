@@ -737,6 +737,101 @@ const MAX_CONCURRENT_RECORD_APPENDS: usize = 8;
 ///
 /// Observational [`HookRecordPort::append_record`] calls are offloaded to Tokio's blocking pool
 /// under bounded concurrency (`MAX_CONCURRENT_RECORD_APPENDS`) so synchronous mutex/fsync work
+/// Consolidated bus channel for normalized Nexus permission and elicitation lifecycle events.
+pub const PERMISSIONS_BUS_CHANNEL: &str = "sys.permissions";
+
+/// Schema version for payloads published onto [`PERMISSIONS_BUS_CHANNEL`].
+pub const PERMISSIONS_LANE_SCHEMA_VERSION: u32 = 1;
+
+/// Lookup callback returning the operator-configured [`nexus_contracts::ApprovalMode`] for an
+/// `agent_id`, evaluated centrally in [`HookDecisionBroker`] for all brokered permission paths.
+pub type AgentApprovalModeLookup =
+    Arc<dyn Fn(&str) -> Option<nexus_contracts::ApprovalMode> + Send + Sync>;
+
+/// Lookup callback returning whether live auto-approve permissions is enabled for `agent_id`.
+pub type AgentAutoApproveLookup = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
+
+#[derive(Debug, Clone)]
+enum PermissionLaneBusEvent {
+    Open(PendingAcpRequestItem),
+    Settled(AcpRequestSettledEvent),
+}
+
+fn encode_base64_standard(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn encode_permission_lane_event(event: &PermissionLaneBusEvent) -> (String, String, i64) {
+    match event {
+        PermissionLaneBusEvent::Open(item) => {
+            let payload_val = json!({
+                "schemaVersion": PERMISSIONS_LANE_SCHEMA_VERSION,
+                "event": "open",
+                "requestId": item.request_id,
+                "method": item.method,
+                "agentId": item.agent_id,
+                "sessionId": item.session_id,
+                "runtimeId": item.runtime_id,
+                "harness": item.harness,
+                "createdAtMs": item.created_at_ms,
+                "deadlineAtMs": item.deadline_at_ms,
+                "deadlineMs": item.deadline_ms,
+                "params": item.params,
+                "settlement": Value::Null,
+            });
+            let ttl_ms = item
+                .deadline_ms
+                .unwrap_or(24 * 3600 * 1000)
+                .clamp(60_000, 86_400_000) as i64;
+            let b64 = encode_base64_standard(payload_val.to_string().as_bytes());
+            (item.request_id.clone(), b64, ttl_ms)
+        }
+        PermissionLaneBusEvent::Settled(ev) => {
+            let event_kind = if ev.state == "expired" {
+                "expired"
+            } else {
+                "settled"
+            };
+            let payload_val = json!({
+                "schemaVersion": PERMISSIONS_LANE_SCHEMA_VERSION,
+                "event": event_kind,
+                "requestId": ev.request_id,
+                "agentId": ev.agent_id,
+                "sessionId": ev.session_id,
+                "runtimeId": ev.runtime_id,
+                "settlement": {
+                    "status": ev.state,
+                    "settledAtMs": ev.settled_at_ms,
+                    "resolvedBy": ev.resolved_by.as_str(),
+                    "optionId": ev.selected_option_id,
+                },
+            });
+            let b64 = encode_base64_standard(payload_val.to_string().as_bytes());
+            (ev.request_id.clone(), b64, 300_000)
+        }
+    }
+}
+
 /// cannot stall async runtime workers or defeat `tokio::time::timeout`.
 pub struct HookDecisionBroker {
     self_weak: std::sync::Weak<Self>,
@@ -753,6 +848,11 @@ pub struct HookDecisionBroker {
     state: Mutex<BrokerState>,
     events_tx: broadcast::Sender<BroadcastWireEvent>,
     delivery_bell: OnceLock<Bell>,
+    consumer_bus_tx: OnceLock<tokio::sync::mpsc::UnboundedSender<PermissionLaneBusEvent>>,
+    consumer_bus_store: OnceLock<Arc<nexus_store::Store>>,
+    auto_approve_default_on: std::sync::atomic::AtomicBool,
+    agent_approval_mode_lookup: Mutex<Option<AgentApprovalModeLookup>>,
+    agent_auto_approve_lookup: Mutex<Option<AgentAutoApproveLookup>>,
     checkpoint_hook: Mutex<Option<BrokerCheckpointHook>>,
 }
 
@@ -909,6 +1009,11 @@ impl HookDecisionBroker {
             state: Mutex::new(broker_state),
             events_tx,
             delivery_bell: OnceLock::new(),
+            consumer_bus_tx: OnceLock::new(),
+            consumer_bus_store: OnceLock::new(),
+            auto_approve_default_on: std::sync::atomic::AtomicBool::new(false),
+            agent_approval_mode_lookup: Mutex::new(None),
+            agent_auto_approve_lookup: Mutex::new(None),
             checkpoint_hook: Mutex::new(None),
         }))
     }
@@ -940,8 +1045,116 @@ impl HookDecisionBroker {
         let _ = self.delivery_bell.set(bell);
     }
 
+    /// Wire non-blocking publication of every `open` / `settled` / `expired` broker transition
+    /// onto the consolidated bus [`PERMISSIONS_BUS_CHANNEL`] (`sys.permissions`).
+    pub fn attach_consumer_bus_store(&self, store: Arc<nexus_store::Store>) {
+        let _ = self.consumer_bus_store.set(store.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PermissionLaneBusEvent>();
+        if self.consumer_bus_tx.set(tx).is_err() {
+            return;
+        }
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                let (key, payload_b64, ttl_ms) = encode_permission_lane_event(&ev);
+                let mut who = nexus_store::repos::consumer_bus::Principal::consumer(
+                    "local-operator",
+                    "nexus",
+                );
+                who.operator = true;
+                who.system = true;
+                let params = json!({
+                    "channel": PERMISSIONS_BUS_CHANNEL,
+                    "key": key,
+                    "payload": payload_b64,
+                    "ttlMs": ttl_ms,
+                });
+                let _ = nexus_store::repos::consumer_bus::ConsumerBus::new(&store)
+                    .request(who, "publishStatus", params, nexus_common::now())
+                    .await;
+            }
+        });
+    }
+
+    /// Attach central operator approval-mode lookup evaluated for ALL brokered permission paths.
+    pub fn attach_agent_approval_mode_lookup(&self, lookup: AgentApprovalModeLookup) {
+        *self.agent_approval_mode_lookup.lock().unwrap() = Some(lookup);
+    }
+
+    /// Enable or disable default-ON central auto-approve permissions when an agent has no explicit
+    /// `autoApprovePermissions` override stored in metadata.
+    pub fn set_auto_approve_default_on(&self, enabled: bool) {
+        self.auto_approve_default_on.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Attach a custom per-agent `autoApprovePermissions` lookup callback (used in tests).
+    pub fn attach_agent_auto_approve_lookup(&self, lookup: AgentAutoApproveLookup) {
+        *self.agent_auto_approve_lookup.lock().unwrap() = Some(lookup);
+    }
+
+    /// Resolve whether live central auto-approve is enabled for `agent_id`.
+    pub async fn auto_approve_enabled_for_agent(&self, agent_id: &str) -> bool {
+        if let Some(explicit) = self
+            .agent_auto_approve_lookup
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|lookup| lookup(agent_id))
+        {
+            return explicit;
+        }
+        if let Some(store) = self.consumer_bus_store.get() {
+            if let Ok(Some(row)) = nexus_store::repos::Agents::new(store)
+                .find_by_id(agent_id)
+                .await
+            {
+                if let Some(explicit) = nexus_store::repos::parse_agent_auto_approve_permissions(
+                    row.metadata_json.as_deref(),
+                ) {
+                    return explicit;
+                }
+            }
+        }
+        self.auto_approve_default_on.load(Ordering::SeqCst)
+    }
+
+    /// Resolve the operator-configured [`nexus_contracts::ApprovalMode`] for `agent_id`.
+    pub async fn approval_mode_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Option<nexus_contracts::ApprovalMode> {
+        let mode = self
+            .agent_approval_mode_lookup
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|lookup| lookup(agent_id));
+        if mode.is_some() {
+            return mode;
+        }
+        let store = self.consumer_bus_store.get()?;
+        nexus_store::repos::Agents::new(store)
+            .find_by_id(agent_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| {
+                nexus_store::repos::parse_agent_default_mode(row.metadata_json.as_deref())
+            })
+    }
+
+    fn emit_open_event(&self, item: PendingAcpRequestItem) {
+        if let Some(tx) = self.consumer_bus_tx.get() {
+            let _ = tx.send(PermissionLaneBusEvent::Open(item.clone()));
+        }
+        let seq = self.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.events_tx.send(BroadcastWireEvent::Open { seq, item });
+    }
+
     fn publish_settled(&self, event: AcpRequestSettledEvent) {
         let session = SessionId(event.session_id.clone());
+        if let Some(tx) = self.consumer_bus_tx.get() {
+            let _ = tx.send(PermissionLaneBusEvent::Settled(event.clone()));
+        }
         let seq = self.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self
             .events_tx
@@ -1459,11 +1672,7 @@ impl HookDecisionBroker {
         for ev in expired_events {
             self.publish_settled(ev);
         }
-        let seq = self.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.events_tx.send(BroadcastWireEvent::Open {
-            seq,
-            item: item.clone(),
-        });
+        self.emit_open_event(item.clone());
 
         Ok(item)
     }
@@ -1577,11 +1786,7 @@ impl HookDecisionBroker {
         for ev in expired_events {
             self.publish_settled(ev);
         }
-        let seq = self.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.events_tx.send(BroadcastWireEvent::Open {
-            seq,
-            item: item.clone(),
-        });
+        self.emit_open_event(item.clone());
 
         Ok(item)
     }
@@ -1654,6 +1859,30 @@ impl HookDecisionBroker {
             deadline_ms: effective_deadline_ms,
             params: acp_params,
         };
+        if !is_elicitation {
+            if let Some((option_id, answered_by)) = self
+                .evaluate_central_auto_approve_policy(agent_id, &perm_record)
+                .await
+            {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(PermissionDecisionOutcome::Selected {
+                    option_id: option_id.clone(),
+                    answered_by: answered_by.clone(),
+                });
+                self.publish_settled(AcpRequestSettledEvent {
+                    request_id: item.request_id.clone(),
+                    agent_id: item.agent_id.clone(),
+                    session_id: item.session_id.clone(),
+                    runtime_id: item.runtime_id.clone(),
+                    state: "answered".to_string(),
+                    resolved_by: DecisionResolvedBy::Lens,
+                    selected_option_id: Some(option_id),
+                    settled_at_ms: now_ms(),
+                    native_evidence: None,
+                });
+                return Ok(OpenedHookWaiter::Permission { item, rx });
+            }
+        }
         let opened_entry = PendingJournalEntry::Opened {
             item: Box::new(item.clone()),
             permission: Box::new(perm_record.clone()),
@@ -1725,8 +1954,7 @@ impl HookDecisionBroker {
         for ev in expired_events {
             self.publish_settled(ev);
         }
-        let seq = self.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.events_tx.send(BroadcastWireEvent::Open { seq, item });
+        self.emit_open_event(item);
 
         Ok(waiter_out)
     }
@@ -1824,8 +2052,7 @@ impl HookDecisionBroker {
         for ev in expired_events {
             self.publish_settled(ev);
         }
-        let seq = self.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.events_tx.send(BroadcastWireEvent::Open { seq, item });
+        self.emit_open_event(item);
 
         let outcome = match effective_deadline_ms {
             Some(deadline_ms) => {
@@ -3679,6 +3906,16 @@ impl HookDecisionPort for AgentDecisionPort {
     fn retire_offer(&self, request_id: &str) -> bool {
         self.broker.dismiss_by_cancellation(request_id)
     }
+
+    async fn request_elicitation(
+        &self,
+        mut request: ElicitationRequestRecord,
+    ) -> Result<ElicitationDecisionOutcome, HookPortError> {
+        if request.agent_id.is_empty() {
+            request.agent_id = self.agent_id.clone();
+        }
+        self.broker.request_elicitation_for_agent(request, None).await
+    }
 }
 
 /// Static allowlist of Nexus bus MCP tools auto-allowed for daemon-owned headless ACP sessions.
@@ -3697,20 +3934,60 @@ fn raw_input_string_field<'a>(
         .find_map(|key| map.get(*key).and_then(Value::as_str))
 }
 
-fn nexus_bus_mcp_auto_allow_option_id(request: &PermissionRequestRecord) -> Option<String> {
-    if request.mode != nexus_harness_core::HarnessMode::HeadlessAcp {
-        return None;
+fn nexus_bus_tool_from_title(title: &str) -> Option<&str> {
+    let trimmed = title.trim();
+    for prefix in [
+        "mcp__nexus_bus__",
+        "mcp__nexus-bus__",
+        "nexus-bus:",
+        "nexus-bus/",
+        "mcp__nexus_hub__",
+        "mcp__nexus-hub__",
+        "nexus-hub:",
+        "nexus-hub/",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let tool = rest.split_whitespace().next().unwrap_or("");
+            if NEXUS_BUS_MCP_AUTO_ALLOW_TOOLS.contains(&tool) {
+                return Some(tool);
+            }
+        }
     }
+    None
+}
+
+fn nexus_bus_mcp_auto_allow_option_id(request: &PermissionRequestRecord) -> Option<String> {
     if request.tool_call_id.starts_with("interaction_") {
         return None;
     }
-    let map = request.raw_input.as_ref()?.as_object()?;
-    let server = raw_input_string_field(map, &["ServerName", "serverName", "server_name"])?;
-    if server != nexus_common::MCP_HUB_ENTRY_NAME {
-        return None;
-    }
-    let tool = raw_input_string_field(map, &["ToolName", "toolName", "tool_name"])?;
-    if !NEXUS_BUS_MCP_AUTO_ALLOW_TOOLS.contains(&tool) {
+    let matched_raw_input = request
+        .raw_input
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(|map| {
+            let Some(server) = raw_input_string_field(map, &["ServerName", "serverName", "server_name"])
+            else {
+                return false;
+            };
+            let is_nexus_server = server == nexus_common::MCP_HUB_ENTRY_NAME
+                || server == "nexus-hub"
+                || server.starts_with("nexus-hub-");
+            if !is_nexus_server {
+                return false;
+            }
+            let Some(tool) = raw_input_string_field(map, &["ToolName", "toolName", "tool_name"])
+            else {
+                return false;
+            };
+            NEXUS_BUS_MCP_AUTO_ALLOW_TOOLS.contains(&tool)
+        });
+    let matched_title = !matched_raw_input
+        && request
+            .tool_title
+            .as_deref()
+            .and_then(nexus_bus_tool_from_title)
+            .is_some();
+    if !matched_raw_input && !matched_title {
         return None;
     }
     request
@@ -3724,9 +4001,6 @@ fn agy_permission_allow_option_id(
     state_dir: Option<&Path>,
     request: &PermissionRequestRecord,
 ) -> Option<String> {
-    if request.mode != nexus_harness_core::HarnessMode::HeadlessAcp {
-        return None;
-    }
     if request.harness != "agy" || request.tool_call_id.starts_with("interaction_") {
         return None;
     }
@@ -3872,19 +4146,12 @@ fn agy_permission_allow_option_id(
 /// [`HookDecisionBroker`].
 pub struct HeadlessAcpDecisionPort {
     inner: AgentDecisionPort,
-    state_dir: Option<PathBuf>,
 }
 
 impl HeadlessAcpDecisionPort {
     pub fn new(broker: Arc<HookDecisionBroker>, agent_id: impl Into<String>) -> Self {
-        let state_dir = broker
-            .records_path
-            .parent()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf);
         Self {
             inner: AgentDecisionPort::new(broker, agent_id),
-            state_dir,
         }
     }
 }
@@ -3895,19 +4162,6 @@ impl HookDecisionPort for HeadlessAcpDecisionPort {
         &self,
         request: PermissionRequestRecord,
     ) -> Result<PermissionDecisionOutcome, HookPortError> {
-        if let Some(option_id) = nexus_bus_mcp_auto_allow_option_id(&request) {
-            return Ok(PermissionDecisionOutcome::Selected {
-                option_id,
-                answered_by: "policy:nexus-bus-mcp".to_string(),
-            });
-        }
-        if let Some(option_id) = agy_permission_allow_option_id(self.state_dir.as_deref(), &request)
-        {
-            return Ok(PermissionDecisionOutcome::Selected {
-                option_id,
-                answered_by: "policy:agy-settings".to_string(),
-            });
-        }
         self.inner.request_permission(request).await
     }
 
@@ -3916,22 +4170,16 @@ impl HookDecisionPort for HeadlessAcpDecisionPort {
         request: PermissionRequestRecord,
         resolved: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<PermissionDecisionOutcome, HookPortError> {
-        if let Some(option_id) = nexus_bus_mcp_auto_allow_option_id(&request) {
-            return Ok(PermissionDecisionOutcome::Selected {
-                option_id,
-                answered_by: "policy:nexus-bus-mcp".to_string(),
-            });
-        }
-        if let Some(option_id) = agy_permission_allow_option_id(self.state_dir.as_deref(), &request)
-        {
-            return Ok(PermissionDecisionOutcome::Selected {
-                option_id,
-                answered_by: "policy:agy-settings".to_string(),
-            });
-        }
         self.inner
             .request_permission_unless_resolved(request, resolved)
             .await
+    }
+
+    async fn request_elicitation(
+        &self,
+        request: ElicitationRequestRecord,
+    ) -> Result<ElicitationDecisionOutcome, HookPortError> {
+        self.inner.request_elicitation(request).await
     }
 
     fn dismiss_answered_elsewhere(&self, request_id: &str) -> bool {
@@ -3943,7 +4191,63 @@ impl HookDecisionPort for HeadlessAcpDecisionPort {
     }
 }
 
+fn select_auto_approve_option_id(request: &PermissionRequestRecord) -> Option<String> {
+    // Explicit "allow for session" signal for Codex when offered, avoiding repeated per-call
+    // elicitations on the same Codex session.
+    if request.harness == "codex" {
+        if let Some(session_opt) = request
+            .options
+            .iter()
+            .find(|opt| opt.option_id == "allow_session")
+            .map(|opt| opt.option_id.clone())
+        {
+            return Some(session_opt);
+        }
+    }
+    request
+        .options
+        .iter()
+        .find(|opt| opt.kind == PermissionOptionKindSpec::AllowOnce)
+        .map(|opt| opt.option_id.clone())
+}
+
 impl HookDecisionBroker {
+    /// Evaluate central auto-approve policy for ALL brokered permission paths (headed + headless):
+    /// 1. Built-in `nexus-bus` MCP tools (by `rawInput` or unambiguous `tool_title` when `rawInput` is absent).
+    /// 2. `agy` explicit `permissions.allow` rules (with `permissions.deny` fail-closed).
+    /// 3. Operator-configured `ApprovalMode::SkipAll` for non-question permission requests.
+    /// 4. Central per-agent `autoApprovePermissions` toggle (default ON in production, live-togglable
+    ///    by operator only; never auto-approves `interaction_*` questions or `ApprovalMode::Ask`).
+    async fn evaluate_central_auto_approve_policy(
+        &self,
+        agent_id: &str,
+        request: &PermissionRequestRecord,
+    ) -> Option<(String, String)> {
+        if let Some(option_id) = nexus_bus_mcp_auto_allow_option_id(request) {
+            return Some((option_id, "policy:nexus-bus-mcp".to_string()));
+        }
+        let state_dir = self.records_path.parent().and_then(Path::parent);
+        if let Some(option_id) = agy_permission_allow_option_id(state_dir, request) {
+            return Some((option_id, "policy:agy-settings".to_string()));
+        }
+        if !request.tool_call_id.starts_with("interaction_") {
+            let mode = self.approval_mode_for_agent(agent_id).await;
+            if mode == Some(nexus_contracts::ApprovalMode::SkipAll) {
+                if let Some(option_id) = select_auto_approve_option_id(request) {
+                    return Some((option_id, "policy:operator-skip-all".to_string()));
+                }
+            }
+            if mode != Some(nexus_contracts::ApprovalMode::Ask)
+                && self.auto_approve_enabled_for_agent(agent_id).await
+            {
+                if let Some(option_id) = select_auto_approve_option_id(request) {
+                    return Some((option_id, "policy:auto-approve".to_string()));
+                }
+            }
+        }
+        None
+    }
+
     /// Open one waiter-backed `session/request_permission` offer attributed to `agent_id` and wait
     /// for its decision (fail-closed: timeout and closed waiters are errors, never an allow).
     pub async fn request_permission_for_agent(
@@ -3952,6 +4256,26 @@ impl HookDecisionBroker {
         request: PermissionRequestRecord,
         resolved_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<PermissionDecisionOutcome, HookPortError> {
+        if let Some((option_id, answered_by)) = self
+            .evaluate_central_auto_approve_policy(agent_id, &request)
+            .await
+        {
+            self.publish_settled(AcpRequestSettledEvent {
+                request_id: request.request_id.clone(),
+                agent_id: agent_id.to_string(),
+                session_id: request.session_id.clone(),
+                runtime_id: request.runtime_id.clone(),
+                state: "answered".to_string(),
+                resolved_by: DecisionResolvedBy::Lens,
+                selected_option_id: Some(option_id.clone()),
+                settled_at_ms: now_ms(),
+                native_evidence: None,
+            });
+            return Ok(PermissionDecisionOutcome::Selected {
+                option_id,
+                answered_by,
+            });
+        }
         let created_at_ms = now_ms();
         let effective_deadline_ms = request.deadline_ms.map(|ms| ms.max(1));
         let options: Vec<Value> = request
@@ -4065,8 +4389,7 @@ impl HookDecisionBroker {
         for ev in expired_events {
             self.publish_settled(ev);
         }
-        let seq = self.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.events_tx.send(BroadcastWireEvent::Open { seq, item });
+        self.emit_open_event(item);
 
         match effective_deadline_ms {
             Some(ms) => {

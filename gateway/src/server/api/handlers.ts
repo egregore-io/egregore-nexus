@@ -2659,7 +2659,9 @@ export function consumerOperation(operation: string): Handler {
       body = { ...body, [routeField]: target.name };
       if (target.node !== localNode) remote = target.node;
     }
-    const status = operation === "receive" && body.channel === "sys.agent.status";
+    const status =
+      operation === "receive" &&
+      (body.channel === "sys.agent.status" || body.channel === "sys.permissions");
     if (remote && routeField === "channel" && !status && String(body.channel).startsWith("sys.")) {
       throw new GatewayError(403, "channel is not exported");
     }

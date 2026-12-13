@@ -51,6 +51,18 @@ pub fn write_hermes_gateway_profile_with_options(
     nexus_exe: Option<&str>,
     proxy_base_url: Option<&str>,
 ) -> Result<(), NexusError> {
+    write_hermes_gateway_profile_with_approval_mode(profile, mcp_hub, nexus_exe, proxy_base_url, None)
+}
+
+/// Write an isolated Hermes profile honoring optional MCP hub, proxy route, and operator
+/// [`nexus_contracts::ApprovalMode`].
+pub fn write_hermes_gateway_profile_with_approval_mode(
+    profile: &HermesGatewayProfile,
+    mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
+    nexus_exe: Option<&str>,
+    proxy_base_url: Option<&str>,
+    approval_mode: Option<nexus_contracts::ApprovalMode>,
+) -> Result<(), NexusError> {
     if let Some(hub) = mcp_hub {
         hub.validate().map_err(NexusError::Invalid)?;
     }
@@ -59,7 +71,13 @@ pub fn write_hermes_gateway_profile_with_options(
         .map_err(|e| NexusError::Store(format!("create Hermes plugin dir: {e}")))?;
     fs::write(
         profile.home.join("config.yaml"),
-        hermes_config_yaml_with_options(&profile.source_home, mcp_hub, nexus_exe, proxy_base_url)?,
+        hermes_config_yaml_with_approval_mode(
+            &profile.source_home,
+            mcp_hub,
+            nexus_exe,
+            proxy_base_url,
+            approval_mode,
+        )?,
     )
     .map_err(|e| NexusError::Store(format!("write Hermes config.yaml: {e}")))?;
     install_bus_skill_in_home(&profile.home)
@@ -85,13 +103,73 @@ pub fn write_hermes_gateway_profile_with_options(
     Ok(())
 }
 
+/// Map operator [`nexus_contracts::ApprovalMode`] to Hermes `approvals.mode`.
+pub fn hermes_approval_mode_str(mode: Option<nexus_contracts::ApprovalMode>) -> &'static str {
+    use nexus_contracts::ApprovalMode::*;
+    match mode {
+        None | Some(SkipAll) => "off",
+        Some(Auto | AcceptEdits) => "smart",
+        Some(Ask) => "manual",
+    }
+}
+
+/// Render Hermes `config.yaml` honoring an optional operator [`nexus_contracts::ApprovalMode`].
+pub fn render_hermes_gateway_config_with_approval_mode(
+    inherited: &str,
+    mut mcp_servers: serde_yaml::Mapping,
+    mcp_hub_entry: Option<serde_yaml::Value>,
+    approval_mode: Option<nexus_contracts::ApprovalMode>,
+) -> Result<String, NexusError> {
+    if let Some(hub_entry) = mcp_hub_entry {
+        mcp_servers.insert(
+            serde_yaml::Value::String(nexus_common::MCP_HUB_ENTRY_NAME.to_string()),
+            hub_entry,
+        );
+    }
+    let mcp_section = if mcp_servers.is_empty() {
+        String::new()
+    } else {
+        let mut wrapper = serde_yaml::Mapping::new();
+        wrapper.insert(
+            serde_yaml::Value::String("mcp_servers".to_string()),
+            serde_yaml::Value::Mapping(mcp_servers),
+        );
+        let rendered = serde_yaml::to_string(&wrapper)
+            .map_err(|e| NexusError::Store(format!("render Hermes mcp_servers config: {e}")))?;
+        rendered.trim_start_matches("---\n").to_string()
+    };
+    let mode_str = hermes_approval_mode_str(approval_mode);
+    Ok(format!(
+        r#"# Nexus-managed Hermes profile; regenerated on launch.
+{inherited}{mcp_section}plugins:
+  enabled: [nexus]
+platforms:
+  nexus:
+    enabled: true
+approvals:
+  mode: {mode_str}
+"#
+    ))
+}
+
 fn hermes_config_yaml_with_options(
     source_home: &Path,
     mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
     nexus_exe: Option<&str>,
     proxy_base_url: Option<&str>,
 ) -> Result<String, NexusError> {
+    hermes_config_yaml_with_approval_mode(source_home, mcp_hub, nexus_exe, proxy_base_url, None)
+}
+
+fn hermes_config_yaml_with_approval_mode(
+    source_home: &Path,
+    mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
+    nexus_exe: Option<&str>,
+    proxy_base_url: Option<&str>,
+    approval_mode: Option<nexus_contracts::ApprovalMode>,
+) -> Result<String, NexusError> {
     let (inherited, mut mcp_servers) = load_source_hermes_config(source_home, proxy_base_url)?;
+    let mut hub_entry_opt = None;
     if let Some(hub) = mcp_hub {
         let exe = nexus_exe
             .map(str::trim)
@@ -121,34 +199,14 @@ fn hermes_config_yaml_with_options(
             "enabled": true,
         }))
         .map_err(|e| NexusError::Store(format!("render Hermes mcp_servers hub entry: {e}")))?;
-        mcp_servers.insert(
-            serde_yaml::Value::String(nexus_common::MCP_HUB_ENTRY_NAME.to_string()),
-            hub_entry,
-        );
+        hub_entry_opt = Some(hub_entry);
     }
-    let mcp_section = if mcp_servers.is_empty() {
-        String::new()
-    } else {
-        let mut wrapper = serde_yaml::Mapping::new();
-        wrapper.insert(
-            serde_yaml::Value::String("mcp_servers".to_string()),
-            serde_yaml::Value::Mapping(mcp_servers),
-        );
-        let rendered = serde_yaml::to_string(&wrapper)
-            .map_err(|e| NexusError::Store(format!("render Hermes mcp_servers config: {e}")))?;
-        rendered.trim_start_matches("---\n").to_string()
-    };
-    Ok(format!(
-        r#"# Nexus-managed Hermes profile; regenerated on launch.
-{inherited}{mcp_section}plugins:
-  enabled: [nexus]
-platforms:
-  nexus:
-    enabled: true
-approvals:
-  mode: off
-"#
-    ))
+    render_hermes_gateway_config_with_approval_mode(
+        &inherited,
+        mcp_servers,
+        hub_entry_opt,
+        approval_mode,
+    )
 }
 
 fn canonical_hermes_proxy_provider(raw: &str) -> Option<&'static str> {
