@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { lstat, realpath } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
@@ -14,6 +14,7 @@ import { lensLogo } from "../../shared/lensLogo";
 import { extractDeviceTokenFromRequest } from "../devices/auth";
 import { sharedDeviceSessionHub, type DeviceSessionHub } from "../devices/sessionHub";
 import { resolveActiveDeviceSession, type ResolvedDeviceSession } from "../devices/store";
+import { loadOrCreateNodeSigningIdentity, type NodeSigningIdentity } from "../peer/nodeIdentity";
 import { monitorLensConnection, type LensCloseCause } from "./lensConnection";
 import { currentLensTunnelTrace, type LensTunnelTrace } from "./lensTunnelTrace";
 import { inspectTunnelAuthHeaders } from "./tunnelProtocol";
@@ -148,10 +149,16 @@ export async function serveLens(
   }
 }
 
+const DEFAULT_PASSIVE_REFRESH_INTERVAL_MS = 5 * 60_000;
+
 export async function upgradeLens(
   request: Request,
   origin: string,
-  options: { canonicalDb?: Store; deviceSessionHub?: DeviceSessionHub },
+  options: {
+    canonicalDb?: Store;
+    deviceSessionHub?: DeviceSessionHub;
+    passiveRefreshIntervalMs?: number;
+  },
   accept: (connected: (ws: WebSocket) => void) => void,
   reject: (status: number) => void,
 ) {
@@ -162,7 +169,7 @@ export async function upgradeLens(
   if (typeof session === "number") return reject(session);
   accept((browser) => {
     const hub = options.deviceSessionHub ?? sharedDeviceSessionHub;
-    bridgeSocket(browser, session, hub, prove, tunnel);
+    bridgeSocket(browser, session, hub, prove, tunnel, options.passiveRefreshIntervalMs);
   });
 }
 
@@ -197,20 +204,58 @@ function sendTrace(data: RawData, binary: boolean) {
 }
 
 // Projection encryption only. No stored secret or authorization capability.
-// Restarting the Gateway invalidates old replicas, as does a session change.
-const cacheSeed = randomBytes(32);
+// Derived stably from the node's private Ed25519 signing identity so Gateway
+// restarts preserve the phone's encrypted replica cache, while mixing with
+// (deviceId, sessionId, keyEpoch) still invalidates the cache on revoke/logout.
+let cachedNodeSeed: Buffer | undefined;
+let ephemeralFallbackSeed: Buffer | undefined;
+
+export function deriveLensCacheSeed(signingIdentity?: NodeSigningIdentity): Buffer {
+  if (signingIdentity) {
+    return createHash("sha256")
+      .update(signingIdentity.signNodeStatement("lens-cache-seed-v1"))
+      .digest();
+  }
+  if (!cachedNodeSeed) {
+    try {
+      const identity = loadOrCreateNodeSigningIdentity();
+      cachedNodeSeed = createHash("sha256")
+        .update(identity.signNodeStatement("lens-cache-seed-v1"))
+        .digest();
+    } catch {
+      ephemeralFallbackSeed ??= randomBytes(32);
+      return ephemeralFallbackSeed;
+    }
+  }
+  return cachedNodeSeed;
+}
+
+export function deriveLensCacheKey(
+  session: Pick<ResolvedDeviceSession, "deviceId" | "sessionId" | "keyEpoch">,
+  signingIdentity?: NodeSigningIdentity,
+): string {
+  return createHmac("sha256", deriveLensCacheSeed(signingIdentity))
+    .update(JSON.stringify(["lens-cache-v1", session.deviceId, session.sessionId, session.keyEpoch]))
+    .digest("hex");
+}
 function bridgeSocket(
   browser: WebSocket, session: ResolvedDeviceSession, hub: DeviceSessionHub,
   prove: () => ReturnType<typeof authorize>, tunnel?: LensTunnelTrace,
+  passiveRefreshIntervalMs = DEFAULT_PASSIVE_REFRESH_INTERVAL_MS,
 ) {
   let lens: WebSocket | undefined;
   let negotiateCache = false;
   let firstFrame = true;
   let closed = false;
+  let passiveRefresh: ReturnType<typeof setInterval> | undefined;
   const note = monitorLensConnection(browser, session.deviceId, tunnel);
   const stop = (cause?: LensCloseCause, code = 1011, reason = "Lens disconnected") => {
     if (closed) return;
     closed = true;
+    if (passiveRefresh) {
+      clearInterval(passiveRefresh);
+      passiveRefresh = undefined;
+    }
     if (cause) note(cause);
     unregister();
     lens?.terminate();
@@ -221,15 +266,26 @@ function bridgeSocket(
   browser.once("error", () => stop("browser_error"));
 
   // Re-prove after hub registration to cover revocation during the upgrade.
-  // Only client activity extends idle time. Never let a desktop event keep an
-  // abandoned phone signed in.
-  async function stillOwner() {
+  // Passive keepalive while connected silently refreshes last_activity_at and
+  // slides expires_at; idle only counts once the socket actually disconnects.
+  async function stillOwner(): Promise<ResolvedDeviceSession | null> {
     const active = await prove().catch(() => null);
     if (!active || typeof active === "number" || active.sessionId !== session.sessionId ||
         active.deviceId !== session.deviceId || active.keyEpoch !== session.keyEpoch) {
       stop("owner_ended", 4403, "Owner session ended");
+      return null;
     }
-    return !closed;
+    if (closed) return null;
+    unregister.touchActivity(active.expiresAt);
+    return active;
+  }
+
+  if (Number.isFinite(passiveRefreshIntervalMs) && passiveRefreshIntervalMs > 0) {
+    passiveRefresh = setInterval(() => {
+      if (closed || browser.readyState !== WebSocket.OPEN) return;
+      void stillOwner();
+    }, passiveRefreshIntervalMs);
+    passiveRefresh.unref?.();
   }
 
   async function start() {
@@ -247,9 +303,7 @@ function bridgeSocket(
       if (browser.bufferedAmount + frameSize(data) > MAX_BYTES) return stop("slow_client", 1013, "Slow client");
       if (negotiateCache && !binary && frameSize(data) < 64 && data.toString() === '{"type":"pong"}') {
         negotiateCache = false;
-        const cacheKey = createHmac("sha256", cacheSeed)
-          .update(JSON.stringify(["lens-cache-v1", session.deviceId, session.sessionId, session.keyEpoch]))
-          .digest("hex");
+        const cacheKey = deriveLensCacheKey(session);
         browser.send(JSON.stringify({ type: "pong", cacheKey }));
         return;
       }
@@ -279,7 +333,6 @@ function bridgeSocket(
       try {
         if (closed || !await stillOwner() || !lens) return;
         if (lens.bufferedAmount + size > MAX_BYTES) return stop("lens_busy", 1013, "Lens busy");
-        unregister.touchActivity();
         if (initial && !binary && size <= 1024) {
           try {
             const ping = JSON.parse(data.toString());

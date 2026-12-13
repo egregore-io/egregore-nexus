@@ -41,8 +41,8 @@ export const DEFAULT_ENROLLMENT_TTL_MS = 10 * 60_000;
 export const MIN_ENROLLMENT_TTL_MS = 30_000;
 export const MAX_ENROLLMENT_TTL_MS = 30 * 60_000;
 export const DEFAULT_CHALLENGE_TTL_MS = 2 * 60_000;
-export const DEFAULT_DEVICE_SESSION_TTL_MS = 8 * 60 * 60_000;
-export const DEFAULT_DEVICE_IDLE_TIMEOUT_MS = 15 * 60_000;
+export const DEFAULT_DEVICE_SESSION_TTL_MS = 30 * 24 * 60 * 60_000;
+export const DEFAULT_DEVICE_IDLE_TIMEOUT_MS = 30 * 24 * 60 * 60_000;
 export const MAX_OPERATE_GRANT_TTL_MS = 24 * 60 * 60_000;
 
 export {
@@ -2843,11 +2843,13 @@ export async function resolveActiveDeviceSession(
     token: string;
     now?: number;
     idleTimeoutMs?: number;
+    slideTtlMs?: number;
     enforceRemoteAccessEnabled?: boolean;
   },
 ): Promise<ResolveDeviceSessionResult> {
   const now = params.now ?? Date.now();
   const idleTimeoutMs = params.idleTimeoutMs ?? DEFAULT_DEVICE_IDLE_TIMEOUT_MS;
+  const slideTtlMs = params.slideTtlMs ?? DEFAULT_DEVICE_SESSION_TTL_MS;
   const token = params.token.trim();
   const validTokenShape = token.startsWith("nx_dev_") && token.length >= 16;
 
@@ -2909,15 +2911,15 @@ export async function resolveActiveDeviceSession(
   ) {
     return { ok: false, reason: "invalid_session" };
   }
-  if (Number(row.expires_at) <= now || (credential.expiresAt !== null && credential.expiresAt <= now)) {
-    return { ok: false, reason: "device_session_expired" };
-  }
   const lastActivity =
     row.last_activity_at !== null && row.last_activity_at !== undefined
       ? Number(row.last_activity_at)
       : Number(row.last_seen_at ?? row.created_at ?? 0);
   if (now - lastActivity >= idleTimeoutMs) {
     return { ok: false, reason: "device_session_idle_timeout" };
+  }
+  if (Number(row.expires_at) <= now || (credential.expiresAt !== null && credential.expiresAt <= now)) {
+    return { ok: false, reason: "device_session_expired" };
   }
 
   const deviceId = String(row.device_id);
@@ -2940,16 +2942,21 @@ export async function resolveActiveDeviceSession(
   const operateExpiresAt =
     typeof row.operate_expires_at === "number" ? row.operate_expires_at : null;
 
+  const nextExpiresAt =
+    slideTtlMs > 0
+      ? Math.max(Number(row.expires_at), now + slideTtlMs)
+      : Number(row.expires_at);
+
   await Promise.all([
     db.execute({
-      sql: "UPDATE device_sessions SET last_seen_at = ?, last_activity_at = ? WHERE session_id = ?",
-      args: [now, now, sessionId],
+      sql: "UPDATE device_sessions SET last_seen_at = ?, last_activity_at = ?, expires_at = ? WHERE session_id = ?",
+      args: [now, now, nextExpiresAt, sessionId],
     }).catch(() => undefined),
     db.execute({
       sql: "UPDATE owner_devices SET last_seen_at = ? WHERE device_id = ?",
       args: [now, deviceId],
     }).catch(() => undefined),
-    touchCredential(db, credential.credentialId, now).catch(() => undefined),
+    touchCredential(db, credential.credentialId, now, nextExpiresAt).catch(() => undefined),
   ]);
 
   return {
@@ -2965,7 +2972,7 @@ export async function resolveActiveDeviceSession(
       keyEpoch: Number(row.session_key_epoch),
       policyRevision: Number(row.policy_revision),
       grantRevision,
-      expiresAt: Number(row.expires_at),
+      expiresAt: nextExpiresAt,
       idleTimeoutMs,
       scopes,
       resources,
