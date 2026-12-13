@@ -1,7 +1,14 @@
 // @vitest-environment node
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { createClient, type Client } from "@libsql/client";
 import { describe, expect, it, vi } from "vitest";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { createGatewayStore } from "@server/store/client";
+import { createGatewayHookService } from "@server/hooks/service";
+import { LocalCommandRunner } from "@server/hooks/localCommandRunner";
+import { verifyHookExecution } from "@server/hooks/signing";
 import { DaemonIpcError } from "@server/daemon/ipc";
 import { issueBearerToken } from "@server/identity/bearer";
 import { Kind, Tier, type HookMessage } from "@shared/types";
@@ -607,6 +614,126 @@ describe("POST /api/conversation/prompt", () => {
       expect(rejectedRows.rows).toHaveLength(0);
     } finally {
       db.close();
+    }
+  });
+
+  it("executes the userland voice-cleanup hook end-to-end on POST /api/conversation/prompt with Ed25519 receipt", async () => {
+    const db = await makeCommandDb();
+    const root = await mkdtemp(join(tmpdir(), "nexus-prompt-voice-e2e-"));
+    const hookDb = await createGatewayStore({ url: `file:${join(root, "hooks.db")}` });
+    const stubBin = join(root, "fake-codex");
+    let stubCalls = 0;
+    const markerFile = join(root, "calls.log");
+    await writeFile(
+      stubBin,
+      `#!${process.execPath}
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(markerFile)}, "called\\n");
+let stdin = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => { stdin += c; });
+process.stdin.on("end", () => {
+  console.log(JSON.stringify({ type: "thread.started", thread_id: "t_e2e" }));
+  console.log(JSON.stringify({ type: "turn.started" }));
+  console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Make it 24 on Nexus, please." } }));
+  console.log(JSON.stringify({ type: "turn.completed" }));
+});
+`,
+      "utf8",
+    );
+    await chmod(stubBin, 0o755);
+
+    const hooksDirectory = resolve(process.cwd(), "../examples/hooks/voice-cleanup");
+    const service = await createGatewayHookService({
+      db: hookDb,
+      nexusHome: root,
+      hooksDirectory,
+      runner: new LocalCommandRunner({
+        environment: {
+          ...process.env,
+          VOICE_CLEANUP_CODEX_BIN: stubBin,
+        },
+      }),
+    });
+
+    try {
+      const evaluateBeforeSend = (message: HookMessage, evalId: string) =>
+        service.evaluateBeforeSend(message, evalId);
+
+      // 1. Voice-origin prompt is cleaned before enqueue and carries a verified Ed25519 receipt.
+      const voiceRes = await handleConversationPromptPost(
+        new Request("http://localhost/api/conversation/prompt", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-nexus-operator-token": "nx_op_conv_prompt",
+          },
+          body: JSON.stringify({
+            name: "vega",
+            text: "um make it 42 sorry 24 on nexus please",
+            metadata: {
+              origin: "voice",
+              voiceContext: { before: "Nexus: ", selection: "", after: "", cue: "sorry" },
+            },
+          }),
+        }),
+        {
+          env: { NEXUS_WEB_AUTH_MODE: "local" },
+          verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
+          commandIngress: { db, genCommandId: () => "cmd_voice_e2e" },
+          evaluateBeforeSend,
+        },
+      );
+      expect(voiceRes.status).toBe(201);
+      const voiceBody = await voiceRes.json();
+      expect(voiceBody.receipt.executedBy).toHaveLength(1);
+      expect(voiceBody.receipt.executedBy[0].hookId).toBe("voice-cleanup");
+      expect(
+        verifyHookExecution(voiceBody.receipt.executedBy[0], "before_send", service.signer.publicKey),
+      ).toBe(true);
+
+      const voiceRow = await db.execute("SELECT request_json FROM command_intents WHERE command_id = 'cmd_voice_e2e'");
+      expect(JSON.parse(String(voiceRow.rows[0]!.request_json))).toEqual({
+        name: "vega",
+        text: "Make it 24 on Nexus, please.",
+      });
+
+      // 2. Non-voice prompt passes through untouched with zero codex invocations.
+      const typedRes = await handleConversationPromptPost(
+        new Request("http://localhost/api/conversation/prompt", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-nexus-operator-token": "nx_op_conv_prompt",
+          },
+          body: JSON.stringify({
+            name: "vega",
+            text: "um keep typed text verbatim",
+          }),
+        }),
+        {
+          env: { NEXUS_WEB_AUTH_MODE: "local" },
+          verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
+          commandIngress: { db, genCommandId: () => "cmd_typed_e2e" },
+          evaluateBeforeSend,
+        },
+      );
+      expect(typedRes.status).toBe(201);
+      const typedRow = await db.execute("SELECT request_json FROM command_intents WHERE command_id = 'cmd_typed_e2e'");
+      expect(JSON.parse(String(typedRow.rows[0]!.request_json))).toEqual({
+        name: "vega",
+        text: "um keep typed text verbatim",
+      });
+
+      const { readFile } = await import("node:fs/promises");
+      const callsText = await readFile(markerFile, "utf8");
+      stubCalls = callsText.trim().split("\n").filter(Boolean).length;
+      expect(stubCalls).toBe(1);
+    } finally {
+      await service.close();
+      hookDb.close();
+      db.close();
+      await rm(root, { recursive: true, force: true });
     }
   });
 });
