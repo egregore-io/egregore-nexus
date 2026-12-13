@@ -458,3 +458,55 @@ async fn configured_resume_mismatch_wrong_root_unoffered_and_load_failure_are_fa
     ));
     assert!(!root.0.join("must-not-spawn").exists());
 }
+
+/// When `codex-acp` advertises `_meta.steering.supported = true` during `initialize`,
+/// `CodexAdapter` must expose `SteerCapability::NativeSteer` and delegate `steer_active_turn`
+/// over `_session/steering` without cancelling the active turn.
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_acp_adapter_advertises_and_routes_native_steer() {
+    let _lock = COMMAND_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::clear();
+    let dir = ResumeFixtureDir::new();
+    let steer_log = dir.0.join("steer.log");
+    let init_json = serde_json::json!({
+        "protocolVersion": 1,
+        "agentCapabilities": { "loadSession": true },
+        "_meta": { "steering": { "supported": true } }
+    })
+    .to_string();
+    let adapter = CodexAdapter::with_command_and_ctx(
+        HarnessCommand {
+            program: FAKE_HARNESS.to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![
+                ("FAKE_ACP_RAW_INITIALIZE".into(), init_json),
+                ("FAKE_ACP_STEER_MODE".into(), "injected".into()),
+                (
+                    "FAKE_ACP_STEER_LOG".into(),
+                    steer_log.to_string_lossy().into_owned(),
+                ),
+            ],
+        },
+        LaunchCtx::default(),
+    );
+    adapter.open_session().await.expect("open_session");
+
+    assert_eq!(
+        adapter.steer_capability(),
+        nexus_contracts::SteerCapability::NativeSteer,
+        "CodexAdapter must advertise NativeSteer when codex-acp reports _meta.steering.supported"
+    );
+    let outcome = adapter
+        .steer_active_turn("mid-turn steer payload".into())
+        .await
+        .expect("CodexAdapter::steer_active_turn must route _session/steering");
+    assert_eq!(outcome, nexus_agent::NativeSteerOutcome::Injected);
+    let logged = std::fs::read_to_string(&steer_log).expect("steer log written");
+    assert!(
+        logged.contains("mid-turn steer payload"),
+        "expected steer payload in log, got: {logged}"
+    );
+    adapter.kill().await;
+}
