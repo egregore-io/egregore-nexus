@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { createClient, type Client } from "@libsql/client";
 import { describe, expect, it, vi } from "vitest";
 import { migrateGatewayStore } from "@server/store/migrations";
