@@ -482,4 +482,129 @@ describe("POST /api/conversation/prompt", () => {
       text: "hello by name",
     });
   });
+
+  it("rejects non-object prompt metadata with 400", async () => {
+    const db = await makeCommandDb();
+    try {
+      for (const bad of ["voice", 42, ["voice"], null]) {
+        const res = await handleConversationPromptPost(
+          new Request("http://localhost/api/conversation/prompt", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-nexus-operator-token": "nx_op_conv_prompt",
+            },
+            body: JSON.stringify({ name: "target", text: "hello", metadata: bad }),
+          }),
+          {
+            env: { NEXUS_WEB_AUTH_MODE: "local" },
+            verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
+            commandIngress: { db },
+          },
+        );
+        expect(res.status).toBe(400);
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("runs before_send hook stage on prompts with metadata and enqueues the altered text", async () => {
+    const db = await makeCommandDb();
+    try {
+      const seen: Array<{ body: string; metadata: Record<string, unknown> }> = [];
+      const evaluateBeforeSend = vi.fn(async (message: { body: string; metadata: Record<string, unknown> }) => {
+        seen.push({ body: message.body, metadata: message.metadata });
+        if (message.metadata.origin === "voice") {
+          return {
+            action: "continue" as const,
+            message: { ...message, body: "Make it 24 on Nexus." },
+            executedBy: [
+              {
+                hookId: "voice-cleanup",
+                entrypoint: "voiceCleanupBeforeSend",
+                runtime: "node",
+                artifactDigest: "sha256:test",
+                invocationId: "hi_prompt_1",
+                outcome: "completed",
+                attestation: { algorithm: "ed25519" },
+              },
+            ],
+          };
+        }
+        return { action: "continue" as const, message, executedBy: [] };
+      });
+
+      const voiceRes = await handleConversationPromptPost(
+        new Request("http://localhost/api/conversation/prompt", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-nexus-operator-token": "nx_op_conv_prompt",
+          },
+          body: JSON.stringify({
+            name: "vega",
+            text: "um make it 42 sorry 24 on nexus",
+            metadata: {
+              origin: "voice",
+              voiceContext: { before: "Nexus: ", selection: "", after: "", cue: "sorry" },
+            },
+          }),
+        }),
+        {
+          env: { NEXUS_WEB_AUTH_MODE: "local" },
+          verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
+          commandIngress: { db, genCommandId: () => "cmd_voice_1" },
+          evaluateBeforeSend,
+        } as Parameters<typeof handleConversationPromptPost>[1],
+      );
+
+      expect(voiceRes.status).toBe(201);
+      const voicePayload = await voiceRes.json();
+      expect(voicePayload.receipt.executedBy).toHaveLength(1);
+      expect(voicePayload.receipt.executedBy[0].hookId).toBe("voice-cleanup");
+      expect(seen).toEqual([
+        {
+          body: "um make it 42 sorry 24 on nexus",
+          metadata: {
+            origin: "voice",
+            voiceContext: { before: "Nexus: ", selection: "", after: "", cue: "sorry" },
+          },
+        },
+      ]);
+
+      const rows = await db.execute("SELECT request_json FROM command_intents WHERE command_id = 'cmd_voice_1'");
+      expect(JSON.parse(String(rows.rows[0]!.request_json))).toEqual({
+        name: "vega",
+        text: "Make it 24 on Nexus.",
+      });
+
+      // Hook rejection returns 403 and enqueues nothing.
+      const rejectRes = await handleConversationPromptPost(
+        new Request("http://localhost/api/conversation/prompt", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-nexus-operator-token": "nx_op_conv_prompt",
+          },
+          body: JSON.stringify({ name: "vega", text: "blocked text" }),
+        }),
+        {
+          env: { NEXUS_WEB_AUTH_MODE: "local" },
+          verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
+          commandIngress: { db, genCommandId: () => "cmd_rejected_1" },
+          evaluateBeforeSend: async (message: unknown) => ({
+            action: "reject" as const,
+            message,
+            executedBy: [],
+          }),
+        } as Parameters<typeof handleConversationPromptPost>[1],
+      );
+      expect(rejectRes.status).toBe(403);
+      const rejectedRows = await db.execute("SELECT command_id FROM command_intents WHERE command_id = 'cmd_rejected_1'");
+      expect(rejectedRows.rows).toHaveLength(0);
+    } finally {
+      db.close();
+    }
+  });
 });
