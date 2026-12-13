@@ -9,13 +9,15 @@
 //!    (respecting operator `ApprovalMode` instead of hardcoding `off`, plus `approval_request`
 //!    brokering), and headed `pi` honestly reporting `"approval not observable"`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use nexus::daemon::hook_decisions::{
-    DecisionReplyPayload, DecisionReplyResult, HookDecisionBroker,
+    DecisionReplyPayload, DecisionReplyResult, HeadedScreenSurface, HookDecisionBroker,
+    ScreenApprovalTracker,
 };
+use nexus_harness_antigravity::native::approval::agy_screen_approval_detector;
 use nexus::daemon::opencode_plugin_bridge::{OpenCodePluginBridge, OpenCodePluginBridgeOptions};
 use nexus::harness_registry::pi_hook_capabilities;
 use nexus_contracts::events::WsEvent;
@@ -143,7 +145,7 @@ async fn broker_publishes_open_settled_and_expired_to_sys_permissions_channel() 
             .unwrap()
             .compatibility_store(),
     );
-    let broker = HookDecisionBroker::open(&dir.path().join("hook-decisions")).unwrap();
+    let broker = HookDecisionBroker::open(dir.path()).unwrap();
     broker.attach_consumer_bus_store(store.clone());
 
     // 1. Open -> published as "open" on sys.permissions
@@ -230,7 +232,7 @@ async fn broker_publishes_open_settled_and_expired_to_sys_permissions_channel() 
 #[tokio::test]
 async fn broker_central_auto_approve_covers_headed_missing_raw_input_and_operator_skip_all() {
     let dir = tempdir().unwrap();
-    let broker = HookDecisionBroker::open(&dir.path().join("hook-decisions")).unwrap();
+    let broker = HookDecisionBroker::open(dir.path()).unwrap();
 
     // A. Headed nexus-bus MCP tool is auto-approved centrally (not just HeadlessAcp)
     let headed_bus = sample_permission_request(
@@ -388,7 +390,7 @@ async fn headed_opencode_hermes_and_pi_approval_surfaces_and_acp_elicitation_cap
 
     // Bridge /permission end-to-end with HookDecisionBroker
     let dir = tempdir().unwrap();
-    let broker = HookDecisionBroker::open(&dir.path().join("hook-decisions")).unwrap();
+    let broker = HookDecisionBroker::open(dir.path()).unwrap();
     broker.attach_agent_approval_mode_lookup(Arc::new(|_| Some(ApprovalMode::SkipAll)));
     let bridge = OpenCodePluginBridge::start(
         SessionId("s_oc_perm".into()),
@@ -490,7 +492,7 @@ async fn e2e_guard_all_harnesses_publish_globally_without_open_chat_and_settle_o
             .unwrap()
             .compatibility_store(),
     );
-    let broker = HookDecisionBroker::open(&dir.path().join("hook-decisions")).unwrap();
+    let broker = HookDecisionBroker::open(dir.path()).unwrap();
     broker.attach_consumer_bus_store(store.clone());
     // Toggled OFF so every harness must surface globally for operator Allow.
     broker.set_auto_approve_default_on(false);
@@ -580,5 +582,161 @@ async fn e2e_guard_all_harnesses_publish_globally_without_open_chat_and_settle_o
     assert!(
         err.is_err(),
         "non-human-operator / agent self-toggle of autoApprovePermissions must be refused at store layer"
+    );
+}
+
+struct MockHeadedAgySurface {
+    screen: Mutex<String>,
+    writes: Mutex<Vec<Vec<u8>>>,
+}
+
+impl MockHeadedAgySurface {
+    fn new(initial: &str) -> Arc<Self> {
+        Arc::new(Self {
+            screen: Mutex::new(initial.to_string()),
+            writes: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn take_writes(&self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut *self.writes.lock().unwrap())
+    }
+}
+
+impl HeadedScreenSurface for MockHeadedAgySurface {
+    fn screen_contents(&self) -> String {
+        self.screen.lock().unwrap().clone()
+    }
+
+    fn write_terminal_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        self.writes.lock().unwrap().push(bytes.to_vec());
+        Ok(())
+    }
+}
+
+/// Permanent E2E regression guard for headed screen-detected approvals (`agy`):
+/// - With central auto-approve ON, `open_headed_screen_approval_with_cwd` delivers the
+///   keystroke directly through `HeadedScreenSurface`, publishes a `settled` (`resolvedBy: "policy"`)
+///   event on `sys.permissions` for audit, and emits NO `open` card to Lens / Needs You.
+/// - With auto-approve toggled OFF for the agent, no keystroke is sent and an `open` card
+///   reaches `sys.permissions` / Needs You until answered via the single broker path.
+#[tokio::test]
+async fn e2e_guard_headed_agy_screen_approval_respects_central_auto_approve_policy() {
+    const AGY_BASH_PROMPT: &str = "\n  • Bash(cargo test --offline)\n    Command requires approval\n\n  self needs approval for Bash\n  ctrl+k approve · alt+j manage\n";
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(
+        DaemonStore::open(dir.path().join("identity.db").to_str().unwrap())
+            .await
+            .unwrap()
+            .compatibility_store(),
+    );
+    let broker = HookDecisionBroker::open(dir.path()).unwrap();
+    broker.attach_consumer_bus_store(store.clone());
+    broker.set_auto_approve_default_on(true);
+    broker.attach_agent_auto_approve_lookup(Arc::new(|agent_id| {
+        (agent_id == "a_agy_headed_off").then_some(false)
+    }));
+
+    // 1. Auto-approve ON: headed agy settles via keystroke with NO open card.
+    let surface_on = MockHeadedAgySurface::new(AGY_BASH_PROMPT);
+    let mut tracker_on = ScreenApprovalTracker::new(
+        broker.clone(),
+        "a_agy_headed_on".to_string(),
+        "s_agy_headed_on".to_string(),
+        "s_agy_headed_on".to_string(),
+        surface_on.clone(),
+        agy_screen_approval_detector(),
+    );
+    tracker_on.poll_once().await;
+    // Polling again on the same unchanged screen frame must NOT send duplicate keystrokes.
+    tracker_on.poll_once().await;
+
+    assert_eq!(
+        surface_on.take_writes(),
+        vec![vec![0x0b]],
+        "headed agy with auto-approve ON must deliver Ctrl+K exactly once"
+    );
+    assert!(
+        broker.open_pending_all().is_empty(),
+        "headed agy with auto-approve ON must not leave an open approval card"
+    );
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let events_on = read_sys_permissions(&store).await;
+    assert!(
+        !events_on
+            .iter()
+            .any(|ev| ev["agentId"] == "a_agy_headed_on" && ev["event"] == "open"),
+        "headed agy with auto-approve ON must NOT emit an open card on sys.permissions: {events_on:?}"
+    );
+    assert!(
+        events_on.iter().any(|ev| {
+            ev["agentId"] == "a_agy_headed_on"
+                && ev["event"] == "settled"
+                && ev["settlement"]["resolvedBy"] == "policy"
+                && ev["settlement"]["optionId"] == "allow_once"
+        }),
+        "headed agy with auto-approve ON must publish a settled(policy) audit event on sys.permissions: {events_on:?}"
+    );
+    let audit_log =
+        std::fs::read_to_string(dir.path().join("hook-decisions/decision_audit.jsonl")).unwrap();
+    assert!(
+        audit_log.contains("\"answeredBy\":\"policy:auto-approve\"")
+            && audit_log.contains("\"state\":\"response_written_locally\""),
+        "decision_audit.jsonl must record policy:auto-approve local write: {audit_log}"
+    );
+
+    // 2. Auto-approve OFF: headed agy reaches Needs You (open card on sys.permissions) with no auto keystroke.
+    let surface_off = MockHeadedAgySurface::new(AGY_BASH_PROMPT);
+    let mut tracker_off = ScreenApprovalTracker::new(
+        broker.clone(),
+        "a_agy_headed_off".to_string(),
+        "s_agy_headed_off".to_string(),
+        "s_agy_headed_off".to_string(),
+        surface_off.clone(),
+        agy_screen_approval_detector(),
+    );
+    tracker_off.poll_once().await;
+
+    assert!(
+        surface_off.take_writes().is_empty(),
+        "headed agy with auto-approve OFF must NOT auto-write keystrokes"
+    );
+    let open = broker.open_pending_for_session("s_agy_headed_off");
+    assert_eq!(open.len(), 1, "headed agy with auto-approve OFF must open one pending card");
+    let req_id = open[0].request_id.clone();
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let events_off = read_sys_permissions(&store).await;
+    assert!(
+        events_off.iter().any(|ev| {
+            ev["agentId"] == "a_agy_headed_off"
+                && ev["event"] == "open"
+                && ev["requestId"] == req_id
+                && ev["harness"] == "agy"
+        }),
+        "headed agy with auto-approve OFF must emit an open card on sys.permissions: {events_off:?}"
+    );
+
+    // Operator Allow settles the card and writes Ctrl+K to the surface.
+    let reply = broker
+        .respond_from_lens(
+            "s_agy_headed_off",
+            &req_id,
+            DecisionReplyPayload::Permission {
+                runtime_id: "s_agy_headed_off".to_string(),
+                outcome: json!({ "outcome": "selected", "optionId": "allow_once" }),
+            },
+        )
+        .await;
+    assert!(
+        matches!(reply, DecisionReplyResult::Settled(_)),
+        "operator Allow must settle headed agy card, got {reply:?}"
+    );
+    assert_eq!(
+        surface_off.take_writes(),
+        vec![vec![0x0b]],
+        "operator Allow must deliver Ctrl+K to headed agy surface"
     );
 }
