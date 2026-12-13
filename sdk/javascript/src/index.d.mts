@@ -347,3 +347,123 @@ export class Mcp {
    * Transient registration failures are retried with 1-30 s backoff for about 5 minutes. */
   serve(providerId: string, options?: McpServeOptions): Promise<void>;
 }
+
+// ── IM Adapter SDK (transport protocol v2) ──
+export const TRANSPORT_PROTOCOL_V2: 2;
+export const TRANSPORT_MAX_FRAME_BYTES: 65536;
+export type ImDeliveryOutcome =
+  | { readonly kind: 'receipt'; readonly externalMessageId: string }
+  | { readonly kind: 'retry'; readonly reason: string; readonly retryAfterMs?: number }
+  | { readonly kind: 'uncertain'; readonly reason: string }
+  | { readonly kind: 'reject'; readonly reason: string };
+export function imReceipt(externalMessageId: string): ImDeliveryOutcome;
+export function imRetry(reason: string, retryAfterMs?: number): ImDeliveryOutcome;
+export function imUncertain(reason: string): ImDeliveryOutcome;
+export function imReject(reason: string): ImDeliveryOutcome;
+export interface ImAdapterContext {
+  readonly account: Readonly<Record<string, unknown>> | null;
+  readonly config: Readonly<Record<string, unknown>>;
+  readonly credentials: Readonly<Record<string, string>>;
+  readonly since: number;
+  readonly generation: unknown;
+  setHealth(state: 'connecting' | 'ready' | 'degraded' | 'needs_auth' | 'stopped', opts?: { reason?: string; self?: Record<string, unknown> }): void;
+  emitMessage(msg: {
+    ingressId: string;
+    external: { userId: string; displayName?: string };
+    chatId: string;
+    text: string;
+    roomKind?: 'channel' | 'group' | 'dm';
+    threadRef?: string;
+    sentAt?: number;
+    mentionsSelf?: boolean;
+  }): void;
+  log(level: string, message: string): void;
+}
+export interface ImAdapterHandlers {
+  connect?: (ctx: ImAdapterContext) => unknown;
+  send?: (delivery: Readonly<Record<string, unknown>>, ctx: ImAdapterContext) => ImDeliveryOutcome | string | Promise<ImDeliveryOutcome | string>;
+  rooms?: (ctx: ImAdapterContext) => unknown[] | Promise<unknown[]>;
+  members?: (room: string, ctx: ImAdapterContext) => unknown[] | Promise<unknown[]>;
+  ensureRoom?: (threadName: string, ctx: ImAdapterContext) => string | Promise<string>;
+}
+export class ImAdapter {
+  constructor(handlers?: ImAdapterHandlers, io?: { input?: NodeJS.ReadableStream; output?: NodeJS.WritableStream });
+  run(): Promise<void>;
+  stop(): Promise<void>;
+}
+export function createImAdapter(handlers?: ImAdapterHandlers, io?: { input?: NodeJS.ReadableStream; output?: NodeJS.WritableStream }): ImAdapter;
+
+// ── Declarative SDK Hooks (layers x tiers + explicit blocking hooks) ──
+export type HookLayer = 'bus' | 'tool_calls' | 'model_traffic';
+export type HookTier = 'observe' | 'annotate' | 'alter' | 'block';
+export type HookBlockLevel = 'local' | 'proxy';
+export type HookOnFailure = 'fail_open' | 'fail_closed';
+export type KnownHarness = 'claude' | 'codex' | 'antigravity' | 'opencode' | 'hermes' | 'pi';
+export const HOOK_LAYERS: readonly HookLayer[];
+export const HOOK_TIERS: readonly HookTier[];
+export const BLOCK_LEVELS: readonly HookBlockLevel[];
+export const ON_FAILURE_MODES: readonly HookOnFailure[];
+export const KNOWN_HARNESSES: readonly KnownHarness[];
+export const CAPABILITY_TABLE: Readonly<Record<KnownHarness, Readonly<Record<HookLayer, { readonly tiers: readonly HookTier[]; readonly block: readonly HookBlockLevel[] }>>>>;
+export class UnsupportedHookCombinationError extends Error {}
+export function getCapabilities(harness?: KnownHarness | null): Record<string, unknown>;
+export function validateHookSpec(spec: {
+  layer: HookLayer;
+  tier: HookTier;
+  block?: HookBlockLevel | null;
+  harness?: KnownHarness | null;
+  onFailure?: HookOnFailure | null;
+}): HookOnFailure;
+export function supportsHook(harness: KnownHarness, layer: HookLayer, tier: HookTier, block?: HookBlockLevel | null): boolean;
+export const ModelTrafficDecision: {
+  pass(): { readonly decision: 'pass'; readonly synthetic: false };
+  annotate(metadata: Record<string, unknown>): { readonly decision: 'annotate'; readonly metadata: Readonly<Record<string, unknown>>; readonly synthetic: false };
+  alterRequest(edits: readonly Record<string, unknown>[], opts?: { stripMarkers?: readonly string[] }): { readonly decision: 'edit'; readonly edits: readonly Readonly<Record<string, unknown>>[]; readonly stripMarkers: readonly string[]; readonly synthetic: false };
+  blockApi(reasonCode: string, message?: string): { readonly decision: 'deny'; readonly reasonCode: string; readonly message: string; readonly synthetic: false };
+  blockSynthetic(body: unknown, reasonCode?: string): { readonly decision: 'synthetic'; readonly reasonCode: string; readonly synthetic: true; readonly syntheticBody: unknown };
+};
+export interface HookRegistrationSpec {
+  layer: HookLayer;
+  tier: HookTier;
+  block?: HookBlockLevel | null;
+  harness?: KnownHarness | null;
+  onFailure?: HookOnFailure | null;
+  hookId?: string;
+}
+export interface HookRegistration {
+  readonly hookId: string;
+  readonly layer: HookLayer;
+  readonly tier: HookTier;
+  readonly block: HookBlockLevel | null;
+  readonly harness: KnownHarness | null;
+  readonly onFailure: HookOnFailure;
+  readonly requiresApproval: boolean;
+  readonly callback: (...args: unknown[]) => unknown;
+}
+export class HookRegistry {
+  register(spec: HookRegistrationSpec, callback: (...args: unknown[]) => unknown): HookRegistration;
+  list(layer?: HookLayer | null): HookRegistration[];
+  clear(): void;
+  exportManifest(): { schemaVersion: 1; hooks: Omit<HookRegistration, 'callback'>[]; capabilities: Record<string, unknown> };
+}
+export function registerHook(spec: HookRegistrationSpec, callback: (...args: unknown[]) => unknown, registry?: HookRegistry): HookRegistration;
+export function busHook(spec: Omit<HookRegistrationSpec, 'layer'>, callback: (...args: unknown[]) => unknown, registry?: HookRegistry): HookRegistration;
+export function toolHook(spec: Omit<HookRegistrationSpec, 'layer'>, callback: (...args: unknown[]) => unknown, registry?: HookRegistry): HookRegistration;
+export function modelHook(spec: Omit<HookRegistrationSpec, 'layer'>, callback: (...args: unknown[]) => unknown, registry?: HookRegistry): HookRegistration;
+export function exportHookManifest(registry?: HookRegistry): { schemaVersion: 1; hooks: Omit<HookRegistration, 'callback'>[]; capabilities: Record<string, unknown> };
+export function createHookVerdictReceipt(input: {
+  hookId: string;
+  layer: HookLayer;
+  tier: HookTier;
+  block?: HookBlockLevel | null;
+  decision: string;
+  synthetic?: boolean;
+  reasonCode?: string | null;
+  metadata?: Record<string, unknown>;
+}): Readonly<Record<string, unknown>>;
+export class ProxyHookClient {
+  constructor(controlUrl: string, controlKey: Buffer | Uint8Array, options?: { timeoutMs?: number });
+  setTurnBoundary(params: { bindingId: string; runtimeId: string; incarnation: number; turnId: string; phase: 'start' | 'end' }): Promise<Record<string, unknown>>;
+  queueTurnInjection(params: { editId: string; bindingId: string; turnId: string; content: string; scope?: 'turn' | 'once'; expiresAtMs?: number }): Promise<Record<string, unknown>>;
+  getEditReceipt(params: { bindingId: string; turnId: string; editId: string }): Promise<Record<string, unknown>>;
+}

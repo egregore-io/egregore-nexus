@@ -25,6 +25,28 @@ is diagnostic stderr, not protocol output. Gateway bounds and drains diagnostics
 """
 
 from .events import HookEvent, HookResult
+from .policy import (
+    BLOCK_LEVELS,
+    CAPABILITY_TABLE,
+    HOOK_LAYERS,
+    HOOK_TIERS,
+    KNOWN_HARNESSES,
+    ON_FAILURE_MODES,
+    HookRegistration,
+    HookRegistry,
+    HookVerdictReceipt,
+    ModelTrafficDecision,
+    ProxyHookClient,
+    UnsupportedHookCombinationError,
+    bus_hook,
+    export_hook_manifest,
+    get_capabilities,
+    hook,
+    model_hook,
+    supports_hook,
+    tool_hook,
+    validate_hook_spec,
+)
 
 _callbacks = {}
 
@@ -46,4 +68,12 @@ def output_hook(callback):
     return _register('agent.output', callback)
 
 
-__all__ = ['HookEvent', 'HookResult', 'input_hook', 'output_hook']
+__all__ = [
+    'HookEvent', 'HookResult', 'input_hook', 'output_hook',
+    'BLOCK_LEVELS', 'CAPABILITY_TABLE', 'HOOK_LAYERS', 'HOOK_TIERS',
+    'KNOWN_HARNESSES', 'ON_FAILURE_MODES', 'HookRegistration', 'HookRegistry',
+    'HookVerdictReceipt', 'ModelTrafficDecision', 'ProxyHookClient',
+    'UnsupportedHookCombinationError', 'bus_hook', 'export_hook_manifest',
+    'get_capabilities', 'hook', 'model_hook', 'supports_hook', 'tool_hook',
+    'validate_hook_spec',
+]

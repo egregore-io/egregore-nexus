@@ -25,6 +25,27 @@ export {
   TRANSPORT_PROTOCOL_V2,
   TRANSPORT_MAX_FRAME_BYTES,
 } from './im.mjs';
+export {
+  HOOK_LAYERS,
+  HOOK_TIERS,
+  BLOCK_LEVELS,
+  ON_FAILURE_MODES,
+  KNOWN_HARNESSES,
+  CAPABILITY_TABLE,
+  UnsupportedHookCombinationError,
+  getCapabilities,
+  validateHookSpec,
+  supportsHook,
+  ModelTrafficDecision,
+  createHookVerdictReceipt,
+  HookRegistry,
+  registerHook,
+  busHook,
+  toolHook,
+  modelHook,
+  exportHookManifest,
+  ProxyHookClient,
+} from './hooks.mjs';
 
 /** A non-success Gateway answer. `code` and `remoteMessage` come from the Gateway's
  * `{"error": {"code", "message"}}` body when it has one, else they are undefined. */
