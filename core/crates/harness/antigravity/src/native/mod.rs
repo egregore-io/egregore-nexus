@@ -13,4 +13,5 @@ pub mod forwarder;
 pub mod input_queue;
 pub mod model_reporting;
 pub mod model_selection;
+pub mod rewind;
 pub mod transcript;

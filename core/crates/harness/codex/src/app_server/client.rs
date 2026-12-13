@@ -15,7 +15,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::jsonrpc::{CodexRpcError, JsonRpc, Notification, REQUEST_TIMEOUT};
 use super::policy::CodexPolicy;
 use super::protocol::{
-    initialize_params, method, thread_archive_params, thread_compact_params,
+    initialize_params, method, thread_archive_params, thread_compact_params, thread_fork_params,
     thread_loaded_list_params, thread_read_metadata_params, thread_read_saved_params,
     thread_resume_params_with_config,
     thread_start_params_with_config, thread_unarchive_params, turn_interrupt_params,
@@ -830,6 +830,26 @@ impl CodexAppServerClient {
         )
         .await?;
         Ok(())
+    }
+
+    /// Non-destructively fork a Codex thread up to an optional `last_turn_id` (T-529).
+    ///
+    /// Sends `thread/fork { threadId, lastTurnId? }` and returns the newly minted `threadId`,
+    /// leaving the original thread untouched and resumable.
+    pub async fn thread_fork(
+        &self,
+        thread_id: &str,
+        last_turn_id: Option<&str>,
+    ) -> Result<String, CodexRpcError> {
+        let result = self
+            .request_mutation(
+                method::THREAD_FORK,
+                thread_fork_params(thread_id, last_turn_id),
+            )
+            .await?;
+        thread_id_from_result(&result).ok_or_else(|| {
+            CodexRpcError::Decode(format!("thread/fork response missing thread.id: {result}"))
+        })
     }
 
     /// Interrupt a running turn.

@@ -1785,6 +1785,8 @@ impl AppState {
         }
         state["version"] = serde_json::json!(1);
         state["binding"] = before;
+        super::services::session_history::enrich_acp_state(self, &req.agent_id, &session, &mut state)
+            .await;
         Ok(state)
     }
 
@@ -1828,8 +1830,17 @@ impl AppState {
                 message: "expected sessionId, modelId and optional effort".into(),
             })?;
         }
-        let call = self.agent.acp_call(&session, &req.method, req.params);
-        let response = if req.method == nexus_contracts::headed_models::QUEUE_MODEL_SWITCH {
+        let response = if super::services::session_history::is_history_method(&req.method) {
+            super::services::session_history::execute_history_call(
+                self,
+                caller,
+                &req.agent_id,
+                &session,
+                &req.method,
+                req.params,
+            )
+            .await?
+        } else if req.method == nexus_contracts::headed_models::QUEUE_MODEL_SWITCH {
             use super::services::acp_session::{configure_check, MODEL_SWITCH_CHECK};
             let check = configure_check(
                 self,
@@ -1838,9 +1849,10 @@ impl AppState {
                 session.clone(),
                 grant,
             );
+            let call = self.agent.acp_call(&session, &req.method, req.params);
             MODEL_SWITCH_CHECK.scope(check, call).await?
         } else {
-            call.await?
+            self.agent.acp_call(&session, &req.method, req.params).await?
         };
         let after = binding(&self.store, &req.agent_id, &session).await?;
         if before != after {

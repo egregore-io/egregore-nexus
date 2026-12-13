@@ -8,6 +8,7 @@ pub mod bridge;
 pub mod codec;
 pub mod compaction;
 pub mod content;
+pub mod fork;
 pub mod forwarder;
 pub mod hook_adapter;
 pub mod hooks;
