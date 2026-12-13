@@ -57,6 +57,10 @@ import {
 } from "./diagnostics";
 import { HOOK_EVENTS } from "./events";
 import { AgentEventHook, agentHookConfig } from "./agentEventHook";
+import {
+  ToolCallsHookDispatcher,
+  type ToolCallAgentMeta,
+} from "./toolCalls";
 import type { PersistentProcessRunnerOptions } from "./persistentProcessRunner";
 import type { HotCacheStore } from "../recording/hotCacheSqlite";
 import { getGatewayHotCache } from "../recording/hotCacheRuntime";
@@ -104,6 +108,7 @@ export class GatewayHookService {
   #closeRegistryListener?: () => void;
   #closed = false;
   #closeAgentHook?: () => void;
+  #closeToolCallsAgentHook?: () => void;
   #receiptRetry: Promise<number> = Promise.resolve(0);
   #outboundFanout?: SessionFanoutHub;
   #outboundStart?: Promise<void>;
@@ -118,10 +123,12 @@ export class GatewayHookService {
     private readonly agentOutput?: AgentEventHook,
     readonly blockingGate?: BlockingOutboundGate,
     readonly verdictStore?: HookVerdictStore,
+    readonly toolCallsDispatcher?: ToolCallsHookDispatcher,
   ) {}
 
   async start(): Promise<void> {
     await this.receiptProcessor.start();
+    await this.toolCallsDispatcher?.start();
     if (this.blockingGate) {
       await this.blockingGate.start();
     }
@@ -131,10 +138,14 @@ export class GatewayHookService {
         () => { process.stderr.write("[gateway:agent-hook] invocation unavailable\n"); });
     }
     this.#closeRegistryListener = this.registry.onReload((reload) => {
-      if (reload.activated) this.#registerBridge();
+      if (reload.activated) {
+        this.#registerBridge();
+        this.#syncToolCallsAgentHook();
+      }
     });
     await this.registry.start();
     if (!this.#closeBridge) this.#registerBridge();
+    this.#syncToolCallsAgentHook();
     await this.connection?.ready;
     this.#receiptRetry = this.receiptProcessor.retryPending().catch((error) => {
       process.stderr.write(`Gateway hook receipt retry failed: ${String(error)}\n`);
@@ -271,6 +282,8 @@ export class GatewayHookService {
     await attempt(() => this.#outboundFanout?.detachOutboundGate());
     await attempt(() => this.#outboundFanout?.detachHotCache());
     await attempt(() => this.blockingGate?.close());
+    await attempt(() => { this.#closeToolCallsAgentHook?.(); this.#closeToolCallsAgentHook = undefined; });
+    await attempt(() => this.toolCallsDispatcher?.close());
     await attempt(() => { this.#closeAgentHook?.(); this.#closeAgentHook = undefined; });
     await attempt(() => this.agentOutput?.close());
     await attempt(() => { this.#closeBridge?.(); this.#closeBridge = undefined; });
@@ -305,6 +318,28 @@ export class GatewayHookService {
     }
     return [...active].sort();
   }
+
+  #syncToolCallsAgentHook(): void {
+    if (this.#closed || !this.toolCallsDispatcher) return;
+    const wantsDirect =
+      !this.agentOutput &&
+      !process.env.NEXUS_RECORDING_ROOT &&
+      this.toolCallsDispatcher.hasEnabledHooks();
+    if (wantsDirect && !this.#closeToolCallsAgentHook && this.connection?.registerAgentHook) {
+      try {
+        this.#closeToolCallsAgentHook = this.connection.registerAgentHook(
+          (event) => this.toolCallsDispatcher!.observeAgentHookEvent(event),
+          () => {},
+        );
+      } catch {
+        // Another consumer (e.g. PACT recording) already owns registerAgentHook;
+        // ToolCallsHookDispatcher will receive events via the shared HotCacheStore.
+      }
+    } else if (!wantsDirect && this.#closeToolCallsAgentHook) {
+      this.#closeToolCallsAgentHook();
+      this.#closeToolCallsAgentHook = undefined;
+    }
+  }
 }
 
 export async function createGatewayHookService(
@@ -319,8 +354,9 @@ export async function createGatewayHookService(
   const signer = await HookSigner.loadOrCreate(join(options.nexusHome, "gateway", "keys"));
   const auditStore = new HookAuditStore(options.db);
   const observer = auditObserver(auditStore);
+  const rawRunner = options.runner ?? new LocalCommandRunner();
   const runner = new AttestedHookRunner(
-    options.runner ?? new LocalCommandRunner(),
+    rawRunner,
     auditStore,
     signer,
     now,
@@ -330,6 +366,51 @@ export async function createGatewayHookService(
     runner,
     observer,
     now,
+  });
+  const metaCache = new Map<string, { at: number; meta: ToolCallAgentMeta | undefined }>();
+  const resolveAgentMeta = async (agentId: string, sessionId: string): Promise<ToolCallAgentMeta | undefined> => {
+    const key = `${agentId}\0${sessionId}`;
+    const cached = metaCache.get(key);
+    const ts = now();
+    if (cached && ts - cached.at < 30_000) return cached.meta;
+    let meta: ToolCallAgentMeta | undefined;
+    try {
+      const idRes = agentId
+        ? await options.db.execute({
+            sql: "SELECT name FROM identities WHERE agent_id = ? LIMIT 1",
+            args: [agentId],
+          })
+        : undefined;
+      const rtRes = sessionId
+        ? await options.db.execute({
+            sql: "SELECT harness, cwd FROM runtime_descriptors WHERE session_id = ? OR agent_id = ? ORDER BY updated_at DESC LIMIT 1",
+            args: [sessionId, agentId],
+          })
+        : undefined;
+      const nameRow = idRes?.rows[0];
+      const rtRow = rtRes?.rows[0];
+      const agentName = typeof nameRow?.name === "string" && nameRow.name.trim() ? nameRow.name.trim() : undefined;
+      const harness = typeof rtRow?.harness === "string" && rtRow.harness.trim() ? rtRow.harness.trim() : undefined;
+      const cwd = typeof rtRow?.cwd === "string" && rtRow.cwd.trim() ? rtRow.cwd.trim() : undefined;
+      if (agentName || harness || cwd) {
+        meta = { ...(agentName ? { agentName } : {}), ...(harness ? { harness } : {}), ...(cwd ? { cwd } : {}) };
+      }
+    } catch {
+      meta = undefined;
+    }
+    if (metaCache.size >= 512) {
+      const oldest = metaCache.keys().next().value;
+      if (oldest !== undefined) metaCache.delete(oldest);
+    }
+    metaCache.set(key, { at: ts, meta });
+    return meta;
+  };
+  const toolCallsDispatcher = new ToolCallsHookDispatcher({
+    snapshot: () => registry.snapshot(),
+    runner: rawRunner,
+    ...(options.hotCache ? { hotCache: options.hotCache } : {}),
+    now,
+    resolveAgentMeta,
   });
   const receiptProcessor = new AfterReceiptProcessor(options.db, {
     execute: (request) => executeAfterReceipt(engine, request),
@@ -354,6 +435,7 @@ export async function createGatewayHookService(
     options.agentOutput ? new AgentEventHook(options.agentOutput) : undefined,
     options.blockingGate,
     verdictStore,
+    toolCallsDispatcher,
   );
   try {
     await service.start();
