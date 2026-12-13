@@ -4,6 +4,7 @@
 // "operator must be a member"). The HTTP receipt confirms durable acceptance;
 // turn execution and the reply continue over the agent-session observe lane
 // (`/api/agui/observe?session=...`).
+import { randomUUID } from "node:crypto";
 import type { Client } from "@libsql/client";
 
 import {
@@ -34,7 +35,10 @@ import {
   isLocalOperatorWebAuthMode,
   webAuthModeFromEnv,
 } from "@server/auth/webAuthMode";
-import { Tier } from "@shared/types";
+import { Tier, type HookExecutedBy, type HookMessage } from "@shared/types";
+import type { BeforeSendOutcome } from "@server/hooks/eventAdapter";
+import { isPlainObject } from "@server/hooks/merge";
+import { getActiveGatewayHookService } from "@server/hooks/service";
 import {
   handleConversationQueueGet,
   handleConversationQueuePost,
@@ -79,6 +83,11 @@ interface ConversationPromptDeps {
   peerAuth?: PeerHomeAuthorizedContext;
   /** Optional verifier for daemon-minted `nx_op_...` operator tokens. */
   verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
+  /** Optional `before_send` hook evaluator for prompt ingress (defaults to active GatewayHookService). */
+  evaluateBeforeSend?: (
+    message: HookMessage,
+    evaluationId: string,
+  ) => Promise<BeforeSendOutcome>;
 }
 
 /** Submit a typed switch with the same credentials, scope, ACL and exact binding as the picker. */
@@ -180,6 +189,7 @@ export async function handleConversationPromptPost(
     node?: string;
     text?: string;
     clientMessageId?: string;
+    metadata?: unknown;
     delivery?: unknown;
     modelSelection?: unknown;
   };
@@ -197,8 +207,16 @@ export async function handleConversationPromptPost(
       return json({ error: `${option} is not supported by this prompt endpoint` }, 400);
     }
   }
+  if (body.metadata !== undefined && !isPlainObject(body.metadata)) {
+    return json({ error: "metadata must be a JSON object" }, 400);
+  }
+  const promptMetadata: Record<string, unknown> = isPlainObject(body.metadata)
+    ? body.metadata
+    : {};
   const targetName = body.name ?? body.agentId;
   if (!targetName || !body.text) return json({ error: "name and text are required" }, 400);
+  let promptText = body.text;
+  let executedBy: readonly HookExecutedBy[] = [];
   const hasRemoteHint =
     body.node !== undefined ||
     Boolean(typeof body.name === "string" && body.name && parseQualifiedRemoteAddress(body.name));
@@ -281,6 +299,34 @@ export async function handleConversationPromptPost(
     const scopeDenied = deviceScopeFailureResponse(identity, "message");
     if (scopeDenied) return scopeDenied;
 
+    const evaluator =
+      deps.evaluateBeforeSend ??
+      (await getActiveGatewayHookService().then((service) =>
+        service ? (message: HookMessage, evalId: string) => service.evaluateBeforeSend(message, evalId) : undefined,
+      ));
+    if (evaluator) {
+      const hookMessage: HookMessage = {
+        sender: {
+          name: identity.name || "operator",
+          ...(identity.agentId ? { agentId: identity.agentId } : {}),
+        },
+        target: {
+          verb: "dm",
+          name: targetName,
+          ...(body.agentId ? { agentId: body.agentId } : {}),
+        },
+        body: promptText,
+        mention: [],
+        metadata: promptMetadata,
+      };
+      const outcome = await evaluator(hookMessage, `he_prompt_${randomUUID()}`);
+      if (outcome.action === "reject") {
+        return json({ error: "prompt rejected by hook" }, 403);
+      }
+      promptText = outcome.message.body;
+      executedBy = outcome.executedBy;
+    }
+
     const db = await Promise.resolve()
       .then(() => (deps.canonicalDb ?? getGatewayStore)())
       .catch(() => undefined);
@@ -321,7 +367,7 @@ export async function handleConversationPromptPost(
           remoteLookup.target,
           originAuth.peerCaller,
           {
-            text: body.text,
+            text: promptText,
             clientMessageId: body.clientMessageId,
           },
         );
@@ -335,7 +381,7 @@ export async function handleConversationPromptPost(
       {
         ...target,
         ...(observedRuntimeId ? { expectedRuntimeId: observedRuntimeId } : {}),
-        text: body.text,
+        text: promptText,
         ...(body.clientMessageId ? { clientMessageId: body.clientMessageId } : {}),
       },
       identity ?? undefined,
@@ -359,6 +405,7 @@ export async function handleConversationPromptPost(
         state: queueState(queued.status),
         revision: queued.revision,
         seq: queued.seq,
+        ...(executedBy.length > 0 ? { executedBy: [...executedBy] } : {}),
       },
     }, 201, observedHeaders);
   } catch (err) {

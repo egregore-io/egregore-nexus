@@ -4922,6 +4922,13 @@ function normalizeInputFrame(frame) {
   const text = stringField(frame.text);
   if (!mode) throw new Error("input.mode must be session or bus");
   if (!text) throw new Error("input.text is required");
+  let metadata;
+  if (frame.metadata !== undefined) {
+    if (!frame.metadata || typeof frame.metadata !== "object" || Array.isArray(frame.metadata)) {
+      throw new Error("input.metadata must be a JSON object");
+    }
+    metadata = frame.metadata;
+  }
   if (mode === "session") {
     rejectUnsupportedIntent(frame);
     const target = normalizeSessionTarget(frame.target);
@@ -4930,6 +4937,7 @@ function normalizeInputFrame(frame) {
       target,
       text,
       clientMessageId: stringField(frame.clientMessageId),
+      ...(metadata ? { metadata } : {}),
     };
   }
   return {
@@ -4937,6 +4945,7 @@ function normalizeInputFrame(frame) {
     target: normalizeBusTarget(frame.target),
     text,
     clientMessageId: stringField(frame.clientMessageId),
+    ...(metadata ? { metadata } : {}),
   };
 }
 
@@ -5008,6 +5017,7 @@ function defaultSessionInput(deps) {
         ...(target.node ? { node: target.node } : {}),
         text: input.text,
         ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
+        ...(input.metadata ? { metadata: input.metadata } : {}),
       }),
     );
   };
@@ -5024,6 +5034,7 @@ function defaultBusInput(deps) {
           to: input.target,
           body: input.text,
           ...(input.clientMessageId ? { idempotencyKey: input.clientMessageId } : {}),
+          ...(input.metadata ? { metadata: input.metadata } : {}),
         },
         input.clientMessageId,
       ),
@@ -5045,6 +5056,7 @@ function defaultSteerInput(deps) {
         ...(target.node ? { node: target.node } : {}),
         text: input.text,
         ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
+        ...(input.metadata ? { metadata: input.metadata } : {}),
       }),
     );
   };

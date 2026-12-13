@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -5,6 +6,7 @@ import type { Client } from "@libsql/client";
 import type {
   HookAfterReceiptRequest,
   HookExecutedBy,
+  HookMessage,
 } from "@shared/types";
 
 import {
@@ -28,7 +30,11 @@ import {
   type HookPipelineObserver,
   type HookRunner,
 } from "./engine";
-import { createAfterReceiptAdapter } from "./eventAdapter";
+import {
+  createAfterReceiptAdapter,
+  createBeforeSendAdapter,
+  type BeforeSendOutcome,
+} from "./eventAdapter";
 import { LocalCommandRunner } from "./localCommandRunner";
 import { isPlainObject } from "./merge";
 import { HookRegistry } from "./registry";
@@ -166,6 +172,19 @@ export class GatewayHookService {
 
   afterReceipt(event: CanonicalProjectionEvent): Promise<unknown> {
     return this.receiptProcessor.accept(event);
+  }
+
+  async evaluateBeforeSend(
+    message: HookMessage,
+    evaluationId = `he_prompt_${randomUUID()}`,
+  ): Promise<BeforeSendOutcome> {
+    if (this.registry.hooksFor("before_send").length === 0) {
+      return { action: "continue", message, executedBy: [] };
+    }
+    return this.engine.run(createBeforeSendAdapter(), message, {
+      evaluationId,
+      messageId: evaluationId,
+    });
   }
 
   /** Read-only sanitized health/resilience status for this hook service. */
@@ -567,6 +586,15 @@ let processService: Promise<GatewayHookService> | undefined;
 export function startGatewayHookService(): Promise<GatewayHookService> {
   processService ??= startProcessHookService();
   return processService;
+}
+
+export async function getActiveGatewayHookService(): Promise<GatewayHookService | undefined> {
+  if (!processService) return undefined;
+  try {
+    return await processService;
+  } catch {
+    return undefined;
+  }
 }
 
 export async function stopGatewayHookService(): Promise<void> {
