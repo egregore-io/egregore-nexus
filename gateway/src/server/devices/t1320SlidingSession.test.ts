@@ -201,4 +201,77 @@ describe("T-1320: 30-day sliding device sessions, instant invalidation, and stab
     expect(deriveLensCacheKey({ ...session, keyEpoch: 2 }, boot2)).not.toBe(k1);
     expect(deriveLensCacheKey({ ...session, deviceId: "dev_other" }, boot2)).not.toBe(k1);
   });
+
+  it("keeps a connected socket alive passively for 2h with no user input, counts idle only after disconnect, and still cuts instantly on revoke", async () => {
+    const t0 = 1_700_000_000_000;
+    const { db } = await setupDb(t0);
+    const issued = await issueOwnerSession(db, t0);
+    const hub = new DeviceSessionHub();
+    let clock = t0;
+    const closed = vi.fn();
+    // Use a tight 15m idle window in the test to prove passive 5m keepalives keep the 2h session alive.
+    const shortIdleMs = 15 * 60_000;
+    const unregister = hub.register(issued.deviceId, closed, {
+      sessionId: issued.sessionId,
+      expiresAt: t0 + DEFAULT_DEVICE_SESSION_TTL_MS,
+      idleTimeoutMs: shortIdleMs,
+      now: () => clock,
+    });
+
+    // Simulate 2 hours connected with ZERO user input: passive 5-minute WS heartbeat refreshes
+    // last_activity_at and slides expires_at forward every tick.
+    const twoHoursMs = 2 * 60 * 60_000;
+    const tickMs = 5 * 60_000;
+    let lastExpiresAt = t0 + DEFAULT_DEVICE_SESSION_TTL_MS;
+    for (let elapsed = tickMs; elapsed <= twoHoursMs; elapsed += tickMs) {
+      clock = t0 + elapsed;
+      const refreshed = await resolveActiveDeviceSession(db, {
+        token: issued.token,
+        now: clock,
+        idleTimeoutMs: shortIdleMs,
+      });
+      expect(refreshed.ok).toBe(true);
+      if (refreshed.ok) {
+        expect(refreshed.session.expiresAt).toBeGreaterThan(lastExpiresAt);
+        lastExpiresAt = refreshed.session.expiresAt;
+        unregister.touchActivity(refreshed.session.expiresAt);
+      }
+    }
+    expect(closed).not.toHaveBeenCalled();
+
+    // Disconnect stops passive keepalive; idle now counts strictly from disconnect time.
+    unregister();
+    const afterDisconnect = await resolveActiveDeviceSession(db, {
+      token: issued.token,
+      now: clock + 10 * 60_000,
+      idleTimeoutMs: shortIdleMs,
+    });
+    expect(afterDisconnect.ok).toBe(true);
+
+    // Revocation still cuts immediately even while connected.
+    const closedOnRevoke = vi.fn();
+    const unreg2 = hub.register(issued.deviceId, closedOnRevoke, {
+      sessionId: issued.sessionId,
+      expiresAt: lastExpiresAt,
+      idleTimeoutMs: shortIdleMs,
+      now: () => clock,
+    });
+    await revokeDevice(db, {
+      deviceId: issued.deviceId,
+      actorId: "local-operator",
+      reason: "revoked_while_connected",
+      now: clock + 10 * 60_000 + 1000,
+    });
+    hub.closeDevice(issued.deviceId, "device_revoked");
+    expect(closedOnRevoke).toHaveBeenCalledWith(4403, "device_revoked");
+    expect(
+      await resolveActiveDeviceSession(db, {
+        token: issued.token,
+        now: clock + 10 * 60_000 + 1000,
+        idleTimeoutMs: shortIdleMs,
+      }),
+    ).toEqual({ ok: false, reason: "invalid_session" });
+    unreg2();
+    db.close();
+  });
 });

@@ -149,10 +149,16 @@ export async function serveLens(
   }
 }
 
+const DEFAULT_PASSIVE_REFRESH_INTERVAL_MS = 5 * 60_000;
+
 export async function upgradeLens(
   request: Request,
   origin: string,
-  options: { canonicalDb?: Store; deviceSessionHub?: DeviceSessionHub },
+  options: {
+    canonicalDb?: Store;
+    deviceSessionHub?: DeviceSessionHub;
+    passiveRefreshIntervalMs?: number;
+  },
   accept: (connected: (ws: WebSocket) => void) => void,
   reject: (status: number) => void,
 ) {
@@ -163,7 +169,7 @@ export async function upgradeLens(
   if (typeof session === "number") return reject(session);
   accept((browser) => {
     const hub = options.deviceSessionHub ?? sharedDeviceSessionHub;
-    bridgeSocket(browser, session, hub, prove, tunnel);
+    bridgeSocket(browser, session, hub, prove, tunnel, options.passiveRefreshIntervalMs);
   });
 }
 
@@ -235,15 +241,21 @@ export function deriveLensCacheKey(
 function bridgeSocket(
   browser: WebSocket, session: ResolvedDeviceSession, hub: DeviceSessionHub,
   prove: () => ReturnType<typeof authorize>, tunnel?: LensTunnelTrace,
+  passiveRefreshIntervalMs = DEFAULT_PASSIVE_REFRESH_INTERVAL_MS,
 ) {
   let lens: WebSocket | undefined;
   let negotiateCache = false;
   let firstFrame = true;
   let closed = false;
+  let passiveRefresh: ReturnType<typeof setInterval> | undefined;
   const note = monitorLensConnection(browser, session.deviceId, tunnel);
   const stop = (cause?: LensCloseCause, code = 1011, reason = "Lens disconnected") => {
     if (closed) return;
     closed = true;
+    if (passiveRefresh) {
+      clearInterval(passiveRefresh);
+      passiveRefresh = undefined;
+    }
     if (cause) note(cause);
     unregister();
     lens?.terminate();
@@ -254,15 +266,26 @@ function bridgeSocket(
   browser.once("error", () => stop("browser_error"));
 
   // Re-prove after hub registration to cover revocation during the upgrade.
-  // Only client activity extends idle time. Never let a desktop event keep an
-  // abandoned phone signed in.
-  async function stillOwner() {
+  // Passive keepalive while connected silently refreshes last_activity_at and
+  // slides expires_at; idle only counts once the socket actually disconnects.
+  async function stillOwner(): Promise<ResolvedDeviceSession | null> {
     const active = await prove().catch(() => null);
     if (!active || typeof active === "number" || active.sessionId !== session.sessionId ||
         active.deviceId !== session.deviceId || active.keyEpoch !== session.keyEpoch) {
       stop("owner_ended", 4403, "Owner session ended");
+      return null;
     }
-    return !closed;
+    if (closed) return null;
+    unregister.touchActivity(active.expiresAt);
+    return active;
+  }
+
+  if (Number.isFinite(passiveRefreshIntervalMs) && passiveRefreshIntervalMs > 0) {
+    passiveRefresh = setInterval(() => {
+      if (closed || browser.readyState !== WebSocket.OPEN) return;
+      void stillOwner();
+    }, passiveRefreshIntervalMs);
+    passiveRefresh.unref?.();
   }
 
   async function start() {
@@ -310,7 +333,6 @@ function bridgeSocket(
       try {
         if (closed || !await stillOwner() || !lens) return;
         if (lens.bufferedAmount + size > MAX_BYTES) return stop("lens_busy", 1013, "Lens busy");
-        unregister.touchActivity();
         if (initial && !binary && size <= 1024) {
           try {
             const ping = JSON.parse(data.toString());

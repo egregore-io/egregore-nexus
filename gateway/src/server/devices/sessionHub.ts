@@ -13,7 +13,7 @@ export interface DeviceSessionRegistrationOptions {
 }
 
 export type DeviceSessionUnregister = (() => void) & {
-  touchActivity: () => void;
+  touchActivity: (nextExpiresAt?: number) => void;
 };
 
 interface TrackedConnection {
@@ -151,7 +151,11 @@ export class DeviceSessionHub {
     const unregister = (() => {
       removeAndClear();
     }) as DeviceSessionUnregister;
-    unregister.touchActivity = () => {
+    unregister.touchActivity = (nextExpiresAt?: number) => {
+      if (typeof nextExpiresAt === "number" && Number.isFinite(nextExpiresAt)) {
+        entry.expiresAt = nextExpiresAt;
+        scheduleExpiry();
+      }
       scheduleIdle(entry.idleTimeoutMs);
     };
     return unregister;
