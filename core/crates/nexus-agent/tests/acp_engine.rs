@@ -2447,10 +2447,8 @@ async fn observed_engine_inject_rejects_quiescence_without_terminal_response() {
 /// it must surface a typed `CompletionTimeout`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_observed_engine_rejects_quiescence_without_terminal_response() {
-    std::env::set_var("NEXUS_ACP_TURN_TIMEOUT_SECS", "1");
-    std::env::set_var("NEXUS_ACP_QUIESCENCE_MS", "100");
-
-    let engine = AcpEngine::for_harness(HarnessId::new("codex").unwrap());
+    let engine = AcpEngine::for_harness(HarnessId::new("codex").unwrap())
+        .with_turn_timeout(std::time::Duration::from_secs(1));
     let cmd = HarnessCommand {
         program: FAKE_HARNESS.to_string(),
         args: vec![],
@@ -2494,9 +2492,6 @@ async fn codex_observed_engine_rejects_quiescence_without_terminal_response() {
         ),
         "expected CompletionTimeout for unanswered Codex prompt, got {error:?}"
     );
-
-    std::env::remove_var("NEXUS_ACP_TURN_TIMEOUT_SECS");
-    std::env::remove_var("NEXUS_ACP_QUIESCENCE_MS");
 }
 
 /// Codex's observed-delivery fallback must never treat the synthetic accepted-input event as model
@@ -3528,6 +3523,7 @@ async fn codex_observed_turn_holds_lock_across_quiet_pause_until_prompt_response
             ])
             .env("NEXUS_TEST_CODEX_QUIET_PAUSE", "1")
             .env("NEXUS_ACP_QUIESCENCE_MS", "100")
+            .env("NEXUS_ACP_TURN_TIMEOUT_SECS", "10")
             .output()
             .await
             .unwrap();
@@ -3546,7 +3542,10 @@ async fn codex_observed_turn_holds_lock_across_quiet_pause_until_prompt_response
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let gate = dir.join("prompt.gate");
-    let engine = Arc::new(AcpEngine::for_harness(HarnessId::new("codex").unwrap()));
+    let engine = Arc::new(
+        AcpEngine::for_harness(HarnessId::new("codex").unwrap())
+            .with_turn_timeout(std::time::Duration::from_secs(10)),
+    );
     engine
         .spawn_and_initialize(&HarnessCommand {
             program: FAKE_HARNESS.to_string(),
@@ -3592,7 +3591,7 @@ async fn codex_observed_turn_holds_lock_across_quiet_pause_until_prompt_response
     );
 
     // Release the gate so codex-acp emits PromptResponse; the turn must now complete cleanly.
-    std::fs::write(&gate, "go").unwrap();
+    std::fs::write(format!("{}.release", gate.to_string_lossy()), "go").unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), first)
         .await
         .expect("turn must complete once PromptResponse arrives")
