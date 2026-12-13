@@ -1,6 +1,6 @@
 import type { DevicePrincipal } from "../api/http";
 
-export const DEFAULT_HUB_IDLE_TIMEOUT_MS = 15 * 60_000;
+export const DEFAULT_HUB_IDLE_TIMEOUT_MS = 30 * 24 * 60 * 60_000;
 
 export type RemoteDeviceCloseFn = (code: number, reason: string) => void;
 
@@ -103,35 +103,56 @@ export class DeviceSessionHub {
       }
     };
 
-    const scheduleIdle = () => {
-      if (entry.removed || !Number.isFinite(entry.idleTimeoutMs) || entry.idleTimeoutMs <= 0) {
+    const MAX_TIMEOUT_MS = 2_147_483_647;
+    const scheduleIdle = (remainingMs = entry.idleTimeoutMs) => {
+      if (entry.removed || !Number.isFinite(remainingMs) || remainingMs <= 0) {
         return;
       }
       if (entry.idleTimer) clearTimeout(entry.idleTimer);
-      const delay = Math.min(entry.idleTimeoutMs, 2_147_483_647);
-      entry.idleTimer = unrefTimer(
-        setTimeout(() => {
-          triggerClose(4403, "device_session_idle_timeout");
-        }, delay),
-      );
+      if (remainingMs > MAX_TIMEOUT_MS) {
+        entry.idleTimer = unrefTimer(
+          setTimeout(() => {
+            if (!entry.removed) scheduleIdle(remainingMs - MAX_TIMEOUT_MS);
+          }, MAX_TIMEOUT_MS),
+        );
+      } else {
+        entry.idleTimer = unrefTimer(
+          setTimeout(() => {
+            triggerClose(4403, "device_session_idle_timeout");
+          }, remainingMs),
+        );
+      }
     };
 
-    if (entry.expiresAt !== undefined && Number.isFinite(entry.expiresAt)) {
-      const remaining = Math.max(0, entry.expiresAt - entry.now());
-      const delay = Math.min(remaining, 2_147_483_647);
-      entry.expiryTimer = unrefTimer(
-        setTimeout(() => {
-          triggerClose(4403, "device_session_expired");
-        }, delay),
-      );
-    }
+    const scheduleExpiry = (remainingMs?: number) => {
+      if (entry.removed || entry.expiresAt === undefined || !Number.isFinite(entry.expiresAt)) {
+        return;
+      }
+      if (entry.expiryTimer) clearTimeout(entry.expiryTimer);
+      const remaining = remainingMs ?? Math.max(0, entry.expiresAt - entry.now());
+      if (remaining > MAX_TIMEOUT_MS) {
+        entry.expiryTimer = unrefTimer(
+          setTimeout(() => {
+            if (!entry.removed) scheduleExpiry(remaining - MAX_TIMEOUT_MS);
+          }, MAX_TIMEOUT_MS),
+        );
+      } else {
+        entry.expiryTimer = unrefTimer(
+          setTimeout(() => {
+            triggerClose(4403, "device_session_expired");
+          }, remaining),
+        );
+      }
+    };
+
+    scheduleExpiry();
     scheduleIdle();
 
     const unregister = (() => {
       removeAndClear();
     }) as DeviceSessionUnregister;
     unregister.touchActivity = () => {
-      scheduleIdle();
+      scheduleIdle(entry.idleTimeoutMs);
     };
     return unregister;
   }

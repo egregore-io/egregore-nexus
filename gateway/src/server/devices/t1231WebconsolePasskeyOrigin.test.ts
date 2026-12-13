@@ -220,7 +220,7 @@ it("T-1302 exchanges a fresh owner proof once on the issuing relay with S256 and
   expect((await post(path, { ...first, state: "d".repeat(43) })).status).toBe(401);
   const pair = await Promise.all([post(path, first), post(path, first)]);
   expect(pair.map(r => r.status).sort()).toEqual([204, 401]);
-  expect(pair.find(r => r.ok)?.headers.get("set-cookie")).toMatch(/^nexus_device_session=nx_dev_[\w-]{43}; HttpOnly; SameSite=Lax; Path=\/; Secure$/);
+  expect(pair.find(r => r.ok)?.headers.get("set-cookie")).toMatch(/^nexus_device_session=nx_dev_[\w-]{43}; HttpOnly; SameSite=Lax; Path=\/; Max-Age=2592000; Secure$/);
   const second = await grant();
   env.advanceClock(60_000);
   expect((await post(path, second)).status).toBe(401);

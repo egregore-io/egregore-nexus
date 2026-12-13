@@ -200,7 +200,22 @@ export async function touchCredential(
   db: CredentialDb,
   credentialId: string,
   now: number,
+  expiresAt?: number,
 ): Promise<void> {
+  if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) {
+    await db.execute({
+      sql: `UPDATE credentials
+            SET last_used_at = ?,
+                expires_at = CASE
+                  WHEN expires_at IS NULL THEN NULL
+                  WHEN expires_at < ? THEN ?
+                  ELSE expires_at
+                END
+            WHERE credential_id = ?`,
+      args: [now, expiresAt, expiresAt, credentialId],
+    });
+    return;
+  }
   await db.execute({
     sql: "UPDATE credentials SET last_used_at = ? WHERE credential_id = ?",
     args: [now, credentialId],

@@ -40,6 +40,7 @@ import { sharedDeviceSessionHub, type DeviceSessionHub } from "./sessionHub";
 import {
   approveDeviceEnrollment,
   claimDeviceEnrollment,
+  DEFAULT_DEVICE_SESSION_TTL_MS,
   DEFAULT_REVOKE_SCOPE,
   DeviceStoreError,
   FIRST_PASSKEY_DEFAULT,
@@ -71,6 +72,11 @@ function isOperatorOrOwnerCaller(caller: GatewayCallerIdentity | undefined): boo
 }
 
 export const DEVICE_SESSION_COOKIE = "nexus_device_session";
+const DEVICE_SESSION_COOKIE_MAX_AGE_SECONDS = Math.floor(DEFAULT_DEVICE_SESSION_TTL_MS / 1000);
+
+function buildDeviceSessionCookie(token: string, isHttps: boolean): string {
+  return `${DEVICE_SESSION_COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${DEVICE_SESSION_COOKIE_MAX_AGE_SECONDS}${isHttps ? "; Secure" : ""}`;
+}
 
 const createEnrollmentSchema = z
   .object({
@@ -528,7 +534,7 @@ async function dispatchLocalDeviceAdmin(
       );
     }
     const isHttps = new URL(request.url).protocol === "https:" || isForwardedHttps(request.headers);
-    const cookie = `${DEVICE_SESSION_COOKIE}=${result.token}; HttpOnly; SameSite=Lax; Path=/${isHttps ? "; Secure" : ""}`;
+    const cookie = buildDeviceSessionCookie(result.token, isHttps);
     return new Response(
       JSON.stringify({
         ok: true,
@@ -845,7 +851,7 @@ async function dispatchRemoteDeviceAuth(
     }
     return new Response(null, { status: 204, headers: {
       "cache-control": "no-store",
-      "set-cookie": `${DEVICE_SESSION_COOKIE}=${grant.token}; HttpOnly; SameSite=Lax; Path=/; Secure`,
+      "set-cookie": buildDeviceSessionCookie(grant.token, true),
     } });
   }
   if (path === "/api/v1/device-auth/challenge" && method === "POST") {
@@ -893,7 +899,7 @@ async function dispatchRemoteDeviceAuth(
       });
     }
     const isHttps = new URL(request.url).protocol === "https:" || isForwardedHttps(request.headers);
-    const cookie = `${DEVICE_SESSION_COOKIE}=${result.token}; HttpOnly; SameSite=Lax; Path=/${isHttps ? "; Secure" : ""}`;
+    const cookie = buildDeviceSessionCookie(result.token, isHttps);
     return new Response(JSON.stringify(result), {
       status: 200,
       headers: {

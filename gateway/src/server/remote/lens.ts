@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { lstat, realpath } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
@@ -14,6 +14,7 @@ import { lensLogo } from "../../shared/lensLogo";
 import { extractDeviceTokenFromRequest } from "../devices/auth";
 import { sharedDeviceSessionHub, type DeviceSessionHub } from "../devices/sessionHub";
 import { resolveActiveDeviceSession, type ResolvedDeviceSession } from "../devices/store";
+import { loadOrCreateNodeSigningIdentity, type NodeSigningIdentity } from "../peer/nodeIdentity";
 import { monitorLensConnection, type LensCloseCause } from "./lensConnection";
 import { currentLensTunnelTrace, type LensTunnelTrace } from "./lensTunnelTrace";
 import { inspectTunnelAuthHeaders } from "./tunnelProtocol";
@@ -197,8 +198,40 @@ function sendTrace(data: RawData, binary: boolean) {
 }
 
 // Projection encryption only. No stored secret or authorization capability.
-// Restarting the Gateway invalidates old replicas, as does a session change.
-const cacheSeed = randomBytes(32);
+// Derived stably from the node's private Ed25519 signing identity so Gateway
+// restarts preserve the phone's encrypted replica cache, while mixing with
+// (deviceId, sessionId, keyEpoch) still invalidates the cache on revoke/logout.
+let cachedNodeSeed: Buffer | undefined;
+let ephemeralFallbackSeed: Buffer | undefined;
+
+export function deriveLensCacheSeed(signingIdentity?: NodeSigningIdentity): Buffer {
+  if (signingIdentity) {
+    return createHash("sha256")
+      .update(signingIdentity.signNodeStatement("lens-cache-seed-v1"))
+      .digest();
+  }
+  if (!cachedNodeSeed) {
+    try {
+      const identity = loadOrCreateNodeSigningIdentity();
+      cachedNodeSeed = createHash("sha256")
+        .update(identity.signNodeStatement("lens-cache-seed-v1"))
+        .digest();
+    } catch {
+      ephemeralFallbackSeed ??= randomBytes(32);
+      return ephemeralFallbackSeed;
+    }
+  }
+  return cachedNodeSeed;
+}
+
+export function deriveLensCacheKey(
+  session: Pick<ResolvedDeviceSession, "deviceId" | "sessionId" | "keyEpoch">,
+  signingIdentity?: NodeSigningIdentity,
+): string {
+  return createHmac("sha256", deriveLensCacheSeed(signingIdentity))
+    .update(JSON.stringify(["lens-cache-v1", session.deviceId, session.sessionId, session.keyEpoch]))
+    .digest("hex");
+}
 function bridgeSocket(
   browser: WebSocket, session: ResolvedDeviceSession, hub: DeviceSessionHub,
   prove: () => ReturnType<typeof authorize>, tunnel?: LensTunnelTrace,
@@ -247,9 +280,7 @@ function bridgeSocket(
       if (browser.bufferedAmount + frameSize(data) > MAX_BYTES) return stop("slow_client", 1013, "Slow client");
       if (negotiateCache && !binary && frameSize(data) < 64 && data.toString() === '{"type":"pong"}') {
         negotiateCache = false;
-        const cacheKey = createHmac("sha256", cacheSeed)
-          .update(JSON.stringify(["lens-cache-v1", session.deviceId, session.sessionId, session.keyEpoch]))
-          .digest("hex");
+        const cacheKey = deriveLensCacheKey(session);
         browser.send(JSON.stringify({ type: "pong", cacheKey }));
         return;
       }
