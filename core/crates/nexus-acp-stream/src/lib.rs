@@ -11,6 +11,8 @@
 //! blobs replaced with `"[omitted]"`) so a multi-MB tool output or inline image never reaches the
 //! event sink or the store.
 
+use std::collections::HashSet;
+
 use agent_client_protocol::schema::v1::{
     AvailableCommand, ContentBlock, SessionUpdate, ToolCall, ToolCallUpdate, ToolKind,
 };
@@ -70,21 +72,28 @@ impl StreamEvent {
 /// ACP `AgentMessageChunk` and `AgentThoughtChunk` notifications do not guarantee a message ID
 /// across bridges. This tracker stamps one stable `itemId` across every chunk of a contiguous
 /// assistant text or reasoning block (including chunks split for transport bounds), and rotates
-/// to a fresh `itemId` whenever the channel switches, a non-metadata event (such as `ToolCall`,
-/// `Plan`, or `UserInput`) intervenes, or the turn resets/ends/errors/cancels.
+/// to a fresh `itemId` whenever the channel switches, a new unseen `ToolCall`, `Plan`, or
+/// `UserInput` intervenes, or the turn resets/ends/errors/cancels. Progress or completion updates
+/// for an already-seen tool call ID do not split an in-flight assistant text/reasoning block.
 #[derive(Debug, Default, Clone)]
 pub struct AcpBlockIdTracker {
     active: Option<(AgentUpdateKind, String)>,
+    seen_tool_ids: HashSet<String>,
 }
 
 impl AcpBlockIdTracker {
     pub fn new() -> Self {
-        Self { active: None }
+        Self {
+            active: None,
+            seen_tool_ids: HashSet::new(),
+        }
     }
 
-    /// Clear any open block so the next assistant text or reasoning chunk receives a fresh ID.
+    /// Clear any open block and turn-scoped tool-call memory so the next assistant text or
+    /// reasoning chunk receives a fresh ID.
     pub fn reset(&mut self) {
         self.active = None;
+        self.seen_tool_ids.clear();
     }
 
     /// Stamp a stable `itemId` onto a translated ACP [`StreamEvent`], preserving any non-empty
@@ -132,11 +141,35 @@ impl AcpBlockIdTracker {
             }
             // Metadata/status updates can interleave mid-turn without splitting the assistant block.
             AgentUpdateKind::Commands | AgentUpdateKind::Compaction => {}
-            // Tool calls, plans, user inputs, and turn ends close the active text/thinking block.
-            AgentUpdateKind::ToolCall
-            | AgentUpdateKind::Plan
-            | AgentUpdateKind::UserInput
-            | AgentUpdateKind::TurnEnd => {
+            // Only a new, unseen tool call closes the active text/thinking block; subsequent
+            // progress/output/completion updates for an already-seen tool call ID leave the
+            // active assistant block intact so interleaved tool updates do not split one reply.
+            AgentUpdateKind::ToolCall => {
+                let tool_id = event
+                    .data
+                    .get("id")
+                    .or_else(|| event.data.get("toolCallId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty());
+                match tool_id {
+                    Some(id) => {
+                        if self.seen_tool_ids.insert(id.to_string()) {
+                            self.active = None;
+                        }
+                    }
+                    None => {
+                        self.active = None;
+                    }
+                }
+            }
+            // Plans and user inputs close the active text/thinking block without forgetting
+            // in-flight tool calls from the same turn.
+            AgentUpdateKind::Plan | AgentUpdateKind::UserInput => {
+                self.active = None;
+            }
+            // Turn end clears both the active block and per-turn tool-call memory.
+            AgentUpdateKind::TurnEnd => {
                 self.reset();
             }
         }
@@ -165,9 +198,9 @@ pub fn translate(update: &SessionUpdate) -> Option<StreamEvent> {
             kind: AgentUpdateKind::ToolCall,
             data: tool_call_data(tc),
         }),
-        SessionUpdate::ToolCallUpdate(tcu) => Some(StreamEvent {
+        SessionUpdate::ToolCallUpdate(tcu) => tool_call_update_data(tcu).map(|data| StreamEvent {
             kind: AgentUpdateKind::ToolCall,
-            data: tool_call_update_data(tcu),
+            data,
         }),
         SessionUpdate::Plan(plan) => Some(StreamEvent {
             kind: AgentUpdateKind::Plan,
@@ -238,8 +271,10 @@ fn tool_call_data(tc: &ToolCall) -> Value {
 
 /// Build the C-TOOL v1 JSON for a [`ToolCallUpdate`] — a PARTIAL patch of [`tool_call_data`]'s
 /// shape: the same `id` merge key and contract key names, but only the fields the update actually
-/// carries (`tool` only when the update carries a `kind` to derive it from).
-fn tool_call_update_data(tcu: &ToolCallUpdate) -> Value {
+/// carries (`tool` only when the update carries a `kind` to derive it from). Returns `None` when
+/// the update carries no renderable patch fields (e.g. a bare `id`-only terminal heartbeat), so
+/// no-op updates are dropped instead of flooding the stream.
+fn tool_call_update_data(tcu: &ToolCallUpdate) -> Option<Value> {
     let fields = &tcu.fields;
 
     let mut obj = serde_json::Map::new();
@@ -262,7 +297,10 @@ fn tool_call_update_data(tcu: &ToolCallUpdate) -> Value {
     if let Some(locations) = &fields.locations {
         obj.insert("locations".into(), to_value_sanitized(locations));
     }
-    Value::Object(obj)
+    if obj.len() <= 1 {
+        return None;
+    }
+    Some(Value::Object(obj))
 }
 
 /// Build the `commands` array: the harness's own slash commands, name + description only (the input

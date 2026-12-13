@@ -14,9 +14,11 @@
 //! one `session/prompt` → at least one `session/update` chunk relayed back. That is the same
 //! path two real instances use to talk on the Nexus bus.
 
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::process::Stdio;
 
-use nexus_agent::adapter::{Adapter, HermesAdapter, OpenCodeAdapter};
+use nexus_agent::adapter::{AcpEngine, Adapter, HarnessCommand, HermesAdapter, OpenCodeAdapter};
 use nexus_contracts::AgentUpdateKind;
 
 /// True if `program` resolves on PATH (best-effort: `program --version`). Used to skip the live
@@ -126,4 +128,164 @@ async fn hermes_live_one_turn() {
         return;
     }
     smoke_one_turn(adapter, "hermes").await;
+}
+
+/// T-1330 live e2e helper: drive a real headless ACP bridge (`codex-acp.mjs` or
+/// `claude-agent-acp.mjs`) through `AcpEngine` on an isolated temp cwd with a prompt that runs
+/// a multi-line shell command and then writes a short summary paragraph. Asserts:
+/// 1. At least one real tool call executed.
+/// 2. Zero fieldless `{"id": "..."}` tool_call updates were emitted.
+/// 3. The post-tool assistant reply stays on ONE single `acp_msg_*` itemId (one bubble).
+async fn t1330_live_single_bubble_probe(label: &str, bridge_script: &str) {
+    let bin_dir = match std::env::var("NEXUS_LIVE_ACP_BIN_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
+        _ => {
+            eprintln!("[skip] {label}: set NEXUS_LIVE_ACP_BIN_DIR to run real headless e2e");
+            return;
+        }
+    };
+    let script_path = bin_dir.join(bridge_script);
+    if !script_path.exists() {
+        eprintln!("[skip] {label}: {} not found", script_path.display());
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "t1330-live-{label}-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp isolated cwd");
+    let cwd = dir.to_string_lossy().into_owned();
+
+    let engine = AcpEngine::for_harness(
+        nexus_contracts::HarnessId::new(label).expect("valid harness id"),
+    );
+    let mut env = Vec::new();
+    for key in ["CODEX_PATH", "CLAUDE_CODE_EXECUTABLE"] {
+        if let Ok(val) = std::env::var(key) {
+            env.push((key.to_string(), val));
+        }
+    }
+    let cmd = HarnessCommand {
+        program: "node".into(),
+        args: vec![script_path.to_string_lossy().into_owned()],
+        cwd: Some(cwd.clone()),
+        env,
+    };
+
+    engine
+        .spawn_and_initialize(&cmd)
+        .await
+        .unwrap_or_else(|e| panic!("{label}: spawn_and_initialize failed: {e}"));
+
+    let ctx = nexus_agent::adapter::engine::LaunchCtx {
+        cwd: Some(cwd.clone()),
+        ..Default::default()
+    };
+    engine
+        .new_session(Some(&cwd), &ctx)
+        .await
+        .unwrap_or_else(|e| panic!("{label}: new_session failed: {e}"));
+
+    let prompt = "Run this exact shell command: `for i in 1 2 3 4 5; do echo line-$i; sleep 0.05; done`. \
+        After it finishes, reply with one single short paragraph of 2 sentences confirming all 5 lines printed cleanly."
+        .to_string();
+
+    engine
+        .inject(prompt)
+        .await
+        .unwrap_or_else(|e| panic!("{label}: inject failed: {e}"));
+
+    let events = engine.take_updates();
+    let _ = engine.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut tool_ids = BTreeSet::new();
+    let mut fieldless_tool_updates = 0usize;
+    let mut saw_tool = false;
+    let mut post_tool_text_ids: Vec<String> = Vec::new();
+    let mut post_tool_text = String::new();
+    let mut post_tool_chunks = 0usize;
+
+    for ev in &events {
+        match ev.kind {
+            AgentUpdateKind::ToolCall => {
+                saw_tool = true;
+                if let Some(id) = ev
+                    .data
+                    .get("id")
+                    .or_else(|| ev.data.get("toolCallId"))
+                    .and_then(|v| v.as_str())
+                {
+                    tool_ids.insert(id.to_string());
+                }
+                if let Some(obj) = ev.data.as_object() {
+                    let meaningful = obj
+                        .keys()
+                        .filter(|k| !matches!(k.as_str(), "id" | "toolCallId" | "streamEventId" | "_meta"))
+                        .count();
+                    if meaningful == 0 {
+                        fieldless_tool_updates += 1;
+                    }
+                }
+            }
+            AgentUpdateKind::Text => {
+                if saw_tool {
+                    post_tool_chunks += 1;
+                    if let Some(iid) = ev.data.get("itemId").and_then(|v| v.as_str()) {
+                        if !post_tool_text_ids.iter().any(|existing| existing == iid) {
+                            post_tool_text_ids.push(iid.to_string());
+                        }
+                    }
+                    if let Some(t) = ev.data.get("text").and_then(|v| v.as_str()) {
+                        post_tool_text.push_str(t);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    eprintln!(
+        "[T-1330 {label}] total_events={} tool_ids={:?} fieldless_tool_updates={} post_tool_chunks={} post_tool_text_ids={:?} reply={:?}",
+        events.len(),
+        tool_ids,
+        fieldless_tool_updates,
+        post_tool_chunks,
+        post_tool_text_ids,
+        post_tool_text
+    );
+
+    assert!(
+        !tool_ids.is_empty(),
+        "{label}: expected at least one real tool call"
+    );
+    assert_eq!(
+        fieldless_tool_updates, 0,
+        "{label}: fieldless ToolCallUpdates must be dropped"
+    );
+    assert_eq!(
+        post_tool_text_ids.len(),
+        1,
+        "{label}: expected exactly 1 post-tool reply bubble (itemId), got {post_tool_text_ids:?}"
+    );
+    assert!(
+        !post_tool_text.trim().is_empty(),
+        "{label}: expected non-empty post-tool reply text"
+    );
+}
+
+#[tokio::test]
+#[ignore = "T-1330 real headless Codex ACP e2e (set NEXUS_LIVE_ACP_BIN_DIR)"]
+async fn t1330_codex_headless_single_bubble_with_tool_output() {
+    t1330_live_single_bubble_probe("codex", "codex-acp.mjs").await;
+}
+
+#[tokio::test]
+#[ignore = "T-1330 real headless Claude ACP e2e (set NEXUS_LIVE_ACP_BIN_DIR)"]
+async fn t1330_claude_headless_single_bubble_with_tool_output() {
+    t1330_live_single_bubble_probe("claude", "claude-agent-acp.mjs").await;
 }
