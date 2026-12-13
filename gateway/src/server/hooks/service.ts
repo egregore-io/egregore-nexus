@@ -50,6 +50,7 @@ import {
 } from "./store";
 import type { HookManifest, HookRegistryReload } from "./types";
 import {
+  setGatewayBeforeSendEvaluator,
   setGatewayBlockingGateStatus,
   setGatewayHookDiagnostics,
   type GatewayHookServiceStatus,
@@ -605,6 +606,7 @@ export async function stopGatewayHookService(): Promise<void> {
   processService = undefined;
   setGatewayHookDiagnostics(undefined);
   setGatewayBlockingGateStatus(undefined);
+  setGatewayBeforeSendEvaluator(undefined);
   await (await pending)?.close();
 }
 
@@ -642,6 +644,7 @@ async function startProcessHookService(): Promise<GatewayHookService> {
     }
     if (hotCache) await startGatewayOutboundFanout(service, hotCache, { db });
     setGatewayHookDiagnostics(service, () => service.status());
+    setGatewayBeforeSendEvaluator((message, evalId) => service.evaluateBeforeSend(message, evalId));
     return service;
   } catch (error) {
     await service.close().catch(() => undefined);

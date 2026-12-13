@@ -36,9 +36,11 @@ import {
   webAuthModeFromEnv,
 } from "@server/auth/webAuthMode";
 import { Tier, type HookExecutedBy, type HookMessage } from "@shared/types";
-import type { BeforeSendOutcome } from "@server/hooks/eventAdapter";
+import {
+  gatewayBeforeSendEvaluator,
+  type BeforeSendEvaluator,
+} from "@server/hooks/diagnostics";
 import { isPlainObject } from "@server/hooks/merge";
-import { getActiveGatewayHookService } from "@server/hooks/service";
 import {
   handleConversationQueueGet,
   handleConversationQueuePost,
@@ -84,10 +86,7 @@ interface ConversationPromptDeps {
   /** Optional verifier for daemon-minted `nx_op_...` operator tokens. */
   verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
   /** Optional `before_send` hook evaluator for prompt ingress (defaults to active GatewayHookService). */
-  evaluateBeforeSend?: (
-    message: HookMessage,
-    evaluationId: string,
-  ) => Promise<BeforeSendOutcome>;
+  evaluateBeforeSend?: BeforeSendEvaluator;
 }
 
 /** Submit a typed switch with the same credentials, scope, ACL and exact binding as the picker. */
@@ -299,11 +298,7 @@ export async function handleConversationPromptPost(
     const scopeDenied = deviceScopeFailureResponse(identity, "message");
     if (scopeDenied) return scopeDenied;
 
-    const evaluator =
-      deps.evaluateBeforeSend ??
-      (await getActiveGatewayHookService().then((service) =>
-        service ? (message: HookMessage, evalId: string) => service.evaluateBeforeSend(message, evalId) : undefined,
-      ));
+    const evaluator = deps.evaluateBeforeSend ?? gatewayBeforeSendEvaluator();
     if (evaluator) {
       const hookMessage: HookMessage = {
         sender: {
