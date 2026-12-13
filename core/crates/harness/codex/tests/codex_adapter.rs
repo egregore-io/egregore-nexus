@@ -475,22 +475,19 @@ async fn codex_acp_adapter_advertises_and_routes_native_steer() {
         "_meta": { "steering": { "supported": true } }
     })
     .to_string();
-    let adapter = CodexAdapter::with_command_and_ctx(
-        HarnessCommand {
-            program: FAKE_HARNESS.to_string(),
-            args: vec![],
-            cwd: None,
-            env: vec![
-                ("FAKE_ACP_RAW_INITIALIZE".into(), init_json),
-                ("FAKE_ACP_STEER_MODE".into(), "injected".into()),
-                (
-                    "FAKE_ACP_STEER_LOG".into(),
-                    steer_log.to_string_lossy().into_owned(),
-                ),
-            ],
-        },
-        LaunchCtx::default(),
-    );
+    let adapter = CodexAdapter::with_command(HarnessCommand {
+        program: FAKE_HARNESS.to_string(),
+        args: vec![],
+        cwd: None,
+        env: vec![
+            ("FAKE_ACP_RAW_INITIALIZE".into(), init_json),
+            ("FAKE_ACP_STEER_MODE".into(), "injected".into()),
+            (
+                "FAKE_ACP_STEER_LOG".into(),
+                steer_log.to_string_lossy().into_owned(),
+            ),
+        ],
+    });
     adapter.open_session().await.expect("open_session");
 
     assert_eq!(
