@@ -12,10 +12,18 @@ import {
   registerActionBoardAttributionHook,
 } from './action-board-attribution.mjs';
 
+const MAX_STDIN_BYTES = 256 * 1024;
+
 async function readStdin() {
   const chunks = [];
+  let total = 0;
   for await (const chunk of process.stdin) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+    total += buf.length;
+    if (total > MAX_STDIN_BYTES) {
+      throw new Error('stdin_exceeds_limit');
+    }
+    chunks.push(buf);
   }
   return Buffer.concat(chunks).toString('utf8');
 }

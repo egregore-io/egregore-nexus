@@ -10,7 +10,7 @@
  *   private keys, and caps command strings at 240 chars.
  */
 import { createHash } from 'node:crypto';
-import { appendFileSync, lstatSync, mkdirSync } from 'node:fs';
+import { closeSync, constants as fsConstants, lstatSync, mkdirSync, openSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -298,21 +298,30 @@ export function defaultSpoolDir(env = process.env) {
 
 export function appendEnvelopeToSpool(envelope, spoolDir = defaultSpoolDir()) {
   if (!envelope || typeof envelope !== 'object') return false;
+  let fd = null;
   try {
     mkdirSync(spoolDir, { recursive: true, mode: 0o700 });
     const dirStat = lstatSync(spoolDir);
     if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false;
     const eventsPath = join(spoolDir, 'events.jsonl');
-    try {
-      const fStat = lstatSync(eventsPath);
-      if (fStat.isSymbolicLink() || !fStat.isFile()) return false;
-    } catch {
-      // File does not exist yet
-    }
-    appendFileSync(eventsPath, `${JSON.stringify(envelope)}\n`, { encoding: 'utf8', mode: 0o600 });
+    const flags =
+      fsConstants.O_WRONLY |
+      fsConstants.O_APPEND |
+      fsConstants.O_CREAT |
+      (fsConstants.O_NOFOLLOW || 0);
+    fd = openSync(eventsPath, flags, 0o600);
+    writeSync(fd, `${JSON.stringify(envelope)}\n`, null, 'utf8');
     return true;
   } catch {
     return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
   }
 }
 
