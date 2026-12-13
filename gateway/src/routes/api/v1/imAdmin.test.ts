@@ -20,7 +20,7 @@ async function setup(authMode: "local" | "remote") {
   await migrateGatewayStore(db);
   const dispatch = makeDispatch({ db: async () => db, canonicalDb: () => db, authMode, now: () => 1000 });
   const op = await issueOperatorBearerToken({ name: "earl", scopes: ["admin:*"] }, { db, now: () => 1000 });
-  const defaultHeaders = authMode === "local" ? { authorization: `Bearer ${op.accessToken}` } : {};
+  const defaultHeaders: Record<string, string> = authMode === "local" ? { authorization: `Bearer ${op.accessToken}` } : {};
   const call = (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) =>
     dispatch(new Request(`http://localhost/api/v1${path}`, {
       method,
