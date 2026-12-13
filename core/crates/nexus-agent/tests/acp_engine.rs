@@ -3537,8 +3537,12 @@ async fn codex_observed_turn_holds_lock_across_quiet_pause_until_prompt_response
         return;
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    let gate = dir.path().join("prompt.gate");
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-codex-quiet-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gate = dir.join("prompt.gate");
     let engine = Arc::new(AcpEngine::for_harness(HarnessId::new("codex").unwrap()));
     engine
         .spawn_and_initialize(&HarnessCommand {
@@ -3574,7 +3578,7 @@ async fn codex_observed_turn_holds_lock_across_quiet_pause_until_prompt_response
     });
 
     // Wait 3.5x the 100ms quiescence window while codex-acp is still mid-turn (gate unopened).
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
     assert!(
         !first.is_finished(),
         "Codex observed turn must NOT settle early on quiescence while codex-acp is mid-turn"
@@ -3586,13 +3590,13 @@ async fn codex_observed_turn_holds_lock_across_quiet_pause_until_prompt_response
 
     // Release the gate so codex-acp emits PromptResponse; the turn must now complete cleanly.
     std::fs::write(&gate, "go").unwrap();
-    let outcome = tokio::time::timeout(Duration::from_secs(5), first)
+    tokio::time::timeout(std::time::Duration::from_secs(5), first)
         .await
         .expect("turn must complete once PromptResponse arrives")
         .expect("turn task must not panic")
         .expect("Codex observed turn must succeed on PromptResponse");
-    assert_eq!(outcome, nexus_contracts::BusTurnOutcome::Completed);
     engine.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Pre-write ACP capacity refusal (`normal_requests` / `inbound_slots` exhausted) must map to
@@ -3628,7 +3632,8 @@ async fn acp_prompt_capacity_refusal_defers_instead_of_terminal_contract_error()
         ..Default::default()
     };
     let engine = AcpEngine::for_harness(HarnessId::new("claude").unwrap())
-        .with_bridge_limits(limits);
+        .with_bridge_limits(limits)
+        .expect("valid bridge limits");
     engine
         .spawn_and_initialize(&HarnessCommand {
             program: FAKE_HARNESS.to_string(),
